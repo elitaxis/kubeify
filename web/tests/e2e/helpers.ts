@@ -9,7 +9,24 @@ export const sections = [
   { path: "/settings", label: "Settings", heading: "Settings" },
 ] as const
 
-export const themeBackgrounds = { light: "rgb(250, 250, 249)", dark: "rgb(19, 21, 24)" } as const
+export const themeBackgrounds = { light: "rgb(245, 246, 241)", dark: "rgb(17, 22, 19)" } as const
+export const themeColors = { light: "#f5f6f1", dark: "#111613" } as const
+
+export const galleryPages = [
+  { path: "/_gallery", label: "Design kit", slug: "gallery-kit" },
+  { path: "/_gallery/screens/setup", label: "First-run setup mock", slug: "mock-setup" },
+  { path: "/_gallery/screens/sign-in", label: "Sign-in mock", slug: "mock-sign-in" },
+  { path: "/_gallery/screens/project", label: "Project overview mock", slug: "mock-project" },
+  { path: "/_gallery/screens/app", label: "App resource mock", slug: "mock-app" },
+  { path: "/_gallery/screens/deploy-log", label: "Deploy log mock", slug: "mock-deploy-log" },
+  { path: "/_gallery/screens/server", label: "Server overview mock", slug: "mock-server" },
+] as const
+
+// Pages outside the app shell have no palette trigger to wait on.
+export async function settled(page: Page) {
+  await page.waitForFunction(() => document.readyState === "complete" && document.documentElement.hasAttribute("data-hydrated"))
+  await page.evaluate(() => document.fonts.ready)
+}
 
 export async function useSavedTheme(page: Page, theme: "light" | "dark" | "system", path = "/projects") {
   await page.goto(path)
@@ -18,7 +35,7 @@ export async function useSavedTheme(page: Page, theme: "light" | "dark" | "syste
 }
 
 export async function hydrated(page: Page) {
-  await page.waitForFunction(() => document.querySelector('[data-slot="dialog-trigger"]')?.hasAttribute("aria-keyshortcuts"))
+  await page.waitForFunction(() => document.documentElement.hasAttribute("data-hydrated"))
 }
 
 export function palette(page: Page) {

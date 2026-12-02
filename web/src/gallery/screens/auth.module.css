@@ -1,0 +1,147 @@
+.page {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  min-height: 100dvh;
+}
+
+.collar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-10);
+  padding-left: max(var(--space-10), env(safe-area-inset-left));
+  overflow: hidden;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-rail);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-bold);
+  letter-spacing: var(--tracking-tight);
+}
+
+.brandMark {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+.field {
+  position: absolute;
+  right: -18%;
+  bottom: -12%;
+  width: 120%;
+  height: auto;
+  pointer-events: none;
+}
+
+.instance {
+  position: relative;
+  display: grid;
+  gap: var(--space-2);
+  max-width: 24rem;
+}
+
+.instanceLabel {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.instanceName {
+  font-family: var(--font-mono);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.body {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  padding: var(--space-10);
+  padding-right: max(var(--space-10), env(safe-area-inset-right));
+}
+
+.form {
+  display: grid;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: 24rem;
+}
+
+.title {
+  font-size: var(--text-xl);
+  letter-spacing: var(--tracking-tight);
+}
+
+.lede {
+  color: var(--color-text-muted);
+}
+
+.submit {
+  width: 100%;
+}
+
+.foot {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.link {
+  color: var(--color-accent);
+  font-weight: var(--weight-medium);
+}
+
+.steps {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.steps li[aria-current="step"] {
+  font-weight: var(--weight-semibold);
+}
+
+.steps li:not([aria-current="step"]) {
+  color: var(--color-text-muted);
+}
+
+.fingerprint {
+  display: grid;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+@media (max-width: 55.99rem) {
+  .page {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .collar {
+    padding: var(--space-6) var(--space-4);
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .field {
+    display: none;
+  }
+
+  .body {
+    align-content: start;
+    padding: var(--space-8) var(--space-4) var(--space-12);
+  }
+}

@@ -1,0 +1,75 @@
+.meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+}
+
+.label {
+  color: var(--color-text);
+  font-size: var(--text-sm);
+}
+
+.value {
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+/* Hypsometric bands: the track is tinted in steps at each threshold, like elevation on a map. */
+.track {
+  position: relative;
+  grid-column: 1 / -1;
+  height: 0.5rem;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(
+    to right,
+    var(--color-fill-hover) 0 var(--warn-at),
+    var(--color-warning-subtle) var(--warn-at) var(--danger-at),
+    var(--color-danger-subtle) var(--danger-at) 100%
+  );
+}
+
+.track::before,
+.track::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 1px;
+  background: var(--color-border-strong);
+}
+
+.track::before {
+  left: var(--warn-at);
+}
+
+.track::after {
+  left: var(--danger-at);
+}
+
+.indicator {
+  display: block;
+  width: var(--meter-value);
+  height: 100%;
+  background: var(--color-text-muted);
+  transition: width var(--duration-slow) var(--ease-out);
+}
+
+.meter[data-band="warn"] .indicator {
+  background: var(--color-warning);
+}
+
+.meter[data-band="danger"] .indicator {
+  background: var(--color-danger);
+}
+
+.note {
+  grid-column: 1 / -1;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}

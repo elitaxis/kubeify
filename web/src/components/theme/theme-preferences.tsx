@@ -15,5 +15,7 @@ function syncThemeColorMeta(choice: string) {
 
 export function ThemePreferences({ children }: { children: ReactNode }) {
   useEffect(() => colorScheme.subscribe(({ value }) => syncThemeColorMeta(value)), [])
+  // Marks the page interactive, so tests and tooling never act on server HTML before React owns it.
+  useEffect(() => document.documentElement.setAttribute("data-hydrated", ""), [])
   return <Preferences preferences={[colorScheme]}>{children}</Preferences>
 }

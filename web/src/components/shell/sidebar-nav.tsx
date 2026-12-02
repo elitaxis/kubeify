@@ -12,7 +12,6 @@ export function SidebarNav({ label, onNavigate }: { label: string; onNavigate?: 
       <ul className={styles.navList}>
         {navItems.map((item) => {
           const current = isCurrentPath(pathname, item.href)
-          const Icon = item.icon
           return (
             <li key={item.href}>
               <Link
@@ -21,7 +20,10 @@ export function SidebarNav({ label, onNavigate }: { label: string; onNavigate?: 
                 aria-current={current ? "page" : undefined}
                 onClick={onNavigate}
               >
-                <Icon aria-hidden="true" className={styles.navIcon} />
+                <svg viewBox="0 0 10 10" aria-hidden="true" focusable="false" className={styles.here}>
+                  <circle cx="5" cy="5" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.2" />
+                  <circle cx="5" cy="5" r="2" fill="currentColor" />
+                </svg>
                 {item.label}
               </Link>
             </li>

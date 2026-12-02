@@ -7,10 +7,11 @@ export const metadata: Metadata = { title: "Servers" }
 export default function ServersPage() {
   return (
     <>
-      <PageHeader title="Servers">The machines that build and run your apps.</PageHeader>
+      <PageHeader title="Servers" description="The machines that build and run your apps, with their health and pending updates." />
       <EmptyState
         id="servers-empty"
-        title="No servers connected"
+        title="No Servers Connected"
+        seed={3.4}
         steps={[
           "Generate a single-use join command here.",
           "Run it on the new server. It installs the Kubeify agent and enrolls over an encrypted private network.",

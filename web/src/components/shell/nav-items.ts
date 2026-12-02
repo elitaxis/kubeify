@@ -15,6 +15,15 @@ export const navItems: readonly NavItem[] = [
   { href: "/settings", label: "Settings", icon: Settings, keywords: ["preferences", "appearance", "instance"] },
 ]
 
+// Gallery screen mocks stand in for pages inside these sections, so the rail marks them the same way.
+const galleryAliases: Record<string, string> = {
+  "/_gallery/screens/server": "/servers",
+  "/_gallery/screens/project": "/projects",
+  "/_gallery/screens/app": "/projects",
+  "/_gallery/screens/deploy-log": "/projects",
+}
+
 export function isCurrentPath(pathname: string, href: string): boolean {
-  return pathname === href || pathname.startsWith(`${href}/`)
+  const path = galleryAliases[pathname] ?? pathname
+  return path === href || path.startsWith(`${href}/`)
 }

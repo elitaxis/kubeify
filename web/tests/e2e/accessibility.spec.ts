@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright"
 import { expect, test, type Page } from "@playwright/test"
-import { hydrated, palette, sections, useSavedTheme } from "./helpers"
+import { galleryPages, hydrated, palette, sections, settled, useSavedTheme } from "./helpers"
 
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 
@@ -27,6 +27,24 @@ for (const theme of ["light", "dark"] as const) {
         await expectNoViolations(page)
       })
     }
+
+    for (const gallery of galleryPages) {
+      test(`${gallery.label} has no axe violations`, async ({ page }) => {
+        await page.goto(gallery.path)
+        await settled(page)
+        await page.waitForTimeout(200)
+        await expectNoViolations(page)
+      })
+    }
+
+    test("the type-the-name confirm dialog has no axe violations", async ({ page }) => {
+      await page.goto("/_gallery")
+      await hydrated(page)
+      await page.getByRole("button", { name: "Delete Database" }).click()
+      await expect(page.getByRole("alertdialog")).toBeVisible()
+      await page.waitForTimeout(300)
+      await expectNoViolations(page)
+    })
 
     test("the open command palette has no axe violations", async ({ page }) => {
       await hydrated(page)

@@ -1,7 +1,7 @@
 /*
- * Kubeify design tokens. Colors use light-dark(), resolved by the `color-scheme`
- * that [data-color-scheme] sets on <html>. scripts/check-contrast.mjs reads this
- * file, so keep color values as hex inside light-dark(light, dark).
+ * Kubeify design tokens: the survey sheet. Colors use light-dark(), resolved by the
+ * `color-scheme` that [data-color-scheme] sets on <html>. scripts/check-contrast.mjs
+ * reads this file, so keep color values as hex inside light-dark(light, dark).
  */
 
 :root,
@@ -18,47 +18,61 @@
 }
 
 :root {
-  --color-bg: light-dark(#fafaf9, #131518);
-  --color-bg-sunken: light-dark(#f1f1ee, #0e1012);
-  --color-surface: light-dark(#ffffff, #1b1e22);
-  --color-fill-hover: light-dark(#e9e9e5, #23272c);
-  --color-fill-active: light-dark(#e1e1dc, #2a2f35);
-  --color-overlay: light-dark(rgb(26 27 30 / 0.32), rgb(0 0 0 / 0.6));
+  /* Grounds: woodland-tint rail, map-paper sheet, sunken wells, raised surfaces */
+  --color-rail: light-dark(#dae4d3, #17241c);
+  --color-rail-hover: light-dark(#ccd9c4, #203127);
+  --color-bg: light-dark(#f5f6f1, #111613);
+  --color-bg-sunken: light-dark(#eceee7, #0c100e);
+  --color-surface: light-dark(#fdfdfb, #19201c);
+  --color-fill-hover: light-dark(#e8ebe3, #212a25);
+  --color-fill-active: light-dark(#dde2d8, #29332d);
+  --color-overlay: light-dark(rgb(24 32 28 / 0.34), rgb(0 0 0 / 0.62));
 
-  --color-border: light-dark(#e2e2de, #262a2f);
-  --color-border-strong: light-dark(#80817c, #6c717a);
+  --color-border: light-dark(#d8ddd3, #29322c);
+  --color-border-strong: light-dark(#737d75, #6c776f);
+  /* Decorative contour linework only; never carries meaning */
+  --color-contour: light-dark(#cdb9a3, #47392c);
 
-  --color-text: light-dark(#1a1b1e, #e6e7e9);
-  --color-text-muted: light-dark(#5b5e65, #9da2aa);
+  --color-text: light-dark(#18201c, #e3e8e2);
+  --color-text-muted: light-dark(#4f5953, #9da79f);
 
-  /* The one accent: primary actions, current location, focus */
-  --color-accent: light-dark(#2e54c8, #8ea6ff);
-  --color-accent-hover: light-dark(#2546ad, #a9bbff);
-  --color-accent-text: light-dark(#ffffff, #0b1433);
-  --color-accent-subtle: light-dark(#e3e9fa, #1c2645);
-  --color-accent-ink: light-dark(#2342a6, #b9c7ff);
+  /* The one accent, the surveyor's revision overprint: action, location, focus, change in progress */
+  --color-accent: light-dark(#8a2a7f, #d6a2cc);
+  --color-accent-hover: light-dark(#74226a, #e3bcda);
+  --color-accent-text: light-dark(#ffffff, #1d0f1b);
+  --color-accent-subtle: light-dark(#f2e3ee, #30222d);
+  --color-accent-ink: light-dark(#6e1f66, #efd0e8);
   --color-focus: var(--color-accent);
 
-  /* Status, for dots and their labels only */
-  --color-success: light-dark(#1d7a4b, #4cc38a);
-  --color-warning: light-dark(#9a6100, #e2aa3f);
-  --color-danger: light-dark(#bf342d, #f2776d);
-  --color-idle: light-dark(#75787f, #878c94);
+  /* Status, for survey symbols, their labels, and tinted notices */
+  --color-success: light-dark(#2c7a3c, #5fc27a);
+  --color-warning: light-dark(#8f5600, #e2ab48);
+  --color-danger: light-dark(#bb341e, #ff7d61);
+  --color-idle: light-dark(#6f7973, #87918a);
+  --color-success-subtle: light-dark(#e2eedf, #16291c);
+  --color-warning-subtle: light-dark(#f5ead6, #2e2410);
+  --color-danger-subtle: light-dark(#f7e4df, #361b15);
+  --color-danger-hover: light-dark(#9c2b18, #ff9a84);
+  --color-danger-text: light-dark(#ffffff, #1f0905);
 
-  --font-sans: var(--font-hanken, "Hanken Grotesk"), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --font-sans: var(--font-atkinson), "Atkinson Hyperlegible Next", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-atkinson-mono), "Atkinson Hyperlegible Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
   --text-xs: 0.75rem;
   --text-sm: 0.8125rem;
   --text-base: 0.875rem;
   --text-md: 1rem;
   --text-lg: 1.25rem;
-  --text-xl: 1.5rem;
-  --leading-tight: 1.25;
+  --text-xl: 1.625rem;
+  --leading-tight: 1.2;
+  --leading-snug: 1.35;
   --leading-normal: 1.5;
   --weight-regular: 400;
-  --weight-medium: 500;
-  --weight-semibold: 600;
-  --tracking-tight: -0.015em;
+  --weight-medium: 520;
+  --weight-semibold: 640;
+  --weight-bold: 740;
+  --tracking-tight: -0.02em;
+  --tracking-label: 0.01em;
 
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -71,23 +85,25 @@
   --space-12: 3rem;
   --space-16: 4rem;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 8px;
   --radius-full: 999px;
 
-  --shadow-float: 0 12px 32px -8px light-dark(rgb(26 27 30 / 0.18), rgb(0 0 0 / 0.55)),
-    0 2px 6px -2px light-dark(rgb(26 27 30 / 0.08), rgb(0 0 0 / 0.4));
+  --shadow-float: 0 14px 36px -10px light-dark(rgb(24 32 28 / 0.22), rgb(0 0 0 / 0.6)),
+    0 2px 6px -2px light-dark(rgb(24 32 28 / 0.1), rgb(0 0 0 / 0.45));
 
   --duration-fast: 120ms;
   --duration-base: 180ms;
-  --duration-slow: 240ms;
+  --duration-slow: 260ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 
-  --sidebar-width: 15rem;
-  --header-height: 3.5rem;
-  --content-max: 64rem;
+  --rail-width: 15rem;
+  --header-height: 3.25rem;
+  --content-max: 72rem;
+  --control-height: 2.125rem;
+  --row-height: 2.5rem;
 }
 
 @media (prefers-reduced-motion: reduce) {
