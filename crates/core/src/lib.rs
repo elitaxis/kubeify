@@ -10,20 +10,30 @@
 //!   [`authz::Actor`] and the central policy function [`authz::authorize`].
 //! - [`registration`]: who may create an account.
 //! - [`secret`]: secret value types that never print or serialize.
+//! - [`join_token`]: the server join token format (CA fingerprint pin,
+//!   join address, single-use secret) shared by the control plane, the CLI
+//!   and the agent.
+//! - [`mesh`]: the private mesh (overlay allocation, WireGuard peer lists,
+//!   key rotation staging, Tailscale settings).
+//! - [`node`]: node identity naming (certificate URI SANs, TLS server names)
+//!   and server labels.
 //! - [`validate`]: input validators for every user-supplied field kind
 //!   (domains, ports, cron, env var names, image references, names/slugs).
 
 pub mod authz;
 pub mod error;
 pub mod id;
+pub mod join_token;
+pub mod mesh;
+pub mod node;
 pub mod registration;
 pub mod secret;
 pub mod validate;
 
 pub use error::{Error, ErrorCode, FieldError, Result};
 pub use id::{
-    ApiTokenId, AuditEventId, AuthProviderId, DataKeyId, DeploymentId, EnvironmentId, IdentityId,
-    InstanceId, InviteId, JobId, MembershipId, OrgId, PasskeyId, ProjectId, ResourceId, RoleId,
-    ServerId, SessionId, UserId,
+    AgentCommandId, ApiTokenId, AuditEventId, AuthProviderId, CaCertificateId, DataKeyId,
+    DeploymentId, EnvironmentId, IdentityId, InstanceId, InviteId, JobId, JoinTokenId,
+    MembershipId, OrgId, PasskeyId, ProjectId, ResourceId, RoleId, ServerId, SessionId, UserId,
 };
 pub use secret::{SecretBytes, SecretString};

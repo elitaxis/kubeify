@@ -44,7 +44,9 @@ use http::HeaderValue;
 use kubeify_core::authz::BuiltinRole;
 use kubeify_core::registration::RegistrationPolicy;
 use kubeify_core::validate::DisplayName;
-use kubeify_core::{AuthProviderId, Error as CoreError, ErrorCode, SecretString, UserId};
+use kubeify_core::{
+    AuthProviderId, Error as CoreError, ErrorCode, SecretString, SessionId, UserId,
+};
 use kubeify_db::auth::{self as db, NewChallenge, NewIdentity, ProviderRow};
 use kubeify_db::tenancy::{self, NewUser, User, UserStatus};
 use oauth2::{
@@ -63,7 +65,8 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 
 use super::login::{self, SignIn};
-use super::{cookies, tokens};
+use super::session::{self as sessions, SessionContext};
+use super::{cookies, paths, tokens};
 use crate::actor::RequestMeta;
 use crate::audit::{self, AuditEntry, AuditTarget};
 use crate::error::ApiError;
@@ -599,6 +602,9 @@ struct FlowState {
     invite_hash: Option<String>,
     #[serde(default)]
     link_user: Option<UserId>,
+    /// The session that started a link flow (it must complete it).
+    #[serde(default)]
+    link_session: Option<SessionId>,
 }
 
 /// A started flow.
@@ -704,11 +710,12 @@ async fn oidc_metadata(state: &AppState, p: &Provider) -> Result<CoreProviderMet
 }
 
 /// Starts a flow: stores the state and returns the authorization URL.
+/// `link` is the session starting a link flow (already re-authenticated).
 pub async fn start(
     state: &AppState,
     p: &Provider,
     mode: FlowMode,
-    link_user: Option<UserId>,
+    link: Option<&SessionContext>,
     invite_token: Option<&str>,
     return_to: Option<&str>,
 ) -> Result<Started, ApiError> {
@@ -718,6 +725,8 @@ pub async fn start(
             "server.public_base_url must be set to use sign-in providers",
         )
     })?;
+    let link_user = link.map(|s| s.user_id);
+    let link_session = link.map(|s| s.id);
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
     let (state_token, state_hash) = tokens::generate(tokens::CHALLENGE)?;
     let nonce = tokens::b64(tokens::random::<24>()?.as_ref());
@@ -780,6 +789,7 @@ pub async fn start(
         return_to: safe_return_to(return_to),
         invite_hash: invite_token.map(|t| hex::encode(crate::tenancy::hash_invite_token(t))),
         link_user,
+        link_session,
     };
     let st = serde_json::to_value(&flow).map_err(CoreError::internal)?;
     db::create_challenge(
@@ -788,7 +798,7 @@ pub async fn start(
             kind: "oauth",
             token_hash: &state_hash,
             user_id: link_user,
-            session_id: None,
+            session_id: link_session,
             state: &st,
             expires_at: OffsetDateTime::now_utc() + super::CHALLENGE_TTL,
         },
@@ -1020,23 +1030,45 @@ pub enum Callback {
     SignedIn(super::IssuedSession),
     /// A second factor is needed.
     Mfa(login::MfaPending),
-    /// The identity was linked (link mode).
-    Linked,
+    /// The identity was linked (link mode); `cookies` carry the rotated
+    /// session when a new identity was added.
+    Linked {
+        /// The rotated session's cookies.
+        cookies: Option<super::SetCookies>,
+    },
     /// Failed with a reason code.
     Error(&'static str),
 }
 
+/// The provider's redirect, as received.
+#[derive(Debug, Default)]
+pub struct Redirected {
+    /// Authorization code.
+    pub code: Option<String>,
+    /// Our state parameter.
+    pub state: Option<String>,
+    /// Provider error.
+    pub error: Option<String>,
+    /// The browser-binding cookie.
+    pub binding_cookie: Option<String>,
+}
+
 /// Handles the provider's redirect. Returns where to send the browser and
-/// what happened.
+/// what happened. `session` is the browser's current session (a link flow
+/// must be completed by the session that started it).
 pub async fn callback(
     state: &AppState,
     slug: &str,
-    code: Option<String>,
-    state_param: Option<String>,
-    provider_error: Option<String>,
-    binding_cookie: Option<String>,
+    redirected: Redirected,
+    session: Option<&SessionContext>,
     meta: &RequestMeta,
 ) -> Result<(String, FlowMode, Callback), ApiError> {
+    let Redirected {
+        code,
+        state: state_param,
+        error: provider_error,
+        binding_cookie,
+    } = redirected;
     // 1. The flow state: single use, same provider, same browser.
     let Some(state_param) = state_param else {
         return Ok((
@@ -1077,6 +1109,19 @@ pub async fn callback(
     if !bound {
         return Ok((back, mode, Callback::Error(reasons::INVALID_STATE)));
     }
+    // Linking adds a sign-in method: only the (re-authenticated) session
+    // that started the flow may finish it.
+    let link_session = match mode {
+        FlowMode::Login => None,
+        FlowMode::Link => {
+            let Some(s) = session
+                .filter(|s| Some(s.id) == flow.link_session && Some(s.user_id) == flow.link_user)
+            else {
+                return Ok((back, mode, Callback::Error(reasons::INVALID_STATE)));
+            };
+            Some(s)
+        }
+    };
     let Some(p) = load(state, slug).await? else {
         return Ok((back, mode, Callback::Error(reasons::PROVIDER_UNAVAILABLE)));
     };
@@ -1113,7 +1158,7 @@ pub async fn callback(
         .begin()
         .await
         .map_err(kubeify_db::DbError::from)?;
-    let outcome = resolve(state, &mut tx, &p, &flow, &ext, meta).await?;
+    let outcome = resolve(state, &mut tx, &p, &flow, &ext, link_session, meta).await?;
     match &outcome {
         Callback::Error(_) => tx.rollback().await.map_err(kubeify_db::DbError::from)?,
         _ => tx.commit().await.map_err(kubeify_db::DbError::from)?,
@@ -1133,12 +1178,34 @@ pub async fn callback(
     Ok((back, mode, outcome))
 }
 
+async fn notify_identity_linked(
+    state: &AppState,
+    conn: &mut PgConnection,
+    p: &Provider,
+    user: &User,
+) -> Result<(), ApiError> {
+    super::notify(
+        state,
+        conn,
+        &user.email,
+        &crate::mail::Template::SignInFactorAdded {
+            name: user.display_name.clone(),
+            factor: format!("sign-in with {}", p.row.name),
+            when: super::when_now(),
+            security_url: super::link(state, paths::SECURITY),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn resolve(
     state: &AppState,
     conn: &mut PgConnection,
     p: &Provider,
     flow: &FlowState,
     ext: &ExternalIdentity,
+    link_session: Option<&SessionContext>,
     meta: &RequestMeta,
 ) -> Result<Callback, ApiError> {
     let method = format!("oauth:{}", p.row.slug);
@@ -1163,7 +1230,7 @@ async fn resolve(
     if let Some(identity) = db::find_identity(&mut *conn, p.row.id, &ext.subject).await? {
         if flow.mode == FlowMode::Link {
             return Ok(if Some(identity.user_id) == flow.link_user {
-                Callback::Linked
+                Callback::Linked { cookies: None }
             } else {
                 Callback::Error(reasons::IDENTITY_IN_USE)
             });
@@ -1209,6 +1276,15 @@ async fn resolve(
             }
             return Err(e.into());
         }
+        if p.kind.is_oidc() {
+            db::set_identity_groups(&mut *conn, user.id, p.row.id, &ext.groups).await?;
+        }
+        notify_identity_linked(state, conn, p, &user).await?;
+        // A credential change: the session gets a new token.
+        let cookies = match link_session {
+            Some(s) => Some(sessions::rotate(state, conn, s).await?),
+            None => None,
+        };
         audit::record(
             conn,
             &super::user_principal(user.id),
@@ -1217,7 +1293,7 @@ async fn resolve(
             identity_audit(&user, "auth.identity_link", false),
         )
         .await?;
-        return Ok(Callback::Linked);
+        return Ok(Callback::Linked { cookies });
     }
 
     let Some(email) = email else {
@@ -1251,6 +1327,7 @@ async fn resolve(
             }
             return Err(e.into());
         }
+        notify_identity_linked(state, conn, p, &existing).await?;
         audit::record(
             conn,
             &super::user_principal(existing.id),
@@ -1365,7 +1442,12 @@ pub async fn sync_groups(
     groups: &[String],
     meta: &RequestMeta,
 ) -> Result<(), ApiError> {
-    if p.settings.group_roles.is_empty() || !p.kind.is_oidc() {
+    if !p.kind.is_oidc() {
+        return Ok(());
+    }
+    // Kept so mapping changes can be reconciled before the next sign-in.
+    db::set_identity_groups(&mut *conn, user.id, p.row.id, groups).await?;
+    if p.settings.group_roles.is_empty() {
         return Ok(());
     }
     let Some(org) = db::default_org(&mut *conn).await? else {
@@ -1435,6 +1517,92 @@ pub async fn sync_groups(
         _ => {}
     }
     Ok(())
+}
+
+/// What a provider's group mapping currently justifies, for
+/// [`reconcile_managed_memberships`].
+#[derive(Debug, Clone, Copy)]
+pub enum MappingState<'a> {
+    /// The provider was deleted or disabled: nothing is justified.
+    Gone,
+    /// The provider is enabled with these kind and settings.
+    Active(ProviderKind, &'a ProviderSettings),
+}
+
+/// Brings every membership managed by `provider` in line with what its
+/// group mapping justifies now, without waiting for the members' next
+/// sign-in (spec §10, decisions D4):
+///
+/// - provider gone (deleted, disabled), not OIDC, or without rules, or the
+///   membership is outside the default org: removed;
+/// - otherwise the role that the groups recorded at the member's last
+///   sign-in map to: none → removed; a less privileged role → downgraded.
+///   More privileged roles are only granted at sign-in.
+///
+/// The last org owner is never removed or downgraded. Runs in the caller's
+/// transaction and returns the audit entries to record with it (`reason`
+/// says why, e.g. `provider_deleted`).
+pub async fn reconcile_managed_memberships(
+    conn: &mut PgConnection,
+    provider_id: AuthProviderId,
+    provider_slug: &str,
+    mapping: MappingState<'_>,
+    reason: &str,
+) -> Result<Vec<AuditEntry>, ApiError> {
+    let members = db::lock_managed_memberships(&mut *conn, provider_id).await?;
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let default_org = db::default_org(&mut *conn).await?;
+    let mut entries = Vec::new();
+    for m in members {
+        let current = BuiltinRole::from_id(m.role_id);
+        let desired = match mapping {
+            MappingState::Active(kind, settings)
+                if kind.is_oidc()
+                    && !settings.group_roles.is_empty()
+                    && Some(m.org_id) == default_org =>
+            {
+                mapped_role(settings, &m.groups)
+            }
+            _ => None,
+        };
+        // Only ever take away: keep the role if it is already at most as
+        // privileged as the mapping justifies (smaller = more privileged).
+        let action = match (desired, current) {
+            (Some(want), Some(have)) if want <= have => continue,
+            (Some(want), _) => Some(want),
+            (None, _) => None,
+        };
+        if current == Some(BuiltinRole::Owner)
+            && tenancy::count_org_owners_except(&mut *conn, m.org_id, m.id).await? == 0
+        {
+            continue;
+        }
+        let (verb, role) = match action {
+            Some(role) => {
+                db::update_managed_membership(&mut *conn, m.id, role.id()).await?;
+                ("member.sync_role_change", Some(role))
+            }
+            None => {
+                tenancy::delete_membership(&mut *conn, m.id).await?;
+                ("member.sync_remove", None)
+            }
+        };
+        entries.push(
+            AuditEntry::new(
+                verb.to_owned(),
+                AuditTarget::org(m.org_id, "membership", m.id, &m.email),
+            )
+            .metadata(json!({
+                "user_id": m.user_id,
+                "role": role.map(BuiltinRole::key),
+                "provider": provider_slug,
+                "reason": reason,
+            })),
+        );
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

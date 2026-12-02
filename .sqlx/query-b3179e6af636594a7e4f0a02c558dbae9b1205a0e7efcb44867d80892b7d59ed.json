@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET status = 'online', session_instance = $2, session_id = $3,\n                              session_started_at = now(), last_seen_at = now(),\n                              agent_version = $4,\n                              hostname = CASE WHEN $5 = '' THEN hostname ELSE $5 END,\n                              os_id = CASE WHEN $6 = '' THEN os_id ELSE $6 END,\n                              os_version = CASE WHEN $7 = '' THEN os_version ELSE $7 END,\n                              arch = CASE WHEN $8 = '' THEN arch ELSE $8 END,\n                              updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3179e6af636594a7e4f0a02c558dbae9b1205a0e7efcb44867d80892b7d59ed"
+}

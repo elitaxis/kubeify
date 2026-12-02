@@ -184,6 +184,21 @@ define_id!(
     "passkey"
 );
 define_id!(
+    /// A single-use server join token.
+    JoinTokenId,
+    "join token"
+);
+define_id!(
+    /// A command sent to an agent over its control channel.
+    AgentCommandId,
+    "agent command"
+);
+define_id!(
+    /// A CA certificate of the internal Kubeify CA (root or intermediate).
+    CaCertificateId,
+    "CA certificate"
+);
+define_id!(
     /// A configured sign-in provider (OAuth / OpenID Connect).
     AuthProviderId,
     "sign-in provider"

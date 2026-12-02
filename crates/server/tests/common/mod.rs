@@ -40,8 +40,17 @@ pub fn master_key() -> String {
 }
 
 pub async fn start(db: &TestDatabase, overrides: &[(&str, &str)]) -> RunningServer {
+    start_with_key(db, &master_key(), overrides).await
+}
+
+/// Starts a server with an explicit master key (several instances sharing
+/// one database must share the key).
+pub async fn start_with_key(
+    db: &TestDatabase,
+    key: &str,
+    overrides: &[(&str, &str)],
+) -> RunningServer {
     init_tracing();
-    let key = master_key();
     let mut env: BTreeMap<String, String> = [
         ("KUBEIFY_DATABASE_URL", db.url.as_str()),
         ("KUBEIFY_DATABASE_MAX_CONNECTIONS", "10"),
@@ -50,7 +59,9 @@ pub async fn start(db: &TestDatabase, overrides: &[(&str, &str)]) -> RunningServ
         ("KUBEIFY_SERVER_SHUTDOWN_TIMEOUT", "5s"),
         ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "https://kubeify.test"),
         ("KUBEIFY_SERVER_RATE_LIMIT_ENABLED", "false"),
-        ("KUBEIFY_SECRETS_MASTER_KEY", key.as_str()),
+        ("KUBEIFY_SECRETS_MASTER_KEY", key),
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", "127.0.0.1:0"),
+        ("KUBEIFY_AGENT_CONTROL_LISTEN", "127.0.0.1:0"),
         ("KUBEIFY_LEADER_RETRY_INTERVAL", "100ms"),
         ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
         ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),

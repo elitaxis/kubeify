@@ -9,11 +9,53 @@
 //! - `/etc/traefik/traefik.yml`: static config (entrypoints, providers).
 //! - `/etc/traefik/dynamic/*.yml`: routers/services/TLS (watched).
 //! - `/etc/traefik/certs/`: bootstrap certificate and key.
+//!
+//! Agent endpoints (decision D7): two TCP routers with **TLS passthrough**
+//! on the `websecure` (host 443) and `bootstrap` entrypoints route only the
+//! SNI names `join.kubeify.internal` (enrollment, join tokens only) and
+//! `control.kubeify.internal` (mTLS agent stream) to the server's gRPC
+//! listeners. Traefik never terminates that TLS, so agents verify the
+//! internal CA end to end (the join token pins its fingerprint) and
+//! Traefik sees neither tokens nor CSRs. Every other SNI falls through to
+//! the HTTP routers (dashboard/API on the bootstrap port; nothing yet on
+//! 443). A PROXY protocol v2 header tells the server the agent's real
+//! address (rate limiting, audit).
+//!
+//! **Once the mesh is up** ([`AgentRouting::Mesh`]), the control route
+//! moves to the `mesh` entrypoint, which is published only on this host's
+//! mesh address (`<overlay-ip>:8445`), and the public
+//! `control.kubeify.internal` route disappears. The join route stays
+//! public, and the WireGuard mesh adds `relay.kubeify.internal` (mTLS,
+//! relay fallback for NAT'd nodes, D7).
 
 /// Port of the bootstrap HTTPS entrypoint inside the container.
 pub const BOOTSTRAP_PORT: u16 = 8443;
+/// Port of the `websecure` entrypoint inside the container (published on
+/// the host's 443; unprivileged inside so Traefik needs no capability).
+pub const WEBSECURE_PORT: u16 = 8440;
+/// Server port of the enrollment endpoint (internal network).
+pub const ENROLL_PORT: u16 = 8444;
+/// Server port of the agent control endpoint (internal network).
+pub const CONTROL_PORT: u16 = 8445;
 /// Port of the internal health (`ping`) entrypoint; never published.
 pub const PING_PORT: u16 = 8082;
+/// Port of the `mesh` entrypoint inside the container (published only on
+/// the host's mesh address, as [`kubeify_core::mesh::MESH_CONTROL_PORT`]).
+pub const MESH_PORT: u16 = 8441;
+/// Server port of the mesh relay endpoint (internal network).
+pub const RELAY_PORT: u16 = 8446;
+
+/// Where the agent endpoints are routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRouting {
+    /// No mesh (yet): control on the public entrypoints by SNI.
+    Public,
+    /// Control only on the mesh entrypoint; `relay` adds the relay route.
+    Mesh {
+        /// Route `relay.kubeify.internal` (WireGuard mesh).
+        relay: bool,
+    },
+}
 /// Mount point of the config directory inside the container.
 pub const CONFIG_DIR: &str = "/etc/traefik";
 
@@ -39,8 +81,12 @@ entryPoints:
     address: \":{BOOTSTRAP_PORT}\"
     http:
       tls: {{}}
+  websecure:
+    address: \":{WEBSECURE_PORT}\"
   ping:
     address: \":{PING_PORT}\"
+  mesh:
+    address: \":{MESH_PORT}\"
 ping:
   entryPoint: ping
 providers:
@@ -111,6 +157,87 @@ tls:
     )
 }
 
+/// Dynamic configuration of the agent endpoints: SNI-routed TLS
+/// passthrough to the server's enrollment and control listeners, with a
+/// PROXY v2 header carrying the client address. `server_host` is the
+/// server's name on the internal network.
+#[must_use]
+pub fn agent_routes(server_host: &str, routing: AgentRouting) -> String {
+    let join = kubeify_core::node::JOIN_SERVER_NAME;
+    let control = kubeify_core::node::CONTROL_SERVER_NAME;
+    let relay_name = kubeify_core::mesh::RELAY_SERVER_NAME;
+    let (control_entry, note) = match routing {
+        AgentRouting::Public => ("websecure, bootstrap", "public until the mesh is up"),
+        AgentRouting::Mesh { .. } => ("mesh", "only on this host's mesh address"),
+    };
+    let relay = matches!(routing, AgentRouting::Mesh { relay: true });
+    let relay_router = if relay {
+        format!(
+            "    kubeify-mesh-relay:
+      entryPoints: [websecure, bootstrap]
+      rule: \"HostSNI(`{relay_name}`)\"
+      service: kubeify-mesh-relay
+      tls:
+        passthrough: true
+"
+        )
+    } else {
+        String::new()
+    };
+    let relay_service = if relay {
+        format!(
+            "    kubeify-mesh-relay:
+      loadBalancer:
+        serversTransport: kubeify-proxy-v2
+        servers:
+          - address: \"{server_host}:{RELAY_PORT}\"
+"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "# Written by `kubeify install`. Manual edits are overwritten on repair/upgrade.
+# Agent endpoints (D7): TLS passthrough by SNI. Join is public; control is {note}.
+tcp:
+  routers:
+    kubeify-join:
+      entryPoints: [websecure, bootstrap]
+      rule: \"HostSNI(`{join}`)\"
+      middlewares: [kubeify-join-conns]
+      service: kubeify-enroll
+      tls:
+        passthrough: true
+    kubeify-agent-control:
+      entryPoints: [{control_entry}]
+      rule: \"HostSNI(`{control}`)\"
+      service: kubeify-agent-control
+      tls:
+        passthrough: true
+{relay_router}  middlewares:
+    # At most this many concurrent enrollment connections per client address.
+    kubeify-join-conns:
+      inFlightConn:
+        amount: 20
+  services:
+    kubeify-enroll:
+      loadBalancer:
+        serversTransport: kubeify-proxy-v2
+        servers:
+          - address: \"{server_host}:{ENROLL_PORT}\"
+    kubeify-agent-control:
+      loadBalancer:
+        serversTransport: kubeify-proxy-v2
+        servers:
+          - address: \"{server_host}:{CONTROL_PORT}\"
+{relay_service}  serversTransports:
+    kubeify-proxy-v2:
+      proxyProtocol:
+        version: 2
+"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +254,43 @@ mod tests {
         assert!(y.contains("certFile: /etc/traefik/certs/bootstrap.crt"));
         let s = static_config();
         assert!(s.contains("address: \":8443\""));
+        assert!(s.contains("address: \":8440\""));
         assert!(!s.contains("docker"), "no docker provider");
+    }
+
+    #[test]
+    fn agent_routes_pass_through_only_the_two_names() {
+        let y = agent_routes("server", AgentRouting::Public);
+        assert!(y.contains("HostSNI(`join.kubeify.internal`)"));
+        assert!(y.contains("HostSNI(`control.kubeify.internal`)"));
+        assert_eq!(y.matches("passthrough: true").count(), 2);
+        assert!(y.contains("address: \"server:8444\""));
+        assert!(y.contains("address: \"server:8445\""));
+        assert!(y.contains("version: 2"));
+        assert!(!y.contains("HostSNI(`*`)"));
+        assert!(!y.contains("relay"));
+    }
+
+    #[test]
+    fn mesh_routing_removes_the_public_control_route() {
+        let y = agent_routes("server", AgentRouting::Mesh { relay: true });
+        // Control only on the mesh entrypoint.
+        let control = y.split("kubeify-agent-control:").nth(1).unwrap();
+        assert!(
+            control.trim_start().starts_with("entryPoints: [mesh]"),
+            "{y}"
+        );
+        // Join stays public; the relay is public with mTLS.
+        let join = y.split("kubeify-join:").nth(1).unwrap();
+        assert!(
+            join.trim_start()
+                .starts_with("entryPoints: [websecure, bootstrap]")
+        );
+        assert!(y.contains("HostSNI(`relay.kubeify.internal`)"));
+        assert!(y.contains("address: \"server:8446\""));
+        assert_eq!(y.matches("passthrough: true").count(), 3);
+        let t = agent_routes("server", AgentRouting::Mesh { relay: false });
+        assert!(!t.contains("relay"));
+        assert!(static_config().contains("address: \":8441\""));
     }
 }

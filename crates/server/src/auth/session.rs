@@ -145,6 +145,7 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         && !origin::allowed(
             req.headers(),
             state.config.server.public_base_url.as_deref(),
+            state.auth.insecure_cookies,
         )
     {
         return reject(

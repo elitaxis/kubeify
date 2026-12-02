@@ -53,6 +53,9 @@ pub enum ServerError {
     /// request); the process should exit non-zero so a supervisor notices.
     #[error("the HTTP server stopped unexpectedly: {0}")]
     HttpStopped(String),
+    /// The agent subsystem (CA, agent endpoints) could not start.
+    #[error("agents: {0}")]
+    Agents(#[source] crate::agents::HubError),
     /// The listen address could not be bound.
     #[error("cannot listen on {addr}: {source}")]
     Bind {
@@ -133,6 +136,39 @@ impl Server {
         let (events, hub_task) = EventHub::spawn(pool.clone(), background.clone());
         tasks.push(hub_task);
 
+        let agents = if !config.agent.enabled {
+            tracing::info!("agent endpoints disabled (agent.enabled=false)");
+            None
+        } else if !keyring.is_configured() {
+            tracing::warn!(
+                "agent endpoints and the internal CA are disabled: they need a master key \
+                 (secrets.master_key_file) to encrypt the CA keys"
+            );
+            None
+        } else {
+            let mesh = crate::agents::mesh::from_config(
+                &pool,
+                &config,
+                &keyring,
+                crate::agents::default_join_address(&config),
+            )
+            .await
+            .map_err(|e| ServerError::Agents(e.into()))?;
+            let (hub, hub_tasks) = crate::agents::AgentHub::start(
+                pool.clone(),
+                &config,
+                keyring.clone(),
+                instance_id,
+                metrics.clone(),
+                mesh,
+                background.clone(),
+            )
+            .await
+            .map_err(ServerError::Agents)?;
+            tasks.extend(hub_tasks.tasks);
+            Some(hub)
+        };
+
         let state = AppState::new(
             config.clone(),
             pool.clone(),
@@ -142,6 +178,7 @@ impl Server {
             shutdown.clone(),
             keyring,
             mail.clone(),
+            agents,
         );
 
         let worker = if config.jobs.enabled {
@@ -304,6 +341,10 @@ impl RunningServer {
             worker.shutdown().await;
             tracing::debug!("job worker stopped");
         }
+        if let Some(agents) = &self.state.agents {
+            agents.shutdown().await;
+            tracing::debug!("agent sessions closed");
+        }
 
         self.background.cancel();
         for task in self.tasks {
@@ -407,7 +448,7 @@ fn persist(dir: &Path, path: &Path, id: &InstanceId) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     std::env::var("HOSTNAME")
         .ok()
         .filter(|h| !h.is_empty())

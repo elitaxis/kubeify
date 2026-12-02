@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", applied_revision FROM server_network_status",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "applied_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "applied_revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "794d11aa50eaf9ee8d9edde501176c03b2d21a4decd25db029aecd58716849a2"
+}

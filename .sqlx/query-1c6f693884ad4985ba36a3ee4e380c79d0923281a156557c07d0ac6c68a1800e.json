@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands\n           SET state = 'failed', finished_at = now(), error_code = 'agent_lost_command',\n               error_message = 'the agent reconnected without this command; it may or may not have run'\n           WHERE server_id = $1 AND state = 'running' AND NOT (id = ANY($2))\n           RETURNING id AS \"id: AgentCommandId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: AgentCommandId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1c6f693884ad4985ba36a3ee4e380c79d0923281a156557c07d0ac6c68a1800e"
+}

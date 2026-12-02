@@ -13,8 +13,15 @@
 //!    setup-token hash) and the bootstrap certificate.
 //! 7. Pull images by digest.
 //! 8. Create/replace/start containers in order, waiting for each to be ready.
-//! 9. Record the installation; print the dashboard URL, certificate
-//!    fingerprint and (first install) the one-time setup token.
+//! 9. Enroll this host's own agent (a join token issued inside the server
+//!    container, the verified `kubeify-agent` binary, the systemd units), so
+//!    the control-plane host appears in the server list.
+//! 10. Move the agent control channel to the mesh (Traefik publishes the
+//!     control endpoint only on this host's mesh address; the public
+//!     `control.kubeify.internal` route is removed), then show the host
+//!     firewall rule set and, if accepted, apply it with a revert timer.
+//! 11. Record the installation; print the dashboard URL, certificate
+//!     fingerprint and (first install) the one-time setup token.
 
 use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -25,6 +32,7 @@ use std::time::Duration;
 use semver::Version;
 use time::OffsetDateTime;
 
+use crate::agent::{self, AgentLayout};
 use crate::cli::{Cli, InstallArgs, TargetArgs};
 use crate::docker::DockerApi;
 use crate::error::{Error, Result};
@@ -48,7 +56,7 @@ use crate::traefik;
 use crate::trust;
 use crate::ui;
 
-const STEPS: [&str; 9] = [
+const STEPS: [&str; 11] = [
     "Preflight",
     "Install prerequisites",
     "Connect to Docker",
@@ -57,6 +65,8 @@ const STEPS: [&str; 9] = [
     "Write configuration, secrets and certificate",
     "Pull images",
     "Start containers",
+    "Start this server's agent",
+    "Private mesh and host firewall",
     "Record the installation",
 ];
 /// Index of the first step that changes Kubeify's own files and containers.
@@ -175,6 +185,16 @@ impl Target {
             },
             (None, _) => DatabaseSetting::Bundled,
         };
+        if let (Some(want), Some(p)) = (args.mesh, previous)
+            && want != p.mesh
+        {
+            return Err(Error::Conflict(format!(
+                "this installation uses the {} mesh; changing the mesh provider after \
+                 installation is not supported (omit --mesh or pass --mesh={})",
+                p.mesh.as_str(),
+                p.mesh.as_str()
+            )));
+        }
         Ok(Self {
             mode: args.mode.or(previous.map(|p| p.mode)).unwrap_or_default(),
             mesh: args.mesh.or(previous.map(|p| p.mesh)).unwrap_or_default(),
@@ -234,6 +254,10 @@ pub struct Settings {
     pub internal_subnet: String,
     /// Panel domain stored for later (`--domain`).
     pub panel_domain: Option<String>,
+    /// Host port of the agent join endpoint (0 = not published).
+    pub join_port: u16,
+    /// Private mesh.
+    pub mesh: stack::StackMesh,
 }
 
 impl Settings {
@@ -275,7 +299,14 @@ impl Settings {
             Some(d) => Some(parse_domain(d)?),
             None => previous.and_then(|p| p.panel_domain.clone()),
         };
+        let join_port = args
+            .join_port
+            .or_else(|| previous.and_then(|p| p.join_port))
+            .unwrap_or(kubeify_core::join_token::DEFAULT_JOIN_PORT);
+        let mesh = resolve_mesh(args, target, previous, &internal_subnet)?;
         Ok(Self {
+            mesh,
+            join_port,
             internal_subnet,
             port: target.port,
             bind: args
@@ -316,6 +347,35 @@ impl Settings {
             version: version.to_string(),
             internal_subnet: self.internal_subnet.clone(),
             database,
+            join_port: self.join_port,
+            join_address: self.join_address(),
+            mesh: self.mesh.clone(),
+        }
+    }
+
+    /// `host:port` new servers dial to enroll: the join port (443) when
+    /// published, else the dashboard port.
+    #[must_use]
+    pub fn join_address(&self) -> String {
+        let port = if self.join_port == 0 {
+            self.port
+        } else {
+            self.join_port
+        };
+        match self.host.parse::<Ipv6Addr>() {
+            Ok(v6) => format!("[{v6}]:{port}"),
+            Err(_) => format!("{}:{port}", self.host),
+        }
+    }
+
+    /// Where this host's own agent reaches the join/control endpoints
+    /// (through Traefik on the dashboard port).
+    #[must_use]
+    pub fn local_agent_address(&self) -> String {
+        match self.bind {
+            ip if ip.is_unspecified() || ip.is_loopback() => format!("127.0.0.1:{}", self.port),
+            IpAddr::V6(v6) => format!("[{v6}]:{}", self.port),
+            IpAddr::V4(v4) => format!("{v4}:{}", self.port),
         }
     }
 
@@ -375,6 +435,78 @@ fn parse_domain(d: &str) -> Result<String> {
             "--domain: '{d}' is not a domain name such as panel.example.com (no https://, port or path)"
         )))
     }
+}
+
+/// Mesh settings: flags, else the previous install's values, else
+/// defaults. The overlay CIDR is checked against the internal network.
+fn resolve_mesh(
+    args: &InstallArgs,
+    target: &Target,
+    previous: Option<&InstallState>,
+    internal_subnet: &str,
+) -> Result<stack::StackMesh> {
+    let internal: ipnet::Ipv4Net = internal_subnet
+        .parse()
+        .map_err(|_| Error::Invalid(format!("internal subnet '{internal_subnet}' is invalid")))?;
+    let cidr = match target.mesh {
+        Mesh::Wireguard => {
+            let want = args
+                .mesh_cidr
+                .clone()
+                .or_else(|| previous.and_then(|p| p.mesh_cidr.clone()))
+                .unwrap_or_else(|| kubeify_core::mesh::DEFAULT_OVERLAY_CIDR.to_owned());
+            let net = kubeify_core::mesh::parse_overlay_cidr(
+                &want,
+                &[(internal, "the internal Docker network (--internal-subnet)")],
+            )
+            .map_err(|e| Error::Invalid(format!("--mesh-cidr: {e}")))?
+            .to_string();
+            if let Some(old) = previous.and_then(|p| p.mesh_cidr.as_deref())
+                && old != net
+                && previous.is_some_and(|p| p.mesh_address.is_some())
+            {
+                return Err(Error::Conflict(format!(
+                    "the mesh already uses {old}; the overlay CIDR cannot change once servers \
+                     have mesh addresses"
+                )));
+            }
+            net
+        }
+        Mesh::Tailscale => String::new(),
+    };
+    if args.mesh_cidr.is_some() && target.mesh != Mesh::Wireguard {
+        return Err(Error::Invalid(
+            "--mesh-cidr applies only to --mesh=wireguard".into(),
+        ));
+    }
+    if (args.headscale_url.is_some() || args.tailscale_auth_key_file.is_some())
+        && target.mesh != Mesh::Tailscale
+    {
+        return Err(Error::Invalid(
+            "--headscale-url and --tailscale-auth-key-file apply only to --mesh=tailscale".into(),
+        ));
+    }
+    let login = match &args.headscale_url {
+        Some(u) => {
+            let u = u.trim().trim_end_matches('/');
+            let ok = (u.starts_with("https://") || u.starts_with("http://"))
+                && !u.contains(char::is_whitespace);
+            if !ok {
+                return Err(Error::Invalid(format!(
+                    "--headscale-url: '{u}' is not an http(s) URL"
+                )));
+            }
+            Some(u.to_owned())
+        }
+        None => previous.and_then(|p| p.tailscale_login_server.clone()),
+    };
+    Ok(stack::StackMesh {
+        provider: target.mesh,
+        cidr,
+        address: previous.and_then(|p| p.mesh_address.clone()),
+        tailscale_login_server: login,
+        tailscale_auth_key: args.tailscale_auth_key_file.is_some(),
+    })
 }
 
 /// Validates `--internal-subnet`: a private IPv4 CIDR between /16 and /28,
@@ -454,6 +586,7 @@ pub fn write_host_files(
     previous_tls: Option<&CertInfo>,
     now: OffsetDateTime,
     database: &DatabaseSetting,
+    routing: traefik::AgentRouting,
 ) -> Result<CertInfo> {
     let pg = Some((POSTGRES_UID, POSTGRES_UID));
     let nonroot = Some((NONROOT_UID, NONROOT_UID));
@@ -509,6 +642,12 @@ pub fn write_host_files(
     writer.write(
         &tdir.join("dynamic/bootstrap.yml"),
         traefik::bootstrap_routes(&stack::upstreams()).as_bytes(),
+        0o400,
+        nonroot,
+    )?;
+    writer.write(
+        &tdir.join("dynamic/agents.yml"),
+        traefik::agent_routes("server", routing).as_bytes(),
         0o400,
         nonroot,
     )?;
@@ -590,7 +729,8 @@ struct UpToDate<'a> {
     version: &'a Version,
     plan_noop: bool,
     cert_sans: &'a [String],
-    /// A secret (master key, setup token) or prerequisite still needs work.
+    /// A secret (master key, setup token), prerequisite or the local
+    /// agent still needs work.
     pending: bool,
     now: OffsetDateTime,
 }
@@ -607,6 +747,9 @@ fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
             p.status == Status::Installed
                 && p.version == *u.version
                 && p.port == settings.port
+                && p.join_port
+                    .unwrap_or(kubeify_core::join_token::DEFAULT_JOIN_PORT)
+                    == settings.join_port
                 && p.bind == settings.bind
                 && p.host == settings.host
                 && p.extra_sans == settings.extra_sans
@@ -947,6 +1090,24 @@ async fn install(
         .containers
         .iter()
         .any(|(n, a)| *n == traefik_name && *a == ContainerAction::Keep);
+    let join_port_busy = settings.join_port != 0
+        && settings.join_port != settings.port
+        && !host::port_free(settings.bind, settings.join_port);
+    if !traefik_kept && join_port_busy {
+        let ours = engine
+            .container(&traefik_name)
+            .await
+            .map_err(|e| Error::from(e).in_step(s))?;
+        if ours.is_none() {
+            return Err(Error::Conflict(format!(
+                "port {} on {} (the agent join endpoint) is already in use by another \
+                 program; free it, choose another port with --join-port, or pass \
+                 --join-port 0 to let servers join through port {}",
+                settings.join_port, settings.bind, settings.port
+            ))
+            .in_step(s));
+        }
+    }
     if !traefik_kept && !host::port_free(settings.bind, settings.port) {
         // Our own (stopped or outdated) Traefik may hold the port; anything
         // else is a conflict the user must resolve.
@@ -993,7 +1154,9 @@ async fn install(
             cert_sans: &settings.cert_sans(host::hostname()),
             pending: master_key != Some(MasterKeyPlan::Keep)
                 || issue_token
-                || !installed_now.is_empty(),
+                || !installed_now.is_empty()
+                || local_agent_pending(root)
+                || network_pending(previous.as_ref(), root, args.no_firewall),
             now,
         },
     );
@@ -1071,9 +1234,24 @@ async fn install(
         kubeconfig: target.kubeconfig.clone(),
         master_key_created_at: previous.as_ref().and_then(|p| p.master_key_created_at),
         setup_token_issued_at: previous.as_ref().and_then(|p| p.setup_token_issued_at),
+        join_port: Some(settings.join_port),
+        local_agent: previous.as_ref().and_then(|p| p.local_agent.clone()),
+        mesh_cidr: (!settings.mesh.cidr.is_empty()).then(|| settings.mesh.cidr.clone()),
+        mesh_address: settings.mesh.address.clone(),
+        tailscale_login_server: settings.mesh.tailscale_login_server.clone(),
+        firewall: previous.as_ref().and_then(|p| p.firewall),
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
+    };
+    let tailscale_key = match &args.tailscale_auth_key_file {
+        Some(p) => Some(
+            std::fs::read_to_string(p)
+                .map_err(|e| Error::io(p, e).in_step(STEPS[5]))?
+                .trim()
+                .to_owned(),
+        ),
+        None => None,
     };
     let outcome = change_host(
         &engine,
@@ -1088,6 +1266,12 @@ async fn install(
             plan: &plan,
             master_key,
             issue_token,
+            manifest: &manifest,
+            prefix: &prefix,
+            root,
+            tailscale_auth_key: tailscale_key.as_deref(),
+            no_firewall: args.no_firewall,
+            answer,
         },
         &mut st,
         now,
@@ -1177,6 +1361,25 @@ struct HostChange<'a> {
     plan: &'a Plan,
     master_key: Option<MasterKeyPlan>,
     issue_token: bool,
+    manifest: &'a Manifest,
+    prefix: &'a str,
+    root: bool,
+    /// `--tailscale-auth-key-file` contents.
+    tailscale_auth_key: Option<&'a str>,
+    /// `--no-firewall`.
+    no_firewall: bool,
+    /// `--yes`.
+    answer: Answer,
+}
+
+/// Where Traefik routes the agent control endpoint.
+fn agent_routing(settings: &Settings) -> traefik::AgentRouting {
+    match (&settings.mesh.address, settings.mesh.provider) {
+        (None, _) => traefik::AgentRouting::Public,
+        (Some(_), p) => traefik::AgentRouting::Mesh {
+            relay: p == Mesh::Wireguard,
+        },
+    }
 }
 
 async fn change_host(
@@ -1208,7 +1411,24 @@ async fn change_host(
             Some((0, 0)),
         )?;
         let sans = c.settings.cert_sans(host::hostname());
-        write_host_files(writer, layout, &sans, st.tls.as_ref(), now, c.database)
+        let info = write_host_files(
+            writer,
+            layout,
+            &sans,
+            st.tls.as_ref(),
+            now,
+            c.database,
+            agent_routing(c.settings),
+        )?;
+        if let Some(key) = c.tailscale_auth_key {
+            writer.write(
+                &layout.server_secrets().join(stack::TAILSCALE_AUTH_KEY_FILE),
+                key.trim().as_bytes(),
+                0o400,
+                Some((NONROOT_UID, NONROOT_UID)),
+            )?;
+        }
+        Ok::<CertInfo, Error>(info)
     })();
     let tls_info = files.map_err(|e| e.in_step(s))?;
     ui::detail(&format!(
@@ -1275,6 +1495,20 @@ async fn change_host(
 
     let s = STEPS[8];
     ui::step(9, total, s);
+    match local_agent(docker, writer, c).await {
+        Ok(Some(id)) => st.local_agent = Some(id),
+        Ok(None) => {}
+        Err(e) => return Err(e.in_step(s)),
+    }
+
+    let s = STEPS[9];
+    ui::step(10, total, s);
+    mesh_and_firewall(docker, writer, layout, c, st)
+        .await
+        .map_err(|e| e.in_step(s))?;
+
+    let s = STEPS[10];
+    ui::step(11, total, s);
     st.status = Status::Installed;
     st.failed_step = None;
     st.error = None;
@@ -1282,6 +1516,233 @@ async fn change_host(
     st.updated_at = OffsetDateTime::now_utc();
     state::save(writer, layout, st).map_err(|e| e.in_step(s))?;
     Ok(token)
+}
+
+/// Whether the mesh switch or the firewall question is still open.
+fn network_pending(previous: Option<&InstallState>, root: bool, no_firewall: bool) -> bool {
+    root && agent::systemd_available()
+        && previous
+            .is_some_and(|p| p.mesh_address.is_none() || (p.firewall.is_none() && !no_firewall))
+}
+
+/// Public TCP ports of the control-plane host: Traefik's 80/443 (apps and
+/// the panel domain, later), the join port and the bootstrap port.
+fn public_tcp_ports(settings: &Settings) -> Vec<u16> {
+    let mut v = vec![80, 443, settings.port];
+    if settings.join_port != 0 {
+        v.push(settings.join_port);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Step 10: move the agent control channel to the mesh, then the firewall.
+async fn mesh_and_firewall(
+    docker: &dyn DockerApi,
+    writer: &FileWriter,
+    layout: &Layout,
+    c: &HostChange<'_>,
+    st: &mut InstallState,
+) -> Result<()> {
+    if !c.root || !agent::systemd_available() || st.local_agent.is_none() {
+        ui::detail("skipped (this host's agent is not running)");
+        return Ok(());
+    }
+    let al = AgentLayout::default();
+    let found = {
+        let al = al.clone();
+        tokio::task::spawn_blocking(move || agent::wait_mesh_address(&al, Duration::from_secs(90)))
+            .await
+            .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?
+    };
+    match found {
+        Ok(ip) => {
+            ui::detail(&format!(
+                "this host's mesh address: {ip} ({} mesh)",
+                st.mesh.as_str()
+            ));
+            let mut settings = c.settings.clone();
+            settings.mesh.address = Some(ip.clone());
+            // Routes first, so the recreated Traefik never serves the public
+            // control route again.
+            writer.write(
+                &layout.traefik_dir().join("dynamic/agents.yml"),
+                traefik::agent_routes("server", agent_routing(&settings)).as_bytes(),
+                0o400,
+                Some((NONROOT_UID, NONROOT_UID)),
+            )?;
+            if st.mesh_address.as_deref() != Some(ip.as_str()) {
+                // Publish the control endpoint on the mesh address only.
+                let images = Images::from_manifest(c.manifest, settings.registry.as_deref())?;
+                let cfg =
+                    settings.stack_config(c.prefix, layout, &c.manifest.version, c.database.mode());
+                let desired = stack::build(&cfg, &images);
+                let plan = reconcile::plan(docker, &desired).await?;
+                reconcile::apply(docker, &desired, &plan, ApplyOptions::default(), &|m| {
+                    ui::detail(m)
+                })
+                .await?;
+                st.mesh_address = Some(ip.clone());
+                state::save(writer, layout, st)?;
+            }
+            // An established passthrough connection survives a route change:
+            // reconnect the agent so it uses the mesh endpoint now.
+            if agent::status(&al).is_some_and(|s| !s.endpoint.starts_with(&ip)) {
+                agent::systemctl(&["restart", "kubeify-agent.service"])?;
+            }
+            let endpoint = format!("{ip}:{}", kubeify_core::mesh::MESH_CONTROL_PORT);
+            let wait = {
+                let al = al.clone();
+                let endpoint = endpoint.clone();
+                tokio::task::spawn_blocking(move || {
+                    agent::wait_connected_via(&al, &endpoint, Duration::from_secs(150))
+                })
+                .await
+                .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?
+            };
+            match wait {
+                Ok(_) => ui::detail(&format!(
+                    "agents now reach the control plane over the mesh ({endpoint}); the public \
+                     control route is gone (only the join endpoint stays public)"
+                )),
+                Err(e) => {
+                    // Keep the agents reachable: restore the public route.
+                    writer.write(
+                        &layout.traefik_dir().join("dynamic/agents.yml"),
+                        traefik::agent_routes("server", traefik::AgentRouting::Public).as_bytes(),
+                        0o400,
+                        Some((NONROOT_UID, NONROOT_UID)),
+                    )?;
+                    return Err(e);
+                }
+            }
+        }
+        Err(e) => ui::warn(&format!(
+            "{e}; agents keep using the public control route until the mesh is up (re-run \
+             `kubeify install` to retry)"
+        )),
+    }
+    if c.no_firewall {
+        ui::detail("host firewall: not managed (--no-firewall)");
+        if st.firewall.is_none() {
+            st.firewall = Some(false);
+        }
+        return Ok(());
+    }
+    let ports = public_tcp_ports(c.settings);
+    let applied = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
+    st.firewall = Some(applied);
+    state::save(writer, layout, st)?;
+    Ok(())
+}
+
+/// Whether this host's agent still needs to be set up by `install`.
+fn local_agent_pending(root: bool) -> bool {
+    let layout = AgentLayout::default();
+    root && agent::systemd_available()
+        && !(layout.is_enrolled() && agent::status(&layout).is_some_and(|s| s.state == "connected"))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IssuedToken {
+    token: String,
+}
+
+/// Step 9: enroll this host's own agent (control-plane host). Returns its
+/// server ID, or `None` when skipped (no systemd, not root).
+async fn local_agent(
+    docker: &dyn DockerApi,
+    writer: &FileWriter,
+    c: &HostChange<'_>,
+) -> Result<Option<String>> {
+    if !c.root {
+        ui::detail("skipped (not running as root)");
+        return Ok(None);
+    }
+    if !agent::systemd_available() {
+        ui::warn(
+            "systemd is not running here, so this host's own agent was not installed; the \
+             control plane works, but this host does not appear as a server",
+        );
+        return Ok(None);
+    }
+    let layout = AgentLayout::default();
+    let source = ReleaseSource::new(&c.settings.download_url);
+    let manifest = c.manifest.clone();
+    let binary = tokio::task::spawn_blocking(move || agent::fetch_binary(&source, &manifest))
+        .await
+        .map_err(|e| Error::Invalid(format!("download task failed: {e}")))??;
+    let address = c.settings.local_agent_address();
+    if layout.is_enrolled() {
+        // Reconnect with the existing identity; if it no longer works (the
+        // server was removed, or the database was replaced), enroll again.
+        agent::deploy(writer, &layout, &binary)?;
+        let l = layout.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            agent::wait_connected(&l, std::time::Duration::from_secs(30))
+        })
+        .await
+        .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?;
+        match ok {
+            Ok(st) => {
+                ui::detail(&format!("agent connected (server {})", st.server_id));
+                return Ok(Some(st.server_id));
+            }
+            Err(e) => {
+                ui::warn(&format!(
+                    "this host's agent identity does not work any more ({e}); enrolling again"
+                ));
+                let _ = agent::systemctl(&["stop", "kubeify-agent.service"]);
+                let _ = std::fs::remove_dir_all(layout.config_dir.join("identity"));
+                let _ = std::fs::remove_file(layout.state_dir.join("status.json"));
+            }
+        }
+    }
+    if !layout.is_enrolled() {
+        agent::install_binary(writer, &layout, &binary)?;
+        let hostname = host::hostname().unwrap_or_else(|| "control-plane".to_owned());
+        let argv: Vec<String> = [
+            super::admin::SERVER_BIN,
+            "agent",
+            "issue-join-token",
+            "--control-plane",
+            "--join-address",
+            &address,
+            "--name",
+            &hostname,
+            "--ttl",
+            "10m",
+            "--json",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let issued: IssuedToken = super::admin::run_json(docker, c.prefix, &argv).await?;
+        let enrolled = {
+            let layout = layout.clone();
+            let address = address.clone();
+            tokio::task::spawn_blocking(move || {
+                agent::enroll(&layout, &issued.token, &address, true)
+            })
+            .await
+            .map_err(|e| Error::Invalid(format!("enroll task failed: {e}")))??
+        };
+        ui::detail(&format!(
+            "enrolled this host as server {} ({})",
+            enrolled.server_name, enrolled.server_id
+        ));
+    }
+    let (bin, _) = agent::deploy(writer, &layout, &binary)?;
+    if bin {
+        ui::detail(&format!("installed kubeify-agent {}", c.manifest.version));
+    }
+    let st = tokio::task::spawn_blocking(move || {
+        agent::wait_connected(&layout, std::time::Duration::from_secs(90))
+    })
+    .await
+    .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))??;
+    ui::detail(&format!("agent connected (server {})", st.server_id));
+    Ok(Some(st.server_id))
 }
 
 fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
@@ -1320,6 +1781,23 @@ fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
             "\n  Panel domain {d} is stored: point its DNS here, then enable it in Settings.\n"
         ));
     }
+    match &st.local_agent {
+        Some(id) => tail.push_str(&format!(
+            "\n  This server:  enrolled as a server (agent connected, ID {id})\n"
+        )),
+        None => {
+            tail.push_str("\n  This server:  its agent is not running (see the warnings above)\n")
+        }
+    }
+    let join = match st.join_port {
+        Some(0) => format!("{}:{}", st.host, st.port),
+        Some(p) => format!("{}:{p}", st.host),
+        None => format!("{}:443", st.host),
+    };
+    tail.push_str(&format!(
+        "  Add servers:  Servers → Add server in the dashboard; new servers join through\n\
+         \x20               {join} (TLS passthrough; only join tokens and agent mTLS)\n"
+    ));
     if !st.prerequisites_installed.is_empty() {
         tail.push_str(&format!(
             "\n  Installed prerequisites (kept on uninstall): {}\n",
@@ -1354,10 +1832,54 @@ mod tests {
             host: None,
             sans: vec![],
             internal_subnet: None,
+            mesh_cidr: None,
+            headscale_url: None,
+            tailscale_auth_key_file: None,
+            no_firewall: false,
+            join_port: None,
             registry: None,
             download_url: None,
             dev_trust_key: None,
         }
+    }
+
+    #[test]
+    fn mesh_settings_are_validated_and_remembered() {
+        let mut a = args();
+        a.host = Some("203.0.113.7".into());
+        let s = resolve(&a, None, None, None).unwrap();
+        assert_eq!(s.mesh.cidr, kubeify_core::mesh::DEFAULT_OVERLAY_CIDR);
+        assert!(s.mesh.address.is_none());
+        assert_eq!(agent_routing(&s), traefik::AgentRouting::Public);
+        // Overlaps the internal network.
+        a.mesh_cidr = Some("10.213.37.0/26".into());
+        assert!(resolve(&a, None, None, None).is_err());
+        a.mesh_cidr = Some("10.99.0.0/20".into());
+        let s = resolve(&a, None, None, None).unwrap();
+        assert_eq!(s.mesh.cidr, "10.99.0.0/20");
+        // Tailscale-only flags are refused for WireGuard.
+        a.headscale_url = Some("https://hs.example".into());
+        assert!(resolve(&a, None, None, None).is_err());
+        a.headscale_url = None;
+        // Once a mesh address exists the CIDR is fixed and routing moves.
+        let mut prev = installed("1.0.0");
+        prev.mesh_cidr = Some("10.213.128.0/17".into());
+        prev.mesh_address = Some("10.213.128.1".into());
+        a.mesh_cidr = None;
+        let s = resolve(&a, Some(&prev), None, None).unwrap();
+        assert_eq!(s.mesh.address.as_deref(), Some("10.213.128.1"));
+        assert_eq!(
+            agent_routing(&s),
+            traefik::AgentRouting::Mesh { relay: true }
+        );
+        a.mesh_cidr = Some("10.99.0.0/20".into());
+        assert!(resolve(&a, Some(&prev), None, None).is_err());
+        // The provider cannot change.
+        a.mesh_cidr = None;
+        a.target.mesh = Some(Mesh::Tailscale);
+        assert!(Target::resolve(&a.target, Some(&prev), &|| Ok(None)).is_err());
+        let ports = public_tcp_ports(&s);
+        assert!(ports.contains(&80) && ports.contains(&443) && ports.contains(&s.port));
     }
 
     fn installed(version: &str) -> InstallState {
@@ -1386,6 +1908,12 @@ mod tests {
             kubeconfig: None,
             master_key_created_at: Some(OffsetDateTime::now_utc()),
             setup_token_issued_at: None,
+            join_port: Some(443),
+            local_agent: None,
+            mesh_cidr: None,
+            mesh_address: None,
+            tailscale_login_server: None,
+            firewall: None,
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
@@ -1605,7 +2133,16 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let sans = vec!["localhost".to_owned(), "203.0.113.7".to_owned()];
         let db = DatabaseSetting::Bundled;
-        let info = write_host_files(&w, &layout, &sans, None, now, &db).unwrap();
+        let info = write_host_files(
+            &w,
+            &layout,
+            &sans,
+            None,
+            now,
+            &db,
+            traefik::AgentRouting::Public,
+        )
+        .unwrap();
         let pw = std::fs::read(layout.postgres_secrets().join("password")).unwrap();
         assert_eq!(
             pw,
@@ -1614,7 +2151,16 @@ mod tests {
         assert_eq!(pw.len(), 48);
         let crt = std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap();
 
-        let again = write_host_files(&w, &layout, &sans, Some(&info), now, &db).unwrap();
+        let again = write_host_files(
+            &w,
+            &layout,
+            &sans,
+            Some(&info),
+            now,
+            &db,
+            traefik::AgentRouting::Public,
+        )
+        .unwrap();
         assert_eq!(again, info, "certificate reused");
         assert_eq!(
             std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap(),
@@ -1633,6 +2179,7 @@ mod tests {
             Some(&info),
             now,
             &db,
+            traefik::AgentRouting::Public,
         )
         .unwrap();
         assert_ne!(renamed.sha256_fingerprint, info.sha256_fingerprint);
@@ -1729,9 +2276,8 @@ mod tests {
         };
         assert!(u(false, &t));
         assert!(!u(true, &t), "setup token or master key pending");
-        let mut a = args();
-        a.target.mesh = Some(Mesh::Tailscale);
-        assert!(!u(false, &target(&a, Some(&prev))));
+        // (Changing the mesh provider is refused outright: see
+        // mesh_settings_are_validated_and_remembered.)
         let mut no_key = prev.clone();
         no_key.master_key_created_at = None;
         assert!(!is_up_to_date(
@@ -1765,6 +2311,7 @@ mod tests {
             None,
             OffsetDateTime::now_utc(),
             &db,
+            traefik::AgentRouting::Public,
         )
         .unwrap();
         assert_eq!(

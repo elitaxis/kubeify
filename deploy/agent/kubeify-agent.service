@@ -1,0 +1,47 @@
+# Kubeify agent (decision D5): a static binary run as root, because it
+# manages Docker, the host firewall, the mesh interface, packages and
+# (with confirmation) reboots. Hardening below keeps what those duties
+# allow; each omitted directive is noted with the reason.
+# Installed by `kubeify join` / `kubeify install`; overwritten on upgrade.
+[Unit]
+Description=Kubeify agent
+Documentation=https://github.com/elitaxis/kubeify/blob/main/docs/install.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kubeify-agent run
+Restart=always
+RestartSec=5s
+# 78 = the server was removed from Kubeify: stay stopped.
+RestartPreventExitStatus=78
+TimeoutStopSec=30s
+Environment=KUBEIFY_AGENT_LOG=info
+UMask=0077
+LimitNOFILE=65536
+
+# Hardening compatible with the agent's root duties.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Not set, on purpose:
+#   ProtectSystem=      package/Docker/k3s upgrades write /usr, /etc, /var
+#   ProtectKernelTunables=  the mesh sets net.ipv4.ip_forward and friends
+#   ProtectControlGroups=   container runtimes manage cgroups
+#   PrivateDevices=     WireGuard needs /dev/net/tun (userspace fallback)
+#   MemoryDenyWriteExecute= spawned package scripts may JIT
+#   RestrictNamespaces= container runtimes create namespaces
+#   CapabilityBoundingSet=  firewall/mesh need CAP_NET_ADMIN, upgrades need most others
+
+[Install]
+WantedBy=multi-user.target

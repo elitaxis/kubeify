@@ -21,9 +21,20 @@ path = "src/main.rs"
 [dependencies]
 kubeify-core.workspace = true
 kubeify-db.workspace = true
+kubeify-proto.workspace = true
 
 tokio.workspace = true
 tokio-util.workspace = true
+tokio-stream.workspace = true
+
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+x509-parser.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 
 axum.workspace = true
 tower.workspace = true
@@ -85,6 +96,7 @@ test-auth = []
 
 [dev-dependencies]
 kubeify-server = { path = ".", features = ["test-auth"] }
+kubeify-agent = { path = "../agent" }
 kubeify-db = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

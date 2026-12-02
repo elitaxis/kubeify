@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_metrics (server_id, at, cpu_percent, load_1, memory_total_bytes,\n                                       memory_available_bytes, disk_total_bytes,\n                                       disk_available_bytes, docker_disk_bytes,\n                                       docker_reclaimable_bytes)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n           ON CONFLICT (server_id, at) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Float4",
+        "Float4",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d07d213b6e5215476550ff8d0327ceb62aac4085cb1446aa07438ff9c0b7c768"
+}

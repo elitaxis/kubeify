@@ -49,6 +49,9 @@ pub struct ResetOutcome {
     pub expires_at: String,
     /// Sessions signed out.
     pub sessions_revoked: u64,
+    /// API tokens revoked (absent from older servers).
+    #[serde(default)]
+    pub tokens_revoked: u64,
     /// TOTP and recovery codes removed.
     pub two_factor_disabled: bool,
     /// Passkeys removed.
@@ -102,7 +105,7 @@ pub fn list_admins_argv() -> Vec<String> {
 }
 
 /// Runs `argv` in the instance's server container and parses its JSON.
-async fn run_json<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn run_json<T: for<'de> Deserialize<'de>>(
     docker: &dyn DockerApi,
     prefix: &str,
     argv: &[String],
@@ -130,8 +133,21 @@ async fn run_json<T: for<'de> Deserialize<'de>>(
             msg.to_owned()
         }));
     }
-    serde_json::from_str(out.stdout.trim())
-        .map_err(|e| Error::Invalid(format!("unexpected output from kubeify-server: {e}")))
+    parse_json_output(&out.stdout)
+}
+
+/// Parses `kubeify-server ... --json` output: the whole of stdout, or else
+/// its last line that is valid JSON of the expected shape (older servers
+/// wrote log lines to stdout too).
+fn parse_json_output<T: for<'de> Deserialize<'de>>(stdout: &str) -> Result<T> {
+    match serde_json::from_str(stdout.trim()) {
+        Ok(v) => Ok(v),
+        Err(e) => stdout
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str(l.trim()).ok())
+            .ok_or_else(|| Error::Invalid(format!("unexpected output from kubeify-server: {e}"))),
+    }
 }
 
 /// Resets an account through the server container.
@@ -169,6 +185,7 @@ pub fn render_reset(o: &ResetOutcome) -> String {
         o.expires_at
     ));
     text.push_str(&format!("Signed out {} session(s).\n", o.sessions_revoked));
+    text.push_str(&format!("Revoked {} API token(s).\n", o.tokens_revoked));
     if o.two_factor_disabled {
         text.push_str("Removed the authenticator app and recovery codes.\n");
     }

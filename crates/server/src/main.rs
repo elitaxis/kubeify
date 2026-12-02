@@ -9,6 +9,7 @@
 //! kubeify-server healthcheck        # probe the local /readyz (container HEALTHCHECK)
 //! kubeify-server admin reset --email <owner@example.com> [--disable-2fa] [--remove-passkeys]
 //! kubeify-server admin list-admins  # instance admins (who to reset)
+//! kubeify-server agent issue-join-token [--control-plane] [--join-address host:port] [--json]
 //! ```
 //!
 //! Exit codes: 0 success, 1 runtime failure, 2 invalid configuration.
@@ -69,6 +70,35 @@ enum Command {
     /// `kubeify admin reset` wraps it). Audited as `system`.
     #[command(subcommand)]
     Admin(AdminCommand),
+    /// Agent bootstrap on the host (run inside the server container;
+    /// `kubeify install` uses it to enroll the control-plane host's own
+    /// agent). Audited as `system`.
+    #[command(subcommand)]
+    Agent(AgentCommand),
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum AgentCommand {
+    /// Create a single-use join token (creates the internal CA on first
+    /// use). Prints the token: treat it as a secret.
+    IssueJoinToken {
+        /// The token enrolls a control-plane host.
+        #[arg(long)]
+        control_plane: bool,
+        /// Join endpoint embedded in the token (`host[:port]`; default
+        /// `agent.join_address`).
+        #[arg(long)]
+        join_address: Option<String>,
+        /// Name for the server.
+        #[arg(long)]
+        name: Option<String>,
+        /// Lifetime (e.g. `10m`; default `agent.join_token_ttl`).
+        #[arg(long, value_parser = config::parse_duration)]
+        ttl: Option<Duration>,
+        /// Print JSON (token, expiry, CA fingerprint).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -107,7 +137,11 @@ fn main() -> ExitCode {
         Command::Openapi => return out(&api::spec_json()),
         Command::ConfigReference => return out(&config::reference_markdown()),
         Command::Healthcheck { timeout } => return health(cli.config.as_deref(), *timeout),
-        Command::Serve | Command::Migrate | Command::CheckConfig | Command::Admin(_) => {}
+        Command::Serve
+        | Command::Migrate
+        | Command::CheckConfig
+        | Command::Admin(_)
+        | Command::Agent(_) => {}
     }
 
     let loaded = match config::load(cli.config.as_deref()) {
@@ -132,10 +166,16 @@ fn main() -> ExitCode {
     let (instance_id, id_warning) = server::resolve_instance_id(&loaded.config.server);
     // Before the runtime: the OTLP exporter's blocking client must not be
     // created inside it.
+    // One-shot commands print machine-readable results on stdout.
+    let log_target = match cli.command {
+        Command::Admin(_) | Command::Agent(_) => telemetry::LogTarget::Stderr,
+        _ => telemetry::LogTarget::Stdout,
+    };
     let guard = match telemetry::init(
         &loaded.config.log,
         &loaded.config.telemetry,
         &instance_id.to_string(),
+        log_target,
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -165,6 +205,7 @@ fn main() -> ExitCode {
             Command::Serve => serve(loaded.config, instance_id).await,
             Command::Migrate => migrate(&loaded.config).await,
             Command::Admin(cmd) => admin(&loaded.config, cmd).await,
+            Command::Agent(cmd) => agent(&loaded.config, cmd).await,
             Command::Openapi
             | Command::CheckConfig
             | Command::ConfigReference
@@ -292,6 +333,7 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
                         )),
                     }
                     text.push_str(&format!("Signed out {} session(s).\n", o.sessions_revoked));
+                    text.push_str(&format!("Revoked {} API token(s).\n", o.tokens_revoked));
                     if o.two_factor_disabled {
                         text.push_str("Removed the authenticator app and recovery codes.\n");
                     }
@@ -335,6 +377,88 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
     };
     pool.close().await;
     code
+}
+
+/// `agent ...`: bootstrap helpers for the installer.
+async fn agent(config: &Config, cmd: AgentCommand) -> ExitCode {
+    use kubeify_server::api::servers::{IssueOptions, TokenDefaults, issue_join_token};
+    use kubeify_server::audit::{AuditEntry, AuditTarget};
+    let AgentCommand::IssueJoinToken {
+        control_plane,
+        join_address,
+        name,
+        ttl,
+        json,
+    } = cmd;
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:agent").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server agent: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = async {
+        let keyring = kubeify_server::secrets::Keyring::from_config(pool.clone(), &config.secrets)
+            .map_err(|e| e.to_string())?;
+        let (ca, _) = kubeify_server::ca::Authority::load_or_init(pool.clone(), keyring)
+            .await
+            .map_err(|e| e.to_string())?;
+        let defaults = TokenDefaults {
+            ttl: config.agent.join_token_ttl,
+            join_address: config.agent.join_address.clone(),
+        };
+        let opts = IssueOptions {
+            server_name: name,
+            labels: std::collections::BTreeMap::new(),
+            ttl,
+            join_address,
+            control_plane,
+        };
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        let (row, token) = issue_join_token(&mut tx, &ca, &defaults, None, &opts)
+            .await
+            .map_err(|e| {
+                let p = e.to_problem();
+                p.detail.unwrap_or(p.title)
+            })?;
+        kubeify_server::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "server.join_token_create",
+                AuditTarget::instance("join_token", Some(row.id.to_string()), "join token"),
+            )
+            .metadata(serde_json::json!({
+                "control_plane": control_plane,
+                "join_address": row.join_address,
+                "expires_at": row.expires_at.unix_timestamp(),
+                "via": "kubeify-server agent issue-join-token",
+            })),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let fp: [u8; 32] = ca.root_fingerprint();
+        Ok::<_, String>((row, token, fp))
+    }
+    .await;
+    pool.close().await;
+    match result {
+        Ok((row, token, fp)) if json => out(&format!(
+            "{}\n",
+            serde_json::json!({
+                "token": token.expose(),
+                "token_id": row.id,
+                "expires_at": row.expires_at.unix_timestamp(),
+                "join_address": row.join_address,
+                "ca_fingerprint": kubeify_core::join_token::format_fingerprint(&fp),
+            })
+        )),
+        Ok((_, token, _)) => out(&format!("{}\n", token.expose())),
+        Err(e) => {
+            eprintln!("kubeify-server agent issue-join-token: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Resolves on the first SIGINT/SIGTERM. A second signal exits immediately.

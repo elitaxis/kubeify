@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM control_plane_instances WHERE heartbeat_at < $1\n           RETURNING id AS \"id: InstanceId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: InstanceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "control_plane_instances",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7a42ddef89d2cc4a684658bb03b4c5de6adef6a73d3ef3c0f7d5b16296a4e301"
+}

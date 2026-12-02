@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE ca_certificates SET active = FALSE, retired_at = now() WHERE kind = $1 AND active",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ecb4268090219f6ceb994c4ef63195a3782d6f46e8d8253170a9683fd560504"
+}

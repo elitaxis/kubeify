@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", mesh_status, mesh_reported_at,\n                  applied_revision, firewall_status, firewall_reported_at\n           FROM server_network_status WHERE server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mesh_status",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "mesh_status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "mesh_reported_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "mesh_reported_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "applied_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "applied_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "firewall_status",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "firewall_status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "firewall_reported_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "server_network_status",
+            "name": "firewall_reported_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "f1c17fda1770a754548b3a0aacb13e022bdc7bf78b4467901a3f71c2b995c6ac"
+}

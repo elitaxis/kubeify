@@ -1,0 +1,268 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: AgentCommandId\", server_id AS \"server_id: ServerId\", kind, payload,\n           idempotency_key, state, holder_instance AS \"holder_instance: InstanceId\", requested_by,\n           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,\n           cancel_reason, progress_percent, progress_message, result, error_code, error_message,\n           log_bytes FROM agent_commands WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: AgentCommandId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "payload",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "idempotency_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "idempotency_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "holder_instance: InstanceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "holder_instance"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "requested_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "deliver_by",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "deliver_by"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "cancel_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "cancel_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "cancel_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "cancel_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "progress_percent",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "progress_percent"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "progress_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "progress_message"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "result",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "log_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "log_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0a90c30cda7b6a6a0af1c1d9d60ce6f62c2b8dae720898c5bf49ffb58d3f23c4"
+}

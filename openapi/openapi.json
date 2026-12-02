@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Kubeify API",
-    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit` and `instance` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance` and `servers` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
     "contact": {
       "name": "The Kubeify Authors"
     },
@@ -18,7 +18,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists).",
+        "summary": "Re-sends the verification email. Always `202` (never reveals whether\nthe account exists). At most 5 per address and 30 per client network\nper hour; requests beyond that are answered the same but send nothing.",
         "operationId": "resendVerification",
         "requestBody": {
           "content": {
@@ -329,7 +329,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Starts sign-in (or linking) with a provider. Sets a short-lived\nbrowser-binding cookie; the browser must then navigate to\n`authorize_url`.",
+        "summary": "Starts sign-in (or linking) with a provider. Sets a short-lived\nbrowser-binding cookie; the browser must then navigate to\n`authorize_url`. Linking adds a sign-in method, so it needs a session\nand re-authentication (current password or TOTP code, or a sign-in\nwithin the last 10 minutes), and only that session can complete it.",
         "operationId": "oauthStart",
         "parameters": [
           {
@@ -365,6 +365,16 @@
           },
           "401": {
             "description": "`link` without a session.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`link`: re-authentication failed or required.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -483,7 +493,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Emails a password reset link. Always `202`.",
+        "summary": "Emails a password reset link. Always `202`. At most 5 per address and\n30 per client network per hour; requests beyond that are answered the\nsame but send nothing.",
         "operationId": "forgotPassword",
         "requestBody": {
           "content": {
@@ -514,7 +524,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Sets a new password with a reset token. Signs the user out everywhere\nand clears their sign-in lockout; they then sign in normally (second\nfactor included).",
+        "summary": "Sets a new password with a reset token. Signs the user out everywhere,\nrevokes their live API tokens and clears their sign-in lockout; they\nthen sign in normally (second factor included).",
         "operationId": "resetPassword",
         "requestBody": {
           "content": {
@@ -1430,7 +1440,7 @@
         "tags": [
           "instance"
         ],
-        "summary": "Deletes a sign-in provider and unlinks every identity linked through\nit. Type the provider's slug to confirm.",
+        "summary": "Deletes a sign-in provider, unlinks every identity linked through it\nand removes the memberships its group mapping created. Type the\nprovider's slug to confirm.",
         "operationId": "deleteAuthProvider",
         "parameters": [
           {
@@ -1541,6 +1551,57 @@
           },
           "422": {
             "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/default-org": {
+      "put": {
+        "tags": [
+          "instance"
+        ],
+        "summary": "Makes an organization the default one (`instance:orgs`): the org that\nOIDC group → role mappings apply to. Memberships a mapping created in\nthe previous default org are removed.",
+        "operationId": "setDefaultOrg",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultOrgRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new default org.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Org"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such org.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1785,6 +1846,37 @@
           },
           "503": {
             "description": "The provider rejected or could not be reached.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/orgs": {
+      "get": {
+        "tags": [
+          "instance"
+        ],
+        "summary": "Lists every organization of the instance with its basic metadata\n(`instance:orgs`). Grants no access to the orgs themselves.",
+        "operationId": "listInstanceOrgs",
+        "responses": {
+          "200": {
+            "description": "Every organization.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2095,6 +2187,145 @@
           },
           "422": {
             "description": "Malformed job ID.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/join-tokens": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Lists recent join tokens (newest first, at most 100; `instance:servers`).",
+        "operationId": "listJoinTokens",
+        "responses": {
+          "200": {
+            "description": "Tokens (secrets are never returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/JoinToken"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Creates a single-use join token and returns it with the exact command to\nrun on the new server (`instance:servers`).",
+        "operationId": "createJoinToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateJoinTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created. The secret is shown only now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedJoinToken"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Agent endpoints are disabled.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/join-tokens/{token_id}": {
+      "delete": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Revokes an unused join token (`instance:servers`).",
+        "operationId": "revokeJoinToken",
+        "parameters": [
+          {
+            "name": "token_id",
+            "in": "path",
+            "description": "Join token ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "404": {
+            "description": "Unknown token.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already used or revoked.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2770,7 +3001,7 @@
         "tags": [
           "account"
         ],
-        "summary": "Signs out every session (optionally keeping this one).",
+        "summary": "Signs out every session (optionally keeping this one), and optionally\nrevokes every API token too.",
         "operationId": "revokeAllSessions",
         "requestBody": {
           "content": {
@@ -2859,7 +3090,7 @@
         "tags": [
           "account"
         ],
-        "summary": "Creates a scoped, expiring API token (shown once). The user is\nnotified by email.",
+        "summary": "Creates a scoped, expiring API token (shown once). Needs\nre-authentication (current password or TOTP code, or a sign-in within\nthe last 10 minutes), and only permissions the caller holds somewhere\n(org permissions) or as an instance admin. The user is notified by\nemail.",
         "operationId": "createApiToken",
         "requestBody": {
           "content": {
@@ -2882,8 +3113,18 @@
               }
             }
           },
+          "403": {
+            "description": "Re-authentication failed or required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
-            "description": "Invalid input.",
+            "description": "Invalid input (including `permission_not_held`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3199,6 +3440,106 @@
         }
       }
     },
+    "/api/v1/mesh": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "The instance's mesh settings (`instance:servers`).",
+        "operationId": "getMeshSettings",
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Agent endpoints are disabled.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Updates the mesh settings (`instance:servers`). Pushes new assignments\nto every node.",
+        "operationId": "updateMeshSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMeshSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Provider change, or CIDR change after the first node joined.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "tags": [
@@ -3225,7 +3566,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Lists the caller's organizations (instance admins see all).",
+        "summary": "Lists the organizations the caller is a member of (at any scope).\nBeing an instance admin grants nothing inside orgs (decision D4), so\ninstance admins see only their own memberships here too; the instance\ndirectory is `GET /instance/orgs`.",
         "operationId": "listOrgs",
         "responses": {
           "200": {
@@ -3356,7 +3697,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects and for the last remaining org.",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects, for the last remaining org, and for the default org unless\n`new_default_org_id` names its successor (`409`, `reason: default_org`).",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -3374,7 +3715,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfirmRequest"
+                "$ref": "#/components/schemas/DeleteOrgRequest"
               }
             }
           },
@@ -3395,7 +3736,7 @@
             }
           },
           "409": {
-            "description": "Projects remain, or it is the only org.",
+            "description": "Projects remain, it is the only org, or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3875,7 +4216,7 @@
         "tags": [
           "members"
         ],
-        "summary": "Lists role assignments in an org (those at scopes where the caller has\n`member:read`).",
+        "summary": "Lists role assignments in an org: those at scopes where the caller has\n`member:read`, and always the caller's own (so they can leave).",
         "operationId": "listMembers",
         "parameters": [
           {
@@ -4680,7 +5021,7 @@
         "tags": [
           "members"
         ],
-        "summary": "Replaces a custom role (`role:manage`; only permissions you hold). The\nchange applies to everyone holding the role.",
+        "summary": "Replaces a custom role's name, description and permissions\n(`role:manage`; only permissions you hold). The change applies to\neveryone holding the role. The key never changes.",
         "operationId": "updateRole",
         "parameters": [
           {
@@ -4726,7 +5067,7 @@
             }
           },
           "409": {
-            "description": "Built-in role, or key taken.",
+            "description": "Built-in role.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4736,7 +5077,7 @@
             }
           },
           "422": {
-            "description": "Invalid input.",
+            "description": "Invalid input (`key_immutable` when the key differs).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4781,6 +5122,565 @@
           },
           "409": {
             "description": "Built-in or still in use.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Lists the server pool (control-plane hosts first).",
+        "operationId": "listServers",
+        "parameters": [
+          {
+            "name": "include_removed",
+            "in": "query",
+            "description": "Include removed servers.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Servers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Server"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `server:read` / `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Reads one server.",
+        "operationId": "getServer",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Removes a server from the pool (`instance:servers`): its certificate is\nrevoked immediately (rejected at the next TLS handshake on every\ncontrol-plane instance), a connected agent is told to delete its\nidentity and stop. Type the server's name to confirm. Workloads on the\nserver are not touched.",
+        "operationId": "removeServer",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "404": {
+            "description": "Unknown or already removed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match the name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Renames a server or replaces its labels (`instance:servers`).",
+        "operationId": "updateServer",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name taken.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/events": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Recent lifecycle events of a server (newest first).",
+        "operationId": "listServerEvents",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most events (newest first; default 50, max 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServerEventView"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/firewall": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "A server's firewall status (`instance:servers`): applied rule set,\nwhen, and whether the live rules drifted.",
+        "operationId": "getServerFirewall",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Firewall status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFirewallView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/mesh": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "A server's mesh status (`instance:servers`).",
+        "operationId": "getServerMesh",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mesh status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerMeshView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/mesh/rotate": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Rotates a server's WireGuard key now (`instance:servers`): the\n`agents` leader runs the staged rotation (new key generated on the\nnode, peers accept both keys, then switch) without dropping tunnels.",
+        "operationId": "rotateServerMeshKey",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Rotation requested.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotationRequested"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `instance:servers`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not a WireGuard mesh node.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/metrics": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Health history of a server (oldest first).",
+        "operationId": "getServerMetrics",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Start (RFC 3339; default: 24 hours ago).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most samples (the latest ones; default 1440, max 10000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Samples.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MetricsView"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/ping": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Round trip to the server's agent through whichever control-plane\ninstance holds its connection (pool readers; not audited: changes\nnothing).",
+        "operationId": "pingServer",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The agent answered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PingResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The agent did not answer (offline).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5561,6 +6461,46 @@
         },
         "additionalProperties": false
       },
+      "CreateJoinTokenRequest": {
+        "type": "object",
+        "description": "A new join token.",
+        "properties": {
+          "join_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Join endpoint the new server dials (`host[:port]`; default\n`agent.join_address`)."
+          },
+          "labels": {
+            "type": "object",
+            "description": "Labels for the server, e.g. `{\"role\": \"builder\"}`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name for the server (default: its host name)."
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateOrgRequest": {
         "type": "object",
         "description": "Create an organization.",
@@ -5675,6 +6615,14 @@
           "expires_in_days"
         ],
         "properties": {
+          "current_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Re-authentication: the current password (not needed within 10\nminutes of signing in)."
+          },
           "expires_in_days": {
             "type": "integer",
             "format": "int32",
@@ -5698,6 +6646,13 @@
               "type": "string"
             },
             "description": "Org permission strings (see `GET /permissions`)."
+          },
+          "totp_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Re-authentication: a current TOTP code."
           }
         },
         "additionalProperties": false
@@ -5739,6 +6694,32 @@
           }
         }
       },
+      "CreatedJoinToken": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/JoinToken",
+            "description": "The stored token."
+          },
+          {
+            "type": "object",
+            "required": [
+              "secret",
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "description": "The one-line command to run on the new server as root."
+              },
+              "secret": {
+                "type": "string",
+                "description": "The token (`kbj1_...`). Shown once."
+              }
+            }
+          }
+        ],
+        "description": "The created token. `token` and `command` contain the secret and are\nshown only once."
+      },
       "CreatedToken": {
         "allOf": [
           {
@@ -5759,6 +6740,43 @@
           }
         ],
         "description": "A new token: `token` is shown once."
+      },
+      "DefaultOrgRequest": {
+        "type": "object",
+        "description": "Choose the default organization.",
+        "required": [
+          "org_id"
+        ],
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org that becomes the default."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DeleteOrgRequest": {
+        "type": "object",
+        "description": "Delete an organization.",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "Must equal the org's slug."
+          },
+          "new_default_org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Deleting the default org: the org that becomes the default instead\n(needs `instance:orgs`)."
+          }
+        },
+        "additionalProperties": false
       },
       "DemoJobRequest": {
         "type": "object",
@@ -5793,6 +6811,80 @@
           }
         },
         "additionalProperties": false
+      },
+      "DockerFactsView": {
+        "type": "object",
+        "description": "Docker Engine facts.",
+        "required": [
+          "state",
+          "version",
+          "api_version",
+          "storage_driver",
+          "root_dir",
+          "containers_running",
+          "containers_total",
+          "images",
+          "containerd_version",
+          "error"
+        ],
+        "properties": {
+          "api_version": {
+            "type": "string",
+            "description": "API version."
+          },
+          "containerd_version": {
+            "type": "string",
+            "description": "containerd version."
+          },
+          "containers_running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Running containers.",
+            "minimum": 0
+          },
+          "containers_total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "All containers.",
+            "minimum": 0
+          },
+          "error": {
+            "type": "string",
+            "description": "Why it is not running (no secrets)."
+          },
+          "images": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Images.",
+            "minimum": 0
+          },
+          "root_dir": {
+            "type": "string",
+            "description": "Data root."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DockerState",
+            "description": "State."
+          },
+          "storage_driver": {
+            "type": "string",
+            "description": "Storage driver."
+          },
+          "version": {
+            "type": "string",
+            "description": "Engine version."
+          }
+        }
+      },
+      "DockerState": {
+        "type": "string",
+        "description": "Docker Engine state.",
+        "enum": [
+          "running",
+          "not_responding",
+          "not_installed",
+          "unknown"
+        ]
       },
       "EmailRequest": {
         "type": "object",
@@ -5931,6 +7023,14 @@
           "internal"
         ]
       },
+      "ExportFormat": {
+        "type": "string",
+        "description": "Export format.",
+        "enum": [
+          "ndjson",
+          "csv"
+        ]
+      },
       "FieldError": {
         "type": "object",
         "description": "OpenAPI schema of [`FieldError`].",
@@ -5951,6 +7051,52 @@
           "message": {
             "type": "string",
             "description": "Human-readable explanation."
+          }
+        }
+      },
+      "FirewallReport": {
+        "type": "object",
+        "description": "The host firewall as a node reported it.",
+        "required": [
+          "managed",
+          "backend",
+          "ruleset",
+          "drift",
+          "drift_detail",
+          "error"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was applied."
+          },
+          "backend": {
+            "type": "string",
+            "description": "`nftables`, `ufw`, `firewalld` or empty."
+          },
+          "drift": {
+            "type": "boolean",
+            "description": "The live rules differ from what was applied."
+          },
+          "drift_detail": {
+            "type": "string",
+            "description": "What differs."
+          },
+          "error": {
+            "type": "string",
+            "description": "Error, if any."
+          },
+          "managed": {
+            "type": "boolean",
+            "description": "Whether Kubeify manages the firewall on this host."
+          },
+          "ruleset": {
+            "type": "string",
+            "description": "The applied rule set, as text."
           }
         }
       },
@@ -5992,6 +7138,91 @@
             "type": "string",
             "description": "Always `ok`.",
             "example": "ok"
+          }
+        }
+      },
+      "HostFactsView": {
+        "type": "object",
+        "description": "Host facts collected by the agent (`host_facts` command).",
+        "required": [
+          "hostname",
+          "agent_version",
+          "os",
+          "cpu_model",
+          "cpu_cores",
+          "memory_total_bytes",
+          "memory_available_bytes",
+          "disk_total_bytes",
+          "disk_available_bytes",
+          "uptime_seconds",
+          "docker",
+          "time_sync",
+          "time_sync_service"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": "string",
+            "description": "Agent version."
+          },
+          "cpu_cores": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Logical CPUs.",
+            "minimum": 0
+          },
+          "cpu_model": {
+            "type": "string",
+            "description": "CPU model."
+          },
+          "disk_available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root filesystem free space at collection time.",
+            "minimum": 0
+          },
+          "disk_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root filesystem size.",
+            "minimum": 0
+          },
+          "docker": {
+            "$ref": "#/components/schemas/DockerFactsView",
+            "description": "Docker Engine."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "memory_available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Available memory at collection time.",
+            "minimum": 0
+          },
+          "memory_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory.",
+            "minimum": 0
+          },
+          "os": {
+            "$ref": "#/components/schemas/OsFacts",
+            "description": "OS and kernel."
+          },
+          "time_sync": {
+            "$ref": "#/components/schemas/TimeSyncState",
+            "description": "Clock synchronisation."
+          },
+          "time_sync_service": {
+            "type": "string",
+            "description": "Time service (e.g. `systemd-timesyncd`)."
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds since boot.",
+            "minimum": 0
           }
         }
       },
@@ -6412,6 +7643,107 @@
         ],
         "description": "A message on the job event WebSocket (server → client, JSON text frames).\n\nThe first message is always a `snapshot`. `state` and `progress` follow\nas they happen; another `snapshot` is sent whenever the server re-reads\nthe job (after missed events). After a terminal `state` (or a terminal\nsnapshot) the server closes with code 1000; on shutdown with 1001."
       },
+      "JoinToken": {
+        "type": "object",
+        "description": "A join token (never the secret).",
+        "required": [
+          "id",
+          "state",
+          "labels",
+          "join_address",
+          "ca_fingerprint",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "ca_fingerprint": {
+            "type": "string",
+            "description": "CA fingerprint the agent pins (`AB:CD:...`)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Creator."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Expiry."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "join_address": {
+            "type": "string",
+            "description": "Join endpoint embedded in the token."
+          },
+          "labels": {
+            "type": "object",
+            "description": "Labels the server will get.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was revoked."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name the server will get (else its host name)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/JoinTokenState",
+            "description": "State."
+          },
+          "used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was used."
+          },
+          "used_by_server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The server it enrolled."
+          }
+        }
+      },
+      "JoinTokenState": {
+        "type": "string",
+        "description": "Where a join token stands.",
+        "enum": [
+          "active",
+          "used",
+          "expired",
+          "revoked"
+        ]
+      },
       "LoginRequest": {
         "type": "object",
         "description": "Sign in with email and password.",
@@ -6583,7 +7915,305 @@
             "items": {
               "$ref": "#/components/schemas/Membership"
             },
-            "description": "Memberships at scopes where the caller has `member:read`."
+            "description": "Memberships at scopes where the caller has `member:read`, plus the\ncaller's own."
+          }
+        }
+      },
+      "MeshPeerView": {
+        "type": "object",
+        "description": "A peer of a server, as that server sees it.",
+        "required": [
+          "server_id",
+          "public_key",
+          "endpoint",
+          "relayed",
+          "allowed_ips",
+          "rx_bytes",
+          "tx_bytes"
+        ],
+        "properties": {
+          "allowed_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed IPs (empty: a staged rotation key)."
+          },
+          "endpoint": {
+            "type": "string",
+            "description": "Current endpoint (a loopback address while relayed)."
+          },
+          "handshake_age_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds since the last handshake at report time."
+          },
+          "last_handshake": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last handshake."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Peer server name."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "Public key of this entry (base64)."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "Traffic goes through the relay."
+          },
+          "rx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes received.",
+            "minimum": 0
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Peer server ID."
+          },
+          "tx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent.",
+            "minimum": 0
+          }
+        }
+      },
+      "MeshReport": {
+        "type": "object",
+        "description": "A node's mesh interface as it reported it.",
+        "required": [
+          "provider",
+          "interface",
+          "overlay_address",
+          "listen_port",
+          "endpoints",
+          "applied_revision",
+          "relay_connected",
+          "error",
+          "peers"
+        ],
+        "properties": {
+          "applied_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision of the last applied assignment.",
+            "minimum": 0
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Candidate endpoints."
+          },
+          "error": {
+            "type": "string",
+            "description": "Why the mesh is not working (empty when fine)."
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface name."
+          },
+          "listen_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "UDP port.",
+            "minimum": 0
+          },
+          "overlay_address": {
+            "type": "string",
+            "description": "Overlay address (CIDR)."
+          },
+          "peers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeerReport"
+            },
+            "description": "Peers."
+          },
+          "pending_public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Prepared key of a rotation in progress (base64)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "`wireguard`, `tailscale` or empty."
+          },
+          "public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "WireGuard public key in use (base64)."
+          },
+          "relay_connected": {
+            "type": "boolean",
+            "description": "Whether the relay connection is up."
+          }
+        }
+      },
+      "MeshSettingsView": {
+        "type": "object",
+        "description": "Instance mesh settings.",
+        "required": [
+          "provider",
+          "cidr_locked",
+          "listen_port",
+          "rotation_interval_secs",
+          "revision",
+          "control_endpoints",
+          "updated_at"
+        ],
+        "properties": {
+          "cidr_locked": {
+            "type": "boolean",
+            "description": "The CIDR can no longer change (a node has an address)."
+          },
+          "control_endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Control endpoints agents use (mesh addresses of control-plane nodes)."
+          },
+          "listen_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "WireGuard UDP port.",
+            "minimum": 0
+          },
+          "overlay_cidr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "WireGuard overlay CIDR."
+          },
+          "provider": {
+            "type": "string",
+            "description": "`none`, `wireguard` or `tailscale` (chosen at install; cannot change)."
+          },
+          "relay_endpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relay endpoint for nodes that cannot reach each other directly."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current mesh revision."
+          },
+          "rotation_interval_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Key rotation interval in seconds (0 = never)."
+          },
+          "tailscale": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TailscaleSettingsView",
+                "description": "Tailscale settings (Tailscale provider only)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last change."
+          }
+        }
+      },
+      "MetricsView": {
+        "type": "object",
+        "description": "One health sample.",
+        "required": [
+          "at",
+          "cpu_percent",
+          "load_1",
+          "memory_total_bytes",
+          "memory_available_bytes",
+          "disk_total_bytes",
+          "disk_available_bytes"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Sample time."
+          },
+          "cpu_percent": {
+            "type": "number",
+            "format": "float",
+            "description": "CPU utilisation, 0–100."
+          },
+          "disk_available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root filesystem free.",
+            "minimum": 0
+          },
+          "disk_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root filesystem size.",
+            "minimum": 0
+          },
+          "docker_disk_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Docker data (images, containers, volumes, build cache), when measured.",
+            "minimum": 0
+          },
+          "docker_reclaimable_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "What a Docker prune could reclaim, when measured.",
+            "minimum": 0
+          },
+          "load_1": {
+            "type": "number",
+            "format": "float",
+            "description": "1-minute load average."
+          },
+          "memory_available_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory available.",
+            "minimum": 0
+          },
+          "memory_total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory total.",
+            "minimum": 0
           }
         }
       },
@@ -6650,9 +8280,17 @@
           "user_id",
           "instance_admin",
           "instance_permissions",
-          "permissions"
+          "permissions",
+          "held_anywhere"
         ],
         "properties": {
+          "held_anywhere": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Org permissions the user holds in at least one org, project or\nenvironment (whatever the scope asked for): the most an API token\nthey create may carry."
+          },
           "instance_admin": {
             "type": "boolean",
             "description": "Whether the caller is an instance admin."
@@ -6704,6 +8342,14 @@
         "type": "object",
         "description": "Start an OAuth/OIDC flow.",
         "properties": {
+          "current_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "`link` only — re-authentication: the current password (not needed\nwithin 10 minutes of signing in)."
+          },
           "invite_token": {
             "type": [
               "string",
@@ -6728,6 +8374,13 @@
               "null"
             ],
             "description": "In-app path to return to (`/...`); default `/`."
+          },
+          "totp_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`link` only — re-authentication: a current TOTP code."
           }
         },
         "additionalProperties": false
@@ -6788,7 +8441,7 @@
       },
       "OrgList": {
         "type": "object",
-        "description": "Response of `GET /orgs`.",
+        "description": "Response of `GET /orgs` and `GET /instance/orgs`.",
         "required": [
           "items"
         ],
@@ -6798,7 +8451,47 @@
             "items": {
               "$ref": "#/components/schemas/Org"
             },
-            "description": "Orgs the caller belongs to (instance admins: every org)."
+            "description": "The organizations."
+          }
+        }
+      },
+      "OsFacts": {
+        "type": "object",
+        "description": "Operating system.",
+        "required": [
+          "id",
+          "version",
+          "pretty_name",
+          "kernel",
+          "arch",
+          "cgroup_version"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string",
+            "description": "`x86_64` or `aarch64`."
+          },
+          "cgroup_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "cgroup version (1 or 2; 0 = unknown).",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "os-release `ID` (e.g. `debian`)."
+          },
+          "kernel": {
+            "type": "string",
+            "description": "Kernel release."
+          },
+          "pretty_name": {
+            "type": "string",
+            "description": "os-release `PRETTY_NAME`."
+          },
+          "version": {
+            "type": "string",
+            "description": "os-release `VERSION_ID` (e.g. `13`)."
           }
         }
       },
@@ -6880,6 +8573,64 @@
           }
         }
       },
+      "PeerReport": {
+        "type": "object",
+        "description": "A WireGuard peer as reported by a node.",
+        "required": [
+          "server_id",
+          "public_key",
+          "endpoint",
+          "rx_bytes",
+          "tx_bytes",
+          "relayed",
+          "allowed_ips"
+        ],
+        "properties": {
+          "allowed_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed IPs (empty for a staged rotation key)."
+          },
+          "endpoint": {
+            "type": "string",
+            "description": "Current endpoint (`ip:port`; a loopback address while relayed)."
+          },
+          "last_handshake": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last completed handshake."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "Public key of this entry (base64)."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "Traffic goes through the control plane's relay."
+          },
+          "rx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes received from the peer.",
+            "minimum": 0
+          },
+          "server_id": {
+            "type": "string",
+            "description": "The peer's server ID."
+          },
+          "tx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent to the peer.",
+            "minimum": 0
+          }
+        }
+      },
       "PermissionCatalog": {
         "type": "object",
         "description": "The permission catalogue.",
@@ -6937,6 +8688,29 @@
           "owner_only": {
             "type": "boolean",
             "description": "Only the Owner role can hold it."
+          }
+        }
+      },
+      "PingResult": {
+        "type": "object",
+        "description": "Result of a round trip to the agent.",
+        "required": [
+          "round_trip_ms"
+        ],
+        "properties": {
+          "relayed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Control-plane instance that relayed it."
+          },
+          "round_trip_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Round-trip time through the control plane in milliseconds.",
+            "minimum": 0
           }
         }
       },
@@ -7501,21 +9275,35 @@
               "null"
             ],
             "description": "Keep this session (default true)."
+          },
+          "revoke_tokens": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Also revoke every live API token (default false; the dashboard\noffers it checked)."
           }
         },
         "additionalProperties": false
       },
       "RevokedCount": {
         "type": "object",
-        "description": "How many sessions were ended.",
+        "description": "How many sessions (and API tokens) were ended.",
         "required": [
-          "revoked"
+          "revoked",
+          "tokens_revoked"
         ],
         "properties": {
           "revoked": {
             "type": "integer",
             "format": "int64",
             "description": "Sessions revoked.",
+            "minimum": 0
+          },
+          "tokens_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API tokens revoked (`0` unless `revoke_tokens` was set).",
             "minimum": 0
           }
         }
@@ -7603,7 +9391,7 @@
               "string",
               "null"
             ],
-            "description": "Key (slug); derived from the name when omitted. Built-in keys are\nreserved."
+            "description": "Key (slug); derived from the name when omitted. Built-in keys are\nreserved. Fixed once the role exists: on update it may be omitted\nor repeated, but not changed (`422 key_immutable`)."
           },
           "name": {
             "type": "string",
@@ -7674,6 +9462,19 @@
           }
         }
       },
+      "RotationRequested": {
+        "type": "object",
+        "description": "Result of a rotation request.",
+        "required": [
+          "requested"
+        ],
+        "properties": {
+          "requested": {
+            "type": "boolean",
+            "description": "The rotation starts at the next leader tick (within ~15 s)."
+          }
+        }
+      },
       "ScopeLevelDto": {
         "type": "string",
         "description": "Scope level.",
@@ -7734,6 +9535,329 @@
         "enum": [
           "masked",
           "revealed"
+        ]
+      },
+      "Server": {
+        "type": "object",
+        "description": "A managed server.",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "is_control_plane",
+          "labels",
+          "hostname",
+          "agent_version",
+          "os_id",
+          "os_version",
+          "arch",
+          "enrolled_from",
+          "enrolled_at"
+        ],
+        "properties": {
+          "agent_version": {
+            "type": "string",
+            "description": "Agent version."
+          },
+          "arch": {
+            "type": "string",
+            "description": "CPU architecture."
+          },
+          "cert_not_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Expiry of the agent's current certificate."
+          },
+          "connected_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when the current connection is open."
+          },
+          "connected_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Control-plane instance holding the connection."
+          },
+          "enrolled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Enrollment time."
+          },
+          "enrolled_from": {
+            "type": "string",
+            "description": "Address it enrolled from."
+          },
+          "facts": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostFactsView",
+                "description": "Latest host facts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "facts_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the facts were collected."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name reported by the agent."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "is_control_plane": {
+            "type": "boolean",
+            "description": "Whether the control plane runs on this server."
+          },
+          "labels": {
+            "type": "object",
+            "description": "Labels (`role=builder`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last heartbeat."
+          },
+          "metrics": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MetricsView",
+                "description": "Latest health sample (last 24 hours)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name (unique in the pool)."
+          },
+          "os_id": {
+            "type": "string",
+            "description": "OS ID (os-release)."
+          },
+          "os_version": {
+            "type": "string",
+            "description": "OS version."
+          },
+          "removed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Removal time."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ServerState",
+            "description": "State."
+          }
+        }
+      },
+      "ServerEventView": {
+        "type": "object",
+        "description": "A server lifecycle event.",
+        "required": [
+          "id",
+          "kind",
+          "message",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sequence ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,\n`removed`, `decommissioned`."
+          },
+          "message": {
+            "type": "string",
+            "description": "Plain-language detail."
+          }
+        }
+      },
+      "ServerFirewallView": {
+        "type": "object",
+        "description": "A server's host firewall as its agent reported it.",
+        "properties": {
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FirewallReport",
+                "description": "The report (`null` until the agent reported once)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the agent last reported."
+          }
+        }
+      },
+      "ServerMeshView": {
+        "type": "object",
+        "description": "A server's mesh membership and the state its agent reported.",
+        "required": [
+          "provider",
+          "rotation_requested",
+          "endpoints",
+          "observed_ips",
+          "revision",
+          "applied_revision",
+          "in_sync",
+          "relay_in_use",
+          "peers"
+        ],
+        "properties": {
+          "applied_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision the node applied last."
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Candidate endpoints reported by the node."
+          },
+          "in_sync": {
+            "type": "boolean",
+            "description": "The node has the current configuration."
+          },
+          "last_rotated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last finished key rotation."
+          },
+          "observed_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Public addresses the control plane saw the node connect from."
+          },
+          "overlay_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mesh address."
+          },
+          "peers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MeshPeerView"
+            },
+            "description": "Peers with handshake age."
+          },
+          "provider": {
+            "type": "string",
+            "description": "`none`, `wireguard`, `tailscale`."
+          },
+          "public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public key the control plane expects the node to use (base64)."
+          },
+          "relay_in_use": {
+            "type": "boolean",
+            "description": "Any peer is relayed."
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MeshReport",
+                "description": "The node's report (interface, key, endpoints, error)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the node last reported."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current mesh revision."
+          },
+          "rotation_requested": {
+            "type": "boolean",
+            "description": "A rotation was requested and starts at the next leader tick."
+          },
+          "rotation_stage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key rotation stage (`prepared`, `committed`) or `null`."
+          }
+        }
+      },
+      "ServerState": {
+        "type": "string",
+        "description": "Server state.",
+        "enum": [
+          "pending",
+          "online",
+          "offline",
+          "removed"
         ]
       },
       "SessionInfo": {
@@ -8175,6 +10299,34 @@
           }
         }
       },
+      "TailscaleSettingsView": {
+        "type": "object",
+        "description": "Tailscale / Headscale settings (secrets are write-only).",
+        "required": [
+          "tags",
+          "auth_key_set"
+        ],
+        "properties": {
+          "auth_key_set": {
+            "type": "boolean",
+            "description": "Whether an auth key is stored (never returned)."
+          },
+          "login_server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Headscale (or other control server) URL; `null` = Tailscale's own."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "ACL tags nodes advertise."
+          }
+        }
+      },
       "TestMailRequest": {
         "type": "object",
         "description": "Send a test message.",
@@ -8201,6 +10353,15 @@
             "description": "Always `sent` (failures are problem responses)."
           }
         }
+      },
+      "TimeSyncState": {
+        "type": "string",
+        "description": "Clock synchronisation.",
+        "enum": [
+          "synchronized",
+          "not_synchronized",
+          "unknown"
+        ]
       },
       "TokenRequest": {
         "type": "object",
@@ -8398,6 +10559,60 @@
         },
         "additionalProperties": false
       },
+      "UpdateMeshSettingsRequest": {
+        "type": "object",
+        "description": "Changes to the mesh settings. Omitted fields stay as they are.",
+        "properties": {
+          "overlay_cidr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New overlay CIDR (WireGuard; only while no node has an address)."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Must equal the current provider if given (changing providers after\ninstallation is not supported)."
+          },
+          "rotation_interval_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Key rotation interval in seconds: 0 (never) or 3600–31622400."
+          },
+          "tailscale_auth_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "New auth key (write-only); an empty string removes the stored key."
+          },
+          "tailscale_login_server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Headscale URL (`https://...`); an empty string means Tailscale's own."
+          },
+          "tailscale_tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "ACL tags (`tag:name`)."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateOrgRequest": {
         "type": "object",
         "description": "Update an organization (omitted fields are unchanged).",
@@ -8501,6 +10716,33 @@
         },
         "additionalProperties": false
       },
+      "UpdateServerRequest": {
+        "type": "object",
+        "description": "Change a server's name or labels (omitted fields unchanged).",
+        "properties": {
+          "labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces all labels.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool)."
+          }
+        },
+        "additionalProperties": false
+      },
       "VersionResponse": {
         "type": "object",
         "description": "Build information.",
@@ -8569,6 +10811,10 @@
     {
       "name": "instance",
       "description": "Instance administration (instance admins): settings, mail, encryption keys."
+    },
+    {
+      "name": "servers",
+      "description": "The server pool: servers enrolled with join tokens, their health (facts, metrics, events), join tokens. Reads need `instance:servers` or an org-level `server:read`; changes need `instance:servers`."
     },
     {
       "name": "jobs",

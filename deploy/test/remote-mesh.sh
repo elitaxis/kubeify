@@ -1,0 +1,273 @@
+#!/bin/sh
+# Real-server test of the private mesh and the host firewall (Phase 2b),
+# over SSH, without publishing anything.
+#
+#   deploy/test/remote-mesh.sh <ssh-target> <public-host> <server-image> <web-image> <kubeify-binary> <kubeify-agent-binary>
+#
+# The target must be a DISPOSABLE server (Debian/Ubuntu with Docker) you may
+# install Kubeify on. Like deploy/test/remote.sh it signs a release manifest
+# with a throwaway key under target/ (never the real release key), serves
+# the images from a temporary registry on 127.0.0.1:5000 and installs from
+# a file:// mirror. Then:
+#
+#   1. records `nft list ruleset` and the listening sockets;
+#   2. installs with --mesh=wireguard --yes (firewall accepted): kubeify0
+#      on the control-plane host, the agent control channel on the mesh
+#      address, the public control.kubeify.internal route gone (checked from
+#      this machine by SNI), only 22, 443, 8443 and 51820/udp public, the
+#      firewall applied without breaking SSH;
+#   3. a Docker-published port outside the policy is unreachable from here
+#      (the forward chain drops it before Docker's rules);
+#   4. joins a second server (privileged systemd container with its own
+#      network namespace): a real WireGuard tunnel (handshake, ping both
+#      ways over the overlay), its agent on the mesh, its own firewall;
+#   5. rotates the node's key through the API while pinging over the tunnel
+#      (no dropped tunnel);
+#   6. blocks the node's direct WireGuard UDP (a NAT'd node) and waits for
+#      the relay fallback over 443, then pings over the overlay again;
+#   7. uninstalls the node and purges the control plane, and compares the
+#      final `nft list ruleset` with the one from step 1.
+set -eu
+
+[ $# -eq 6 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
+SSH_TARGET=$1
+PUBLIC_HOST=$2
+SERVER_IMAGE=$3
+WEB_IMAGE=$4
+BIN=$5
+AGENT_BIN=$6
+NODE=kubeify-mesh-node
+NODE_IMAGE=mirror.gcr.io/library/debian:13
+PROBE=kubeify-mesh-probe
+PROBE_IMAGE=mirror.gcr.io/traefik/whoami:v1.11
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+WORK="$ROOT/target/remote-mesh-test"
+R=/root/kubeify-mesh-test
+REG=127.0.0.1:5000
+REGISTRY_IMAGE=mirror.gcr.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+VERSION=$("$BIN" version | head -n 1 | cut -d ' ' -f 2)
+PORT=8443
+
+say() { printf '\n=== %s\n' "$*"; }
+fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
+on() { ssh -o BatchMode=yes "$SSH_TARGET" "$@"; }
+node() { on "docker exec $NODE sh -c '$1'"; }
+wait_for() { # <description> <seconds> <command...>
+  what=$1; n=$2; shift 2; i=0
+  until "$@"; do
+    i=$((i + 1)); [ "$i" -lt "$n" ] || fail "timed out waiting for $what"; sleep 1
+  done
+}
+
+cleanup_remote() {
+  say "cleanup on the server"
+  # shellcheck disable=SC2016 # expanded remotely
+  on "R=$R REG=$REG NODE=$NODE PROBE=$PROBE sh -s" <<'EOF' || true
+/usr/local/bin/kubeify uninstall --yes --purge >/dev/null 2>&1 || true
+docker rm -f -v kubeify-remote-test-registry "$NODE" "$PROBE" >/dev/null 2>&1 || true
+for img in $(cat "$R/images-created" 2>/dev/null); do docker rmi "$img" >/dev/null 2>&1 || true; done
+if [ -f "$R/packages-before" ]; then
+  added=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort | comm -13 "$R/packages-before" -)
+  if [ -n "$added" ]; then
+    echo "removing packages the installer added: $added"
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y $added >/dev/null 2>&1 || true
+  fi
+fi
+rm -rf "$R" /usr/local/bin/kubeify /var/log/kubeify
+echo "server cleaned"
+EOF
+}
+
+say "throwaway signing key and release mirror ($VERSION) in $WORK"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+(cd "$ROOT" && cargo xtask keygen --out "$WORK/key" --unencrypted)
+
+say "server state before anything (firewall, sockets)"
+on "mkdir -p $R && : > $R/images-created && dpkg-query -W -f='\${Package}\n' 2>/dev/null | sort > $R/packages-before && nft -s list ruleset > $R/nft-before.txt && ss -lntupH > $R/ss-before.txt && wc -l $R/nft-before.txt"
+on cat "$R/nft-before.txt" >"$WORK/nft-before.txt"
+trap cleanup_remote EXIT
+
+say "copy images to the server and start a temporary registry"
+docker save "$SERVER_IMAGE" "$WEB_IMAGE" | gzip -1 | on "gunzip | docker load"
+echo "$SERVER_IMAGE $WEB_IMAGE" | tr ' ' '\n' | on "cat >> $R/images-created"
+python3 -c 'import json, sys
+for d in json.load(open(sys.argv[1]))["dependencies"].values():
+    print(d["repository"].removeprefix("docker.io/") + ":" + d["tag"] + "@" + d["digest"])' \
+  "$ROOT/deploy/release/release.json" | on "cat > $R/deps"
+# shellcheck disable=SC2016 # expanded remotely
+DIGESTS=$(on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE SERVER_IMAGE=$SERVER_IMAGE WEB_IMAGE=$WEB_IMAGE sh -s" <"$ROOT/deploy/test/remote-registry.sh")
+SERVER_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^server=//p')
+WEB_DIGEST=$(printf '%s\n' "$DIGESTS" | sed -n 's/^web=//p')
+[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "no digests from the server: $DIGESTS"
+
+REL="$WORK/mirror/download/v$VERSION"
+mkdir -p "$REL"
+cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
+cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-linux-musl"
+cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
+(cd "$ROOT" && cargo xtask release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
+  --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
+  --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
+(cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+  cargo xtask sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
+(cd "$REL" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
+tar -C "$WORK" -czf - mirror key/minisign.pub | on "tar -C $R -xzf -"
+
+FLAGS="--registry $REG --dev-trust-key $R/key/minisign.pub --host $PUBLIC_HOST --port $PORT --mesh=wireguard"
+ENV="KUBEIFY_DOWNLOAD_URL=file://$R/mirror KUBEIFY_NO_COSIGN=1"
+
+say "install with --mesh=wireguard --yes (the firewall is accepted)"
+on "env $ENV LANG=C.UTF-8 sh $R/mirror/download/v$VERSION/install.sh --version $VERSION --yes $FLAGS 2>&1" | tee "$WORK/install.out"
+grep -q "is running" "$WORK/install.out" || fail "install did not report success"
+grep -q "agents now reach the control plane over the mesh" "$WORK/install.out" || fail "the control channel did not move to the mesh"
+grep -q "host firewall applied and confirmed" "$WORK/install.out" || fail "the firewall was not applied"
+TOKEN=$(sed -n 's/^ *Setup token: \(kubeify_setup_[a-z2-7]*\)$/\1/p' "$WORK/install.out")
+[ -n "$TOKEN" ] || fail "no setup token printed"
+echo "SSH still works after the firewall change: $(on hostname)"
+
+say "the control-plane host on the mesh"
+on "ip -brief addr show dev kubeify0; wg show kubeify0 | sed -n '1,4p'"
+on "kubeify-agent status" | tee "$WORK/cp-status.out"
+grep -q "endpoint: 10.213.128.1:8445" "$WORK/cp-status.out" || fail "the control-plane agent is not on the mesh endpoint"
+on "cat /etc/kubeify/traefik/dynamic/agents.yml" | tee "$WORK/agents.yml" | sed -n '1,40p'
+grep -A1 'kubeify-agent-control:' "$WORK/agents.yml" | grep -q 'entryPoints: \[mesh\]' || fail "the control route is still public"
+on "docker port kubeify-traefik"
+
+say "listening sockets (public: 22, 443, $PORT, 51820/udp only)"
+on "ss -lntupH" | tee "$WORK/ss.out"
+awk '{print $1, $5}' "$WORK/ss.out" | while read -r proto local; do
+  case $local in 127.* | \[::1\]* | \[::ffff:127.* | 10.213.128.*) continue ;; esac
+  port=${local##*:}
+  case "$proto/$port" in
+    tcp/22 | tcp/443 | "tcp/$PORT" | udp/51820 | udp/68 | udp/546 | udp/323) ;;
+    *) echo "unexpected public socket: $proto $local" >&2; exit 1 ;;
+  esac
+done || fail "unexpected public socket"
+echo "public sockets OK"
+on "ss -lntH | grep -q '10.213.128.1:8445'" || fail "8445 is not on the mesh address"
+
+say "from here: the public 443 serves join and relay by SNI, but no longer control"
+cert_issuer() { echo | openssl s_client -connect "$PUBLIC_HOST:443" -servername "$1" 2>/dev/null | openssl x509 -noout -issuer -subject 2>/dev/null | tr '\n' ' '; }
+echo "join:    $(cert_issuer join.kubeify.internal)"
+echo "relay:   $(cert_issuer relay.kubeify.internal)"
+echo "control: $(cert_issuer control.kubeify.internal)"
+cert_issuer join.kubeify.internal | grep -qi kubeify || fail "join endpoint not served"
+cert_issuer relay.kubeify.internal | grep -qi kubeify || fail "relay endpoint not served"
+cert_issuer control.kubeify.internal | grep -q "kubeify-server" && fail "the control endpoint is still public"
+echo "control.kubeify.internal is not routed publicly"
+
+say "the firewall on the control-plane host"
+on "nft list table inet kubeify" | tee "$WORK/cp-nft.txt"
+on "kubeify-agent firewall status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("managed", d["managed"], "backend", d["backend"], "drift", d["drift"]); sys.exit(0 if d["managed"] and not d["drift"] else 1)' \
+  || fail "firewall not managed or drifted"
+
+say "a Docker-published port outside the policy is not reachable from outside"
+on "docker run -d --name $PROBE -p 18080:80 $PROBE_IMAGE >/dev/null && echo $PROBE_IMAGE >> $R/images-created"
+wait_for "the probe container locally" 30 on "curl -fsS -o /dev/null http://127.0.0.1:18080/"
+if curl -fsS -m 5 -o /dev/null "http://$PUBLIC_HOST:18080/"; then fail "18080 is reachable from outside"; fi
+echo "18080 is not reachable from outside (published by Docker, dropped by the policy)"
+on "nft list chain inet kubeify forward | grep 'not in the policy'"
+on "docker rm -f $PROBE >/dev/null"
+
+BASE="https://$PUBLIC_HOST:$PORT"
+JAR="$WORK/cookies"
+on cat /etc/kubeify/traefik/certs/bootstrap.crt >"$WORK/ca.pem"
+api() { # <method> <path> [json]
+  csrf=$(awk '$6 ~ /kubeify_csrf$/ {print $7}' "$JAR" 2>/dev/null | tail -n 1)
+  curl -fsS --cacert "$WORK/ca.pem" -b "$JAR" -c "$JAR" -X "$1" \
+    -H "Origin: $BASE" -H "X-CSRF-Token: ${csrf:-none}" -H 'Content-Type: application/json' \
+    ${3:+--data "$3"} "$BASE/api/v1$2"
+}
+py() { python3 -c "import json, sys; d = json.load(sys.stdin); $1"; }
+
+say "first-admin setup and a join token"
+api POST /setup "{\"token\":\"$TOKEN\",\"email\":\"owner@example.com\",\"password\":\"correct horse battery staple 1\",\"display_name\":\"Owner\",\"org_name\":\"Test\"}" >/dev/null
+api GET /mesh | py "print('mesh settings:', d)"
+api POST /join-tokens '{"server_name":"node-2"}' >"$WORK/join.json"
+NODE_TOKEN=$(py "print(d['secret'])" <"$WORK/join.json")
+
+say "a second server: privileged systemd container with its own network namespace"
+on "docker image inspect $NODE_IMAGE >/dev/null 2>&1 || docker pull -q $NODE_IMAGE >/dev/null; docker run -d --name $NODE --privileged --cgroupns=host \
+  -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock $NODE_IMAGE \
+  sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv curl ca-certificates iproute2 iputils-ping nftables openssh-server >/dev/null && exec /sbin/init' >/dev/null"
+wait_for "systemd in the node container" 240 on "docker exec $NODE test -d /run/systemd/system"
+node "nft -s list ruleset" >"$WORK/node-nft-before.txt"
+on "docker cp $R/mirror $NODE:/mirror && docker cp $R/key $NODE:/key"
+on "docker exec -e KUBEIFY_DOWNLOAD_URL=file:///mirror -e KUBEIFY_NO_COSIGN=1 $NODE \
+  sh /mirror/download/v$VERSION/install.sh --version $VERSION join --token '$NODE_TOKEN' \
+  --server '$PUBLIC_HOST:443' --dev-trust-key /key/minisign.pub --yes 2>&1" | tee "$WORK/join.out"
+grep -q "joined Kubeify as node-2" "$WORK/join.out" || fail "join did not report success"
+grep -q "host firewall applied and confirmed" "$WORK/join.out" || fail "the node firewall was not applied"
+NODE_ID=$(api GET /servers | py "print([s['id'] for s in d if s['name'] == 'node-2'][0])")
+
+say "a real WireGuard tunnel"
+node "kubeify-agent status | grep endpoint" | tee "$WORK/node-status.out"
+grep -q "10.213.128.1:8445" "$WORK/node-status.out" || fail "the node agent is not on the mesh endpoint"
+NODE_IP=$(node "ip -4 -o addr show dev kubeify0" | awk '{print $4}' | cut -d / -f 1)
+echo "node overlay address: $NODE_IP"
+on "wg show kubeify0"
+node "wg show kubeify0"
+node "ping -c 3 -W 2 10.213.128.1" || fail "node -> control plane over the mesh"
+on "ping -c 3 -W 2 $NODE_IP" || fail "control plane -> node over the mesh"
+echo "now $(on date +%s); latest handshakes:"; on "wg show kubeify0 latest-handshakes"
+node "nft list table inet kubeify" | sed -n '1,30p'
+api GET "/servers/$NODE_ID/mesh" | py "print('API:', d['provider'], d['overlay_ip'], 'in_sync', d['in_sync'], 'relay', d['relay_in_use'], [(p['name'], p['handshake_age_secs'], p['endpoint']) for p in d['peers']])"
+api GET "/servers/$NODE_ID/firewall" | py "print('API firewall:', d['report'] and (d['report']['backend'], d['report']['drift']))"
+
+say "key rotation of node-2 while pinging over the tunnel"
+on "nohup ping -i 0.2 -w 150 $NODE_IP > $R/ping-rotation.txt 2>&1 < /dev/null &"
+OLD_KEY=$(node "wg show kubeify0 public-key")
+api POST "/servers/$NODE_ID/mesh/rotate" '{}' | py "print(d)"
+rotated() { api GET "/servers/$NODE_ID/mesh" | py "sys.exit(0 if d['last_rotated_at'] and not d['rotation_stage'] else 1)"; }
+wait_for "the rotation to finish" 300 rotated
+NEW_KEY=$(node "wg show kubeify0 public-key")
+[ "$OLD_KEY" != "$NEW_KEY" ] || fail "the key did not change"
+echo "node key: $OLD_KEY -> $NEW_KEY"
+on "wg show kubeify0 peers" | grep -q "$NEW_KEY" || fail "the control plane does not know the new key"
+on "wg show kubeify0 peers" | grep -q "$OLD_KEY" && fail "the old key is still configured"
+node "ping -c 3 -W 2 10.213.128.1" || fail "tunnel broken after the rotation"
+wait_for "the background ping" 200 on "! pgrep -x ping >/dev/null"
+on "tail -n 3 $R/ping-rotation.txt"
+
+say "a NAT'd node: block its direct WireGuard UDP, expect the relay over 443"
+node "nft add table inet natsim && nft add chain inet natsim out { type filter hook output priority 0 \; } && nft add chain inet natsim in { type filter hook input priority 0 \; } && nft add rule inet natsim out oifname != lo udp dport 51820 drop && nft add rule inet natsim out oifname != lo udp sport 51820 drop && nft add rule inet natsim in iifname != lo udp dport 51820 drop && nft add rule inet natsim in iifname != lo udp sport 51820 drop"
+relayed() { node "kubeify-agent mesh status" | grep -q "(relay)"; }
+i=0
+until relayed; do
+  i=$((i + 1))
+  if [ "$i" -ge 300 ]; then
+    node "kubeify-agent mesh status; wg show kubeify0; journalctl -u kubeify-agent --no-pager -n 30" || true
+    on "kubeify-agent mesh status; wg show kubeify0; docker logs --tail 30 kubeify-server 2>&1 | grep -i relay" || true
+    fail "timed out waiting for the relay fallback"
+  fi
+  sleep 1
+done
+node "kubeify-agent mesh status"
+node "ping -c 5 -W 3 10.213.128.1" || fail "no traffic over the relay"
+on "ping -c 3 -W 3 $NODE_IP" || fail "control plane -> node over the relay"
+node "kubeify-agent status | grep -e state -e endpoint"
+api GET "/servers/$NODE_ID/mesh" | py "print('API relay_in_use', d['relay_in_use'])"
+node "nft delete table inet natsim"
+
+say "uninstall the node: its firewall is restored"
+node "kubeify uninstall --yes" | tail -n 5
+node "nft -s list ruleset" >"$WORK/node-nft-after.txt"
+diff -u "$WORK/node-nft-before.txt" "$WORK/node-nft-after.txt" && echo "node ruleset identical to before"
+node "ip link show kubeify0" 2>/dev/null && fail "kubeify0 left on the node"
+on "docker rm -f $NODE >/dev/null"
+
+say "purge the control plane: firewall and sockets as before"
+on "/usr/local/bin/kubeify uninstall --yes --purge" | tail -n 8
+on "ip link show kubeify0" 2>/dev/null && fail "kubeify0 left on the control-plane host"
+cleanup_remote
+trap - EXIT
+on "nft -s list ruleset" >"$WORK/nft-after.txt"
+if diff -u "$WORK/nft-before.txt" "$WORK/nft-after.txt"; then
+  echo "nft ruleset identical to the one before the install"
+else
+  fail "the nft ruleset differs from before the install"
+fi
+on "ss -lntupH | awk '{print \$1, \$5}' | sort -u; docker ps -a --format '{{.Names}}'"
+say "PASS"

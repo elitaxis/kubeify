@@ -9,6 +9,7 @@ use kubeify_db::PgPool;
 use kubeify_db::queue::JobQueue;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::AgentHub;
 use crate::auth::Auth;
 use crate::config::Config;
 use crate::events::EventHub;
@@ -43,6 +44,9 @@ pub struct Inner {
     pub mail: MailService,
     /// Authentication.
     pub auth: Auth,
+    /// Agents and the internal CA (None when `agent.enabled` is off or no
+    /// master key is configured).
+    pub agents: Option<AgentHub>,
     migrations_ok: AtomicBool,
 }
 
@@ -62,6 +66,7 @@ impl AppState {
         shutdown: CancellationToken,
         keyring: Keyring,
         mail: MailService,
+        agents: Option<AgentHub>,
     ) -> Self {
         let auth = Auth::new(&config, metrics.clone());
         Self(Arc::new(Inner {
@@ -75,6 +80,7 @@ impl AppState {
             shutdown,
             keyring,
             mail,
+            agents,
             migrations_ok: AtomicBool::new(false),
         }))
     }

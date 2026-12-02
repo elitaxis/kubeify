@@ -2,9 +2,9 @@
 
 pub mod admin;
 pub mod install;
+pub mod join;
 pub mod preflight;
 pub mod status;
-pub mod stubs;
 pub mod uninstall;
 pub mod version;
 

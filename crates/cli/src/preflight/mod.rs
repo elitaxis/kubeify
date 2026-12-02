@@ -830,7 +830,7 @@ fn mesh_check(f: &Facts, mesh: Mesh, family: Option<Family>) -> Check {
                 let next = if status == Status::Warn {
                     "could not confirm kernel support (container?)"
                 } else {
-                    "the mesh is set up when servers join (next release)"
+                    "kubeify0 comes up with this host's agent"
                 };
                 return check("mesh", title, status, found, required, next);
             }
@@ -943,7 +943,7 @@ fn firewall_check(f: &Facts, family: Option<Family>) -> Check {
             Status::Warn,
             "none found".into(),
             required,
-            "needed when servers join the mesh (next release); nothing is changed now",
+            "needed for the host firewall (the installer asks before changing it)",
         );
         c.manual = vec![match family {
             Some(Family::Apt) => "apt-get install nftables".into(),

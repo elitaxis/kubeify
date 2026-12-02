@@ -59,6 +59,8 @@ async fn start(db: &TestDatabase, overrides: &[(&str, &str)]) -> Env {
         ("KUBEIFY_SERVER_PUBLIC_BASE_URL", PUBLIC_URL),
         ("KUBEIFY_SERVER_RATE_LIMIT_ENABLED", "false"),
         ("KUBEIFY_SECRETS_MASTER_KEY", key.as_str()),
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", "127.0.0.1:0"),
+        ("KUBEIFY_AGENT_CONTROL_LISTEN", "127.0.0.1:0"),
         ("KUBEIFY_LEADER_RETRY_INTERVAL", "100ms"),
         ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
         ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),

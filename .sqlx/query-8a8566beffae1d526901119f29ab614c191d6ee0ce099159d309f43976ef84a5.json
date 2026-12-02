@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE join_tokens SET used_at = now()\n           WHERE secret_hash = $1 AND used_at IS NULL AND revoked_at IS NULL\n             AND expires_at > now()\n           RETURNING id AS \"id: JoinTokenId\", ca_fingerprint, join_address, server_name, labels,\n           is_control_plane, created_by AS \"created_by: UserId\", created_at, expires_at, used_at,\n           used_by_server_id AS \"used_by_server_id: ServerId\", revoked_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: JoinTokenId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ca_fingerprint",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "ca_fingerprint"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "join_address",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "join_address"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "server_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "server_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "is_control_plane",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "is_control_plane"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "used_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "used_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "used_by_server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "used_by_server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "join_tokens",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "8a8566beffae1d526901119f29ab614c191d6ee0ce099159d309f43976ef84a5"
+}

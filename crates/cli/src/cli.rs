@@ -1,7 +1,6 @@
 //! Command-line definition.
 //!
-//! `join` (Phase 2) is accepted so documented command lines parse, and
-//! explains that it is not available yet. `restore` arrives in Phase 7.
+//! `restore` arrives in Phase 7.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -37,7 +36,7 @@ pub struct Cli {
 pub enum Command {
     /// Install Kubeify on this server, or repair/upgrade an existing install.
     /// Runs the preflight first.
-    Install(InstallArgs),
+    Install(Box<InstallArgs>),
     /// Check this server (read-only) and show what `install` would need to
     /// install or change.
     Preflight(PreflightArgs),
@@ -48,8 +47,9 @@ pub enum Command {
     Status(StatusArgs),
     /// Print version and build information.
     Version,
-    /// Add this server to an existing Kubeify installation (not available
-    /// yet).
+    /// Add this server to a Kubeify installation: install the agent, enroll
+    /// with a single-use join token (copy the command from the dashboard)
+    /// and start it.
     Join(JoinArgs),
     /// Account recovery on this server (root): reset a locked-out account,
     /// list instance admins.
@@ -113,15 +113,39 @@ pub struct PreflightArgs {
     pub yes: bool,
 }
 
-/// `kubeify join` (Phase 2).
+/// `kubeify join`.
 #[derive(Debug, Args)]
 pub struct JoinArgs {
-    /// Single-use join token from the dashboard.
-    #[arg(long, value_name = "TOKEN")]
+    /// Single-use join token from the dashboard (`kbj1_...`). Also read from
+    /// KUBEIFY_JOIN_TOKEN.
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "KUBEIFY_JOIN_TOKEN",
+        hide_env_values = true
+    )]
     pub token: Option<String>,
-    /// Address of the control plane.
+    /// Join endpoint of the control plane (`host[:port]`, default port 443),
+    /// overriding the address embedded in the token.
     #[arg(long, value_name = "ADDRESS")]
     pub server: Option<String>,
+    /// Enroll again even if this server already has an agent identity.
+    #[arg(long)]
+    pub force: bool,
+    /// Answer yes to confirmations (the firewall prompt).
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Do not configure the host firewall.
+    #[arg(long)]
+    pub no_firewall: bool,
+    /// Base URL of the release files (mirror of GitHub Releases, or
+    /// `file:///path`).
+    #[arg(long, value_name = "URL", env = "KUBEIFY_DOWNLOAD_URL")]
+    pub download_url: Option<String>,
+    /// Development builds only: trust this minisign public key for a test
+    /// mirror. Never accepted for the official release location.
+    #[arg(long, value_name = "FILE", env = "KUBEIFY_DEV_TRUST_KEY")]
+    pub dev_trust_key: Option<PathBuf>,
 }
 
 /// `kubeify admin`.
@@ -205,11 +229,39 @@ pub struct InstallArgs {
     #[arg(long = "san", value_name = "NAME")]
     pub sans: Vec<String>,
 
+    /// Host port of the agent join endpoint (Traefik TLS passthrough for
+    /// `join.kubeify.internal` / `control.kubeify.internal`, D7)
+    /// [default: 443]. 0 = do not publish it; servers then join through the
+    /// dashboard port.
+    #[arg(long, value_name = "PORT")]
+    pub join_port: Option<u16>,
+
     /// Private IPv4 subnet (CIDR, /16 to /28) for the internal Docker
     /// network [default: the existing network's, else 10.213.37.0/24].
     /// Change it only if the default clashes with a network on this host.
     #[arg(long, value_name = "CIDR")]
     pub internal_subnet: Option<String>,
+
+    /// Overlay network of the built-in WireGuard mesh (private IPv4, /16 to
+    /// /26, must not overlap the internal network) [default:
+    /// 10.213.128.0/17]. Fixed once a server has a mesh address.
+    #[arg(long, value_name = "CIDR")]
+    pub mesh_cidr: Option<String>,
+
+    /// `--mesh=tailscale`: Headscale (or other Tailscale control server)
+    /// URL [default: Tailscale's own].
+    #[arg(long, value_name = "URL")]
+    pub headscale_url: Option<String>,
+
+    /// `--mesh=tailscale`: file holding the auth key servers join the
+    /// tailnet with (stored encrypted; reusable, tagged keys recommended).
+    #[arg(long, value_name = "FILE")]
+    pub tailscale_auth_key_file: Option<PathBuf>,
+
+    /// Do not configure the host firewall (by default the installer shows
+    /// the rule set and asks; `--yes` accepts).
+    #[arg(long)]
+    pub no_firewall: bool,
 
     /// Pull images through this registry mirror (`host[:port][/path]`).
     /// Images are still pinned by digest.

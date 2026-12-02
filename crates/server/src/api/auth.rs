@@ -27,7 +27,7 @@ use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredent
 use super::common::Fields;
 use crate::actor::RequestMeta;
 use crate::audit::{self, AuditEntry, AuditTarget};
-use crate::auth::login::{self, MfaMethod, MfaState, SignIn};
+use crate::auth::login::{self, MfaMethod, MfaState, Reauth, SignIn};
 use crate::auth::oauth::{self, Callback, FlowMode};
 use crate::auth::session::{self, MaybeSession};
 use crate::auth::{
@@ -1141,7 +1141,8 @@ pub struct EmailRequest {
 }
 
 /// Re-sends the verification email. Always `202` (never reveals whether
-/// the account exists).
+/// the account exists). At most 5 per address and 30 per client network
+/// per hour; requests beyond that are answered the same but send nothing.
 #[utoipa::path(
     post, path = "/api/v1/auth/email/resend", tag = "auth", operation_id = "resendVerification",
     request_body = EmailRequest,
@@ -1149,8 +1150,19 @@ pub struct EmailRequest {
 )]
 pub async fn resend_verification(
     State(state): State<AppState>,
+    meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
+    if !throttle::allow_send(
+        &state,
+        throttle::SendKind::Verification,
+        req.email.trim(),
+        meta.ip,
+    )
+    .await?
+    {
+        return Ok(accepted("sent_if_applicable"));
+    }
     let mut tx = state.pool.begin().await.map_err(db_err)?;
     if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
         && user.status == UserStatus::Active
@@ -1162,7 +1174,9 @@ pub async fn resend_verification(
     Ok(accepted("sent_if_applicable"))
 }
 
-/// Emails a password reset link. Always `202`.
+/// Emails a password reset link. Always `202`. At most 5 per address and
+/// 30 per client network per hour; requests beyond that are answered the
+/// same but send nothing.
 #[utoipa::path(
     post, path = "/api/v1/auth/password/forgot", tag = "auth", operation_id = "forgotPassword",
     request_body = EmailRequest,
@@ -1173,6 +1187,16 @@ pub async fn forgot_password(
     meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
+    if !throttle::allow_send(
+        &state,
+        throttle::SendKind::PasswordReset,
+        req.email.trim(),
+        meta.ip,
+    )
+    .await?
+    {
+        return Ok(accepted("sent_if_applicable"));
+    }
     let mut tx = state.pool.begin().await.map_err(db_err)?;
     if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
         && user.status == UserStatus::Active
@@ -1231,9 +1255,9 @@ pub struct ResetPasswordRequest {
     pub password: SecretString,
 }
 
-/// Sets a new password with a reset token. Signs the user out everywhere
-/// and clears their sign-in lockout; they then sign in normally (second
-/// factor included).
+/// Sets a new password with a reset token. Signs the user out everywhere,
+/// revokes their live API tokens and clears their sign-in lockout; they
+/// then sign in normally (second factor included).
 #[utoipa::path(
     post, path = "/api/v1/auth/password/reset", tag = "auth", operation_id = "resetPassword",
     request_body = ResetPasswordRequest,
@@ -1270,6 +1294,9 @@ pub async fn reset_password(
     let hash = state.auth.hasher.hash(&req.password).await?;
     db::set_password_hash(&mut *tx, user.id, &hash).await?;
     let revoked = db::revoke_user_sessions(&mut *tx, user.id, None, "password_reset").await?;
+    // Whoever triggered the reset may not have created the account's API
+    // tokens; a recovered account starts without them.
+    let tokens_revoked = db::revoke_user_api_tokens(&mut *tx, user.id).await?;
     db::clear_key(&mut *tx, &throttle::account_key(&user.email)).await?;
     audit::record(
         &mut tx,
@@ -1280,7 +1307,7 @@ pub async fn reset_password(
             "auth.password_reset",
             AuditTarget::instance("user", Some(user.id.to_string()), &user.email),
         )
-        .metadata(json!({"sessions_revoked": revoked})),
+        .metadata(json!({"sessions_revoked": revoked, "tokens_revoked": tokens_revoked})),
     )
     .await?;
     tx.commit().await.map_err(db_err)?;
@@ -1304,6 +1331,14 @@ pub struct OAuthStartRequest {
     /// In-app path to return to (`/...`); default `/`.
     #[serde(default)]
     pub return_to: Option<String>,
+    /// `link` only — re-authentication: the current password (not needed
+    /// within 10 minutes of signing in).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub current_password: Option<SecretString>,
+    /// `link` only — re-authentication: a current TOTP code.
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 /// Where to send the browser.
@@ -1315,7 +1350,9 @@ pub struct OAuthStartResponse {
 
 /// Starts sign-in (or linking) with a provider. Sets a short-lived
 /// browser-binding cookie; the browser must then navigate to
-/// `authorize_url`.
+/// `authorize_url`. Linking adds a sign-in method, so it needs a session
+/// and re-authentication (current password or TOTP code, or a sign-in
+/// within the last 10 minutes), and only that session can complete it.
 #[utoipa::path(
     post, path = "/api/v1/auth/oauth/{slug}/start", tag = "auth", operation_id = "oauthStart",
     params(("slug" = String, Path, description = "Provider slug.")),
@@ -1323,6 +1360,7 @@ pub struct OAuthStartResponse {
     responses(
         (status = 200, description = "Authorization URL.", body = OAuthStartResponse),
         (status = 401, description = "`link` without a session.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "`link`: re-authentication failed or required.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Unknown or disabled provider.", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "Provider unreachable (`reason: oauth_failed`).", body = Problem, content_type = "application/problem+json"),
     ),
@@ -1330,6 +1368,7 @@ pub struct OAuthStartResponse {
 pub async fn oauth_start(
     State(state): State<AppState>,
     MaybeSession(session): MaybeSession,
+    meta: RequestMeta,
     ApiPath(slug): ApiPath<String>,
     ApiJson(req): ApiJson<OAuthStartRequest>,
 ) -> Result<Response, ApiError> {
@@ -1341,15 +1380,33 @@ pub async fn oauth_start(
             id: slug.clone(),
         })?;
     let mode = req.mode.unwrap_or(FlowMode::Login);
-    let link_user = match mode {
+    let link = match mode {
         FlowMode::Login => None,
-        FlowMode::Link => Some(session.ok_or(CoreError::Unauthenticated)?.user_id),
+        FlowMode::Link => {
+            let session = session.ok_or(CoreError::Unauthenticated)?;
+            let user = tenancy::get_user(&state.pool, session.user_id)
+                .await?
+                .filter(|u| u.status == UserStatus::Active)
+                .ok_or(CoreError::Unauthenticated)?;
+            login::reauthenticate(
+                &state,
+                &user,
+                &session,
+                &Reauth {
+                    current_password: req.current_password.clone(),
+                    totp_code: req.totp_code.clone(),
+                },
+                &meta,
+            )
+            .await?;
+            Some(session)
+        }
     };
     let started = oauth::start(
         &state,
         &p,
         mode,
-        link_user,
+        link.as_ref(),
         req.invite_token.as_deref(),
         req.return_to.as_deref(),
     )
@@ -1397,12 +1454,19 @@ pub async fn oauth_callback(
     State(state): State<AppState>,
     meta: RequestMeta,
     headers: HeaderMap,
+    MaybeSession(session): MaybeSession,
     ApiPath(slug): ApiPath<String>,
     Query(q): Query<CallbackQuery>,
 ) -> Result<Response, ApiError> {
     let binding = cookies::read(&headers, state.auth.cookies.oauth);
+    let redirected = oauth::Redirected {
+        code: q.code,
+        state: q.state,
+        error: q.error,
+        binding_cookie: binding,
+    };
     let (back, mode, outcome) =
-        oauth::callback(&state, &slug, q.code, q.state, q.error, binding, &meta).await?;
+        oauth::callback(&state, &slug, redirected, session.as_ref(), &meta).await?;
     let clear = cookies::set_cookie(
         state.auth.cookies.oauth,
         "",
@@ -1432,8 +1496,8 @@ pub async fn oauth_callback(
             )
                 .into_response()
         }
-        Callback::Linked => (
-            auth::SetCookies::default().with(clear),
+        Callback::Linked { cookies } => (
+            cookies.unwrap_or_default().with(clear),
             Redirect::to(&with_param(&back, "linked", &slug)),
         )
             .into_response(),

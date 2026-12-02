@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mesh_settings SET\n               overlay_cidr = COALESCE($1, overlay_cidr),\n               rotation_interval_secs = COALESCE($2, rotation_interval_secs),\n               tailscale_login_server = CASE WHEN $3 THEN $4 ELSE tailscale_login_server END,\n               tailscale_tags = COALESCE($5, tailscale_tags),\n               tailscale_auth_key = CASE WHEN $6 THEN $7 ELSE tailscale_auth_key END,\n               updated_by = $8,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Bool",
+        "Text",
+        "TextArray",
+        "Bool",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4e48d70a8a95b683abaee1376ba8a963e0ae41179b835ceacb0b3ead797e0122"
+}

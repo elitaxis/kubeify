@@ -9,6 +9,7 @@
 //! - issues a single-use password-reset token (1 hour) and prints the link
 //!   (`{public_base_url}/reset-password#token=kbr_...`);
 //! - signs the user out everywhere (unless `--keep-sessions`);
+//! - revokes every live API token of the user;
 //! - clears the account's sign-in lockout;
 //! - re-enables the account if it was disabled;
 //! - re-enables password sign-in instance-wide if it was turned off;
@@ -55,6 +56,8 @@ pub struct ResetOutcome {
     pub expires_at: String,
     /// Sessions signed out.
     pub sessions_revoked: u64,
+    /// API tokens revoked.
+    pub tokens_revoked: u64,
     /// TOTP and recovery codes were removed.
     pub two_factor_disabled: bool,
     /// Passkeys removed.
@@ -128,6 +131,7 @@ pub async fn admin_reset(
     } else {
         db::revoke_user_sessions(&mut *tx, user.id, None, "admin_reset").await?
     };
+    let tokens_revoked = db::revoke_user_api_tokens(&mut *tx, user.id).await?;
     db::clear_key(&mut *tx, &throttle::account_key(&user.email)).await?;
     db::clear_key(&mut *tx, &throttle::second_factor_key(user.id)).await?;
     let account_enabled = user.status == UserStatus::Disabled;
@@ -148,6 +152,7 @@ pub async fn admin_reset(
         )
         .metadata(json!({
             "sessions_revoked": sessions_revoked,
+            "tokens_revoked": tokens_revoked,
             "two_factor_disabled": two_factor_disabled,
             "passkeys_removed": passkeys_removed,
             "account_enabled": account_enabled,
@@ -171,6 +176,7 @@ pub async fn admin_reset(
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default(),
         sessions_revoked,
+        tokens_revoked,
         two_factor_disabled,
         passkeys_removed,
         account_enabled,

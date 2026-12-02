@@ -11,6 +11,11 @@
 //! - same-origin requests: the origin's host and port equal the request's
 //!   `Host` header (Traefik passes the client's `Host` through), which also
 //!   covers the bootstrap address when it differs from `public_base_url`.
+//!   The `Host` header carries no scheme, so this fallback only accepts
+//!   `https` origins (the panel and the bootstrap address are HTTPS-only);
+//!   `http` origins are accepted there only when `allow_http` is set
+//!   (`auth.insecure_cookies`, plain-HTTP development setups). Otherwise
+//!   `http://panel:443` would pass as the HTTPS panel.
 //!
 //! Everything else, including `Origin: null`, is rejected.
 
@@ -18,7 +23,7 @@ use http::{HeaderMap, Uri, header};
 
 /// Whether a request with these headers may proceed (see module docs).
 #[must_use]
-pub fn allowed(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
+pub fn allowed(headers: &HeaderMap, public_base_url: Option<&str>, allow_http: bool) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -30,6 +35,9 @@ pub fn allowed(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
         .is_some_and(|public| public == origin)
     {
         return true;
+    }
+    if origin.scheme != "https" && !allow_http {
+        return false;
     }
     headers
         .get(header::HOST)
@@ -45,8 +53,12 @@ pub fn allowed(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
 /// ambient credentials (the session cookie) and cannot carry a CSRF token,
 /// i.e. WebSocket handshakes.
 #[must_use]
-pub fn allowed_strict(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
-    headers.contains_key(header::ORIGIN) && allowed(headers, public_base_url)
+pub fn allowed_strict(
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+    allow_http: bool,
+) -> bool {
+    headers.contains_key(header::ORIGIN) && allowed(headers, public_base_url, allow_http)
 }
 
 /// A normalized `scheme://host:port` origin.
@@ -97,56 +109,97 @@ mod tests {
     fn origin_policy() {
         let public = Some("https://panel.example.com");
         // Non-browser clients.
-        assert!(allowed(&headers(None, Some("x")), public));
+        assert!(allowed(&headers(None, Some("x")), public, false));
         // The configured public origin (default port normalized).
         assert!(allowed(
             &headers(Some("https://panel.example.com"), Some("10.0.0.1:8080")),
-            public
+            public,
+            false
         ));
         assert!(allowed(
             &headers(Some("https://PANEL.example.com:443"), None),
-            public
+            public,
+            false
         ));
         // Same origin as the Host the browser connected to (bootstrap port).
         assert!(allowed(
             &headers(Some("https://203.0.113.7:8443"), Some("203.0.113.7:8443")),
-            public
+            public,
+            false
         ));
         assert!(allowed(
             &headers(
                 Some("https://[2001:db8::1]:8443"),
                 Some("[2001:db8::1]:8443")
             ),
-            None
+            None,
+            false
         ));
+        // Plain HTTP same-origin only in insecure (development) setups.
         assert!(allowed(
             &headers(Some("http://localhost:3000"), Some("localhost:3000")),
-            None
+            None,
+            true
+        ));
+        assert!(!allowed(
+            &headers(Some("http://localhost:3000"), Some("localhost:3000")),
+            None,
+            false
         ));
         // Cross-site.
         assert!(!allowed(
             &headers(Some("https://evil.example"), Some("panel.example.com")),
-            public
+            public,
+            false
         ));
         assert!(!allowed(
             &headers(Some("https://panel.example.com:8443"), None),
-            public
+            public,
+            false
         ));
         assert!(!allowed(
             &headers(Some("https://203.0.113.7:9999"), Some("203.0.113.7:8443")),
-            None
+            None,
+            false
         ));
         assert!(!allowed(
             &headers(Some("null"), Some("panel.example.com")),
-            public
+            public,
+            false
         ));
-        assert!(!allowed(&headers(Some("file://x"), Some("x")), None));
-        assert!(!allowed(&headers(Some("https://evil.example"), None), None));
+        assert!(!allowed(&headers(Some("file://x"), Some("x")), None, true));
+        assert!(!allowed(
+            &headers(Some("https://evil.example"), None),
+            None,
+            false
+        ));
+        // The Host header has no scheme: an http origin on the HTTPS port
+        // must not pass as the HTTPS panel (or bootstrap address).
+        assert!(!allowed(
+            &headers(
+                Some("http://panel.example.com:443"),
+                Some("panel.example.com")
+            ),
+            public,
+            false
+        ));
+        assert!(!allowed(
+            &headers(Some("http://203.0.113.7:8443"), Some("203.0.113.7:8443")),
+            public,
+            false
+        ));
+        // ... and an http public URL still matches itself exactly.
+        assert!(allowed(
+            &headers(Some("http://localhost:3000"), Some("127.0.0.1:8080")),
+            Some("http://localhost:3000"),
+            false
+        ));
         // Session-authenticated handshakes must name their origin.
-        assert!(!allowed_strict(&headers(None, Some("x")), public));
+        assert!(!allowed_strict(&headers(None, Some("x")), public, false));
         assert!(allowed_strict(
             &headers(Some("https://panel.example.com"), None),
-            public
+            public,
+            false
         ));
     }
 }

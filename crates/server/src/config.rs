@@ -430,6 +430,156 @@ pub const KEYS: &[Key] = &[
         "Period of the leader-only maintenance task.",
     ),
     key(
+        "agent.enabled",
+        Kind::Bool,
+        "true",
+        "Run the agent endpoints (enrollment and control) and the internal CA. Needs secrets.master_key_file.",
+    ),
+    key(
+        "agent.enroll_listen",
+        Kind::Addr,
+        "127.0.0.1:8444",
+        "Address of the enrollment gRPC endpoint (TLS, join tokens only). Traefik publishes it on 443 and the bootstrap port by SNI (D7). Same bind rules as server.listen.",
+    ),
+    key(
+        "agent.control_listen",
+        Kind::Addr,
+        "127.0.0.1:8445",
+        "Address of the agent control gRPC endpoint (mTLS with node certificates). Same bind rules as server.listen.",
+    ),
+    key(
+        "agent.join_address",
+        Kind::Str,
+        "",
+        "host[:port] agents dial to enroll, embedded in join tokens. Default: the host of server.public_base_url on port 443.",
+    ),
+    key(
+        "agent.control_endpoints",
+        Kind::List,
+        "",
+        "host:port control endpoints advertised to agents, in preference order (agents also keep the address they joined through as a fallback).",
+    ),
+    key(
+        "agent.install_script_url",
+        Kind::Str,
+        "",
+        "install.sh URL used in the join command. Default: this release's install.sh on GitHub Releases.",
+    ),
+    key(
+        "agent.proxy_protocol_from",
+        Kind::List,
+        "",
+        "Peers (CIDRs) that must send a PROXY protocol v2 header on the agent endpoints (Traefik), so enrollment rate limits and records see the real client address.",
+    ),
+    key(
+        "agent.listener_names",
+        Kind::List,
+        "",
+        "Extra DNS names or IPs for the agent endpoints' certificate (it always covers join.kubeify.internal and control.kubeify.internal).",
+    ),
+    key(
+        "agent.node_cert_validity",
+        Kind::Duration,
+        "14d",
+        "Lifetime of node certificates (1h-90d). Agents renew when half of it has passed.",
+    ),
+    key(
+        "agent.cert_expiry_warning",
+        Kind::Duration,
+        "3d",
+        "Record a cert_expiring server event when a node certificate expires within this time (renewal should have happened long before).",
+    ),
+    key(
+        "agent.heartbeat_interval",
+        Kind::Duration,
+        "10s",
+        "How often agents send heartbeats; three missed heartbeats mark a server offline.",
+    ),
+    key(
+        "agent.metrics_interval",
+        Kind::Duration,
+        "60s",
+        "How often each connected server's CPU/memory/disk usage is sampled.",
+    ),
+    key(
+        "agent.metrics_retention",
+        Kind::Duration,
+        "7d",
+        "How long health samples, server events and finished agent commands are kept.",
+    ),
+    key(
+        "agent.facts_interval",
+        Kind::Duration,
+        "1h",
+        "How often host facts (OS, kernel, Docker, ...) are refreshed for connected servers.",
+    ),
+    key(
+        "agent.join_token_ttl",
+        Kind::Duration,
+        "15m",
+        "Default lifetime of join tokens (1m-24h; the API may choose another within that range).",
+    ),
+    key(
+        "agent.enroll_rate_limit.per_minute",
+        Kind::Int,
+        "10",
+        "Enrollment attempts per minute per client address.",
+    ),
+    key(
+        "agent.enroll_rate_limit.burst",
+        Kind::Int,
+        "5",
+        "Burst size of the enrollment rate limit.",
+    ),
+    key(
+        "agent.mesh.provider",
+        Kind::Str,
+        "none",
+        "Private mesh provider: none, wireguard (built in) or tailscale (Tailscale/Headscale). Recorded on first start; changing it later is refused.",
+    ),
+    key(
+        "agent.mesh.cidr",
+        Kind::Str,
+        "10.213.128.0/17",
+        "WireGuard overlay CIDR (private IPv4, /16-/26, must not overlap the internal Docker network or Docker's default pools). Used on first start; afterwards change it in the API until the first node has an address.",
+    ),
+    key(
+        "agent.mesh.listen_port",
+        Kind::Int,
+        "51820",
+        "WireGuard UDP port on every node (public, restricted by the host firewall to known peers, D7).",
+    ),
+    key(
+        "agent.mesh.rotation_interval",
+        Kind::Duration,
+        "30d",
+        "Initial WireGuard key rotation interval (0 = never; changeable in the API).",
+    ),
+    key(
+        "agent.mesh.avoid_cidrs",
+        Kind::List,
+        "",
+        "Networks the overlay must not overlap (the installer passes its internal Docker network).",
+    ),
+    key(
+        "agent.relay_listen",
+        Kind::Addr,
+        "127.0.0.1:8446",
+        "Address of the mesh relay gRPC endpoint (mTLS; Traefik publishes it on 443 by SNI relay.kubeify.internal for nodes that cannot reach each other directly).",
+    ),
+    key(
+        "agent.mesh.tailscale_login_server",
+        Kind::Str,
+        "",
+        "Headscale (or other Tailscale control server) URL for --mesh=tailscale; empty = Tailscale's own.",
+    ),
+    key(
+        "agent.mesh.tailscale_auth_key_file",
+        Kind::Path,
+        "",
+        "File holding the Tailscale/Headscale auth key, read on first start and stored encrypted (later changes go through the API).",
+    ),
+    key(
         "leader.retry_interval",
         Kind::Duration,
         "5s",
@@ -625,6 +775,127 @@ pub struct LeaderTiming {
     pub check_interval: Duration,
 }
 
+/// Agent endpoints, the internal CA and server health settings.
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    /// Whether agent endpoints and the CA run.
+    pub enabled: bool,
+    /// Enrollment endpoint address.
+    pub enroll_listen: SocketAddr,
+    /// Control endpoint address.
+    pub control_listen: SocketAddr,
+    /// Join address embedded in tokens.
+    pub join_address: Option<String>,
+    /// Control endpoints advertised to agents.
+    pub control_endpoints: Vec<String>,
+    /// install.sh URL for the join command.
+    pub install_script_url: Option<String>,
+    /// Peers that must send PROXY protocol v2.
+    pub proxy_protocol_from: Vec<IpNet>,
+    /// Extra SANs for the listener certificate.
+    pub listener_names: Vec<String>,
+    /// Node certificate lifetime.
+    pub node_cert_validity: Duration,
+    /// Expiry warning horizon.
+    pub cert_expiry_warning: Duration,
+    /// Agent heartbeat interval.
+    pub heartbeat_interval: Duration,
+    /// Metrics sampling period.
+    pub metrics_interval: Duration,
+    /// History retention.
+    pub metrics_retention: Duration,
+    /// Facts refresh period.
+    pub facts_interval: Duration,
+    /// Default join token lifetime.
+    pub join_token_ttl: Duration,
+    /// Enrollment attempts per minute per client.
+    pub enroll_per_minute: u32,
+    /// Enrollment burst.
+    pub enroll_burst: u32,
+    /// Mesh provider and initial mesh settings.
+    pub mesh: MeshConfig,
+    /// Mesh relay endpoint address.
+    pub relay_listen: SocketAddr,
+}
+
+/// Initial mesh settings (`agent.mesh.*`). The provider is fixed after the
+/// first start; the rest seeds `mesh_settings` and is then managed in the
+/// API.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeshConfig {
+    /// Provider.
+    pub provider: kubeify_core::mesh::Provider,
+    /// Overlay CIDR.
+    pub cidr: String,
+    /// WireGuard UDP port.
+    pub listen_port: u16,
+    /// Key rotation interval (zero = never).
+    pub rotation_interval: Duration,
+    /// Networks the overlay must not overlap.
+    pub avoid_cidrs: Vec<ipnet::Ipv4Net>,
+    /// Headscale URL.
+    pub tailscale_login_server: Option<String>,
+    /// Tailscale auth key (from `tailscale_auth_key_file`).
+    pub tailscale_auth_key: Option<kubeify_core::SecretString>,
+}
+
+impl fmt::Debug for MeshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshConfig")
+            .field("provider", &self.provider)
+            .field("cidr", &self.cidr)
+            .field("listen_port", &self.listen_port)
+            .field("rotation_interval", &self.rotation_interval)
+            .field("avoid_cidrs", &self.avoid_cidrs)
+            .field("tailscale_login_server", &self.tailscale_login_server)
+            .field(
+                "tailscale_auth_key",
+                &self.tailscale_auth_key.as_ref().map(|_| "***"),
+            )
+            .finish()
+    }
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            provider: kubeify_core::mesh::Provider::None,
+            cidr: kubeify_core::mesh::DEFAULT_OVERLAY_CIDR.to_owned(),
+            listen_port: kubeify_core::mesh::DEFAULT_LISTEN_PORT,
+            rotation_interval: secs(u64::from(kubeify_core::mesh::DEFAULT_ROTATION_DAYS) * 86_400),
+            avoid_cidrs: Vec::new(),
+            tailscale_login_server: None,
+            tailscale_auth_key: None,
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            enroll_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 8444)),
+            control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 8445)),
+            join_address: None,
+            control_endpoints: Vec::new(),
+            install_script_url: None,
+            proxy_protocol_from: Vec::new(),
+            listener_names: Vec::new(),
+            node_cert_validity: secs(14 * 86_400),
+            cert_expiry_warning: secs(3 * 86_400),
+            heartbeat_interval: secs(10),
+            metrics_interval: secs(60),
+            metrics_retention: secs(7 * 86_400),
+            facts_interval: secs(3600),
+            join_token_ttl: secs(15 * 60),
+            enroll_per_minute: 10,
+            enroll_burst: 5,
+            mesh: MeshConfig::default(),
+            relay_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 8446)),
+        }
+    }
+}
+
 /// Secrets-encryption settings.
 #[derive(Clone, Default)]
 pub struct SecretsConfig {
@@ -780,6 +1051,8 @@ pub struct Config {
     pub secrets: SecretsConfig,
     /// Authentication.
     pub auth: AuthConfig,
+    /// Agents, the internal CA and server health.
+    pub agent: AgentConfig,
 }
 
 /// Result of loading: the config plus non-fatal warnings (to log once
@@ -1142,6 +1415,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     };
     let secrets = build_secrets(r);
     let auth = build_auth(r);
+    let agent = build_agent(r, &server, warnings);
     Some(Config {
         server,
         database: database?,
@@ -1151,7 +1425,224 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         leader,
         secrets,
         auth,
+        agent,
     })
+}
+
+fn listen_addr(
+    r: &mut Reader<'_>,
+    key: &str,
+    default: SocketAddr,
+    allow_public_bind: bool,
+    warnings: &mut Vec<String>,
+) -> SocketAddr {
+    let addr = match r.text(key, Kind::Addr) {
+        None => default,
+        Some(s) => s.trim().parse().unwrap_or_else(|_| {
+            r.err(key, format_args!("expected ip:port, got '{s}'"));
+            default
+        }),
+    };
+    match classify_bind(addr.ip()) {
+        BindScope::Private => {}
+        BindScope::Unspecified | BindScope::Public if allow_public_bind => warnings.push(format!(
+            "SECURITY: {key} listens on {addr}; make sure only Traefik (or the mesh) can reach it \
+             (server.allow_public_bind is set)."
+        )),
+        BindScope::Unspecified | BindScope::Public => r.err(
+            key,
+            format_args!(
+                "{addr} is public or unspecified; agent endpoints may only bind loopback or \
+                 private/mesh addresses unless server.allow_public_bind=true"
+            ),
+        ),
+    }
+    addr
+}
+
+fn build_agent(
+    r: &mut Reader<'_>,
+    server: &ServerConfig,
+    warnings: &mut Vec<String>,
+) -> AgentConfig {
+    let d = AgentConfig::default();
+    let enroll_listen = listen_addr(
+        r,
+        "agent.enroll_listen",
+        d.enroll_listen,
+        server.allow_public_bind,
+        warnings,
+    );
+    let control_listen = listen_addr(
+        r,
+        "agent.control_listen",
+        d.control_listen,
+        server.allow_public_bind,
+        warnings,
+    );
+    let join_address = r.string("agent.join_address").and_then(|a| {
+        kubeify_core::join_token::validate_address(&a)
+            .map_err(|_| {
+                r.err(
+                    "agent.join_address",
+                    "expected host[:port] (no scheme or path)",
+                )
+            })
+            .ok()
+    });
+    let mut control_endpoints = Vec::new();
+    for e in r.list("agent.control_endpoints").unwrap_or_default() {
+        match kubeify_core::join_token::validate_address(&e) {
+            Ok(a) => control_endpoints.push(a),
+            Err(_) => r.err(
+                "agent.control_endpoints",
+                format_args!("'{e}' is not host[:port]"),
+            ),
+        }
+    }
+    let install_script_url = r.string("agent.install_script_url").and_then(|u| {
+        normalize_http_url(&u, false)
+            .map_err(|e| r.err("agent.install_script_url", e))
+            .ok()
+    });
+    let proxy_protocol_from = r
+        .list("agent.proxy_protocol_from")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            parse_net(&s)
+                .map_err(|()| {
+                    r.err(
+                        "agent.proxy_protocol_from",
+                        format_args!("'{s}' is not an IP address or CIDR"),
+                    );
+                })
+                .ok()
+        })
+        .collect();
+    let mut listener_names = Vec::new();
+    for n in r.list("agent.listener_names").unwrap_or_default() {
+        let ok = n.parse::<IpAddr>().is_ok()
+            || (!n.is_empty()
+                && n.len() <= 253
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+        if ok {
+            listener_names.push(n.to_ascii_lowercase());
+        } else {
+            r.err(
+                "agent.listener_names",
+                format_args!("'{n}' is not a DNS name or IP address"),
+            );
+        }
+    }
+    let node_cert_validity =
+        r.duration("agent.node_cert_validity", d.node_cert_validity, secs(3600));
+    if node_cert_validity > secs(90 * 86_400) {
+        r.err("agent.node_cert_validity", "must be at most 90d");
+    }
+    let join_token_ttl = r.duration("agent.join_token_ttl", d.join_token_ttl, secs(60));
+    if join_token_ttl > secs(86_400) {
+        r.err("agent.join_token_ttl", "must be at most 24h");
+    }
+    let heartbeat_interval = r.duration("agent.heartbeat_interval", d.heartbeat_interval, secs(1));
+    if heartbeat_interval > secs(300) {
+        r.err("agent.heartbeat_interval", "must be at most 5m");
+    }
+    AgentConfig {
+        enabled: r.bool("agent.enabled", true),
+        enroll_listen,
+        control_listen,
+        join_address,
+        control_endpoints,
+        install_script_url,
+        proxy_protocol_from,
+        listener_names,
+        node_cert_validity,
+        cert_expiry_warning: r.duration(
+            "agent.cert_expiry_warning",
+            d.cert_expiry_warning,
+            secs(60),
+        ),
+        heartbeat_interval,
+        metrics_interval: r.duration("agent.metrics_interval", d.metrics_interval, secs(5)),
+        metrics_retention: r.duration("agent.metrics_retention", d.metrics_retention, secs(3600)),
+        facts_interval: r.duration("agent.facts_interval", d.facts_interval, secs(60)),
+        join_token_ttl,
+        enroll_per_minute: r.int("agent.enroll_rate_limit.per_minute", 10_u32, 1, 100_000),
+        enroll_burst: r.int("agent.enroll_rate_limit.burst", 5_u32, 1, 100_000),
+        mesh: build_mesh(r),
+        relay_listen: listen_addr(
+            r,
+            "agent.relay_listen",
+            d.relay_listen,
+            server.allow_public_bind,
+            warnings,
+        ),
+    }
+}
+
+fn build_mesh(r: &mut Reader<'_>) -> MeshConfig {
+    let d = MeshConfig::default();
+    let provider = match r.string("agent.mesh.provider") {
+        None => d.provider,
+        Some(p) => kubeify_core::mesh::Provider::parse(&p).unwrap_or_else(|| {
+            r.err(
+                "agent.mesh.provider",
+                format_args!("'{p}' is not one of none, wireguard, tailscale"),
+            );
+            d.provider
+        }),
+    };
+    let avoid_cidrs: Vec<ipnet::Ipv4Net> = r
+        .list("agent.mesh.avoid_cidrs")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| match s.parse::<ipnet::Ipv4Net>() {
+            Ok(n) => Some(n.trunc()),
+            Err(_) => {
+                r.err(
+                    "agent.mesh.avoid_cidrs",
+                    format_args!("'{s}' is not an IPv4 CIDR"),
+                );
+                None
+            }
+        })
+        .collect();
+    let avoid: Vec<(ipnet::Ipv4Net, &'static str)> = avoid_cidrs
+        .iter()
+        .map(|n| (*n, "agent.mesh.avoid_cidrs"))
+        .collect();
+    let cidr = match r.string("agent.mesh.cidr") {
+        None => d.cidr,
+        Some(c) => match kubeify_core::mesh::parse_overlay_cidr(&c, &avoid) {
+            Ok(n) => n.to_string(),
+            Err(e) => {
+                r.err("agent.mesh.cidr", e);
+                d.cidr
+            }
+        },
+    };
+    let tailscale_login_server = r.string("agent.mesh.tailscale_login_server").and_then(|u| {
+        normalize_http_url(&u, false)
+            .map_err(|e| r.err("agent.mesh.tailscale_login_server", e))
+            .ok()
+    });
+    MeshConfig {
+        provider,
+        cidr,
+        listen_port: r.int("agent.mesh.listen_port", d.listen_port, 1, 65_535),
+        rotation_interval: r.duration(
+            "agent.mesh.rotation_interval",
+            d.rotation_interval,
+            Duration::ZERO,
+        ),
+        avoid_cidrs,
+        tailscale_login_server,
+        tailscale_auth_key: r
+            .read_file("agent.mesh.tailscale_auth_key_file")
+            .map(kubeify_core::SecretString::from),
+    }
 }
 
 fn build_auth(r: &mut Reader<'_>) -> AuthConfig {

@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET status = 'offline', session_instance = NULL, session_id = NULL,\n                              session_started_at = NULL, updated_at = now()\n           WHERE status = 'online'\n             AND (last_seen_at IS NULL OR last_seen_at < $1\n                  OR session_instance IS NULL\n                  OR session_instance NOT IN (SELECT id FROM control_plane_instances\n                                              WHERE heartbeat_at >= $2))\n           RETURNING id AS \"id: ServerId\", name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b48edf139822855b2bb73010abc6e8a7632ec591b5ac48aed8fbf9478229d541"
+}

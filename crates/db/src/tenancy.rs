@@ -449,6 +449,35 @@ pub async fn update_org<'e>(
     .await?)
 }
 
+/// Makes `id` the default org (the one OIDC group mappings apply to);
+/// clears the flag on the previous default. Returns `false` if `id` does
+/// not exist (nothing changes then).
+pub async fn set_default_org(conn: &mut PgConnection, id: OrgId) -> Result<bool, DbError> {
+    let exists = sqlx::query_scalar!(
+        r#"SELECT id AS "id: OrgId" FROM orgs WHERE id = $1 FOR UPDATE"#,
+        id as OrgId
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some();
+    if !exists {
+        return Ok(false);
+    }
+    sqlx::query!(
+        "UPDATE orgs SET is_default = FALSE, updated_at = now() WHERE is_default AND id <> $1",
+        id as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "UPDATE orgs SET is_default = TRUE, updated_at = now() WHERE id = $1 AND NOT is_default",
+        id as OrgId
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
 /// Hard-deletes an org and (by cascade) everything in it, including its
 /// data keys.
 pub async fn delete_org<'e>(e: impl PgExecutor<'e>, id: OrgId) -> Result<bool, DbError> {

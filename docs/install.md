@@ -2,8 +2,9 @@
 
 > The installer checks the server first (preflight), offers to install what
 > is missing (Docker Engine, WireGuard tools, time sync) and asks before each
-> step, then brings up the control plane on this server. Adding more servers
-> (`join`), the firewall rules and the mesh arrive with the next phase.
+> step, then brings up the control plane on this server, its private mesh
+> address and (after asking) the host firewall. More servers join with
+> `kubeify join`.
 
 ## One-line install
 
@@ -61,6 +62,8 @@ The script is short POSIX `sh`; all logic lives in the `kubeify` binary.
    - pulls the images **by digest**
    - starts the containers in order and waits until each one is ready
    - checks `https://localhost:<port>/api/v1/ready` and `/` through Traefik
+   - enrolls this host's own **agent** (`kubeify-agent`, systemd) so the
+     control-plane host appears as a server; skipped without systemd
 6. Prints the dashboard URL, the TLS certificate's SHA-256 fingerprint and the
    setup token. Open the URL, compare the fingerprint, and enter the token to
    create the owner account. The token is shown once; it is not written to the
@@ -126,9 +129,9 @@ warning, `✗` = blocks the install, `–` = not applicable):
 | Docker Engine | 24.0 or newer, running | Installed from Docker's repository, or started; an older Docker blocks (upgrade it yourself) |
 | containerd | comes with Docker | Installed with Docker |
 | WireGuard (`--mesh=wireguard`) | kernel module + `wireguard-tools` | Tools installed for you; a kernel without the module blocks |
-| Tailscale (`--mesh=tailscale`) | `tailscale` | Warning with the official install steps (needed only when servers join) |
+| Tailscale (`--mesh=tailscale`) | `tailscale` | Warning with the official install steps (install it yourself; not installed automatically) |
 | Ports | `--port` (default 8443) free; 80/443 free | The dashboard port blocks; 80/443 warn (needed later for apps and the panel domain) |
-| Firewall tool | nftables, ufw or firewalld | Warning (rules are configured when servers join; this install changes no firewall rules) |
+| Firewall tool | nftables, ufw or firewalld | Warning (needed for the host firewall step; the installer asks before changing rules) |
 | Kubernetes (`--mode=k8s`) | k3s, or a reachable `--kubeconfig` API server | Unreachable kubeconfig blocks; no k3s warns (Kubernetes features arrive later) |
 | PostgreSQL | bundled container, or `--database-url` reachable and 16+ | External: unreachable or older than 16 blocks. The password is never printed |
 
@@ -181,7 +184,11 @@ systemctl enable --now docker
 | `-y`, `--yes` | ask | Confirm automatically, including installing prerequisites. Never deletes data. |
 | `--dry-run` | | Print the preflight and the full plan and exit. Changes nothing and does not need root. |
 | `--mode docker\|k8s` | `docker` | Runtime mode. `k8s` also checks for k3s or `--kubeconfig` (Kubernetes features arrive in a later phase). |
-| `--mesh wireguard\|tailscale` | `wireguard` | Private network between servers: decides which tools the preflight checks. |
+| `--mesh wireguard\|tailscale` | `wireguard` | Private network between servers (see [Private mesh and firewall](#private-mesh-and-firewall)). Fixed after the first install: a different value is refused. |
+| `--mesh-cidr CIDR` | `10.213.128.0/17` | WireGuard overlay network (private IPv4, /16–/26, must not overlap `--internal-subnet` or Docker's default pools). Fixed once a server has a mesh address. |
+| `--headscale-url URL` | Tailscale's | `--mesh=tailscale`: your Headscale (or other control server). |
+| `--tailscale-auth-key-file FILE` | | `--mesh=tailscale`: auth key servers join the tailnet with (stored encrypted; changeable later in the API). |
+| `--no-firewall` | ask | Do not configure the host firewall. |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
 | `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=require`). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity and version; never printed or logged. |
@@ -270,10 +277,66 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | Port | Who | Notes |
 |---|---|---|
 | `8443/tcp` (or `--port`) | Traefik, public | Bootstrap dashboard over HTTPS. Allow it in your cloud firewall or security group. |
+| `443/tcp` (or `--join-port`; `0` = not published) | Traefik, public | Agent join endpoint (D7): TLS passthrough for `join.kubeify.internal` (join tokens only) and, with the WireGuard mesh, `relay.kubeify.internal` (agent mTLS, relay for NAT'd servers). Until this host's agent is on the mesh it also routes `control.kubeify.internal`; afterwards that route exists only on the mesh address. With `--join-port 0`, servers join through the dashboard port, which routes the same names. |
+| `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
+| `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), reachable only over the mesh. |
 
-Later phases add 80/443 for apps and the panel domain, and the WireGuard port.
-The installer does not change firewall rules yet (Docker adds the DNAT rule for
-the published port itself and removes it with the container).
+Later phases route apps and the panel domain on 80/443. Agents never listen
+on any TCP port.
+
+## Private mesh and firewall
+
+**WireGuard (default).** During step 9 the control-plane host's agent
+enrolls and creates `kubeify0` with the first overlay address
+(`10.213.128.1`). Step 10 then publishes the agent control endpoint only on
+that address (`10.213.128.1:8445`), removes the public
+`control.kubeify.internal` route and waits until the agent reconnects over
+the mesh. Every server that joins generates its WireGuard key locally,
+gets the next address and the full peer list; the control plane pushes
+updated peer lists to every server when servers join or leave, change
+endpoints or rotate keys (every 30 days by default, staged so tunnels stay
+up; `POST /api/v1/servers/{id}/mesh/rotate` rotates now). Servers that
+cannot reach each other over UDP (both behind NAT, UDP filtered) fall back
+to a relay through the control plane on 443 automatically (slower: see
+`docs/security.md`). `kubeify-network.service` restores `kubeify0` and the
+firewall at boot, before Docker. Check it with:
+
+```sh
+kubeify-agent mesh status   # address, peers, handshake age, relay
+wg show kubeify0
+```
+
+If the host has a public address it cannot see (1:1 NAT), set
+`mesh_endpoint = "203.0.113.7:51820"` in `/etc/kubeify-agent/agent.toml`.
+
+**Tailscale / Headscale.** Install Tailscale on every server first
+(<https://tailscale.com/download/linux>; Kubeify does not install it), then
+`kubeify install --mesh=tailscale --tailscale-auth-key-file key.txt
+[--headscale-url https://hs.example.com]`. Use a reusable, pre-authorized
+key tagged `tag:kubeify` (the default tag; change tags and the key under
+`PATCH /api/v1/mesh`). Each agent runs `tailscale up` with the key and
+reports its tailnet address; the control endpoint moves to the control
+plane's tailnet address. *Tailscale was tested with a fake `tailscale`
+binary only (no tailnet credentials available); treat it as preview.*
+
+**Host firewall.** After the mesh step the installer shows the rule set the
+agent would apply and asks (`--yes` agrees, `--no-firewall` skips):
+
+- inbound is dropped except SSH (every port sshd listens on, including the
+  one you are connected to), Traefik's 80/443 and the dashboard/join ports,
+  everything on the mesh interface, WireGuard from known peers, ICMP and
+  DHCP;
+- Docker-published ports are limited to those public ports too (Docker's
+  own rules are not touched);
+- nftables gets one table, `inet kubeify`; with ufw or firewalld active,
+  Kubeify adds rules through them instead.
+
+The change reverts itself after 3 minutes unless confirmed. Interactively
+the installer asks you to open a **new** SSH session first; if your current
+session dies, the timer restores the old rules. Inspect or undo it with
+`kubeify-agent firewall status` / `kubeify-agent firewall revert`;
+`kubeify uninstall` restores the original rules. `kubeify join` asks the
+same question (ports 80/443 and SSH).
 
 ### The bootstrap certificate
 
@@ -281,8 +344,9 @@ Phase 0 uses a self-signed ECDSA certificate for the dashboard host/IP,
 `localhost` and `127.0.0.1`, valid for one year. Repairs reuse it and renew it
 within 30 days of expiry. Your browser warns once. Before you accept the
 warning, compare the SHA-256 fingerprint in the browser with the one the
-installer printed (also shown by `kubeify status`). Phase 2 replaces this with a
-certificate from the internal Kubeify CA. Once you set a panel domain, Traefik
+installer printed (also shown by `kubeify status`). Moving it to a
+certificate from the internal Kubeify CA (D8) is still to come; agent traffic
+already uses that CA end to end. Once you set a panel domain, Traefik
 serves it on 443 with Let's Encrypt.
 
 ## Status, repair and upgrade
@@ -304,11 +368,19 @@ The installer refuses to:
 ## Uninstall
 
 ```sh
-kubeify uninstall                 # asks, then asks again separately about data
+kubeify uninstall                 # asks about the agent, the containers, then separately about data
 kubeify uninstall --yes           # removes containers and networks, keeps data
 kubeify uninstall --yes --purge   # also deletes volumes and /etc/kubeify (irreversible)
 curl -fsSL <url> | sh -s -- --uninstall
 ```
+
+If the Kubeify agent is installed (a joined server, or the control-plane
+host's own agent), uninstall first asks to remove it: it stops and disables
+`kubeify-agent.service` and `kubeify-network.service`, removes the mesh
+interface, restores the host firewall to its state before Kubeify
+(`kubeify-agent network down`), and deletes the units, the binary,
+`/etc/kubeify-agent` and `/var/lib/kubeify-agent`. On a server that only
+joined, that is all it removes.
 
 Uninstall never touches Docker itself, containers it did not create, the
 prerequisites it installed (Docker, wireguard-tools, time sync) or an external
@@ -341,10 +413,79 @@ be running (`kubeify status`).
 Before setup has completed (no owner yet), use
 `kubeify install --new-setup-token` instead.
 
-## Not available yet
+## Adding servers (`kubeify join`)
 
-- `kubeify join --token … --server …` (adding servers) arrives with the next
-  phase; today it exits with an explanation.
+In the dashboard: Servers → Add server (or `POST /api/v1/join-tokens`). Run
+the command it shows, as root, on the new server:
+
+```sh
+curl -fsSL https://github.com/elitaxis/kubeify/releases/download/vX.Y.Z/install.sh \
+  | sh -s -- --version X.Y.Z join --token 'kbj1_...' --server 'cp.example.com:443'
+```
+
+The token is single use and expires after 15 minutes (configurable per
+token). `kubeify join`:
+
+1. checks the token and prints the control plane's CA fingerprint it pins;
+2. downloads the signed release manifest and `kubeify-agent` for this
+   platform (same version as the CLI), verifies the signature and the
+   binary's SHA-256, installs it to `/usr/local/bin/kubeify-agent`;
+3. runs `kubeify-agent enroll`: the key is generated on this server, only a
+   CSR is sent, over TLS that must chain to the pinned CA; the certificate,
+   key and CA bundle go to `/etc/kubeify-agent/` (root-only);
+4. installs and starts `kubeify-agent.service` (and
+   `kubeify-network.service` for boot) and waits until it is connected —
+   with a mesh, over the mesh; it installs `wireguard-tools` first if
+   missing (asks; `--yes` agrees);
+5. shows the host firewall rule set and applies it if you agree (`--yes`;
+   `--no-firewall` skips), with the same revert timer as `install`.
+
+It needs systemd. Docker is not required to join, but apps can only be
+deployed to servers with Docker. Re-running it on a joined, connected server
+does nothing; `--force` enrolls again (after the server was removed, create
+a new token). Mirrors and development builds work as for `install`
+(`KUBEIFY_DOWNLOAD_URL`, `--dev-trust-key`).
+
+The control-plane host itself is enrolled by `kubeify install` (step 9),
+through Traefik on the dashboard port, and appears in the list as the
+control-plane server. Without systemd (e.g. inside a container) that step is
+skipped with a warning.
+
+On a server:
+
+```sh
+systemctl status kubeify-agent
+kubeify-agent status        # connected? to which instance? last error
+kubeify-agent self-check    # files and permissions, certificate, Docker, mTLS to the control plane
+journalctl -u kubeify-agent # JSON logs
+```
+
+To remove a server: remove it in the dashboard (its certificate is revoked
+at once; a connected agent deletes its identity and stops), then run
+`kubeify uninstall` on it to remove the agent's files (it asks first;
+containers and data on the server are not touched).
+
+## A second control-plane instance
+
+Several `kubeify-server` instances can serve one installation (D10): they
+must share an **external, highly available Postgres** and the **same
+secrets master key** (the internal CA and every stored secret are encrypted
+with it). Each instance runs the API, job workers and agent endpoints;
+leader-elected work (maintenance, the `agents` sweeps, CA renewal) runs on
+one instance at a time; agents can be connected to any instance and
+commands are routed to the instance holding the agent's stream.
+
+1. Install the first control plane with `--database-url-file` pointing at
+   the HA Postgres.
+2. On the second host, copy `/etc/kubeify/secrets/master-key` (0400, root)
+   from the first, then run the installer with the same
+   `--database-url-file`. (Run both at the same release.)
+3. Put both behind the same name (DNS round robin or a TCP load balancer on
+   443 and the dashboard port) and set it as the join address
+   (`agent.join_address`) so agents can fail over between instances.
+
+The bundled Postgres is single-node and cannot be shared. Automating this
+(and rolling updates across instances) is Phase 8.
 
 ## Mirrors and air-gapped installs
 

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands\n           SET cancel_requested_at = COALESCE(cancel_requested_at, now()),\n               cancel_reason = COALESCE(cancel_reason, $2),\n               state = CASE WHEN state = 'pending' THEN 'cancelled' ELSE state END,\n               finished_at = CASE WHEN state = 'pending' THEN now() ELSE finished_at END,\n               error_code = CASE WHEN state = 'pending' THEN 'cancelled' ELSE error_code END,\n               error_message = CASE WHEN state = 'pending' THEN $2 ELSE error_message END\n           WHERE id = $1\n           RETURNING state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "78467e83e37cd94aeeff7b5a654f37df97c22539aa396b9c5d5410964d57155d"
+}

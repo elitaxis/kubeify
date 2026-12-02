@@ -1,7 +1,7 @@
 //! The desired control-plane stack for one install.
 //!
 //! ```text
-//!   host :<port> ──▶ traefik ──(edge net)        (only published port)
+//!   host :<port>, :443 ──▶ traefik ──(edge net)  (only published ports)
 //!                      │            └── server (outbound only: OIDC, mail, ...)
 //!                      └──(internal net, no egress)──▶ server :8080 ──▶ postgres :5432
 //!                                                  └─▶ web    :3000
@@ -164,7 +164,34 @@ pub struct StackConfig {
     pub internal_subnet: String,
     /// Bundled or external database.
     pub database: DatabaseMode,
+    /// Host port of Traefik's `websecure` entrypoint (agent join endpoint;
+    /// 443 by default; 0 = not published, agents join via the bootstrap
+    /// port).
+    pub join_port: u16,
+    /// `host:port` agents dial to enroll (embedded in join tokens).
+    pub join_address: String,
+    /// Private mesh settings.
+    pub mesh: StackMesh,
 }
+
+/// Mesh part of the stack configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StackMesh {
+    /// Provider (`--mesh`).
+    pub provider: crate::preflight::Mesh,
+    /// Overlay CIDR (WireGuard; `--mesh-cidr`).
+    pub cidr: String,
+    /// This host's mesh address once its agent joined the mesh: Traefik
+    /// publishes the agent control endpoint there (and only there).
+    pub address: Option<String>,
+    /// Headscale login server (`--headscale-url`).
+    pub tailscale_login_server: Option<String>,
+    /// A Tailscale auth key file exists in the server secrets directory.
+    pub tailscale_auth_key: bool,
+}
+
+/// File name of the Tailscale auth key in the server secrets directory.
+pub const TAILSCALE_AUTH_KEY_FILE: &str = "tailscale-auth-key";
 
 /// Everything to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,12 +355,50 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         "KUBEIFY_LOG_FORMAT=json".to_owned(),
         // Secrets as files, never as values (crate::secrets).
         format!("{}={}", secrets::MASTER_KEY_ENV, secrets::MASTER_KEY_MOUNT),
+        // Agent endpoints (D7), reached only through Traefik's TLS
+        // passthrough on the internal network, which prepends PROXY v2.
+        format!(
+            "KUBEIFY_AGENT_ENROLL_LISTEN=0.0.0.0:{}",
+            traefik::ENROLL_PORT
+        ),
+        format!(
+            "KUBEIFY_AGENT_CONTROL_LISTEN=0.0.0.0:{}",
+            traefik::CONTROL_PORT
+        ),
+        format!("KUBEIFY_AGENT_PROXY_PROTOCOL_FROM={}", cfg.internal_subnet),
+        format!("KUBEIFY_AGENT_JOIN_ADDRESS={}", cfg.join_address),
+        // The private mesh (D7). The overlay must not overlap the internal
+        // network.
+        format!("KUBEIFY_AGENT_MESH_PROVIDER={}", cfg.mesh.provider.as_str()),
+        format!("KUBEIFY_AGENT_MESH_AVOID_CIDRS={}", cfg.internal_subnet),
         format!(
             "{}={}",
             secrets::SETUP_TOKEN_HASH_ENV,
             secrets::SETUP_TOKEN_HASH_PATH
         ),
     ];
+    match cfg.mesh.provider {
+        crate::preflight::Mesh::Wireguard => {
+            if !cfg.mesh.cidr.is_empty() {
+                env.push(format!("KUBEIFY_AGENT_MESH_CIDR={}", cfg.mesh.cidr));
+            }
+            // Relay for NAT'd nodes, reached through Traefik by SNI.
+            env.push(format!(
+                "KUBEIFY_AGENT_RELAY_LISTEN=0.0.0.0:{}",
+                traefik::RELAY_PORT
+            ));
+        }
+        crate::preflight::Mesh::Tailscale => {
+            if let Some(u) = &cfg.mesh.tailscale_login_server {
+                env.push(format!("KUBEIFY_AGENT_MESH_TAILSCALE_LOGIN_SERVER={u}"));
+            }
+            if cfg.mesh.tailscale_auth_key {
+                env.push(format!(
+                    "KUBEIFY_AGENT_MESH_TAILSCALE_AUTH_KEY_FILE={SECRETS_MOUNT}/{TAILSCALE_AUTH_KEY_FILE}"
+                ));
+            }
+        }
+    }
     // The internal network has no egress; the edge network does. The server
     // needs it in every mode (OIDC/OAuth providers, Resend, SMTP, an
     // external database). No alias there, no published ports.
@@ -445,11 +510,7 @@ pub fn traefik_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             (n.internal_network(), vec!["traefik".into()]),
         ],
         mounts: vec![bind(cfg.layout.traefik_dir(), traefik::CONFIG_DIR)],
-        ports: vec![PortSpec {
-            container: traefik::BOOTSTRAP_PORT,
-            host: cfg.port,
-            host_ip: cfg.bind.to_string(),
-        }],
+        ports: traefik_ports(cfg),
         health: Some(HealthSpec {
             test: vec!["CMD".into(), "traefik".into(), "healthcheck".into(), config],
             interval_s: 5,
@@ -463,6 +524,30 @@ pub fn traefik_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         labels: base_labels(&cfg.prefix, &cfg.version),
         ready_timeout_s: 120,
     }
+}
+
+fn traefik_ports(cfg: &StackConfig) -> Vec<PortSpec> {
+    let mut ports = vec![PortSpec {
+        container: traefik::BOOTSTRAP_PORT,
+        host: cfg.port,
+        host_ip: cfg.bind.to_string(),
+    }];
+    if cfg.join_port != 0 && cfg.join_port != cfg.port {
+        ports.push(PortSpec {
+            container: traefik::WEBSECURE_PORT,
+            host: cfg.join_port,
+            host_ip: cfg.bind.to_string(),
+        });
+    }
+    // The agent control endpoint, only on this host's mesh address (D7).
+    if let Some(addr) = &cfg.mesh.address {
+        ports.push(PortSpec {
+            container: traefik::MESH_PORT,
+            host: kubeify_core::mesh::MESH_CONTROL_PORT,
+            host_ip: addr.clone(),
+        });
+    }
+    ports
 }
 
 /// Traefik upstreams on the internal network.
@@ -546,7 +631,78 @@ pub(crate) mod tests {
             version: "1.0.0".into(),
             internal_subnet: DEFAULT_INTERNAL_SUBNET.into(),
             database: DatabaseMode::Bundled,
+            join_port: 443,
+            join_address: "203.0.113.7:443".into(),
+            mesh: StackMesh {
+                provider: crate::preflight::Mesh::Wireguard,
+                cidr: kubeify_core::mesh::DEFAULT_OVERLAY_CIDR.into(),
+                ..StackMesh::default()
+            },
         }
+    }
+
+    #[test]
+    fn mesh_endpoint_is_published_only_on_the_mesh_address() {
+        let mut cfg = config("kubeify");
+        let s = build(&cfg, &images());
+        let t = s
+            .containers
+            .iter()
+            .find(|c| c.component == "traefik")
+            .unwrap();
+        assert!(t.ports.iter().all(|p| p.container != traefik::MESH_PORT));
+        let srv = s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        assert!(
+            srv.env
+                .contains(&"KUBEIFY_AGENT_MESH_PROVIDER=wireguard".to_owned())
+        );
+        assert!(
+            srv.env
+                .contains(&"KUBEIFY_AGENT_MESH_CIDR=10.213.128.0/17".to_owned())
+        );
+        assert!(srv.env.contains(&format!(
+            "KUBEIFY_AGENT_MESH_AVOID_CIDRS={DEFAULT_INTERNAL_SUBNET}"
+        )));
+        assert!(
+            srv.env
+                .contains(&"KUBEIFY_AGENT_RELAY_LISTEN=0.0.0.0:8446".to_owned())
+        );
+        cfg.mesh.address = Some("10.213.128.1".into());
+        let s = build(&cfg, &images());
+        let t = s
+            .containers
+            .iter()
+            .find(|c| c.component == "traefik")
+            .unwrap();
+        let m = t
+            .ports
+            .iter()
+            .find(|p| p.container == traefik::MESH_PORT)
+            .unwrap();
+        assert_eq!((m.host, m.host_ip.as_str()), (8445, "10.213.128.1"));
+        // Tailscale: no relay, the auth key by file.
+        cfg.mesh.provider = crate::preflight::Mesh::Tailscale;
+        cfg.mesh.tailscale_auth_key = true;
+        let s = build(&cfg, &images());
+        let srv = s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        assert!(
+            !srv.env
+                .iter()
+                .any(|e| e.starts_with("KUBEIFY_AGENT_RELAY_LISTEN"))
+        );
+        assert!(
+            srv.env
+                .iter()
+                .any(|e| e.starts_with("KUBEIFY_AGENT_MESH_TAILSCALE_AUTH_KEY_FILE="))
+        );
     }
 
     pub(crate) fn images() -> Images {
@@ -569,6 +725,17 @@ pub(crate) mod tests {
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].name, "kubeify-traefik");
         assert_eq!(published[0].ports[0].host, 8443);
+        assert_eq!(published[0].ports[1].host, 443);
+        assert_eq!(published[0].ports[1].container, traefik::WEBSECURE_PORT);
+        let mut no_join = config("kubeify");
+        no_join.join_port = 0;
+        let s = build(&no_join, &images());
+        let t = s
+            .containers
+            .iter()
+            .find(|c| c.component == "traefik")
+            .unwrap();
+        assert_eq!(t.ports.len(), 1);
         assert!(!published[0].mounts.iter().any(|m| matches!(m,
             MountSpec::Bind { source, .. } if source.contains("docker.sock"))));
     }

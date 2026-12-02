@@ -56,11 +56,22 @@ impl TelemetryGuard {
     }
 }
 
+/// Where log lines go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogTarget {
+    /// Standard output (the long-running service).
+    Stdout,
+    /// Standard error (one-shot commands whose stdout is machine-read, e.g.
+    /// `admin ... --json`, `agent issue-join-token --json`).
+    Stderr,
+}
+
 /// Installs the global subscriber.
 pub fn init(
     log: &LogConfig,
     telemetry: &TelemetryConfig,
     instance_id: &str,
+    target: LogTarget,
 ) -> Result<TelemetryGuard, TelemetryError> {
     let filter = EnvFilter::builder()
         .parse(&log.level)
@@ -68,7 +79,16 @@ pub fn init(
     let json = match log.format {
         LogFormat::Json => true,
         LogFormat::Pretty => false,
-        LogFormat::Auto => !std::io::stdout().is_terminal(),
+        LogFormat::Auto => match target {
+            LogTarget::Stdout => !std::io::stdout().is_terminal(),
+            LogTarget::Stderr => !std::io::stderr().is_terminal(),
+        },
+    };
+    let writer = move || -> Box<dyn std::io::Write + Send> {
+        match target {
+            LogTarget::Stdout => Box::new(std::io::stdout()),
+            LogTarget::Stderr => Box::new(std::io::stderr()),
+        }
     };
 
     let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
@@ -79,15 +99,11 @@ pub fn init(
                 .flatten_event(true)
                 .with_current_span(true)
                 .with_span_list(false)
-                .with_writer(std::io::stdout)
+                .with_writer(writer)
                 .boxed(),
         );
     } else {
-        layers.push(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stdout)
-                .boxed(),
-        );
+        layers.push(tracing_subscriber::fmt::layer().with_writer(writer).boxed());
     }
 
     let mut provider = None;

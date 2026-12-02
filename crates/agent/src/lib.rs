@@ -1,0 +1,102 @@
+//! Kubeify host agent (`kubeify-agent`, decision D5).
+//!
+//! A static binary run by systemd as root on every managed server. It
+//! enrolls once with a join token ([`enroll`]), then keeps one outbound
+//! mTLS gRPC stream to the control plane ([`control`]) over which it
+//! receives typed commands ([`commands`]) and reports facts and metrics
+//! ([`facts`]). It never listens on a port.
+//!
+//! - [`config`]: `/etc/kubeify-agent/agent.toml` and file locations.
+//! - [`identity`]: the node key (generated here, never leaves the host),
+//!   certificate chain and CA bundle, with strict permissions.
+//! - [`tls`]: client TLS (pinned CA during enrollment, mTLS afterwards) and
+//!   the tonic connector.
+//! - [`mesh`]: the private mesh (built-in WireGuard with relay fallback and
+//!   staged key rotation, or Tailscale/Headscale).
+//! - [`firewall`]: the host firewall (nftables/ufw/firewalld), applied with
+//!   a revert timer, Docker-published ports governed too.
+//! - [`status`]: the status file read by `kubeify-agent status` and
+//!   `kubeify join`.
+//! - [`selfcheck`]: `kubeify-agent self-check`.
+
+pub mod commands;
+pub mod config;
+pub mod control;
+pub mod enroll;
+pub mod facts;
+pub mod firewall;
+pub mod identity;
+pub mod mesh;
+pub mod selfcheck;
+pub mod status;
+pub mod tls;
+
+/// Agent version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Exit code when the server was removed from Kubeify (the systemd unit
+/// does not restart on it: `RestartPreventExitStatus=78`).
+pub const EXIT_DECOMMISSIONED: u8 = 78;
+
+/// Agent errors.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AgentError {
+    /// A file could not be read or written.
+    #[error("{path}: {source}")]
+    Io {
+        /// Path.
+        path: std::path::PathBuf,
+        /// Cause.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The configuration is invalid or missing.
+    #[error("configuration: {0}")]
+    Config(String),
+    /// Certificates or keys are unusable.
+    #[error("identity: {0}")]
+    Identity(String),
+    /// TLS setup failed.
+    #[error("TLS: {0}")]
+    Tls(String),
+    /// Connecting to the control plane failed.
+    #[error("cannot reach the control plane at {endpoint}: {message}")]
+    Connect {
+        /// Endpoint.
+        endpoint: String,
+        /// Why.
+        message: String,
+    },
+    /// The control plane refused the request.
+    #[error("the control plane refused: {0}")]
+    Refused(String),
+    /// This server was removed from Kubeify.
+    #[error("this server was removed from Kubeify: {0}")]
+    Decommissioned(String),
+}
+
+impl AgentError {
+    pub(crate) fn io(path: impl Into<std::path::PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+/// Information about this host sent at enrollment and in `Hello`.
+#[must_use]
+pub fn agent_info() -> kubeify_proto::agent::v1::AgentInfo {
+    let os = facts::os_release();
+    kubeify_proto::agent::v1::AgentInfo {
+        agent_version: VERSION.to_owned(),
+        hostname: facts::hostname(),
+        machine_id: facts::machine_id(),
+        os_id: os.id,
+        os_version: os.version_id,
+        kernel_version: facts::kernel_release(),
+        arch: std::env::consts::ARCH.to_owned(),
+        os_pretty_name: os.pretty_name,
+    }
+}

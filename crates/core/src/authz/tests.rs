@@ -731,3 +731,68 @@ fn visibility_reaches_down_to_grants_but_grants_nothing() {
     assert!(visible(&token(&[Permission::ProjectRead]), &targets["p1"]));
     assert!(!visible(&token(&[Permission::LogRead]), &targets["p1"]));
 }
+
+#[test]
+fn server_pool_reads() {
+    let w = World::new();
+    let user = |admin, grants| {
+        Actor::new(
+            Identity::User {
+                user_id: UserId::generate(),
+            },
+            admin,
+            grants,
+        )
+    };
+    // Instance admins see the pool without any org role.
+    assert!(authorize_pool_read(&user(true, vec![])).is_ok());
+    // Every built-in org role includes server:read.
+    for role in ROLES {
+        assert!(
+            authorize_pool_read(&user(false, vec![Grant::builtin(w.org_scope(), role)])).is_ok()
+        );
+    }
+    // A project-scoped grant is not an org-level server:read.
+    let project_only = user(
+        false,
+        vec![Grant::builtin(w.p1_scope(), BuiltinRole::Admin)],
+    );
+    assert_eq!(
+        authorize_pool_read(&project_only).unwrap_err().permission,
+        "server:read"
+    );
+    // No grants at all.
+    assert!(authorize_pool_read(&user(false, vec![])).is_err());
+    // A custom org role without server:read.
+    let custom = Grant::custom(
+        w.org_scope(),
+        RoleId::generate(),
+        PermissionSet::from_slice(&[Permission::ProjectRead]),
+    );
+    assert!(authorize_pool_read(&user(false, vec![custom])).is_err());
+    // Tokens: the org grant must survive the token's scopes.
+    let token = |permissions| {
+        Actor::new(
+            Identity::ApiToken {
+                token_id: ApiTokenId::generate(),
+                user_id: UserId::generate(),
+                scopes: TokenScopes {
+                    permissions,
+                    instance: InstanceScopes::NONE,
+                },
+            },
+            false,
+            vec![Grant::builtin(w.org_scope(), BuiltinRole::Viewer)],
+        )
+    };
+    assert!(
+        authorize_pool_read(&token(PermissionSet::from_slice(&[Permission::ServerRead]))).is_ok()
+    );
+    assert!(
+        authorize_pool_read(&token(PermissionSet::from_slice(&[
+            Permission::ProjectRead
+        ])))
+        .is_err()
+    );
+    assert!(authorize_pool_read(&Actor::system()).is_ok());
+}
