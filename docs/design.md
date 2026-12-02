@@ -121,6 +121,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `DetailList` | `detail-list.tsx` | Facts about one thing as ruled term/value rows. `termWidth`, `columns={2}`. |
 | `Status`, `StatusDot`, `Tone` | `status.tsx` | Any state: dot plus sentence. Tones: `success`, `warning`, `danger`, `progress`, `pending`, `idle`. Never use a dot without words. |
 | `UsageMeter` | `meter.tsx` | Usage against capacity: label, reading, 2px track filled in ink, warning or failing color once high. `capacity` for "of 1.5 cores"; `variant="compact"` for table cells. |
+| `Sparkline` | `sparkline.tsx` | History under a reading (server CPU, memory, disk over 24 h): one 1.5px line in `text-2` on a hairline baseline, scaled from 0 to a fixed `max` so a quiet day looks quiet. A caption gives the low and high; hovering shows the value and time at that point. Never on its own: it sits beside the `UsageMeter` with the current value. Hidden below two samples. |
 | `DeployStages` | `deploy-stages.tsx` | `layout="steps"` for a deploy in progress (a ruled band, stage marks along the top); `layout="proportional"` for a finished deploy (each stage as wide as it took). |
 | `Button`, `buttonClass` | `button.tsx`, `button-class.ts` | `primary` (one per view), `secondary`, `ghost`, `danger-secondary` (a destructive trigger), `danger` (only the confirm inside a confirm dialog). Sizes `sm` 28, `md` 32, `lg` 40; `iconOnly`, `block`. Server components import `buttonClass` from `button-class.ts`. |
 | `FormField`, `TextInput`, `SearchInput`, `SelectInput`, `NumberField`, `SwitchField`, `Segmented`, `ReferenceInput` | `forms.tsx` | Label above (500), control, 12px hint, error in the same place. `labelAside` for a link in the label row; `inputSize="lg"` on auth screens. |
@@ -139,6 +140,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `Hint` | `tooltip.tsx` | A short tooltip with the action's shortcut. |
 | `ActionMenu` | `action-menu.tsx` | A row's secondary actions behind one ghost "More actions" button named after the row ("Actions for production"). Destructive items are red and separated; each opens its confirm. |
 | `SidePanel` | `side-panel.tsx` | A drawer from the end edge for the details of one row (an audit entry), beside the list it came from. |
+| `LabelsInput` | `forms.tsx` | `key=value` labels (server roles, placement) as tokens in a ui-sdk Token Input: space, comma or Enter finishes one, Backspace removes the last, a later `role=` replaces an earlier one, pasting `role=builder zone=ams` makes two. Uncontrolled (`defaultValue`, remount with `key` to reload); `onValueChange` gets every label, including one still being typed. |
 | `CodeField` | `forms.tsx` | A one-time code (TOTP): one native input drawn as six slots, so paste and autofill work; `onComplete` verifies as soon as the last digit is in. |
 | `CheckboxField`, `RadioField` | `forms.tsx` | A checkbox with a label and an optional description line (mono for permission names; `"indeterminate"` for a group's select-all); a few options, all visible, each with a line of explanation. |
 | `ConfirmDialog` | `dialog.tsx` | A yes/no question for actions that are easy to redo (rotating keys, signing out sessions). Anything that deletes uses `DestructiveConfirm`. |
@@ -163,6 +165,12 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - `DataTable`: `onRowSelect` makes the first cell a button covering the row, for rows that open a `SidePanel` instead of a page.
 - `Workspace`: `orgs` takes `{ id, name }` objects as well as strings; new `currentOrgId`, `onSelectOrg`, `onSignOut`. `AppShell`: new `commands`.
 
+### API changes in Phase 2
+
+- New `Sparkline` (`sparkline.tsx`) and `LabelsInput` (`forms.tsx`).
+- `ResourceTabs` passes `defaultValue` only when uncontrolled (ui-sdk warned when both were set).
+- Polled screens (servers) show a quiet "Updated 8 s ago" in the page head meta, turning to warning text with ", couldn’t refresh" when the last poll failed; the data stays on screen. `usePolling(key, ms)` and `useNow(ms)` in `src/lib/data.ts` drive it.
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -176,8 +184,8 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ## Design gallery (development only)
 
-`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, project overview, app resource, deploy log, servers list and server overview. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
+`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, project overview, app resource, deploy log, servers list and server overview. Two more pages, `/_gallery/screens/server-pool` and `/_gallery/screens/server-host`, render the real Phase 2 server components (`src/features/servers/`) with sample servers, so populated states can be reviewed before an agent joins. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
 
 ## Screenshots
 
-`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.
+`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` (populated states from the sample-data pages carry `sample` in the file name), and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.

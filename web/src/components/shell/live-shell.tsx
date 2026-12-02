@@ -1,19 +1,60 @@
 "use client"
 
-import { FolderOpen, LogOut, Settings2, UserRound } from "lucide-react"
+import { FolderOpen, LogOut, Plus, Server as ServerIcon, Settings2, UserRound } from "lucide-react"
 import type { Route } from "next"
 import { useMemo, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
+import { requestAddServer } from "@/features/servers/add-intent"
 import { accountNav, instanceSettings, orgSettings, personalSettings } from "@/features/settings/nav"
+import type { Server } from "@/lib/api/types"
+import { useApi } from "@/lib/data"
 import { initials } from "@/lib/format"
 import { useSession, useSignedInUser } from "@/lib/session"
 import { useWorkspace } from "@/lib/workspace"
 import { AppShell } from "./app-shell"
 import type { Workspace } from "./workspace"
 
-function ShellCommands() {
+function ShellCommands({ servers }: { servers: readonly Server[] }) {
   const { projects, permissions, instanceAdmin } = useWorkspace()
   const { signOut } = useSession()
+  const canAddServer = permissions.data ? permissions.data.instance_permissions.includes("instance:servers") : instanceAdmin
+
+  const serverGroup = useMemo<PaletteGroup | null>(
+    () =>
+      servers.length === 0 && !canAddServer
+        ? null
+        : {
+            id: "servers",
+            label: "Servers",
+            order: 15,
+            commands: [
+              ...servers.map((server) => ({
+                kind: "link" as const,
+                id: `server:${server.id}`,
+                label: server.name,
+                href: `/servers/${server.id}` as Route,
+                icon: ServerIcon,
+                keywords: [server.hostname, ...Object.entries(server.labels).map(([key, value]) => `${key}=${value}`)],
+              })),
+              ...(canAddServer
+                ? [
+                    {
+                      kind: "action" as const,
+                      id: "server:add",
+                      label: "Add server",
+                      icon: Plus,
+                      keywords: ["join", "enroll", "connect"],
+                      run: ({ navigate }: { navigate: (href: Route) => void }) => {
+                        requestAddServer()
+                        navigate("/servers" as Route)
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          },
+    [servers, canAddServer],
+  )
 
   const projectGroup = useMemo<PaletteGroup | null>(
     () =>
@@ -77,6 +118,7 @@ function ShellCommands() {
   )
 
   useRegisterCommands(projectGroup)
+  useRegisterCommands(serverGroup)
   useRegisterCommands(settingsGroup)
   useRegisterCommands(accountGroup)
   return null
@@ -86,6 +128,9 @@ export function LiveShell({ children }: { children: ReactNode }) {
   const user = useSignedInUser()
   const { signOut } = useSession()
   const { org, orgs, selectOrg, projects } = useWorkspace()
+  // Same key as the servers page, which polls it, so the count follows along.
+  const serverList = useApi<Server[]>("/servers")
+  const servers = useMemo(() => serverList.data?.filter((server) => !server.removed_at) ?? [], [serverList.data])
 
   const workspace = useMemo<Workspace>(
     () => ({
@@ -99,14 +144,15 @@ export function LiveShell({ children }: { children: ReactNode }) {
         href: `/projects/${project.id}` as Route,
         paths: [`/projects/${project.id}`],
       })),
+      serverCount: servers.length > 0 ? servers.length : undefined,
       account: { name: user.display_name || user.email, email: user.email, initials: initials(user.display_name, user.email) },
       onSignOut: () => void signOut(),
     }),
-    [org, orgs, selectOrg, projects, user, signOut],
+    [org, orgs, selectOrg, projects, servers.length, user, signOut],
   )
 
   return (
-    <AppShell workspace={workspace} commands={<ShellCommands />}>
+    <AppShell workspace={workspace} commands={<ShellCommands servers={servers} />}>
       {children}
     </AppShell>
   )

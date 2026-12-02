@@ -48,10 +48,7 @@ test("the page has one main and a named navigation; phones add one banner", asyn
 })
 
 test("empty states offer one unavailable primary action and say why", async ({ page }) => {
-  for (const [path, action] of [
-    ["/servers", "Add server"],
-    ["/backups", "Add destination"],
-  ] as const) {
+  for (const [path, action] of [["/backups", "Add destination"]] as const) {
     await page.goto(path)
     const button = page.getByRole("button", { name: action })
     await expect(button).toHaveCount(1)

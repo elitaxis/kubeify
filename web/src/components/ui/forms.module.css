@@ -361,6 +361,23 @@
   white-space: nowrap;
 }
 
+.tokenRemove {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 2px;
+  color: var(--color-text-3);
+  cursor: pointer;
+}
+
+.tokenRemove:hover {
+  color: var(--color-text);
+}
+
+.tokenRemove svg {
+  width: 0.75rem;
+  height: 0.75rem;
+}
+
 .token[data-selected] {
   outline: 2px solid var(--color-focus);
   outline-offset: 1px;

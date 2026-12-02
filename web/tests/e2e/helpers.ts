@@ -22,6 +22,8 @@ export const galleryPages = [
   { path: "/_gallery/screens/deploy-log", label: "Deploy log mock", slug: "mock-deploy-log" },
   { path: "/_gallery/screens/servers", label: "Servers list mock", slug: "mock-servers" },
   { path: "/_gallery/screens/server", label: "Server overview mock", slug: "mock-server" },
+  { path: "/_gallery/screens/server-pool", label: "Servers sample", slug: "sample-servers" },
+  { path: "/_gallery/screens/server-host", label: "Server sample", slug: "sample-server" },
 ] as const
 
 // Pages outside the app shell have no palette trigger to wait on.

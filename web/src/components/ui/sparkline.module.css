@@ -1,0 +1,43 @@
+.spark {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+  touch-action: pan-y;
+}
+
+.base {
+  stroke: var(--color-border);
+  stroke-width: 1;
+}
+
+.line {
+  fill: none;
+  stroke: var(--color-text-2);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.cross {
+  stroke: var(--color-text-3);
+  stroke-width: 1;
+}
+
+.caption {
+  margin: 0;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.value {
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+}
