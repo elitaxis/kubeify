@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO auth_throttle (key, failures) VALUES ($1, 0) ON CONFLICT (key) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ec9dab1906f22f7e882a5123c340795dbc881da9bd3f5c3fb6ff862774fb6f48"
+}

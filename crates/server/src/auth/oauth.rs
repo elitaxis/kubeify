@@ -25,8 +25,10 @@
 //!    (`email_verified`, GitHub's verified emails, Discord's `verified`; or
 //!    the provider's `assume_email_verified` setting). Then:
 //!    - an existing account with that email is linked **only if its own
-//!      email is verified** too (else `account_exists`: sign in and link
-//!      from settings);
+//!      email is verified** too, and **never** by a provider with
+//!      `assume_email_verified` (its email claim is only as trustworthy as
+//!      whoever controls the identity provider); otherwise
+//!      `account_exists`: sign in and link from settings;
 //!    - else a new account is created if the registration policy allows it
 //!      (an invite started with the flow counts).
 //!
@@ -169,8 +171,9 @@ pub struct ClaimMapping {
 pub struct GroupRoleMapping {
     /// Group name as it appears in the groups claim.
     pub group: String,
-    /// Built-in role granted at the default org (`owner`, `admin`,
-    /// `maintainer`, `deployer`, `viewer`).
+    /// Built-in role granted at the default org (`admin`, `maintainer`,
+    /// `deployer`, `viewer`). `owner` is refused: ownership is only ever
+    /// granted by an owner inside Kubeify.
     pub role: String,
 }
 
@@ -379,11 +382,16 @@ pub fn validate_settings(kind: ProviderKind, s: &ProviderSettings) -> Vec<(Strin
                 "1-200 characters".into(),
             ));
         }
-        if m.role.parse::<BuiltinRole>().is_err() {
-            errs.push((
+        match m.role.parse::<BuiltinRole>() {
+            Ok(r) if r != BuiltinRole::Owner => {}
+            Ok(_) => errs.push((
                 format!("settings/group_roles/{i}/role"),
-                "owner, admin, maintainer, deployer or viewer".into(),
-            ));
+                "a group mapping cannot grant owner (admin is the most it can grant)".into(),
+            )),
+            Err(_) => errs.push((
+                format!("settings/group_roles/{i}/role"),
+                "admin, maintainer, deployer or viewer".into(),
+            )),
         }
     }
     if s.group_roles.len() > 50 {
@@ -527,6 +535,21 @@ async fn get_json(
     serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
 }
 
+/// GET of a public JSON document (no credentials).
+async fn get_json_public(client: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let resp = client
+        .get(url)
+        .header(http::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("{url} answered {}", resp.status()));
+    }
+    let bytes = read_limited(resp).await.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
+}
+
 // ------------------------------------------------------------------ flows
 
 /// Why the browser was sent back with `?error=`.
@@ -612,13 +635,72 @@ fn failed(msg: impl std::fmt::Display) -> ApiError {
     )
 }
 
+/// Checks the endpoints a discovery document points to before any of them
+/// is contacted: each must pass [`check_url`] (no credentials, `https`, or
+/// `http` only to loopback) and use the issuer's scheme, so a compromised
+/// or misconfigured discovery document cannot turn the server into a
+/// proxy for plain-HTTP or internal targets.
+pub fn check_discovered_endpoints(
+    issuer: &url::Url,
+    endpoints: &[(&str, Option<&str>)],
+) -> Result<(), String> {
+    for (name, url) in endpoints {
+        let Some(url) = url else { continue };
+        let u = check_url(url).map_err(|e| format!("{name} {e}"))?;
+        if u.scheme() != issuer.scheme() {
+            return Err(format!(
+                "{name} must use the issuer's scheme ({})",
+                issuer.scheme()
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn oidc_metadata(state: &AppState, p: &Provider) -> Result<CoreProviderMetadata, ApiError> {
     let issuer = issuer(p).map_err(failed)?;
-    check_url(&issuer).map_err(failed)?;
-    let http = Http(state.auth.http.clone());
-    CoreProviderMetadata::discover_async(IssuerUrl::new(issuer).map_err(failed)?, &http)
+    let issuer_parsed = check_url(&issuer).map_err(failed)?;
+    let issuer_url = IssuerUrl::new(issuer).map_err(failed)?;
+    // Discovery by hand (instead of `discover_async`), so the endpoints are
+    // validated before the JWKS (or anything else) is fetched.
+    let config_url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer_url.as_str().trim_end_matches('/')
+    );
+    let doc = get_json_public(&state.auth.http, &config_url)
         .await
-        .map_err(failed)
+        .map_err(failed)?;
+    let metadata: CoreProviderMetadata = serde_json::from_value(doc).map_err(failed)?;
+    if metadata.issuer() != &issuer_url {
+        return Err(failed(format!(
+            "unexpected issuer `{}` in the discovery document",
+            metadata.issuer().as_str()
+        )));
+    }
+    check_discovered_endpoints(
+        &issuer_parsed,
+        &[
+            (
+                "authorization_endpoint",
+                Some(metadata.authorization_endpoint().as_str()),
+            ),
+            (
+                "token_endpoint",
+                metadata.token_endpoint().map(|u| u.as_str()),
+            ),
+            (
+                "userinfo_endpoint",
+                metadata.userinfo_endpoint().map(|u| u.as_str()),
+            ),
+            ("jwks_uri", Some(metadata.jwks_uri().as_str())),
+        ],
+    )
+    .map_err(failed)?;
+    let http = Http(state.auth.http.clone());
+    let jwks = openidconnect::JsonWebKeySet::fetch_async(metadata.jwks_uri(), &http)
+        .await
+        .map_err(failed)?;
+    Ok(metadata.set_jwks(jwks))
 }
 
 /// Starts a flow: stores the state and returns the authorization URL.
@@ -1036,10 +1118,17 @@ pub async fn callback(
         Callback::Error(_) => tx.rollback().await.map_err(kubeify_db::DbError::from)?,
         _ => tx.commit().await.map_err(kubeify_db::DbError::from)?,
     }
-    if let Callback::SignedIn(_) = outcome
-        && let Some(email) = ext.email.as_deref()
+    // Only an issued session clears the lockout, and only of the account
+    // that actually signed in (never of the address the provider claims).
+    // After a second-factor step, `POST /auth/login/mfa` clears it.
+    if let Callback::SignedIn(s) = &outcome
+        && let Some(user) = tenancy::get_user(&state.pool, s.user_id).await?
     {
-        state.auth.throttle.succeed(state, email).await?;
+        state
+            .auth
+            .throttle
+            .succeed(state, &user.email, user.id)
+            .await?;
     }
     Ok((back, mode, outcome))
 }
@@ -1146,7 +1235,10 @@ async fn resolve(
         display_name: ext.name.as_deref(),
     };
     if let Some(existing) = tenancy::find_user_by_email(&mut *conn, &email).await? {
-        if existing.email_verified_at.is_none() {
+        // A provider whose emails are merely assumed verified must never
+        // take over an existing account: linking then needs that account's
+        // own session (`mode: link`).
+        if existing.email_verified_at.is_none() || p.settings.assume_email_verified {
             return Ok(Callback::Error(reasons::ACCOUNT_EXISTS));
         }
         if existing.status != UserStatus::Active {
@@ -1249,7 +1341,8 @@ async fn sign_in(
     )
 }
 
-/// The role the groups map to (most privileged match).
+/// The role the groups map to (most privileged match). Never Owner, even
+/// for a rule stored before that was refused.
 #[must_use]
 pub fn mapped_role(settings: &ProviderSettings, groups: &[String]) -> Option<BuiltinRole> {
     settings
@@ -1257,6 +1350,7 @@ pub fn mapped_role(settings: &ProviderSettings, groups: &[String]) -> Option<Bui
         .iter()
         .filter(|m| groups.iter().any(|g| g == &m.group))
         .filter_map(|m| m.role.parse::<BuiltinRole>().ok())
+        .filter(|r| *r != BuiltinRole::Owner)
         .min()
 }
 
@@ -1310,7 +1404,7 @@ pub async fn sync_groups(
             if by == p.row.id && current_role != role.id() =>
         {
             let was_owner = current_role == BuiltinRole::Owner.id();
-            if was_owner && tenancy::count_org_owners(&mut *conn, org).await? <= 1 {
+            if was_owner && tenancy::count_org_owners_except(&mut *conn, org, id).await? == 0 {
                 return Ok(());
             }
             db::update_managed_membership(&mut *conn, id, role.id()).await?;
@@ -1325,7 +1419,7 @@ pub async fn sync_groups(
         }
         (Some((id, current_role, Some(by))), None) if by == p.row.id => {
             let was_owner = current_role == BuiltinRole::Owner.id();
-            if was_owner && tenancy::count_org_owners(&mut *conn, org).await? <= 1 {
+            if was_owner && tenancy::count_org_owners_except(&mut *conn, org, id).await? == 0 {
                 return Ok(());
             }
             tenancy::delete_membership(&mut *conn, id).await?;
@@ -1363,6 +1457,48 @@ mod tests {
             assert_eq!(safe_return_to(Some(bad)), "/", "{bad}");
         }
         assert_eq!(safe_return_to(None), "/");
+    }
+
+    #[test]
+    fn discovered_endpoints_are_checked() {
+        let https = url::Url::parse("https://id.example.com").unwrap();
+        assert!(
+            check_discovered_endpoints(
+                &https,
+                &[
+                    ("token_endpoint", Some("https://id.example.com/token")),
+                    ("userinfo_endpoint", None),
+                ],
+            )
+            .is_ok()
+        );
+        // Downgrade to plain HTTP, internal plain-HTTP targets, credentials.
+        for bad in [
+            "http://id.example.com/token",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/jwks",
+            "https://u:p@id.example.com/token",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                check_discovered_endpoints(&https, &[("jwks_uri", Some(bad))]).is_err(),
+                "{bad}"
+            );
+        }
+        // A loopback (development) issuer may use http, but its endpoints
+        // must then also be loopback.
+        let dev = url::Url::parse("http://127.0.0.1:8080").unwrap();
+        assert!(
+            check_discovered_endpoints(&dev, &[("jwks_uri", Some("http://127.0.0.1:8080/k"))])
+                .is_ok()
+        );
+        assert!(
+            check_discovered_endpoints(&dev, &[("jwks_uri", Some("http://10.0.0.5/k"))]).is_err()
+        );
+        assert!(
+            check_discovered_endpoints(&dev, &[("jwks_uri", Some("https://id.example.com/k"))])
+                .is_err()
+        );
     }
 
     #[test]
@@ -1435,5 +1571,26 @@ mod tests {
             ..ProviderSettings::default()
         };
         assert!(!validate_settings(ProviderKind::Github, &gh).is_empty());
+        // Group mappings top out at Admin.
+        let owner = ProviderSettings {
+            issuer_url: Some("https://id.example.com".into()),
+            group_roles: vec![GroupRoleMapping {
+                group: "x".into(),
+                role: "owner".into(),
+            }],
+            ..ProviderSettings::default()
+        };
+        let errs = validate_settings(ProviderKind::Oidc, &owner);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].0, "settings/group_roles/0/role");
+        assert_eq!(mapped_role(&owner, &["x".into()]), None);
+        let admin = ProviderSettings {
+            group_roles: vec![GroupRoleMapping {
+                group: "x".into(),
+                role: "admin".into(),
+            }],
+            ..owner
+        };
+        assert!(validate_settings(ProviderKind::Oidc, &admin).is_empty());
     }
 }

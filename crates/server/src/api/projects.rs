@@ -52,8 +52,10 @@ pub struct ProjectList {
     pub items: Vec<ProjectView>,
 }
 
-/// Lists the org's projects the caller can see (`project:read`; deleted
-/// ones need `project:delete`).
+/// Lists the org's projects the caller can see: those they hold
+/// `project:read` on, or hold a grant inside (an environment-scoped member
+/// sees the project containing their environment). Deleted ones need
+/// `project:delete`.
 #[utoipa::path(
     get, path = "/api/v1/orgs/{org_id}/projects", tag = "projects", operation_id = "listProjects",
     params(("org_id" = Uuid, Path, description = "Org ID"), DeletedQuery),
@@ -69,15 +71,17 @@ pub async fn list_projects(
     ApiQuery(q): ApiQuery<DeletedQuery>,
 ) -> Result<Json<ProjectList>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
-    let needed = if q.deleted {
-        Permission::ProjectDelete
-    } else {
-        Permission::ProjectRead
-    };
     let items = tenancy::list_projects(&state.pool, org.id, q.deleted)
         .await?
         .into_iter()
-        .filter(|p| authz::authorize(&caller.actor, needed, &project_target(p)).is_ok())
+        .filter(|p| {
+            let target = project_target(p);
+            if q.deleted {
+                authz::authorize(&caller.actor, Permission::ProjectDelete, &target).is_ok()
+            } else {
+                authz::visible(&caller.actor, &target)
+            }
+        })
         .map(Into::into)
         .collect();
     Ok(Json(ProjectList { items }))
@@ -379,8 +383,9 @@ pub struct EnvironmentList {
     pub items: Vec<EnvironmentView>,
 }
 
-/// Lists a project's environments (`project:read`; deleted ones need
-/// `environment:delete`).
+/// Lists a project's environments the caller can see (covered by a
+/// `project:read` grant: an environment-scoped member sees only theirs;
+/// deleted ones need `environment:delete`).
 #[utoipa::path(
     get, path = "/api/v1/projects/{project_id}/environments", tag = "projects", operation_id = "listEnvironments",
     params(("project_id" = Uuid, Path, description = "Project ID"), DeletedQuery),

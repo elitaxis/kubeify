@@ -621,8 +621,10 @@ fn role_definition_rules() {
 
 #[test]
 fn last_owner_is_protected() {
+    // The argument is the number of *active* org-scope owners that remain
+    // after the change.
     assert_eq!(ensure_owner_remains(0), Err(RoleChangeError::LastOwner));
-    assert_eq!(ensure_owner_remains(1), Err(RoleChangeError::LastOwner));
+    assert!(ensure_owner_remains(1).is_ok());
     assert!(ensure_owner_remains(2).is_ok());
     let e: crate::Error = RoleChangeError::LastOwner.into();
     assert_eq!(e.code(), crate::ErrorCode::Conflict);
@@ -671,4 +673,61 @@ fn scope_target_roundtrip() {
         assert_eq!(s.as_target().scope(), s);
         assert!(s.contains(&s.as_target()));
     }
+}
+
+#[test]
+fn visibility_reaches_down_to_grants_but_grants_nothing() {
+    let w = World::new();
+    let targets: std::collections::HashMap<_, _> = w.targets().into_iter().collect();
+    // An environment-scoped Viewer of p1/e1 may see the org, project p1 and
+    // e1 (to navigate to it), but not p2, e2 or another org.
+    let env_viewer = user(vec![Grant::builtin(w.e1_scope(), BuiltinRole::Viewer)]);
+    for (label, want) in [
+        ("org", true),
+        ("p1", true),
+        ("p1/e1", true),
+        ("p1/e1/r1", true),
+        ("p1/e2", false),
+        ("p1/e2/r2", false),
+        ("p2", false),
+        ("p2/e3/r3", false),
+        ("other-org", false),
+    ] {
+        assert_eq!(visible(&env_viewer, &targets[label]), want, "{label}");
+    }
+    // Visibility is not a permission: the project itself is not readable.
+    assert!(authorize(&env_viewer, Permission::ProjectRead, &targets["p1"]).is_err());
+    assert!(authorize(&env_viewer, Permission::ProjectRead, &targets["p1/e1"]).is_ok());
+    // A project grant sees the org and its own subtree only.
+    let project_viewer = user(vec![Grant::builtin(w.p1_scope(), BuiltinRole::Viewer)]);
+    assert!(visible(&project_viewer, &targets["org"]));
+    assert!(visible(&project_viewer, &targets["p1/e2"]));
+    assert!(!visible(&project_viewer, &targets["p2"]));
+    // Nobody without grants sees anything; the system sees everything.
+    assert!(!visible(&user(vec![]), &targets["org"]));
+    assert!(visible(&Actor::system(), &targets["p2"]));
+    // A custom role without project:read gives no visibility.
+    let no_read = user(vec![Grant::custom(
+        w.e1_scope(),
+        RoleId::generate(),
+        PermissionSet::from_slice(&[Permission::LogRead]),
+    )]);
+    assert!(!visible(&no_read, &targets["p1"]));
+    // API tokens need project:read in their scopes.
+    let token = |perms: &[Permission]| {
+        Actor::new(
+            Identity::ApiToken {
+                token_id: ApiTokenId::generate(),
+                user_id: UserId::generate(),
+                scopes: TokenScopes {
+                    permissions: PermissionSet::from_slice(perms),
+                    instance: InstanceScopes::NONE,
+                },
+            },
+            false,
+            vec![Grant::builtin(w.e1_scope(), BuiltinRole::Viewer)],
+        )
+    };
+    assert!(visible(&token(&[Permission::ProjectRead]), &targets["p1"]));
+    assert!(!visible(&token(&[Permission::LogRead]), &targets["p1"]));
 }

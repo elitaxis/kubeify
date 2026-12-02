@@ -607,7 +607,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Self sign-up, subject to the registration policy (disabled by default).\nWith an invite addressed to the email, the account is created and\nsigned in (`201`). Otherwise a verification email is sent and the\nanswer is `202` (also when the email is already registered).",
+        "summary": "Self sign-up, subject to the registration policy (public sign-up is\ndisabled by default; a valid invite addressed to the email always\nworks). Never signs in and never reveals whether the email is already\nregistered: the answer is `202` with `status: verification_required`\n(a link was mailed; without an invite, when mail is configured) or\n`status: sign_in` (the account can be used now: sign in with\n`POST /auth/login`), identical for new and existing addresses.",
         "operationId": "signup",
         "requestBody": {
           "content": {
@@ -620,18 +620,8 @@
           "required": true
         },
         "responses": {
-          "201": {
-            "description": "Account created and signed in.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SignInResponse"
-                }
-              }
-            }
-          },
           "202": {
-            "description": "Verification email sent.",
+            "description": "Accepted (`status: verification_required` or `sign_in`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1891,7 +1881,7 @@
         "tags": [
           "members"
         ],
-        "summary": "Revokes a pending invite (`member:manage` at its scope).",
+        "summary": "Revokes a pending invite: `member:manage` at its scope and holding every\npermission of the invited role (the same rule as granting or changing\nthat role; Owner invites need `owner:manage`).",
         "operationId": "revokeInvite",
         "parameters": [
           {
@@ -2426,8 +2416,18 @@
         "tags": [
           "account"
         ],
-        "summary": "Starts registering a passkey.",
+        "summary": "Starts registering a passkey. Re-authentication required (current\npassword, an authenticator code or, within 10 minutes of signing in,\nnothing).",
         "operationId": "passkeyRegistrationOptions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reauth"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Options for navigator.credentials.create().",
@@ -2435,6 +2435,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PasskeyOptions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Re-authentication failed or required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2926,8 +2936,18 @@
         "tags": [
           "account"
         ],
-        "summary": "Starts TOTP enrollment (confirm with `POST /me/totp/confirm`).",
+        "summary": "Starts TOTP enrollment (confirm with `POST /me/totp/confirm`).\nRe-authentication required (current password or, within 10 minutes of\nsigning in, nothing).",
         "operationId": "startTotp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reauth"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Scan this secret.",
@@ -2935,6 +2955,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TotpEnrollment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Re-authentication failed or required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -3067,7 +3097,7 @@
         "tags": [
           "members"
         ],
-        "summary": "Removes a membership. Members may always remove their own (leave);\notherwise `member:manage` and holding the role's permissions (Owner:\n`owner:manage`). An org always keeps at least one owner.",
+        "summary": "Removes a membership. Members may always remove their own (leave) from a\nsigned-in browser session (not with an API token); otherwise\n`member:manage` and holding the role's permissions (Owner:\n`owner:manage`). An org always keeps at least one active owner.",
         "operationId": "removeMember",
         "parameters": [
           {
@@ -3959,7 +3989,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Lists the org's projects the caller can see (`project:read`; deleted\nones need `project:delete`).",
+        "summary": "Lists the org's projects the caller can see: those they hold\n`project:read` on, or hold a grant inside (an environment-scoped member\nsees the project containing their environment). Deleted ones need\n`project:delete`.",
         "operationId": "listProjects",
         "parameters": [
           {
@@ -4402,7 +4432,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Lists a project's environments (`project:read`; deleted ones need\n`environment:delete`).",
+        "summary": "Lists a project's environments the caller can see (covered by a\n`project:read` grant: an environment-scoped member sees only theirs;\ndeleted ones need `environment:delete`).",
         "operationId": "listEnvironments",
         "parameters": [
           {
@@ -4903,14 +4933,14 @@
       },
       "Accepted": {
         "type": "object",
-        "description": "Sign-up outcome when no session is created.",
+        "description": "Outcome of a request that never reveals whether an account exists.",
         "required": [
           "status"
         ],
         "properties": {
           "status": {
             "type": "string",
-            "description": "`verification_required`: check your email (also returned when the\nemail is already registered, so sign-up cannot be used to find\naccounts)."
+            "description": "Sign-up: `verification_required` (check your email for a link) or\n`sign_in` (sign in with the email and password just chosen). The\nvalue depends only on the instance's settings and the invite, never\non whether the email is already registered. Other routes:\n`sent_if_applicable`."
           }
         }
       },
@@ -5946,7 +5976,7 @@
           },
           "role": {
             "type": "string",
-            "description": "Built-in role granted at the default org (`owner`, `admin`,\n`maintainer`, `deployer`, `viewer`)."
+            "description": "Built-in role granted at the default org (`admin`, `maintainer`,\n`deployer`, `viewer`). `owner` is refused: ownership is only ever\ngranted by an owner inside Kubeify."
           }
         },
         "additionalProperties": false

@@ -397,6 +397,8 @@ pub(crate) mod tests {
         pub(crate) containers: BTreeMap<String, ContainerInfo>,
         pub(crate) health_on_start: BTreeMap<String, Health>,
         pub(crate) calls: Vec<String>,
+        /// Scripted reply of `exec`.
+        pub(crate) exec_reply: Option<crate::docker::ExecOutput>,
     }
 
     #[derive(Default)]
@@ -547,6 +549,16 @@ pub(crate) mod tests {
         }
         async fn logs_tail(&self, name: &str, _lines: u32) -> Result<String, DockerError> {
             Ok(format!("log of {name}"))
+        }
+        async fn exec(
+            &self,
+            container: &str,
+            argv: &[String],
+        ) -> Result<crate::docker::ExecOutput, DockerError> {
+            self.with(|s| {
+                s.calls.push(format!("exec {container} {}", argv.join(" ")));
+                Ok(s.exec_reply.clone().unwrap_or_default())
+            })
         }
     }
 

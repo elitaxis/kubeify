@@ -26,7 +26,7 @@ are fully trusted: anyone with them controls Kubeify.
 What the installer creates today:
 
 ```text
-host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge)
+host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge, egress) ── server (outbound only)
                                    │
                                    └── kubeify-internal (internal: no egress, 10.213.37.0/24)
                                           ├── server :8080
@@ -38,10 +38,18 @@ host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge)
   HTTPS only, TLS 1.2+). `/api` goes to the server, everything else to the
   dashboard, on one origin. Traefik's own API/dashboard is disabled.
 - **`kubeify-internal`** is a Docker `internal` network: no route to or from
-  the outside, no published ports. The server, web app and Postgres are only
+  the outside, no published ports. The web app and Postgres are only
   attached to it. Its subnet is fixed (`--internal-subnet`) and is the only
   range the server trusts for `X-Forwarded-For`, so clients cannot spoof
   their address to the rate limiter.
+- **Server egress**: the server is additionally attached to `kubeify-edge`
+  (a normal bridge network) so it can reach sign-in providers, Resend/SMTP,
+  an external database and, later, registries and nodes. It has no alias
+  and no published port there; Traefik routes to it only through
+  `kubeify-internal` (`server` alias). A connection arriving over the edge
+  network comes from an untrusted address, so it cannot spoof
+  `X-Forwarded-For`. Admin-supplied provider URLs are checked (below); a
+  general egress policy is Phase 10.
 - **`kubeify-server` refuses to bind** a public or unspecified address unless
   `server.allow_public_bind=true` (used by the installer *inside* the isolated
   container network) and then logs a security warning.
@@ -118,7 +126,9 @@ scope relationship (`crates/core/src/authz/tests.rs`).
   (intersection) and never more than the user holds.
 - **Owner-only**: `org:delete` and `owner:manage` (granting, changing or
   revoking Owner). Custom roles cannot contain them. An org always keeps at
-  least one active org-scope owner (checked under a row lock on the org).
+  least one active org-scope owner (checked under a row lock on the org,
+  counting the *active* owners that remain after the change, so a disabled
+  owner's grant can be removed while another active owner exists).
 - **No escalation**: granting a role (adding a member, changing a role,
   inviting) needs `member:manage` at the scope **and** every permission of
   the role at that scope; changing or removing someone's role also needs
@@ -126,6 +136,18 @@ scope relationship (`crates/core/src/authz/tests.rs`).
   needs `role:manage` and every permission it grants (old and new).
 - **Hiding**: callers with no role in an org get `404` for the org and
   everything in it; members without a permission get `403` naming it.
+- **Visibility is not permission**: `authz::visible(actor, target)` says
+  whether a caller may know an object exists and navigate through it — a
+  grant including `project:read` applies to it *or lies inside it*. An
+  environment-scoped member therefore sees the org, the project containing
+  their environment (listed and openable, showing only their environments)
+  and their environment, and nothing else (`404`). Visibility never
+  authorizes an action or reveals more than existence and name; every
+  action still goes through `authorize`.
+- **Invites and leaving**: revoking an invite needs the same rights as
+  granting its role (`member:manage` plus every permission of the role;
+  Owner invites need `owner:manage`). Leaving an org needs a browser
+  session (not an API token).
 - **Secrets masking**: without `env:read_secret` (Viewer, Deployer) secret
   values are masked; every reveal is audited (`audit::record_secret_read`).
 - **Destructive actions** (delete org/project/environment) require typing
@@ -206,7 +228,11 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   `secrets.master_key_file` and the old one in
   `secrets.previous_master_key_files`, restart (all data keys are
   re-wrapped), then remove the old key.
-- **Crypto-shredding**: deleting an org deletes its data keys.
+- **Crypto-shredding**: deleting an org deletes its data keys and evicts
+  them from the deleting instance's in-memory cache (other server
+  instances drop their copies on restart; cross-instance eviction is
+  Phase 10). Key rotation creates the new versions and its audit entry in
+  one transaction.
 - Decrypted values are `SecretString`/`SecretBytes`: zeroed on drop,
   `Debug` and `Serialize` print `[redacted]`.
 - **Without a master key** the server runs, but storing secrets (mail
@@ -255,11 +281,13 @@ decides. Everything below produces that identity.
   then, in one transaction under an advisory lock, creates the user
   (argon2id password), makes them instance admin and Owner of the new
   default org, audits it and signs them in.
-- **Permanently disabled once an owner exists**: the check runs under the
-  lock against the database (any org or any Owner membership), and the
-  default org is unique, so the token file cannot re-open setup. Wrong
-  tokens count towards the network lockout and are audited
-  (`auth.sign_in_failed`, method `setup_token`).
+- **Permanently disabled once it completed**: setup records
+  `instance_settings.setup_completed_at` in the same transaction, and the
+  check (under the lock) also refuses while any org or Owner membership
+  exists, so neither the token file nor deleting orgs can re-open setup.
+  Org deletions are serialized by an instance-wide advisory lock, so the
+  last org can never be deleted. Wrong tokens count towards the network
+  lockout and are audited (`auth.sign_in_failed`, method `setup_token`).
 
 ### Passwords
 
@@ -283,11 +311,17 @@ decides. Everything below produces that identity.
 - **Reset**: `POST /auth/password/forgot` always answers `202`; when the
   account exists a single-use link (`/reset-password#token=kbr_...`, 1 hour,
   SHA-256 at rest, earlier links invalidated) is mailed. Using it sets the
-  password, signs out everywhere and clears the account lockout; it does
-  not sign in (the second factor still applies).
+  password, signs out everywhere and clears the account lockout (not the
+  second-factor counter); it does not sign in (the second factor still
+  applies).
 - **Email verification**: single-use `kbv_` links (24 hours). Accounts
   created by self sign-up (no invite) cannot sign in until verified when
   mail is configured; `email_domain` registration requires mail.
+- **Registration policy**: the mode (`disabled` by default, `invite_only`,
+  `email_domain`, `open`) governs sign-up *without* an invite. A valid,
+  pending invite always allows creating an account for the invited
+  address, in every mode (spec §2 treats public registration and invite
+  links separately); the invite is bound to that email and single use.
 
 ### Sessions, cookies and CSRF
 
@@ -323,8 +357,9 @@ decides. Everything below produces that identity.
   tokens stop working immediately.
 - **Mandatory 2FA** (`require_two_factor`, instance setting): a session of
   a user without TOTP or a passkey may only reach sign-in, session and
-  enrollment routes (`403`, `reason: two_factor_setup_required`), and the
-  last factor cannot be removed.
+  enrollment routes (`403`, `reason: two_factor_setup_required`); that
+  user's API tokens are refused outright with the same reason until they
+  enroll; and the last factor cannot be removed.
 
 ### Second factors
 
@@ -332,22 +367,31 @@ decides. Everything below produces that identity.
   envelope-encrypted (purpose `auth.totp_secret`, bound to the user ID).
   The accepted time step is stored and only later steps are accepted, so a
   code cannot be replayed (not even within its window). Enrollment is
-  confirmed with a code; disabling needs re-authentication and mails a
+  confirmed with a code. **Starting enrollment needs re-authentication**
+  (current password, or a sign-in within the last 10 minutes), so a stolen
+  session cannot add a factor of its own; enabling mails a "new sign-in
+  method added" notice. Disabling needs re-authentication and mails a
   notice.
 - **Recovery codes**: 10 single-use codes of 80 bits
   (`xxxx-xxxx-xxxx-xxxx`), shown once, stored as domain-separated SHA-256;
   regenerating replaces them.
 - **Second-factor step**: after a first factor the user gets an
-  `mfa_token` (10 minutes, single use, 5 wrong codes end it; wrong codes
-  also count towards the account lockout). Provider (OAuth/OIDC) sign-ins
-  of users with 2FA go through the same step.
+  `mfa_token` (10 minutes, single use, 5 wrong codes end it). Wrong codes
+  count towards the account lockout **and** a per-user second-factor
+  counter; neither is reset by a correct password (only an issued session
+  clears them), so alternating "correct password, wrong code" locks the
+  account and raises the brute-force alert instead of allowing unlimited
+  guesses. Provider (OAuth/OIDC) sign-ins of users with 2FA go through the
+  same step.
 - **Passkeys** (`webauthn-rs`): RP ID = `auth.webauthn_rp_id` or the host of
   `server.public_base_url` (D8); origins = that URL plus
   `auth.webauthn_origins`, any port. WebAuthn needs a domain: on a bare-IP
   bootstrap URL passkeys report `passkeys_unavailable` until a domain is
   configured. User verification is required, so a passkey is
   multi-factor: passkey-only sign-in with discoverable credentials needs no
-  further step. Multiple passkeys per user with names and last-use times;
+  further step. Registering a passkey needs re-authentication (as for
+  TOTP) and mails a "new sign-in method added" notice. Multiple passkeys
+  per user with names and last-use times;
   sign counters are updated; ceremony state never leaves the server. The
   last sign-in method of an account cannot be removed.
 
@@ -366,14 +410,23 @@ decides. Everything below produces that identity.
   `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
   RS/PS/ES/EdDSA algorithms). Provider URLs must be `https` (`http` only to
   loopback); the provider HTTP client follows no redirects and reads at
-  most 1 MiB.
+  most 1 MiB. Discovery is done by hand so that the endpoints a discovery
+  document names (authorization, token, userinfo, JWKS) are checked with
+  the same rules **and** must use the issuer's scheme before any of them
+  is contacted.
 - **Claim mapping** (OIDC): `email`, `email_verified`, `name`, `groups`
   claim names are configurable; claims come from the verified ID token,
   completed (never overridden) by the userinfo endpoint when its `sub`
-  matches. `assume_email_verified` is for identity providers you control.
+  matches. `assume_email_verified` is for identity providers you control:
+  such a provider may create **new** accounts, but never links to an
+  existing account automatically (linking then needs that account's own
+  session, `mode: link`).
 - **Group → role mapping** (OIDC): on every provider sign-in the most
   privileged matching built-in role is applied as an org-scope membership
-  in the default org, marked as provider-managed. A membership assigned by
+  in the default org, marked as provider-managed. **Admin is the most a
+  mapping can grant**: `owner` is refused in the provider settings (and
+  ignored if stored by an older release); ownership is only granted by an
+  owner inside Kubeify. A membership assigned by
   hand is never touched (a manual role change takes a managed membership
   over); a managed one follows the groups and is removed when none match;
   the last owner is never removed.
@@ -381,10 +434,20 @@ decides. Everything below produces that identity.
   user): a known identity signs in its user; `mode: link` from a signed-in
   session links to that user; otherwise the provider must say the email is
   verified, and it links to an existing account only if that account's own
-  email is verified too (else `account_exists`). Unverified emails never
-  link and never create accounts. New accounts follow the registration
-  policy (an invite passed to the flow counts). Unlinking the last way to
-  sign in is refused.
+  email is verified too and the provider does not merely assume verified
+  emails (else `account_exists`). Unverified emails never link and never
+  create accounts. New accounts follow the registration policy (an invite
+  passed to the flow counts). Unlinking the last way to sign in is
+  refused. A provider sign-in clears the lockout of the account that
+  actually signed in (after any second factor), never of the address the
+  provider claims.
+- **Remaining trust boundary**: instance admins configure providers, so an
+  instance admin (or whoever controls a configured identity provider) can
+  still create accounts and, through group mappings, grant up to Admin in
+  the default org to identities it vouches for. It cannot take over
+  existing accounts or grant Owner. Treat `instance:auth_providers` as
+  highly privileged and only configure identity providers you trust as
+  much as an org Admin.
 
 ### API tokens
 
@@ -408,12 +471,21 @@ decides. Everything below produces that identity.
   instances): per account (keyed by a hash of the attempted email, so
   unknown accounts lock identically) after `auth.lockout_threshold` (5)
   failures, and per client network (IPv6 /64) after
-  `auth.lockout_ip_threshold` (50). Locks start at 1 minute and double up to
+  `auth.lockout_ip_threshold` (50); and per user for second factors (same
+  threshold as accounts: TOTP, recovery code, passkey step,
+  re-authentication by code). Locks start at 1 minute and double up to
   `auth.lockout_max` (1 hour); counters reset after `auth.lockout_window`
-  (1 hour) without failures; success clears the account counter. Locked
-  requests get `429` (`reason: locked`, `Retry-After`) before any password
-  is checked. Password, TOTP, recovery-code, passkey, re-authentication and
-  setup-token failures all count.
+  (1 hour) without failures. Only an **issued session** clears the account
+  and second-factor counters (a correct password alone does not); the
+  network counter is never cleared by a success. Password, TOTP,
+  recovery-code, passkey, re-authentication and setup-token failures all
+  count.
+- **Attempts are reserved before verification**: each attempt is counted
+  as a failure up front, under a row lock on every counter it touches, and
+  given back only if it succeeds; a locked counter answers `429` (`reason:
+  locked`, `Retry-After`) before any password or code is checked.
+  Concurrent requests therefore cannot all pass the check before the first
+  failure is recorded: at most the threshold is verified per lock period.
 - **Brute-force alerts**: reaching a threshold records
   `auth.brute_force_detected` and mails the account owner and the instance
   admins (admins only for existing accounts and network-wide attacks).
@@ -421,35 +493,45 @@ decides. Everything below produces that identity.
   (`invalid_credentials`) whether the account exists, the password is wrong
   or the account is disabled; unknown accounts still cost one argon2
   verification. Forgot-password and resend-verification always answer
-  `202`; sign-up answers `202` for an existing email. Token comparisons
+  `202`. Sign-up never signs in and answers the same status and body for
+  new and existing addresses in every registration mode (`202`,
+  `verification_required` or `sign_in`, decided only by the instance's
+  settings and the invite). Token comparisons
   (setup, CSRF, TOTP, binding cookie) are constant time.
 
 ### Security notifications
 
 Mailed (when a mail provider is configured): new sign-in from a device/IP
-not seen in 90 days (`auth.notify_new_sign_in`), two-factor disabled (last
-factor removed), API token created, repeated failed sign-ins. Messages are
+not seen in 90 days (`auth.notify_new_sign_in`), a new sign-in method
+added (authenticator app or passkey), two-factor disabled (last factor
+removed), API token created, repeated failed sign-ins (password or second
+factor). Messages are
 queued in the same transaction as the change.
 
-### Account recovery: `kubeify-server admin reset`
+### Account recovery: `kubeify admin reset`
 
-Run on the host, inside the server container (the CLI will wrap it as
-`kubeify admin reset` via `docker exec`):
+Run on the host as root:
 
 ```sh
-docker exec kubeify-server kubeify-server admin list-admins
-docker exec kubeify-server kubeify-server admin reset --email owner@example.com \
+sudo kubeify admin list-admins [--json]
+sudo kubeify admin reset --email owner@example.com \
     [--disable-2fa] [--remove-passkeys] [--keep-sessions] [--json]
 ```
 
-It needs no credential beyond access to the container (root on the host
-already controls Kubeify) and, in one transaction audited as `system`
+The CLI runs `kubeify-server admin reset ... --json` (or `list-admins
+--json`) inside the running `kubeify-server` container through the Docker
+API (an exec as the container's user, with its environment and secrets)
+and prints the reset link and its expiry to the terminal only (never to
+the install log). It refuses to run without root.
+
+It needs no credential beyond root on the host (which already controls
+Kubeify) and, in one transaction audited as `system`
 (`auth.admin_reset`): issues a single-use password reset link (1 hour,
 printed as `{public_base_url}/reset-password#token=kbr_...` and as the bare
 token), signs the user out everywhere (unless `--keep-sessions`), clears the
 account lockout, re-enables a disabled account, re-enables password
 sign-in if it was turned off, and optionally removes TOTP + recovery codes
-and passkeys. `--json` prints `{user_id, email, reset_url, reset_token,
+and passkeys; it also clears the second-factor lockout. `--json` prints `{user_id, email, reset_url, reset_token,
 expires_at, sessions_revoked, two_factor_disabled, passkeys_removed,
 account_enabled, password_sign_in_enabled}`. Exit code 0 on success, 1 on
 failure (unknown email, database unreachable).
@@ -525,7 +607,7 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 |---|---|---|
 | Authentication, sessions, API tokens | built (above); job routes stay **dev-only** (`server.dev_endpoints`) until jobs are scoped to orgs | Phase 10: full review of the auth flows |
 | Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
-| Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
+| Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
 | Host firewall | not managed | Phase 1–2: nftables/ufw, shown to the user |
 | Node identity | none | Phase 2: internal CA, mTLS agent gRPC, key rotation |
 | Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |

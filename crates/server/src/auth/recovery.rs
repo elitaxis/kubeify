@@ -129,6 +129,7 @@ pub async fn admin_reset(
         db::revoke_user_sessions(&mut *tx, user.id, None, "admin_reset").await?
     };
     db::clear_key(&mut *tx, &throttle::account_key(&user.email)).await?;
+    db::clear_key(&mut *tx, &throttle::second_factor_key(user.id)).await?;
     let account_enabled = user.status == UserStatus::Disabled;
     if account_enabled {
         tenancy::set_user_status(&mut *tx, user.id, UserStatus::Active).await?;

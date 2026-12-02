@@ -1,8 +1,7 @@
 //! Command-line definition.
 //!
-//! `join` (Phase 2) and `admin reset` (needs the auth schema) are accepted
-//! so documented command lines parse, and explain that they are not
-//! available yet. `restore` arrives in Phase 7.
+//! `join` (Phase 2) is accepted so documented command lines parse, and
+//! explains that it is not available yet. `restore` arrives in Phase 7.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -52,7 +51,8 @@ pub enum Command {
     /// Add this server to an existing Kubeify installation (not available
     /// yet).
     Join(JoinArgs),
-    /// Administrative recovery commands (not available yet).
+    /// Account recovery on this server (root): reset a locked-out account,
+    /// list instance admins.
     Admin(AdminArgs),
 }
 
@@ -135,8 +135,33 @@ pub struct AdminArgs {
 /// `kubeify admin <command>`.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Recover access when the owner is locked out (not available yet).
-    Reset,
+    /// Recover a locked-out account: prints a single-use password reset
+    /// link (1 hour), signs the user out everywhere, clears their sign-in
+    /// lockout and re-enables the account and password sign-in if needed.
+    /// Runs `kubeify-server admin reset` inside the server container.
+    Reset {
+        /// The account's email address.
+        #[arg(long)]
+        email: String,
+        /// Also remove the authenticator app (TOTP) and recovery codes.
+        #[arg(long = "disable-2fa")]
+        disable_2fa: bool,
+        /// Also remove every passkey.
+        #[arg(long)]
+        remove_passkeys: bool,
+        /// Keep the account's existing sessions signed in.
+        #[arg(long)]
+        keep_sessions: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the instance admins (whose account to reset).
+    ListAdmins {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `kubeify install`.
@@ -308,7 +333,34 @@ mod tests {
             Cli::try_parse_from(["kubeify", "join", "--token", "x", "--server", "10.0.0.1"])
                 .is_ok()
         );
-        assert!(Cli::try_parse_from(["kubeify", "admin", "reset"]).is_ok());
+        // `admin reset` needs the account's email.
+        assert!(Cli::try_parse_from(["kubeify", "admin", "reset"]).is_err());
+        let cli = Cli::try_parse_from([
+            "kubeify",
+            "admin",
+            "reset",
+            "--email",
+            "owner@example.com",
+            "--disable-2fa",
+            "--remove-passkeys",
+        ])
+        .unwrap();
+        let Command::Admin(AdminArgs {
+            command:
+                AdminCommand::Reset {
+                    email,
+                    disable_2fa,
+                    remove_passkeys,
+                    keep_sessions,
+                    json,
+                },
+        }) = cli.command
+        else {
+            panic!("{:?}", cli.command)
+        };
+        assert_eq!(email, "owner@example.com");
+        assert!(disable_2fa && remove_passkeys && !keep_sessions && !json);
+        assert!(Cli::try_parse_from(["kubeify", "admin", "list-admins", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kubeify", "restore"]).is_err());
     }
 }

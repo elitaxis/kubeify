@@ -24,8 +24,9 @@
 //!   [`extdb`]: `--database-url` probing and redaction.
 //! - [`commands`]: the subcommands.
 //!
-//! Later phases implement `join` (Phase 2), `admin reset` (with the auth
-//! schema) and `restore` (Phase 7).
+//! `admin reset` / `admin list-admins` wrap `kubeify-server admin` inside
+//! the server container. Later phases implement `join` (Phase 2) and
+//! `restore` (Phase 7).
 
 pub mod cli;
 pub mod commands;

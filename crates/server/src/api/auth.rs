@@ -243,19 +243,24 @@ pub async fn complete_setup(
         }
         setup::Status::Available => {}
     }
-    state.auth.throttle.check(&state, None, meta.ip).await?;
     let expected = setup::expected_hash(&state).ok_or_else(|| {
         ApiError::from(CoreError::PreconditionFailed(
             "no setup token is configured".to_owned(),
         ))
     })?;
+    let attempt = state
+        .auth
+        .throttle
+        .reserve(&state, None, None, meta.ip)
+        .await?;
     if !setup::token_matches(req.token.expose(), &expected) {
-        throttle::record_failure(&state, None, "setup_token", &meta).await?;
+        attempt.failed(&state, None, "setup_token", &meta).await?;
         return Err(auth::with_reason(
             ApiError::new(ErrorCode::Unauthenticated, "The setup token is incorrect."),
             "invalid_setup_token",
         ));
     }
+    attempt.release(&state).await?;
     let mut fields = Fields::default();
     let email = parse_email_field(&mut fields, "email", &req.email);
     let display = fields.check("display_name", DisplayName::parse(&req.display_name));
@@ -287,6 +292,8 @@ pub async fn complete_setup(
     .await?;
     db::set_password_hash(&mut *tx, user.id, &hash).await?;
     let org = crate::tenancy::bootstrap_first_owner(&mut tx, &user, &req.org_name, &meta).await?;
+    // Persisted, so setup stays closed even if every org is deleted later.
+    db::mark_setup_completed(&mut *tx).await?;
     audit::record(
         &mut tx,
         &auth::user_principal(user.id),
@@ -485,10 +492,12 @@ pub async fn login(
     if email.is_empty() || email.len() > 254 {
         return Err(auth::invalid_credentials());
     }
-    state
+    // Counted as a failure before the (slow) password check, so concurrent
+    // guesses cannot all pass the lockout check first.
+    let attempt = state
         .auth
         .throttle
-        .check(&state, Some(&email), meta.ip)
+        .reserve(&state, Some(&email), None, meta.ip)
         .await?;
     let user = tenancy::find_user_by_email(&state.pool, &email).await?;
     let hash = match &user {
@@ -503,10 +512,16 @@ pub async fn login(
     let user = match user {
         Some(u) if verified.ok && u.status == UserStatus::Active => u,
         _ => {
-            throttle::record_failure(&state, Some(&email), "password", &meta).await?;
+            attempt
+                .failed(&state, Some(&email), "password", &meta)
+                .await?;
             return Err(auth::invalid_credentials());
         }
     };
+    // A correct password gives the attempt back but does not clear the
+    // account counter: wrong second factors count there too, and only an
+    // issued session clears it.
+    attempt.release(&state).await?;
     if verified.needs_rehash
         && let Ok(h) = state.auth.hasher.hash(&req.password).await
     {
@@ -520,10 +535,16 @@ pub async fn login(
             "email_not_verified",
         ));
     }
-    state.auth.throttle.succeed(&state, &user.email).await?;
     let mut tx = state.pool.begin().await.map_err(db_err)?;
     let result = login::after_first_factor(&state, &mut tx, &user, "password", &meta).await?;
     tx.commit().await.map_err(db_err)?;
+    if let SignIn::Session(_) = result {
+        state
+            .auth
+            .throttle
+            .succeed(&state, &user.email, user.id)
+            .await?;
+    }
     Ok(sign_in_response(&state, &result, &user))
 }
 
@@ -576,10 +597,12 @@ pub async fn login_mfa(
     }
     .filter(|u| u.status == UserStatus::Active)
     .ok_or_else(login::invalid_challenge)?;
-    state
+    // Counts against the account, the user's second factor and the network
+    // before the code is checked (a correct password never resets these).
+    let attempt = state
         .auth
         .throttle
-        .check(&state, Some(&user.email), meta.ip)
+        .reserve(&state, Some(&user.email), Some(user.id), meta.ip)
         .await?;
     let st: MfaState = serde_json::from_value(ch.state.clone()).unwrap_or_default();
     let ok = match req.method {
@@ -610,9 +633,12 @@ pub async fn login_mfa(
             db::consume_challenge(&mut *tx, ch.id).await?;
         }
         tx.commit().await.map_err(db_err)?;
-        throttle::record_failure(&state, Some(&user.email), &method, &meta).await?;
+        attempt
+            .failed(&state, Some(&user.email), &method, &meta)
+            .await?;
         return Err(invalid_code());
     }
+    attempt.release(&state).await?;
     db::consume_challenge(&mut *tx, ch.id).await?;
     if req.method == MfaMethod::RecoveryCode {
         let left = db::count_recovery_codes(&mut *tx, user.id).await?;
@@ -633,7 +659,11 @@ pub async fn login_mfa(
     methods.push(method);
     let issued = session::start(&state, &mut tx, &user, &methods, &meta).await?;
     tx.commit().await.map_err(db_err)?;
-    state.auth.throttle.succeed(&state, &user.email).await?;
+    state
+        .auth
+        .throttle
+        .succeed(&state, &user.email, user.id)
+        .await?;
     Ok(signed_in(&state, &issued, &user, StatusCode::OK))
 }
 
@@ -778,7 +808,11 @@ pub async fn passkey_verify(
     ApiJson(req): ApiJson<PasskeyVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let rp = passkeys_usable(&state).await?.clone();
-    state.auth.throttle.check(&state, None, meta.ip).await?;
+    let attempt = state
+        .auth
+        .throttle
+        .reserve(&state, None, None, meta.ip)
+        .await?;
     let rejected = || {
         auth::with_reason(
             ApiError::new(ErrorCode::Unauthenticated, "The passkey was not accepted."),
@@ -816,9 +850,10 @@ pub async fn passkey_verify(
     }
     .await;
     let Some((row, updated)) = verified else {
-        throttle::record_failure(&state, None, "passkey", &meta).await?;
+        attempt.failed(&state, None, "passkey", &meta).await?;
         return Err(rejected());
     };
+    attempt.release(&state).await?;
     let user = tenancy::get_user(&state.pool, row.user_id)
         .await?
         .filter(|u| u.status == UserStatus::Active)
@@ -827,7 +862,11 @@ pub async fn passkey_verify(
     db::passkey_used(&mut *tx, row.id, updated.as_ref()).await?;
     let issued = session::start(&state, &mut tx, &user, &["passkey".to_owned()], &meta).await?;
     tx.commit().await.map_err(db_err)?;
-    state.auth.throttle.succeed(&state, &user.email).await?;
+    state
+        .auth
+        .throttle
+        .succeed(&state, &user.email, user.id)
+        .await?;
     Ok(signed_in(&state, &issued, &user, StatusCode::OK))
 }
 
@@ -849,12 +888,14 @@ pub struct SignupRequest {
     pub invite_token: Option<String>,
 }
 
-/// Sign-up outcome when no session is created.
+/// Outcome of a request that never reveals whether an account exists.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Accepted {
-    /// `verification_required`: check your email (also returned when the
-    /// email is already registered, so sign-up cannot be used to find
-    /// accounts).
+    /// Sign-up: `verification_required` (check your email for a link) or
+    /// `sign_in` (sign in with the email and password just chosen). The
+    /// value depends only on the instance's settings and the invite, never
+    /// on whether the email is already registered. Other routes:
+    /// `sent_if_applicable`.
     pub status: String,
 }
 
@@ -900,16 +941,18 @@ async fn send_verification(
     .await
 }
 
-/// Self sign-up, subject to the registration policy (disabled by default).
-/// With an invite addressed to the email, the account is created and
-/// signed in (`201`). Otherwise a verification email is sent and the
-/// answer is `202` (also when the email is already registered).
+/// Self sign-up, subject to the registration policy (public sign-up is
+/// disabled by default; a valid invite addressed to the email always
+/// works). Never signs in and never reveals whether the email is already
+/// registered: the answer is `202` with `status: verification_required`
+/// (a link was mailed; without an invite, when mail is configured) or
+/// `status: sign_in` (the account can be used now: sign in with
+/// `POST /auth/login`), identical for new and existing addresses.
 #[utoipa::path(
     post, path = "/api/v1/auth/signup", tag = "auth", operation_id = "signup",
     request_body = SignupRequest,
     responses(
-        (status = 201, description = "Account created and signed in.", body = SignInResponse),
-        (status = 202, description = "Verification email sent.", body = Accepted),
+        (status = 202, description = "Accepted (`status: verification_required` or `sign_in`).", body = Accepted),
         (status = 403, description = "Registration closed (`reason: registration_closed`).", body = Problem, content_type = "application/problem+json"),
         (status = 412, description = "Email verification needed but mail is not configured.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input (password policy codes).", body = Problem, content_type = "application/problem+json"),
@@ -951,14 +994,6 @@ pub async fn signup(
             "registration_closed",
         ));
     }
-    // After the policy check, so the answer for an existing email does not
-    // differ from a new one.
-    if tenancy::find_user_by_email(&mut *tx, &email)
-        .await?
-        .is_some()
-    {
-        return Ok(accepted("verification_required"));
-    }
     let mail_ready =
         state.keyring.is_configured() && kubeify_db::mail::get(&mut *tx).await?.is_some();
     let open = settings.registration_mode == kubeify_core::registration::RegistrationMode::Open;
@@ -970,6 +1005,20 @@ pub async fn signup(
             ),
             "mail_not_configured",
         ));
+    }
+    // Decided before looking the email up, so new and existing addresses
+    // get the same answer.
+    let must_verify = !has_invite && mail_ready;
+    let outcome = if must_verify {
+        "verification_required"
+    } else {
+        "sign_in"
+    };
+    if tenancy::find_user_by_email(&mut *tx, &email)
+        .await?
+        .is_some()
+    {
+        return Ok(accepted(outcome));
     }
     let user = match tenancy::create_user(
         &mut *tx,
@@ -983,7 +1032,7 @@ pub async fn signup(
     .await
     {
         Ok(u) => u,
-        Err(e) if e.unique_violation().is_some() => return Ok(accepted("verification_required")),
+        Err(e) if e.unique_violation().is_some() => return Ok(accepted(outcome)),
         Err(e) => return Err(e.into()),
     };
     db::set_password_hash(&mut *tx, user.id, &hash).await?;
@@ -1002,18 +1051,14 @@ pub async fn signup(
     if mail_ready {
         send_verification(&state, &mut tx, &user).await?;
     }
-    if has_invite || !mail_ready {
-        if let (true, Some(token)) = (has_invite, req.invite_token.as_deref()) {
-            crate::tenancy::accept_invite(&mut tx, token, &user, &meta).await?;
-        }
-        let issued =
-            session::start(&state, &mut tx, &user, &["password".to_owned()], &meta).await?;
-        tx.commit().await.map_err(db_err)?;
-        return Ok(signed_in(&state, &issued, &user, StatusCode::CREATED));
+    if let (true, Some(token)) = (has_invite, req.invite_token.as_deref()) {
+        crate::tenancy::accept_invite(&mut tx, token, &user, &meta).await?;
     }
-    db::set_must_verify_email(&mut *tx, user.id, true).await?;
+    if must_verify {
+        db::set_must_verify_email(&mut *tx, user.id, true).await?;
+    }
     tx.commit().await.map_err(db_err)?;
-    Ok(accepted("verification_required"))
+    Ok(accepted(outcome))
 }
 
 /// A single-use token from an emailed link.

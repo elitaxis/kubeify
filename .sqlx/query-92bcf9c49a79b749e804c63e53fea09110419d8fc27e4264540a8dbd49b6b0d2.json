@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE auth_throttle SET\n               failures = GREATEST(failures - 1, 0),\n               locked_until = CASE WHEN $2::timestamptz IS NOT NULL AND locked_until = $2\n                                   THEN $3 ELSE locked_until END\n           WHERE key = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "92bcf9c49a79b749e804c63e53fea09110419d8fc27e4264540a8dbd49b6b0d2"
+}

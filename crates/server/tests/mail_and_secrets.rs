@@ -414,3 +414,38 @@ async fn concurrent_first_use_creates_one_data_key() {
     }
     assert_eq!(ids.len(), 1, "all instances share one active key");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_org_keys_are_evicted_from_memory() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let ring = Keyring::new(db.pool.clone(), Some(mk(1)), vec![]);
+    let org = kubeify_db::tenancy::create_org(&db.pool, "gone", "Gone", false)
+        .await
+        .unwrap()
+        .id;
+    let other = kubeify_db::tenancy::create_org(&db.pool, "kept", "Kept", false)
+        .await
+        .unwrap()
+        .id;
+    let ctx = SecretContext::org(org, "env");
+    let kept = SecretContext::org(other, "env");
+    let ct = ring.encrypt(&ctx, b"bye").await.unwrap();
+    let ct_kept = ring.encrypt(&kept, b"stay").await.unwrap();
+    // The org (and with it its data keys) is deleted.
+    kubeify_db::tenancy::delete_org(&db.pool, org)
+        .await
+        .unwrap();
+    // Still decryptable from the in-memory cache until evicted...
+    assert!(ring.decrypt(&ctx, &ct).await.is_ok());
+    ring.forget_owner(KeyOwner::Org(org));
+    // ...then crypto-shredded for real.
+    assert!(matches!(
+        ring.decrypt(&ctx, &ct).await,
+        Err(CryptoError::UnknownKey(_))
+    ));
+    // Other owners are untouched.
+    assert_eq!(
+        ring.decrypt(&kept, &ct_kept).await.unwrap().expose(),
+        b"stay"
+    );
+}

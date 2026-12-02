@@ -386,12 +386,13 @@ pub fn apply(
             } => exec.fetch(url).and_then(|bytes| {
                 let text = String::from_utf8(bytes)
                     .map_err(|_| Error::Invalid(format!("{url} is not an armored key")))?;
-                pgp::verify(&text, fingerprint).map_err(|e| {
+                // Only the verified key is written, never the download.
+                let key = pgp::verified_key(&text, fingerprint).map_err(|e| {
                     Error::Conflict(format!(
                         "refusing the signing key from {url}: {e}. Nothing from this repository was installed"
                     ))
                 })?;
-                exec.write(dest, text.as_bytes())
+                exec.write(dest, key.as_bytes())
             }),
             Action::Write { path, contents } => exec.write(path, contents.as_bytes()),
         };
@@ -537,6 +538,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         log: RefCell<Vec<String>>,
+        written: RefCell<Vec<(String, Vec<u8>)>>,
         key: Option<String>,
         fail_on: Option<String>,
     }
@@ -554,10 +556,13 @@ mod tests {
             self.log.borrow_mut().push(format!("fetch {url}"));
             Ok(self.key.clone().unwrap_or_default().into_bytes())
         }
-        fn write(&self, path: &Path, _contents: &[u8]) -> Result<()> {
+        fn write(&self, path: &Path, contents: &[u8]) -> Result<()> {
             self.log
                 .borrow_mut()
                 .push(format!("write {}", path.display()));
+            self.written
+                .borrow_mut()
+                .push((path.display().to_string(), contents.to_vec()));
             Ok(())
         }
     }
@@ -693,6 +698,45 @@ mod tests {
         let log = exec.log.borrow();
         assert!(!log.iter().any(|l| l.starts_with("write")), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("docker-ce")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_key_download_with_a_second_block_is_refused() {
+        let (_, rem, _) = planned(&fresh_debian()).await;
+        let docker = &rem[0];
+        let exec = Recorder {
+            key: Some(format!(
+                "{}\n{}",
+                include_str!("testdata/docker-debian.asc"),
+                include_str!("testdata/docker-rhel.asc")
+            )),
+            ..Recorder::default()
+        };
+        let err = apply(docker, &exec, &Cell::new(false), &|_| {}).unwrap_err();
+        assert!(err.to_string().contains("outside the key block"), "{err}");
+        let log = exec.log.borrow();
+        assert!(!log.iter().any(|l| l.starts_with("write")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("docker-ce")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn only_the_verified_key_is_written() {
+        let (_, rem, _) = planned(&fresh_debian()).await;
+        let original = include_str!("testdata/docker-debian.asc");
+        let exec = Recorder {
+            // Surrounding whitespace is tolerated, but not written back.
+            key: Some(format!("\n\n{original}\n\n")),
+            ..Recorder::default()
+        };
+        apply(&rem[0], &exec, &Cell::new(false), &|_| {}).unwrap();
+        let written = exec.written.borrow();
+        let (path, key) = &written[0];
+        assert_eq!(path, "/etc/apt/keyrings/docker.asc");
+        let key = std::str::from_utf8(key).unwrap();
+        assert_eq!(
+            key,
+            crate::pgp::armor(&crate::pgp::dearmor(original).unwrap())
+        );
     }
 
     #[tokio::test]

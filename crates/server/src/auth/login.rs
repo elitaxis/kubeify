@@ -318,29 +318,41 @@ pub async fn reauthenticate(
         )
     };
     if let Some(pw) = &proof.current_password {
-        state
+        let attempt = state
             .auth
             .throttle
-            .check(state, Some(&user.email), meta.ip)
+            .reserve(state, Some(&user.email), None, meta.ip)
             .await?;
         let hash = db::password_hash(&state.pool, user.id).await?;
         let v = state.auth.hasher.verify(pw, hash.as_deref()).await?;
         if v.ok {
+            attempt.release(state).await?;
             return Ok(());
         }
-        super::throttle::record_failure(state, Some(&user.email), "reauth_password", meta).await?;
+        attempt
+            .failed(state, Some(&user.email), "reauth_password", meta)
+            .await?;
         return Err(failed());
     }
     if let Some(code) = &proof.totp_code {
+        let attempt = state
+            .auth
+            .throttle
+            .reserve(state, Some(&user.email), Some(user.id), meta.ip)
+            .await?;
         let mut conn = state
             .pool
             .acquire()
             .await
             .map_err(kubeify_db::DbError::from)?;
         if check_totp(state, &mut conn, user.id, code, false).await? {
+            attempt.release(state).await?;
             return Ok(());
         }
-        super::throttle::record_failure(state, Some(&user.email), "reauth_totp", meta).await?;
+        drop(conn);
+        attempt
+            .failed(state, Some(&user.email), "reauth_totp", meta)
+            .await?;
         return Err(failed());
     }
     if session.is_fresh() {

@@ -1060,3 +1060,265 @@ async fn audit_log_is_append_only_with_retention() {
     assert_eq!(rows[0].request_id.as_deref(), Some("req-9"));
     assert_eq!(rows[0].metadata["name"], "env:DATABASE_URL");
 }
+
+/// An environment-scoped member can navigate to their environment (org →
+/// project → environment) and sees nothing else; visibility grants no
+/// permission on the project itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn environment_scoped_members_can_navigate_to_their_environment() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let p = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop", "environments": ["production", "staging"]}),
+        )
+        .await,
+        201,
+    );
+    let other = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Other"}),
+        )
+        .await,
+        201,
+    );
+    let pid = p["project"]["id"].as_str().unwrap().to_owned();
+    let prod = p["environments"][0]["id"].as_str().unwrap().to_owned();
+    let staging = p["environments"][1]["id"].as_str().unwrap().to_owned();
+    let other_id = other["project"]["id"].as_str().unwrap().to_owned();
+    let viewer = user(&db, "env-viewer@example.com").await;
+    expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/members"),
+            json!({"user_id": viewer.id, "role_id": role_id(BuiltinRole::Viewer),
+                   "project_id": pid, "environment_id": staging}),
+        )
+        .await,
+        201,
+    );
+    let v = Api::new(&s, Some(&viewer));
+
+    // The org and the containing project are listed; other projects aren't.
+    expect(&v.get(&format!("/api/v1/orgs/{org}")).await, 200);
+    let projects = expect(&v.get(&format!("/api/v1/orgs/{org}/projects")).await, 200);
+    let ids: Vec<&str> = projects["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [pid.as_str()]);
+    // The project opens, showing only the granted environment.
+    let detail = expect(&v.get(&format!("/api/v1/projects/{pid}")).await, 200);
+    let envs: Vec<&str> = detail["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(envs, [staging.as_str()]);
+    let list = expect(
+        &v.get(&format!("/api/v1/projects/{pid}/environments")).await,
+        200,
+    );
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["id"], staging.as_str());
+    expect(
+        &v.get(&format!("/api/v1/environments/{staging}")).await,
+        200,
+    );
+    expect(&v.get(&format!("/api/v1/environments/{prod}")).await, 404);
+    expect(&v.get(&format!("/api/v1/projects/{other_id}")).await, 404);
+    // Permissions resolve at the environment, and are empty at the project.
+    let at_env = expect(
+        &v.get(&format!(
+            "/api/v1/me/permissions?org_id={org}&project_id={pid}&environment_id={staging}"
+        ))
+        .await,
+        200,
+    );
+    assert!(
+        at_env["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("project:read"))
+    );
+    let at_project = expect(
+        &v.get(&format!(
+            "/api/v1/me/permissions?org_id={org}&project_id={pid}"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(at_project["permissions"], json!([]));
+    // Visibility is not permission.
+    let r = expect(
+        &v.patch(
+            &format!("/api/v1/projects/{pid}"),
+            json!({"description": "x"}),
+        )
+        .await,
+        403,
+    );
+    assert!(r["detail"].as_str().unwrap().contains("project:update"));
+    expect(
+        &v.post(
+            &format!("/api/v1/projects/{pid}/environments"),
+            json!({"name": "dev"}),
+        )
+        .await,
+        403,
+    );
+    s.shutdown().await;
+}
+
+/// The last-owner rule counts *active* owners that remain: a disabled
+/// owner's membership can be removed while another active owner exists,
+/// and the org never ends up without an active owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_owner_rule_counts_active_owners() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let second = user(&db, "second-owner@example.com").await;
+    let m = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/members"),
+            json!({"user_id": second.id, "role_id": role_id(BuiltinRole::Owner)}),
+        )
+        .await,
+        201,
+    );
+    let second_membership = m["id"].as_str().unwrap().to_owned();
+    tenancy::set_user_status(&db.pool, second.id, UserStatus::Disabled)
+        .await
+        .unwrap();
+    let members = expect(&o.get(&format!("/api/v1/orgs/{org}/members")).await, 200);
+    let own_membership = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"]["id"] == json!(owner.id))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The only active owner can't leave or be demoted (the disabled one
+    // doesn't count)...
+    expect(
+        &o.delete(&format!("/api/v1/memberships/{own_membership}"), None)
+            .await,
+        409,
+    );
+    expect(
+        &o.patch(
+            &format!("/api/v1/memberships/{own_membership}"),
+            json!({"role_id": role_id(BuiltinRole::Admin)}),
+        )
+        .await,
+        409,
+    );
+    // ...but the disabled owner's membership can be removed.
+    expect(
+        &o.delete(&format!("/api/v1/memberships/{second_membership}"), None)
+            .await,
+        204,
+    );
+    assert_eq!(
+        tenancy::count_org_owners(&db.pool, kubeify_core::OrgId::from_uuid(org))
+            .await
+            .unwrap(),
+        1
+    );
+    s.shutdown().await;
+}
+
+/// Revoking an invite needs the same rights as granting its role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_an_invite_needs_the_roles_permissions() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let admin = user(&db, "admin@example.com").await;
+    expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/members"),
+            json!({"user_id": admin.id, "role_id": role_id(BuiltinRole::Admin)}),
+        )
+        .await,
+        201,
+    );
+    let invite = |email: &str, role: BuiltinRole| {
+        let o = o.clone();
+        let body = json!({"email": email, "role_id": role_id(role)});
+        async move {
+            expect(
+                &o.post(&format!("/api/v1/orgs/{org}/invites"), body).await,
+                201,
+            )["invite"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let owner_invite = invite("future-owner@example.com", BuiltinRole::Owner).await;
+    let viewer_invite = invite("viewer@example.com", BuiltinRole::Viewer).await;
+    let a = Api::new(&s, Some(&admin));
+    // An Admin (member:manage, but not owner:manage) cannot revoke an
+    // Owner invite...
+    let r = expect(
+        &a.delete(&format!("/api/v1/invites/{owner_invite}"), None)
+            .await,
+        403,
+    );
+    assert!(
+        r["detail"].as_str().unwrap().contains("owner:manage"),
+        "{r}"
+    );
+    // ...but can revoke one for a role they could grant.
+    expect(
+        &a.delete(&format!("/api/v1/invites/{viewer_invite}"), None)
+            .await,
+        204,
+    );
+    expect(
+        &o.delete(&format!("/api/v1/invites/{owner_invite}"), None)
+            .await,
+        204,
+    );
+    s.shutdown().await;
+}
+
+/// Two concurrent deletions of the last two orgs: exactly one succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_org_deletions_keep_one_org() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start(&db, &[]).await;
+    let (owner, org) = first_owner(&db).await;
+    let o = Api::new(&s, Some(&owner));
+    let org2 = expect(
+        &o.post("/api/v1/orgs", json!({"name": "Second"})).await,
+        201,
+    );
+    let org2id = org2["id"].as_str().unwrap().to_owned();
+    let first = expect(&o.get(&format!("/api/v1/orgs/{org}")).await, 200);
+    let (p1, p2) = (
+        format!("/api/v1/orgs/{org}"),
+        format!("/api/v1/orgs/{org2id}"),
+    );
+    let (a, b) = tokio::join!(
+        o.delete(&p1, Some(json!({"confirm": first["slug"]}))),
+        o.delete(&p2, Some(json!({"confirm": "second"}))),
+    );
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [204, 409], "{a:?} {b:?}");
+    assert_eq!(tenancy::count_orgs(&db.pool).await.unwrap(), 1);
+    s.shutdown().await;
+}

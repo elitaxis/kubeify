@@ -346,19 +346,27 @@ pub struct TotpEnrollment {
 }
 
 /// Starts TOTP enrollment (confirm with `POST /me/totp/confirm`).
+/// Re-authentication required (current password or, within 10 minutes of
+/// signing in, nothing).
 #[utoipa::path(
     post, path = "/api/v1/me/totp", tag = "account", operation_id = "startTotp",
+    request_body = Reauth,
     responses(
         (status = 200, description = "Scan this secret.", body = TotpEnrollment),
+        (status = 403, description = "Re-authentication failed or required.", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "TOTP is already enabled.", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "Secrets encryption is not configured.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn start_totp(
     State(state): State<AppState>,
-    SessionCaller { caller, .. }: SessionCaller,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<Reauth>,
 ) -> Result<Json<TotpEnrollment>, ApiError> {
     let user = me(&state, &caller).await?;
+    // Adding a sign-in factor to someone else's session would let a thief
+    // keep access after the password changes.
+    login::reauthenticate(&state, &user, &session, &req, &caller.meta).await?;
     let secret = totp::generate_secret()?;
     let sealed = state
         .keyring
@@ -436,6 +444,13 @@ pub async fn confirm_totp(
     }
     let (codes, hashes) = totp::generate_recovery_codes()?;
     db::replace_recovery_codes(m.conn(), user.id, &hashes).await?;
+    notify_factor_added(
+        &state,
+        m.conn(),
+        &user,
+        "an authenticator app (two-factor authentication)",
+    )
+    .await?;
     let cookies = session::rotate(&state, m.conn(), &session).await?;
     m.commit(AuditEntry::new("auth.totp_enable", user_target(&user)))
         .await?;
@@ -467,6 +482,27 @@ async fn two_factor_removal_allowed(
         ));
     }
     Ok(still)
+}
+
+async fn notify_factor_added(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    user: &User,
+    factor: &str,
+) -> Result<(), ApiError> {
+    auth::notify(
+        state,
+        conn,
+        &user.email,
+        &Template::SignInFactorAdded {
+            name: user.display_name.clone(),
+            factor: factor.to_owned(),
+            when: auth::when_now(),
+            security_url: auth::link(state, paths::SECURITY),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn notify_two_factor_disabled(
@@ -618,19 +654,25 @@ pub async fn list_passkeys(
     ))
 }
 
-/// Starts registering a passkey.
+/// Starts registering a passkey. Re-authentication required (current
+/// password, an authenticator code or, within 10 minutes of signing in,
+/// nothing).
 #[utoipa::path(
     post, path = "/api/v1/me/passkeys/options", tag = "account", operation_id = "passkeyRegistrationOptions",
+    request_body = Reauth,
     responses(
         (status = 200, description = "Options for navigator.credentials.create().", body = PasskeyOptions),
+        (status = 403, description = "Re-authentication failed or required.", body = Problem, content_type = "application/problem+json"),
         (status = 412, description = "Passkeys unavailable.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn passkey_registration_options(
     State(state): State<AppState>,
     SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<Reauth>,
 ) -> Result<Response, ApiError> {
     let user = me(&state, &caller).await?;
+    login::reauthenticate(&state, &user, &session, &req, &caller.meta).await?;
     if !db::get_settings(&state.pool).await?.passkeys_enabled {
         return Err(auth::with_reason(
             ApiError::new(
@@ -771,6 +813,13 @@ pub async fn register_passkey(
         }
         Err(e) => return Err(e.into()),
     };
+    notify_factor_added(
+        &state,
+        m.conn(),
+        &user,
+        &format!("a passkey named \"{name}\""),
+    )
+    .await?;
     let cookies = session::rotate(&state, m.conn(), &session).await?;
     m.commit(
         AuditEntry::new(

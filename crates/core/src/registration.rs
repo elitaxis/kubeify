@@ -4,6 +4,11 @@
 //! The authentication layer calls [`RegistrationPolicy::check`] on every
 //! sign-up (password, OAuth/OIDC first login) and on invite acceptance by
 //! someone without an account.
+//!
+//! Public registration and invites are separate (spec §2): the mode only
+//! governs sign-up **without** an invite. A valid, pending invite always
+//! allows creating an account for the invited email address, in every
+//! mode, because an org admin deliberately asked that person to join.
 
 use std::fmt;
 use std::str::FromStr;
@@ -14,11 +19,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistrationMode {
-    /// No new accounts at all (the default). Existing users can still
-    /// accept invites.
+    /// No public sign-up (the default). Invited people can still create
+    /// an account for the invited address.
     #[default]
     Disabled,
-    /// New accounts only through a valid invite.
+    /// New accounts only through a valid invite (same as `Disabled` for
+    /// sign-up; kept as a distinct, explicit setting).
     InviteOnly,
     /// Anyone with an email address in one of the listed domains (and
     /// anyone holding a valid invite).
@@ -95,19 +101,22 @@ pub enum RegistrationDenied {
 
 impl RegistrationPolicy {
     /// May someone with `email` create an account? `has_valid_invite` is
-    /// whether they present a valid, unexpired invite for that email.
+    /// whether they present a valid, pending invite addressed to that
+    /// email, which allows it in every mode.
     pub fn check(&self, email: &str, has_valid_invite: bool) -> Result<(), RegistrationDenied> {
+        if has_valid_invite {
+            return Ok(());
+        }
         match self.mode {
             RegistrationMode::Open => Ok(()),
             RegistrationMode::Disabled => Err(RegistrationDenied::Disabled),
-            RegistrationMode::InviteOnly if has_valid_invite => Ok(()),
             RegistrationMode::InviteOnly => Err(RegistrationDenied::InviteRequired),
             RegistrationMode::EmailDomain => {
                 let domain = email
                     .rsplit_once('@')
                     .map(|(_, d)| d.trim().to_ascii_lowercase());
                 let allowed = domain.is_some_and(|d| self.domains.contains(&d));
-                if allowed || has_valid_invite {
+                if allowed {
                     Ok(())
                 } else {
                     Err(RegistrationDenied::DomainNotAllowed)
@@ -122,10 +131,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_disabled() {
+    fn default_is_disabled_but_invites_still_work() {
         let p = RegistrationPolicy::default();
         assert_eq!(p.mode, RegistrationMode::Disabled);
-        assert_eq!(p.check("a@b.c", true), Err(RegistrationDenied::Disabled));
+        assert_eq!(p.check("a@b.c", false), Err(RegistrationDenied::Disabled));
+        // A valid invite allows an account for the invited address.
+        assert_eq!(p.check("a@b.c", true), Ok(()));
+    }
+
+    #[test]
+    fn a_valid_invite_allows_sign_up_in_every_mode() {
+        for mode in RegistrationMode::ALL {
+            let p = RegistrationPolicy {
+                mode: *mode,
+                domains: vec!["example.com".into()],
+            };
+            assert_eq!(p.check("x@elsewhere.org", true), Ok(()), "{mode}");
+        }
     }
 
     #[test]
