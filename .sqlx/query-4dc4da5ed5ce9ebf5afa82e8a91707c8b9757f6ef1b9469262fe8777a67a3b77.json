@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE terminal_sessions SET last_seen_at = now(), bytes_in = $2, bytes_out = $3\n           WHERE id = $1 AND state = 'open'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4dc4da5ed5ce9ebf5afa82e8a91707c8b9757f6ef1b9469262fe8777a67a3b77"
+}

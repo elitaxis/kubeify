@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (gc_started_at IS NOT NULL AND gc_started_at > now() - interval '2 hours')\n               AS \"running!\" FROM managed_registry WHERE id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "running!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53855ef7c9c0b46704d157b1c89e0685a57e2193957b185e00d99f0f034887f8"
+}

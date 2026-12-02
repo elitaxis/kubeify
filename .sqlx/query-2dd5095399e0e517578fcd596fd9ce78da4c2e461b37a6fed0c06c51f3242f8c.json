@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_registry SET enabled = $1, server_id = $2, port = $3, updated_by = $4,\n               updated_at = now() WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Uuid",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dd5095399e0e517578fcd596fd9ce78da4c2e461b37a6fed0c06c51f3242f8c"
+}

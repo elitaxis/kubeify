@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT host(address) AS \"address!\" FROM mesh_addresses\n           WHERE server_id = $1 AND released_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "address!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "de3dc3a5e44115f9634a43fb772ab207a99b3672405cbdd36fd75764ba5a7585"
+}

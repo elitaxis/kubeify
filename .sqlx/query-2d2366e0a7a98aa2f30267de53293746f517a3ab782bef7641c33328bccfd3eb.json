@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_registry SET gc_started_at = now() WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "2d2366e0a7a98aa2f30267de53293746f517a3ab782bef7641c33328bccfd3eb"
+}

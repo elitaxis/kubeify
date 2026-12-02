@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n               UPDATE terminal_sessions SET recorded = FALSE, recording_purge_after = NULL\n               WHERE recorded AND recording_purge_after < now() RETURNING id)\n           DELETE FROM terminal_recordings WHERE session_id IN (SELECT id FROM due)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a40bd76ca1506ec3b7a91e3afe24f16d039b16782a7be9e03706a4091c25018f"
+}

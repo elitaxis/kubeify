@@ -102,6 +102,23 @@ mod b64 {
     }
 }
 
+/// The environment of one compose service (values wiped on drop).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceEnv {
+    /// `environment` of the service (after interpolation).
+    pub env: BTreeMap<String, String>,
+    /// Names in `env` that are secret.
+    pub secret_env: Vec<String>,
+}
+
+impl Drop for ServiceEnv {
+    fn drop(&mut self) {
+        for v in self.env.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
 /// The secret part of a snapshot (values wiped on drop).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecretBundle {
@@ -111,6 +128,16 @@ pub struct SecretBundle {
     pub secret_env: Vec<String>,
     /// File mounts.
     pub files: Vec<BundleFile>,
+    /// Build-time variables (build arguments, or BuildKit secrets when
+    /// secret).
+    #[serde(default)]
+    pub build_env: BTreeMap<String, String>,
+    /// Names in `build_env` that are secret.
+    #[serde(default)]
+    pub build_secret: Vec<String>,
+    /// Compose services' own environments.
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceEnv>,
 }
 
 impl Drop for SecretBundle {
@@ -118,6 +145,53 @@ impl Drop for SecretBundle {
         for v in self.env.values_mut() {
             v.zeroize();
         }
+        for v in self.build_env.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
+/// Seals a bundle for a resource.
+pub async fn seal_bundle(
+    keyring: &Keyring,
+    org: OrgId,
+    resource: ResourceId,
+    bundle: &SecretBundle,
+) -> Result<Vec<u8>, CoreError> {
+    let plain = Zeroizing::new(serde_json::to_vec(bundle).map_err(CoreError::internal)?);
+    keyring
+        .encrypt(&bundle_context(org, resource), &plain)
+        .await
+        .map_err(CoreError::from)
+}
+
+/// The non-secret description of a source (for history and diffs).
+#[must_use]
+pub fn source_summary(spec: &ResourceSpec) -> Value {
+    use kubeify_core::deploy::spec::Repository;
+    let repo = |r: &Repository| match r {
+        Repository::Git { url, git_ref } => json!({"type": "git", "url": url, "ref": git_ref}),
+        Repository::Github(_) => json!({"type": "github"}),
+    };
+    match &spec.source {
+        None => Value::Null,
+        Some(Source::Image { image }) => json!({"type": "image", "image": image}),
+        Some(Source::Git(g)) => json!({
+            "type": "git", "repository": {"type": "git", "url": g.url, "ref": g.git_ref},
+            "dockerfile": g.dockerfile, "context": g.context, "target": g.target,
+            "build_args": g.build_args,
+        }),
+        Some(Source::Dockerfile(d)) => json!({
+            "type": "dockerfile", "repository": repo(&d.repository),
+            "dockerfile": d.dockerfile, "context": d.context, "target": d.target,
+            "build_args": d.build_args,
+        }),
+        Some(Source::Compose(c)) => json!({
+            "type": "compose",
+            "repository": c.repository.as_ref().map(repo),
+            "path": c.path,
+            "inline_sha256": c.inline.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
+        }),
     }
 }
 
@@ -294,6 +368,48 @@ pub async fn build(
                 bundle.secret_env.push(v.name.clone());
             }
         }
+        if v.build && needs_build(spec) {
+            bundle.build_env.insert(v.name.clone(), v.value.clone());
+            if v.secret {
+                bundle.build_secret.push(v.name.clone());
+            }
+        }
+    }
+    // An inline compose file is checked now (a repository file once the
+    // build stage has read it).
+    if let Some(Source::Compose(c)) = &spec.source
+        && let Some(text) = &c.inline
+    {
+        let variables = resolved
+            .iter()
+            .map(|v| {
+                (
+                    v.name.clone(),
+                    kubeify_core::deploy::compose::InterpolationVar {
+                        value: v.value.clone(),
+                        secret: v.secret,
+                    },
+                )
+            })
+            .collect();
+        let policy = super::policy::effective(
+            &state.pool,
+            resource.org_id,
+            resource.project_id,
+            resource.environment_id,
+        )
+        .await?;
+        if let Err(errors) = kubeify_core::deploy::compose::parse(
+            text,
+            &kubeify_core::deploy::compose::ParseContext {
+                base_dir: String::new(),
+                has_repository: false,
+                variables,
+                policy,
+            },
+        ) {
+            return Err(unprocessable(errors));
+        }
     }
     // Files.
     let stored = db::list_files(&state.pool, resource.id).await?;
@@ -389,6 +505,8 @@ pub async fn build(
         "registry": resource.registry_username.as_ref().map(|u| json!({
             "server": resource.registry_server, "username": u
         })),
+        "source": source_summary(spec),
+        "commit": Value::Null,
     });
     let config_hash = hash_config(&config);
     let plain = Zeroizing::new(
@@ -438,6 +556,8 @@ pub fn diff(before: &Value, after: &Value) -> Value {
     for key in [
         "image",
         "image_digest",
+        "commit",
+        "source",
         "server_id",
         "ports",
         "volumes",
@@ -485,7 +605,7 @@ pub fn diff(before: &Value, after: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Whether the image source of a spec needs a build (never for now).
+/// Whether the source of a spec involves the build service.
 #[must_use]
 pub fn needs_build(spec: &ResourceSpec) -> bool {
     spec.source.as_ref().is_some_and(Source::needs_build)
@@ -534,6 +654,9 @@ mod tests {
         let b = SecretBundle {
             env: BTreeMap::from([("A".into(), "1".into())]),
             secret_env: vec!["A".into()],
+            build_env: BTreeMap::from([("NPM_TOKEN".into(), "t0ken".into())]),
+            build_secret: vec!["NPM_TOKEN".into()],
+            services: BTreeMap::new(),
             files: vec![BundleFile {
                 path: "/x".into(),
                 content: vec![0, 1, 2],

@@ -220,10 +220,15 @@ impl WireguardMesh {
         self.net
     }
 
-    fn set_endpoints(&self, nodes: &[(MeshMember, WgNode)]) {
+    /// Caches the control endpoints: control-plane nodes whose agent
+    /// reported the mesh working on their allocated address (an allocation
+    /// alone is not advertised).
+    fn set_endpoints(&self, nodes: &[(MeshMember, WgNode)], reports: &[db::ControlPlaneReport]) {
         let eps: Vec<String> = nodes
             .iter()
-            .filter(|(m, _)| m.is_control_plane)
+            .filter(|(m, n)| {
+                m.is_control_plane && super::reported_up(reports, m.server_id, n.overlay_ip)
+            })
             .map(|(_, n)| format!("{}:{MESH_CONTROL_PORT}", n.overlay_ip))
             .collect();
         if let Ok(mut e) = self.endpoints.write() {
@@ -270,7 +275,8 @@ impl WireguardMesh {
         };
         let members = db::members(&mut *conn, "wireguard").await?;
         let nodes = nodes_of(&members);
-        self.set_endpoints(&nodes);
+        let reports = db::control_plane_reports(&mut *conn).await?;
+        self.set_endpoints(&nodes, &reports);
         // The configured port is authoritative for every node.
         let port = u16::try_from(settings.listen_port).unwrap_or(self.listen_port);
         let plain: Vec<WgNode> = nodes
@@ -484,7 +490,8 @@ impl MeshAllocator for WireguardMesh {
             .into_iter()
             .filter(|(m, _)| m.server_id != server)
             .collect();
-        self.set_endpoints(&nodes);
+        let reports = db::control_plane_reports(&mut *conn).await?;
+        self.set_endpoints(&nodes, &reports);
         Ok(())
     }
 
@@ -572,7 +579,8 @@ impl MeshAllocator for WireguardMesh {
 
     async fn refresh(&self, pool: &PgPool) -> Result<(), MeshError> {
         let members = db::members(pool, "wireguard").await?;
-        self.set_endpoints(&nodes_of(&members));
+        let reports = db::control_plane_reports(pool).await?;
+        self.set_endpoints(&nodes_of(&members), &reports);
         Ok(())
     }
 

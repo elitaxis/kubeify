@@ -53,6 +53,7 @@ pub mod tls;
 pub mod traefik;
 pub mod trust;
 pub mod ui;
+pub mod workloads;
 
 pub use error::{Error, Result};
 

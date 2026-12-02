@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM log_lines WHERE resource_id = $1 AND at < $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8effcc668edbfcf62223a6f89b66b6d7afc0d67e691d107e187daedf6eaa964d"
+}

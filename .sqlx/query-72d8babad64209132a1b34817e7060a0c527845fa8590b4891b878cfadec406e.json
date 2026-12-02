@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT org_id AS \"org_id: OrgId\", mode, external_url, external_username,\n                  credentials_ciphertext, updated_by AS \"updated_by: UserId\", updated_at\n           FROM registry_settings WHERE org_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "external_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "external_url"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "external_username",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "external_username"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "credentials_ciphertext",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "credentials_ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "updated_by"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "registry_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "72d8babad64209132a1b34817e7060a0c527845fa8590b4891b878cfadec406e"
+}

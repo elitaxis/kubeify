@@ -1879,6 +1879,32 @@ pub async fn last_event_at<'e>(
     .await?)
 }
 
+/// Whether one of the server's `limit` most recent `kind` events of the
+/// last day has exactly `message` (deduplicating flapping errors).
+pub async fn recent_event_with_message<'e>(
+    e: impl PgExecutor<'e>,
+    server_id: ServerId,
+    kind: &str,
+    message: &str,
+    limit: i64,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM (
+                   SELECT message FROM server_events
+                   WHERE server_id = $1 AND kind = $2 AND at > now() - interval '1 day'
+                   ORDER BY at DESC LIMIT $4
+               ) r WHERE r.message = $3
+           ) AS "found!""#,
+        server_id as ServerId,
+        kind,
+        message,
+        limit,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Deletes events older than `before`.
 pub async fn prune_events<'e>(
     e: impl PgExecutor<'e>,
@@ -1964,6 +1990,27 @@ pub async fn cert_state<'e>(
         acked_serial: r.cert_acked_serial,
         removed: r.removed,
     }))
+}
+
+/// Certificates issued to `server` after the one with `serial` (its
+/// unacknowledged successors): how many, and when the first was issued.
+pub async fn successors_of<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    serial: &str,
+) -> Result<(i64, Option<OffsetDateTime>), DbError> {
+    let r = sqlx::query!(
+        r#"SELECT count(*) AS "n!", min(c.issued_at) AS first
+           FROM server_certificates c
+           WHERE c.server_id = $1
+             AND c.issued_at > (SELECT issued_at FROM server_certificates
+                                WHERE server_id = $1 AND serial = $2)"#,
+        server as ServerId,
+        serial,
+    )
+    .fetch_one(e)
+    .await?;
+    Ok((r.n, r.first))
 }
 
 /// Records that the agent holds the certificate `serial` — only if it is

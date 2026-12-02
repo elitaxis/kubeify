@@ -325,8 +325,12 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 
 - `GET /me` → profile, `has_password`, `two_factor {enabled, totp,
   passkeys, recovery_codes_remaining, required}`, `identities`.
-- Password: `POST /me/password {current_password, new_password}` → `200
-  {status, csrf_token}` (other sessions signed out; this one rotated).
+- Password: `POST /me/password {new_password, current_password | totp_code
+  | passkey | {}}` → `200 {status, csrf_token}` (other sessions signed out;
+  this one rotated). With a password set, `current_password` is required;
+  an account without one proves itself with a TOTP code, a passkey
+  assertion (`passkey: {challenge_token, credential}`, started with `POST
+  /me/reauth/passkey`) or, within 10 minutes of signing in, nothing (`{}`).
 - TOTP: `POST /me/totp {current_password | totp_code | {}}` (re-authentication:
   `{}` only within 10 minutes of signing in) → `{secret, otpauth_uri}`
   (render the URI as a QR code; show `secret` for manual entry) →
@@ -401,9 +405,12 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   links to an existing one automatically. The response shows `redirect_uri` to register at the
   provider and `client_secret_set` (the secret is never returned; omit it
   on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`. A provider
-  whose stored settings cannot be read is still listed (and returned by
-  `GET`) with `settings_unreadable: true` and empty `settings`; it cannot
-  be used or edited, only deleted.
+  whose stored settings (or kind) cannot be read by this release is still
+  listed (and returned by `GET`) with `settings_unreadable: true`; its
+  `settings` are then the defaults, not the stored values (which are never
+  returned), and `kind` is `null` if the stored kind is unknown. It is not
+  offered on the sign-in page, cannot be used, and `PATCH` answers `409`
+  with reason `settings_unreadable`; only delete it.
 
 ### Servers screen (Phase 2)
 
@@ -430,8 +437,10 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   `cert_renew_refused`, `cert_superseded` (a copied, superseded identity
   tried to connect), `agent_warning`, `mesh_error`, `mesh_key_rotated`,
   `mesh_key_rejected`, `mesh_endpoint_rejected`, `mesh_address_rejected`,
-  `mesh_auth_key_sent`; label each in plain language, security ones with a
-  warning tone), "Test connection" `POST /servers/{id}/ping`
+  `mesh_auth_key_sent`, and `decommissioned` (a removed server's connected
+  agent was told to stop); label each in plain language, security ones
+  with a warning tone; a node flapping between a few mesh errors records
+  each `mesh_error` once a day), "Test connection" `POST /servers/{id}/ping`
   (`round_trip_ms`, `relayed_by`), rename/labels `PATCH /servers/{id}
   {name?, labels?}` (`409` when the name is taken, also when two renames
   race), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
@@ -448,7 +457,7 @@ All need `instance:servers`; changes are audited.
 
 | Route | Purpose |
 |---|---|
-| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (agents still reach the control plane over the public route because no control-plane host has a mesh address yet — a bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
+| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (agents still reach the control plane over the public route because no control-plane host's agent has reported its mesh working yet — an allocated address alone does not count; a bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
 | `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
 | `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public` and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
 | `POST /servers/{id}/mesh/rotate` | `202`. WireGuard: rotate the server's key at the next leader tick (staged, no dropped tunnels). Tailscale: no key is rotated (Tailscale manages node keys); the node's recorded tailnet address is released so it may report a new one, and for an hour it may receive the stored auth key again (e.g. to re-join after a logout). `409` for a server outside the mesh. Audited as `server.mesh_rotate`. |
@@ -490,6 +499,48 @@ audited.
 | `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids` |
 | `GET /servers/{id}/ports`, `PUT …/port-range` | pool read / `instance:servers` | owners named only when visible |
 
+### Builds (Phase 3): routes
+
+| Route | Permission | Notes |
+|---|---|---|
+| `GET /resources/{id}/git` | `resource:read` | `repository {url, ref, transport, host, port}`, `credentials {kind, public_key, fingerprint, https_user, created_at}` (never the secret), `host_key_state` (`not_applicable`, `not_recorded`, `recorded`), `host_keys[]`, `hint` |
+| `POST /resources/{id}/git/deploy-key` | `resource:update` | generates or rotates the ed25519 deploy key; `201 {public_key, fingerprint, replaced}`; audited `resource.git.deploy_key.generate`/`.rotate` |
+| `PUT /resources/{id}/git/token` | `resource:update` | `{token, username?}` for HTTPS repositories (write-only; default user `x-access-token`) |
+| `DELETE /resources/{id}/git/credentials` | `resource:update` | |
+| `POST /resources/{id}/git/check` | `resource:update` | resolves the ref on a build server now: `{ok, code?, message?, commit?, host_key_fingerprints[], host_keys_recorded, server_id?}`; records host keys on first use; audited |
+| `POST /resources/{id}/build-cache/clear` | `resource:update` | `202`; clears the resource's caches on every server that built it |
+| `GET/PUT /environments/{id}/build-settings` | `project:read` / `settings:manage` | `{builds_on_app_servers}`: allow builds on the resources' own servers |
+| `POST /environments/{id}/compose/validate` | `resource:create` | dry run: `{compose, path?, repository?}` → `{valid, services[], volumes[], errors[], unknown_variables[]}` (always `200`) |
+| `GET /orgs/{id}/git-host-keys`, `POST …/forget` | `provider:manage` | forget: `{host, port?, confirm: host}`; the next fetch records the host's keys again |
+| `GET/PUT /orgs/{id}/registry` | `provider:manage` | `{mode: managed\|external, external_url?, external_username?, external_password? (write-only)}` |
+| `GET/PUT /instance/registry`, `POST …/ensure` | `instance:servers` | managed registry: `enabled`, `server_id` (null = control-plane host), `port` (8447), `address`, `running_on`, `tls_not_after`, `last_error`, `gc_*` |
+| `GET/POST /instance/registry/gc` | `instance:servers` | GET: dry run (`delete[]` as `repository:tag`); POST: run now (`202 {job_id}`) |
+
+Source and build settings are part of the resource spec (`PATCH
+/resources/{id}`):
+
+```json
+{"source": {"type": "dockerfile",
+            "repository": {"type": "git", "url": "git@git.example.com:acme/api.git", "ref": "main"},
+            "dockerfile": "docker/Dockerfile", "context": ".",
+            "build_args": {"NODE_ENV": "production"}, "target": "prod"},
+ "build": {"server_id": null, "allow_app_server": false, "cache_mb": 4096,
+           "timeout_seconds": 1800, "platforms": ["linux/amd64"]}}
+```
+
+`{"type": "git", "url": …, "ref": …, "dockerfile": …, …}` is the same
+build with the repository inline. Compose: `{"type": "compose",
+"repository": {…}, "path": "deploy/compose.yaml"}` or `{"type": "compose",
+"inline": "services: …"}`, plus `"services": {"web": {"domains": [...]}}`
+(stored; routing arrives with Phase 5). A compose resource takes its
+command, ports, volumes, health checks and replicas from the file (setting
+them on the resource is `422 compose_spec_fields`); scale it in the file
+(`POST …/scale` is `409`). `{"type": "github"}` repositories are reserved
+for Phase 4 (`422 source_not_supported`). Errors: `git_url_*`,
+`git_ref_invalid`, `repo_path_invalid`, `build_arg_invalid`,
+`build_target_invalid`, `platform_unknown`, `compose_*`,
+`policy_violation:<rule>`.
+
 **Variable references.** A value can embed other variables:
 
 | Syntax | Resolves to |
@@ -509,14 +560,26 @@ block deploys (`422 reference_unknown`) until fixed. `shared`,
 `environment` and `self` cannot be resource slugs.
 
 **Deployment state.** `state`: `queued → deploying → succeeded` (image
-sources; `building`/`pushing` arrive with builds), or `failed` /
-`cancelled`. `stages[]` lists `queued, build, push, roll_out, healthy`
+sources) or `queued → building → pushing → deploying → succeeded`
+(builds), or `failed` / `cancelled`. Deployments carry `commit`,
+`source_type`, `build_server_id` and `built_images` (pinned references;
+only on deploys that built); rollbacks and redeploys reuse the stored
+digest (their `build`/`push` stages are `skipped`). The deploy preview
+resolves the ref now and shows `diff.commit {before, after}` (or
+`commit_error` when no build server could check). `stages[]` lists `queued, build, push, roll_out, healthy`
 with `state` (`pending`, `running`, `succeeded`, `failed`, `skipped`,
 `cancelled`), timestamps and the last message (`roll_out` messages read
 like `health: waiting for the new replicas to become healthy`).
 `error_code` on failure: `health_check_failed`, `pre_deploy_failed`,
 `post_deploy_failed`, `image_pull_failed`, `policy_violation:<rule>`,
-`edge_failed`, `agent_unavailable`, `cancelled`, …; `kept_previous: true`
+`edge_failed`, `agent_unavailable`, `cancelled`, builds:
+`no_build_server`, `build_server_unavailable`,
+`build_on_app_server_not_allowed`, `git_auth_failed`,
+`git_host_key_changed`, `git_ref_not_found`, `git_unreachable`,
+`git_repository_not_found`, `git_fetch_failed`, `build_context_missing`,
+`build_failed`, `push_failed`, `platform_unsupported`,
+`registry_unavailable`, `compose_invalid`, `compose_file_missing`,
+`port_conflict`, …; `kept_previous: true`
 means the previous release kept serving.
 
 ### Resource screens (Phase 3)
@@ -570,6 +633,154 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
   `403 policy_violation` naming the rule.
 - **Servers → Ports**: `GET /servers/{id}/ports` lists every assigned
   host port and its owner; instance admins edit the range.
+
+### Source & build screens (Phase 3)
+
+- **New resource → source step**: four choices in one segmented control:
+  *Image*, *Dockerfile* (repository + Dockerfile path + context + build
+  args + target), *Compose* (repository + file path, or paste a file), and
+  later *GitHub* (Phase 4; disabled with a note). `git` sources are the
+  Dockerfile choice with a plain Git URL — offer one form. While typing a
+  compose file, call `POST /environments/{id}/compose/validate` (debounced)
+  and show `errors[]` next to the editor (`field` like
+  `compose/services/web/privileged`) and the parsed `services[]` as a small
+  table (name, image or "built", replicas, ports, depends on).
+- **Repository access** (Settings tab, Source section): `GET
+  /resources/{id}/git`. SSH URL without credentials → one primary action
+  "Generate deploy key"; show the public key once in a copy box with
+  "Add this key to the repository's deploy keys (read access)" and keep it
+  visible under "Deploy key" afterwards (fingerprint, created, "Rotate").
+  HTTPS URL → a write-only token field. Then "Check connection" (`POST
+  …/git/check`): success shows the commit and, on first use, the recorded
+  host key fingerprints ("Compare with your Git host's published
+  fingerprints"); failures show `message` with a fix for the `code`
+  (`git_auth_failed`: add the key; `git_host_key_changed`: link to Git host
+  keys in org settings).
+- **Build settings** (same tab, Build section): build server (select from
+  `GET /servers` filtered to online; default "Any build server
+  (role=builder)"), "Allow building on this app's server" switch, cache
+  size, timeout, platforms (token input), "Clear build cache". Explain in
+  one line that builds never run on the app's server unless allowed.
+- **Deployments tab**: builds add `build` and `push` steps before
+  `roll_out` (live via the events WebSocket; logs stream as the build
+  runs). Show `commit` (short SHA) and `source_type` per row; the deploy
+  dialog shows the preview's `diff.commit` ("a1b2c3 → d4e5f6") or
+  `commit_error` as a quiet warning. Rollbacks never rebuild — say "uses
+  the image of #N".
+- **Org settings → Registry & Git**: registry mode (managed / external with
+  URL, user, write-only password) and the Git host keys table (host, type,
+  fingerprint, recorded, last used) with "Forget" (type the host).
+  **Instance settings → Registry**: status (address, running on, TLS
+  expiry, last error, last garbage collection), placement (server select,
+  port), "Run garbage collection" with the dry-run list first.
+
+### Operations (Phase 3): routes
+
+All authenticated, authorized through the central policy, validated and
+(for changes) audited. Permissions in brackets.
+
+| Route | What |
+|---|---|
+| `GET /resources/{id}/logs` | search stored container logs, newest first [`log:read`] — filters `q` (substring; `regex=true`: linear-time regex, ≤ 256 chars, ≤ 50 000 rows scanned per request, continue with `next_before`), `stream` (`stdout`/`stderr`), `replica`, `container`, `level` (minimum: `debug`, `info`, `warn`, `error`), `deployment_id`, `since`/`until` (RFC 3339), `before` (cursor), `limit` (≤ 1000); 10 s statement timeout (`504 timeout` → narrow the range) |
+| `GET /resources/{id}/logs/live` | live tail, WebSocket (below) [`log:read`] — same filters plus `tail` (history lines to start with, default 100) |
+| `GET`/`PUT /resources/{id}/log-settings` | usage (bytes, lines, lines dropped by the agent) and the resource's own retention / size cap [`log:read` / `resource:update`] |
+| `GET /resources/{id}/terminal` | container terminal, WebSocket (below) [`terminal:open`] — `container` (default: first running replica), `cols`, `rows`, `shell` (absolute path) |
+| `POST /servers/{id}/host-shell/tickets` | single-use, 60 s ticket for a host shell — browser session only, instance admin with `host_shell:open`, re-authentication in the body (`current_password`, `totp_code` or `passkey`; a sign-in within 10 minutes also counts), host shells enabled |
+| `GET /servers/{id}/host-shell?ticket=` | host shell, WebSocket (same protocol); the same browser session must open it |
+| `GET /orgs/{id}/terminal-sessions` | container terminal sessions: who, when, target, client address, duration, bytes, exit status, recorded [`audit:read`] |
+| `GET /instance/terminal-sessions` | host-shell sessions [`instance:audit`] |
+| `GET /terminal-sessions/{id}/recording` | asciicast v2 (`application/x-asciicast`) when the session was recorded [`audit:read` / `instance:audit`; audited as `terminal.recording_read`] |
+| `GET`/`PUT /instance/operations` | host shells on/off, terminal recording on/off (default off) and its retention, log retention and default size cap [`instance:settings`] |
+| `GET /servers/{id}/containers` | every Kubeify-managed container on the server (role, resource, state, health, restarts, CPU, memory), asked from the agent now [pool read] |
+| `POST /resources/{id}/containers/{name}/actions` | `{"action": "start"\|"stop"\|"restart"\|"remove"}`; `remove` needs `"confirm": "<container name>"` [`resource:operate`] |
+| `GET /resources/{id}/volumes` | volumes the file browser can open (+ `writable`) [`volume:read`] |
+| `GET /resources/{id}/volumes/{volume}/files?path=` | list a directory (≤ 1000 entries; `kind` `file`/`dir`/`symlink`/`other`; symlink `target` shown, never followed) [`volume:read`] |
+| `GET …/files/content?path=[&download=true]` | file bytes: preview ≤ 1 MiB (`x-kubeify-truncated`), download ≤ 4 MiB (`413` above) [`volume:read`] |
+| `PUT …/files/content?path=` | write a file (raw body ≤ 1 MiB, parents created) [`volume:write`] |
+| `DELETE …/files?path=`, `POST …/directories?path=` | delete (recursive) / create a directory [`volume:write`] |
+| `GET /databases/catalogue` | engines and versions (images pinned by digest) |
+| `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy`) [`resource:read` / `resource:create`] |
+| `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`] |
+| `POST /databases/{id}/connection/reveal` | the same with password and URLs in clear [`env:read_secret`; audited `secret.read`] |
+| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it and, when public, a warning [`resource:update` + `deploy:create`] |
+| `GET`/`POST /resources/{id}/cron-jobs` | scheduled jobs of an app/service [`resource:read` / `resource:update`] |
+| `GET`/`PATCH`/`DELETE /cron-jobs/{id}` | one job [`resource:read` / `resource:update`] |
+| `POST /cron-jobs/{id}/run` | run now (`202`, the run) [`resource:operate`] |
+| `GET /cron-jobs/{id}/runs`, `GET /cron-runs/{id}` | history: trigger, state, exit code, duration, missed slots, message [`resource:read`] |
+| `GET /cron-runs/{id}/logs` | the run's output (secret values masked, ≤ 1 MiB) [`log:read`] |
+| `POST /cron-runs/{id}/cancel` | stop a queued/running run [`resource:operate`] |
+
+Databases are resources of kind `database`: deploy, restart, stop/start,
+logs, terminal, containers, volume files and delete use the resource
+routes. `POST /environments/{id}/resources` refuses `kind: database`
+(use the databases route). Database deploys replace the server
+stop-then-start (two servers never share a data volume), so a redeploy is
+a short outage.
+
+### Operations screens (Phase 3)
+
+Guide for the dashboard (the resource tabs Logs and Terminal, the Overview
+container table, server Workloads and Terminal tabs).
+
+- **Logs tab**: one virtualized list, newest at the bottom, following
+  live by default (`/logs/live`, `tail=200`); scrolling up pauses
+  following ("Jump to latest" chip). A filter bar: search field (toggle
+  "Regex"), stream segmented control (All / stdout / stderr), level
+  select, replica select (from the containers list), time range picker
+  (switches to history: `GET /logs` with `since`/`until`, "Load older"
+  with `next_before`). Each line: time (local, full on hover), replica
+  badge only when there are several, stderr lines tinted, level dot,
+  monospace text; `[redacted]` stays visible as-is. A `gap` message shows a
+  quiet "some lines were skipped — search the history" row. Show
+  `log-settings` usage and "lines dropped" (rate limits) in the tab's
+  menu, with the retention/size controls for `resource:update`.
+- **Terminal tab** (xterm.js): pick a container (default first running
+  replica), open `GET /resources/{id}/terminal?cols=&rows=` with
+  `binaryType = "arraybuffer"`. Write binary frames to the terminal; send
+  `term.onData` as binary frames (UTF-8), `term.onResize` as
+  `{"type":"resize","cols","rows"}` (debounced), and a "Disconnect" button
+  sends `{"type":"close"}`. Show "Recorded" next to the title when
+  `opened.recorded`; on `closed` print "[process exited with N]" and offer
+  "Reconnect"; on `error` show the message. Say once, quietly, that
+  sessions are audited and end after 15 minutes idle / 8 hours.
+  `429 rate_limited` = too many open terminals (5 per user).
+- **Server → Terminal tab** (instance admins with `host_shell:open`):
+  hidden when `GET /instance/operations` says host shells are off (admins
+  see a link to the setting). "Open host shell" asks for the password /
+  authenticator code / passkey (same component as account security;
+  `reason: reauthentication_required|failed`), posts the ticket request,
+  then opens the WebSocket with the ticket within a minute. Make the
+  danger explicit: "Root shell on <server>. Everything is audited."
+- **Overview → containers** and **Server → Workloads**: tables from
+  `GET /resources/{id}/containers` / `GET /servers/{id}/containers` (role,
+  resource link, state dot, health, restarts, CPU %, memory/limit). Row
+  menu: Restart / Stop / Start; Remove asks to type the container name.
+- **Volumes** (resource Settings → Volumes, or the volume resource's page):
+  a two-pane file browser: breadcrumb path, directory listing (name,
+  size, modified, mode; symlinks show `→ target` and are not navigable),
+  preview pane for text (≤ 1 MiB, "truncated" note) and a Download
+  button; with `writable`: Upload (≤ 1 MiB), New folder, Delete (confirm
+  listing the path). Paths with `..` are rejected server-side; don't
+  build them.
+- **Databases**: "New database" is its own action on the environment page
+  (engine cards from the catalogue, version select defaulting to the
+  `default` one, placement, limits). The database page reuses the resource
+  tabs and adds a **Connection** card: host/port/user/database, masked
+  password and URL with "Reveal" (`env:read_secret`, audited — say so) and
+  copy buttons, and the reference `${{ slug.DATABASE_URL }}` with "Use in
+  another resource" (adds the variable there). **Public access** is a
+  switch, off by default; turning it on opens a dialog with
+  `PUBLIC_WARNING`-style text that requires typing the slug, then shows
+  the public host:port and the deployment progress; turning it off is one
+  click. Backups: show "Backups arrive with Phase 7" and the `backup.hook.method`.
+- **Scheduled jobs** (app page, its own section on the Overview or a
+  "Jobs" panel): list (name, schedule in words + time zone, next run, last
+  run state dot, enabled switch). Form: name, schedule (with the parsed
+  next 3 runs computed client-side or from `next_run_at`), time zone
+  (IANA select), command (token input of arguments), concurrency
+  (segmented: Forbid / Allow / Replace with one-line explanations),
+  timeout, starting deadline. "Run now" (`resource:operate`). Run history:
+  state, trigger, started, duration, exit code; a run opens its output.
 
 ### Reason codes
 
@@ -632,6 +843,44 @@ permission_denied`. A handshake that carries the session cookie must send
 `Origin` (browsers always do; CSRF tokens cannot be attached to WebSocket
 handshakes). Non-browser clients without a cookie send no `Origin` and are
 unaffected.
+
+### Live logs (`GET /resources/{id}/logs/live`)
+
+Text frames, JSON `LogStreamMessage`:
+
+- `{"type": "lines", "lines": [LogLine, ...]}` — oldest first; the first
+  message carries the `tail` history (possibly empty), then new lines as
+  they are stored (about a second after the container wrote them; the
+  agent ships in batches). `LogLine` = `seq`, `at`, `container`,
+  `replica`, `deployment_id`, `role` (`replica`/`hook`/`job`), `stream`,
+  `level`, `line`.
+- `{"type": "gap", "skipped": N}` — reserved for when the server could not
+  keep up.
+
+The server pings every 30 s; client messages are ignored (close to
+stop). Lines are filtered like the search; secret values of the
+resource's releases are already replaced by `[redacted]`.
+
+### Terminals (`GET /resources/{id}/terminal`, `GET /servers/{id}/host-shell`)
+
+- **Binary frames**: client → server keystrokes (raw bytes, UTF-8 from
+  xterm.js); server → client terminal output (raw bytes; feed them to
+  `term.write(new Uint8Array(data))`).
+- **Text frames, client → server** (`TerminalClientMessage`):
+  `{"type": "resize", "cols": 120, "rows": 40}`,
+  `{"type": "input", "data": "ls\n"}` (text alternative to a binary
+  frame), `{"type": "close"}`.
+- **Text frames, server → client** (`TerminalServerMessage`):
+  `{"type": "opened", "session_id", "recorded", "idle_timeout_seconds",
+  "max_session_seconds"}` first; `{"type": "closed", "exit_code",
+  "reason"}` when the process ends (then the server closes the socket with
+  1000); `{"type": "error", "message"}` when the terminal could not be
+  opened or failed.
+
+The session closes after 15 minutes without input, after 8 hours, when the
+client disconnects (the PTY is closed), or when the server's agent
+disconnects. Output is throttled (1 MiB/s; 256 KiB/s when the agent is
+connected to another control-plane instance and traffic is relayed).
 
 ## Health, readiness and metrics
 

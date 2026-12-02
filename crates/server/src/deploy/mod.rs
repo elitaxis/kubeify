@@ -16,16 +16,21 @@
 //!    └─ teardown of deleted resources (`resource.teardown`), interrupted deployments
 //! ```
 //!
-//! Extension points for later work: [`snapshot`] (build/push stages for
-//! the build service, which sets `image_digest` before roll-out), the
+//! Builds ([`build`], [`git`], [`registry`]): sources other than images
+//! go through the build stage (BuildKit on a build server, push to the
+//! managed or an external registry) which pins `image_digest` before the
+//! roll-out; compose stacks roll out per service. Extension points: the
 //! agent commands in [`crate::agents::commands::AgentCommand`] (`Docker*`,
 //! reusable by operations: status, stop, remove), [`policy::effective`]
 //! (Phase 4 runtime policy toggles).
 
+pub mod build;
+pub mod git;
 pub mod job;
 pub mod ops;
 pub mod placement;
 pub mod policy;
+pub mod registry;
 pub mod snapshot;
 pub mod status;
 
@@ -61,6 +66,12 @@ pub fn register(
     ))?;
     registry.register(Instrumented::new(
         TeardownHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        self::registry::RegistryGcHandler {
             state: state.clone(),
         },
         metrics.clone(),
@@ -345,6 +356,9 @@ pub fn workload(
         config_hash: d.config_hash.clone(),
         network: naming::environment_network(resource.environment_id.as_uuid()),
         aliases: vec![resource.slug.clone()],
+        // One-click databases never run two servers on one data volume.
+        stop_first: resource.kind == ResourceKind::Database.as_str(),
+        ..Default::default()
     }
 }
 
@@ -405,6 +419,9 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
         )
         .await?;
         tx.commit().await?;
+    }
+    if let Err(e) = self::registry::maybe_schedule_gc(state).await {
+        tracing::warn!(error = %e, "cannot schedule registry garbage collection");
     }
     job::reconcile_interrupted(state).await
 }

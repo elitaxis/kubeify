@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.built_images AS \"built_images!\" FROM deployments d\n           JOIN resources r ON r.id = d.resource_id\n           WHERE d.built_images IS NOT NULL AND r.deleted_at IS NOT NULL\n             AND r.purge_after < now()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "built_images!",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "built_images"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "84cdb5821986cf59b92c9532af0e7e9cfa75804d61ef7aadf9ef5d689de4f549"
+}

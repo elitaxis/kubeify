@@ -126,6 +126,16 @@ impl SessionHandle {
         Ok(rx)
     }
 
+    /// Sends a frame that belongs to no command (log batch acks) or input
+    /// for an interactive request (`ChannelInput`, `request_id` set).
+    pub async fn send_payload(
+        &self,
+        request_id: &str,
+        payload: Payload,
+    ) -> Result<(), CommandError> {
+        self.send(envelope(request_id, payload)).await
+    }
+
     /// Asks the agent to cancel a request.
     pub async fn cancel(&self, request_id: &str, reason: &str) {
         let _ = self
@@ -204,7 +214,10 @@ impl SessionHandle {
 
     /// Tells the agent it was removed, then ends the stream with
     /// `PERMISSION_DENIED` (the agent deletes its identity and stops).
-    pub fn decommission(&self, reason: &str) {
+    /// Returns whether this ended a live stream (false if it was already
+    /// closing).
+    pub fn decommission(&self, reason: &str) -> bool {
+        let live = !self.closed.is_cancelled();
         let env = envelope(
             "",
             Payload::Decommission(pb::Decommission {
@@ -213,6 +226,7 @@ impl SessionHandle {
         );
         let _ = self.outbound.try_send(Ok(env));
         self.end(Status::permission_denied(reason.to_owned()));
+        live
     }
 
     fn end(&self, status: Status) {
@@ -374,6 +388,30 @@ impl pb::agent_control_server::AgentControl for ControlService {
             .await;
             return Err(Status::failed_precondition(why.message()));
         }
+        // The last acknowledged certificate renewing again (a lost
+        // response): bounded, so a copy of it cannot mint certificates
+        // forever.
+        if let Some(serial) = presented_serial
+            && state.current_serial.as_deref() != Some(serial)
+        {
+            let (count, first) = db::successors_of(&mut *tx, server_id, serial)
+                .await
+                .map_err(internal)?;
+            if !pending_renewal_allowed(count, first, now) {
+                drop(tx);
+                let why = CertRefusal::PendingTooLong;
+                refuse_renewal(
+                    hub,
+                    server_id,
+                    &server.name,
+                    &info,
+                    presented.as_ref(),
+                    why.message(),
+                )
+                .await;
+                return Err(Status::failed_precondition(why.message()));
+            }
+        }
         // Presenting the current certificate over TLS proves the agent
         // holds it: from now on the ones before it are refused.
         if let Some(serial) = presented_serial
@@ -470,6 +508,27 @@ pub(crate) enum CertRefusal {
     /// Replaced by a newer certificate the agent already confirmed: a copy
     /// of an old identity.
     Superseded,
+    /// The last acknowledged certificate renewed too often, or for too long,
+    /// without the agent ever confirming a successor.
+    PendingTooLong,
+}
+
+/// Most renewals the last acknowledged certificate may make while none of
+/// its successors is acknowledged (a lost response is retried a few times,
+/// not forever).
+pub(crate) const MAX_PENDING_RENEWALS: i64 = 3;
+/// How long after its first unacknowledged successor was issued the last
+/// acknowledged certificate may still renew.
+pub(crate) const PENDING_RENEWAL_WINDOW: time::Duration = time::Duration::hours(24);
+
+/// Whether the last acknowledged certificate may renew once more, given
+/// its unacknowledged successors (`count`, the first issued at `first`).
+pub(crate) fn pending_renewal_allowed(
+    count: i64,
+    first: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> bool {
+    count < MAX_PENDING_RENEWALS && first.is_none_or(|t| now - t <= PENDING_RENEWAL_WINDOW)
 }
 
 impl CertRefusal {
@@ -485,6 +544,11 @@ impl CertRefusal {
             Self::Superseded => {
                 "this certificate was superseded by a newer one and can no longer be used or \
                  renewed"
+            }
+            Self::PendingTooLong => {
+                "this certificate was replaced and its successors were never confirmed; it can no \
+                 longer renew (if this server's identity was copied, remove the server and join \
+                 it again)"
             }
         }
     }
@@ -718,6 +782,17 @@ async fn open(
         // Removed (or unknown) between the handshake and now.
         return Err(Status::permission_denied("this server was removed"));
     };
+    // Re-check under the server row's lock (renewals take it too): a
+    // renewal that committed after the handshake check replaced this
+    // certificate, so it opens no stream.
+    let state = db::cert_state(&mut *tx, handle.server_id)
+        .await
+        .map_err(internal)?
+        .filter(|s| !s.removed)
+        .ok_or_else(|| Status::permission_denied("this server was removed"))?;
+    if let Err(why) = cert_allowed(Some(serial), &state, CertUse::Stream) {
+        return Err(Status::failed_precondition(why.message()));
+    }
     // The stream was opened with the current certificate: the agent holds
     // it, so the certificates before it are refused from now on.
     db::ack_certificate(&mut *tx, handle.server_id, serial)
@@ -805,6 +880,8 @@ async fn run(
     }
     hub.deliver_pending().await;
     let collector = tokio::spawn(collect(hub.clone(), handle.clone()));
+    // Container logs shipped by the agent (stored, scrubbed, acknowledged).
+    let logs = crate::ops::logs::IngestWorker::spawn(hub.clone(), handle.clone());
 
     let interval = hub.config().heartbeat_interval;
     let silence_limit = interval * 3 + Duration::from_secs(2);
@@ -861,6 +938,7 @@ async fn run(
                                 hub.finish_orphan(handle.server_id, &request_id, &r).await;
                             }
                         }
+                        Some(Payload::LogBatch(b)) => logs.submit(b),
                         Some(Payload::CertificateAck(a)) => {
                             on_certificate_ack(&hub, handle.server_id, &a.fingerprint_sha256).await;
                         }
@@ -874,6 +952,7 @@ async fn run(
         }
     };
     collector.abort();
+    drop(logs);
     hub.unregister(&handle);
     handle.disconnect_all();
     // End the response stream with the recorded status.
@@ -1015,5 +1094,29 @@ mod renewal_tests {
             cert_allowed(Some("01"), &s, CertUse::Renew),
             Err(CertRefusal::Superseded)
         );
+    }
+
+    #[test]
+    fn the_pending_renewal_window_is_bounded() {
+        let now = time::OffsetDateTime::now_utc();
+        assert!(pending_renewal_allowed(0, None, now));
+        assert!(pending_renewal_allowed(1, Some(now), now));
+        assert!(pending_renewal_allowed(
+            MAX_PENDING_RENEWALS - 1,
+            Some(now - time::Duration::hours(1)),
+            now
+        ));
+        // Too many unacknowledged successors.
+        assert!(!pending_renewal_allowed(
+            MAX_PENDING_RENEWALS,
+            Some(now),
+            now
+        ));
+        // Too long after the first one.
+        assert!(!pending_renewal_allowed(
+            1,
+            Some(now - PENDING_RENEWAL_WINDOW - time::Duration::seconds(1)),
+            now
+        ));
     }
 }

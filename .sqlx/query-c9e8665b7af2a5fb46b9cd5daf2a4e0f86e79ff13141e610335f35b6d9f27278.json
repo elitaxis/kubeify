@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cron_runs SET state = $2, exit_code = $3, message = $4, finished_at = now(),\n               started_at = COALESCE(started_at, now())\n           WHERE id = $1 AND state IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9e8665b7af2a5fb46b9cd5daf2a4e0f86e79ff13141e610335f35b6d9f27278"
+}

@@ -96,6 +96,13 @@ pub async fn start(
             kind.as_str()
         )));
     }
+    // One-click databases run exactly one server (one data directory).
+    if kind == ResourceKind::Database
+        && req.trigger == Trigger::Scale
+        && req.replicas.is_some_and(|n| n > 1)
+    {
+        return Err(conflict("databases run a single replica"));
+    }
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let server_id = resource
@@ -170,13 +177,18 @@ pub async fn start(
             s.replicas = 0;
             s
         }
+        Trigger::Scale if matches!(spec.source, Some(kubeify_core::deploy::Source::Compose(_))) => {
+            return Err(conflict(
+                "a compose stack scales per service: set deploy.replicas in the compose file and deploy",
+            ));
+        }
         Trigger::Scale => {
             let n = req.replicas.unwrap_or(spec.replicas);
             from_release(&need_release()?, i32::try_from(n).unwrap_or(1), false)?
         }
     };
     let id = DeploymentId::generate();
-    let stages = initial_stages(false);
+    let stages = initial_stages(req.trigger == Trigger::Deploy && snapshot::needs_build(&spec));
     let mut m = Mutation::begin(&state.pool, caller).await?;
     let locked = db::lock_resource(m.conn(), resource.id)
         .await?

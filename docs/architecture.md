@@ -80,6 +80,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping |
+| `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
 
@@ -401,13 +402,15 @@ See `docs/security.md` (mesh trust model, relay, firewall) and
 
 **Resource model** (`kubeify_core::deploy::spec`, migration
 `20261210120000_resources_and_deployments.sql`). A resource (`app`,
-`service`, `volume`; `database` and `cron` are reserved kinds) belongs to an
+`service`, `volume`, and `database` created through the databases API —
+see [Operations](#operations-phase-3); `cron` stays a reserved kind, scheduled
+jobs belong to apps) belongs to an
 environment and is placed on **exactly one server** (D11): chosen, or picked
 automatically among online servers with Docker running and matching labels,
 by most free memory after the memory limits already placed there
 (`kubeify_core::deploy::placement`). Its `ResourceSpec` (JSON, validated
-field by field) holds the source (`image` now; `dockerfile`, `compose`,
-`git` are reserved variants rejected with `source_not_supported`),
+field by field) holds the source (`image`, `dockerfile`, `git`,
+`compose`; see [Builds](#builds-phase-3)),
 command/entrypoint, ports, replicas, CPU/memory limits, restart policy,
 health check (HTTP/TCP/command with interval, timeout, retries, start
 period), volumes (private per resource, or a `volume` resource mounted with
@@ -534,15 +537,285 @@ finishing them. After a successful release, images of releases outside the
 resource's rollback window (`keep_images`, default 5) are removed if no
 container uses them.
 
+### Builds (Phase 3)
+
+```text
+ deploy (source dockerfile/git/compose)       build server (agent)
+ ─────────────────────────────────────        ──────────────────────────────────────────
+ queued ─▶ build: choose the build server     kubeify-buildkitd   BuildKit daemon (privileged,
+   compose from a repo: git_resolve ─────────▶                    pinned image, unix socket on a
+     (commit + compose file, host keys TOFU)                      volume — never TCP), own layer
+   build_image (sealed) ─────────────────────▶ kubeify-build-<id> cache GC'd to deploy.builder_cache_gb
+     deploy key / HTTPS token, BuildKit         git fetch at the pinned commit (deploy key in a
+     secrets, push token                        tmpfs, strict known_hosts) ─▶ buildctl build
+   ◀─ progress build → push, scrubbed logs      --secret, build args, target, platforms,
+ push ◀─ digests, commit, host keys             per resource/branch local cache (LRU, capped)
+ pin: commit + digests into the snapshot        ─▶ push to the registry
+ roll_out (unchanged; compose: per service)   kubeify-registry (managed, on the mesh address)
+```
+
+**Sources** (`kubeify_core::deploy::spec`): `dockerfile` (a `repository`
+— `git` URL + ref; `github` reserved for Phase 4 — plus Dockerfile path,
+context, build args, target stage), `git` (shorthand: a Git URL built
+with its Dockerfile), `compose` (a compose file from a repository —
+`path`, default the first of `compose.yaml`, `compose.yml`,
+`docker-compose.yaml`, `docker-compose.yml` — or `inline`, plus per-service
+settings such as domains, stored for Phase 5). Git URLs are `ssh://`,
+`user@host:path` or `https://` (`kubeify_core::deploy::build::GitUrl`:
+no credentials in URLs, no `http://`/`git://`/`file://`, nothing starting
+with `-`). Refs are branches, tags or full commit SHAs; a deploy pins the
+commit the ref points to when the build fetches it (`deployments.commit_sha`,
+`config.commit`), and the deploy preview resolves it on a build server to
+show `commit` old → new.
+
+**Build placement** (`kubeify_core::deploy::build::pick_builder`): the
+resource's `build.server_id`, else the least busy online server with Docker
+labelled `role=builder` other than the app's own server, else — only when
+`build.allow_app_server` or the environment's `builds_on_app_servers` is
+set — the app's server. Otherwise the deploy fails with `no_build_server`.
+
+**Builder choice: an agent-managed `buildkitd` container**, not `docker
+buildx`. The agent only speaks the Docker Engine API (no Docker CLI or
+buildx plugin is assumed on hosts), so it runs the pinned BuildKit image
+twice: once as `kubeify-buildkitd` (the daemon; its unix socket is shared
+with build containers through a volume — never a TCP port, because RUN
+steps share the daemon's network) and once per build as
+`kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
+workspace volume and a tmpfs for credentials. Cancellation or a timeout
+removes the build container, which ends BuildKit's session and the build.
+
+**Cache.** Two layers: the daemon's own content store (garbage-collected
+to `deploy.builder_cache_gb`) and per resource and branch exports
+(`--export-cache type=local,mode=max` into `/cache/<resource>/<branch
+hash>/<service>` on the `kubeify-build-cache` volume, imported on the next
+build). After each build the agent evicts the least recently used branch
+caches of the resource beyond `build.cache_mb` (0 disables the cache).
+`POST /resources/{id}/build-cache/clear` removes them.
+
+**Build inputs.** Non-secret build variables become build arguments
+(explicit `build_args` win); secret build variables become BuildKit
+secrets (`RUN --mount=type=secret,id=NAME`), written to the build
+container's tmpfs and never passed as arguments, environment or layers.
+`build.platforms` (e.g. `linux/amd64`, `linux/arm64`) builds a
+multi-platform image when the build server supports them (QEMU emulation is
+optional and installed by the admin: the build fails with
+`platform_unsupported` naming what the server can build).
+
+**Registry** (`deploy::registry`). The managed registry (`kubeify-registry`,
+CNCF distribution v3, pinned) runs on the control-plane host or a chosen
+server, published **only on that server's mesh address** (port 8447,
+reserved) with a TLS certificate from the internal CA (90 days, renewed 30
+days ahead) and token authentication: the control plane signs ES256 JWTs
+with a dedicated key whose self-signed certificate is the registry's only
+token root; tokens are minted per push (the build's repositories, the build
+timeout + 30 min) and per pull (the image's repository, one hour), and the
+CA bundle travels with them so the Engine trusts the registry
+(`/etc/docker/certs.d/<address>/ca.crt`, written by the agent). Images are
+pushed to `<registry>/<org>/<resource>[-<service>]:<deployment>` and
+deployed by digest. An org can use an external registry instead
+(`PUT /orgs/{id}/registry`: `host[:port][/namespace]` + credentials,
+encrypted). Rollbacks and redeploys reuse the stored digest — no rebuild.
+
+**Garbage collection** (job `registry.gc`, scheduled by the maintenance
+leader every `deploy.registry_gc_interval`, or `POST
+/instance/registry/gc`): `kubeify_core::deploy::build::gc_select` keeps
+every digest run by the current release, a deployment in flight or one of
+the last `keep_images` releases of the resource (rollbacks reference by
+digest), deletes the other built tags and runs the registry's garbage
+collector (`--delete-untagged`). It never starts while a build is in flight
+and builds wait for it before pushing.
+
+**Compose** (`kubeify_core::deploy::compose`). The file is parsed with a
+strict allowlist (unsupported keys are errors, not ignored), `${VAR}`
+interpolation from the resource's variables (secret values only into
+`environment`, which then becomes secret), and every service is checked
+with the same validation and runtime policy as any resource; keys that
+weaken isolation regardless of policy (`pid`/`ipc`/`userns_mode`,
+`devices`, `security_opt`, `sysctls`, `cap_add` beyond Docker's default
+set, …) are refused. Each service becomes a sub-workload of the resource
+(`kubeify.component` label, containers `<slug>-<service>-…`, edge routes
+`<resource>_<service>`): services reach each other by service name on the
+stack's private network (`kubeify-stack-<resource>`) and are reachable from
+the environment as `<slug>-<service>`. Services roll out one at a time in
+dependency order, each health-gated; services removed from the file are
+scaled to zero. Published service ports are allocated at deploy time
+(`port_allocations.component`). Named volumes are private volumes of the
+resource shared by its services. A failure part-way leaves the services
+already updated running (reported in the error); roll back to restore the
+previous release.
+
+**Agent commands** (`proto: GitResolve`, `BuildImage`, `BuildCacheClear`,
+`RegistryEnsure`, `RegistryGc`): `BuildImage`, `RegistryEnsure` and
+`GitResolve` with credentials are sealed like rollouts; `BuildImage` is the
+only long-running kind (timeout up to five hours).
+
+## Operations (Phase 3)
+
+```text
+ logs       agent: docker logs --follow (replicas, hooks, job runs) ─▶ LogBatch frames
+            ─▶ holding instance: placement check, scrub secrets, level ─▶ log_lines (by day)
+            ─▶ NOTIFY kubeify_logs ─▶ every instance ─▶ live-tail WebSockets / search API
+ terminal   WebSocket ─▶ channels::open ─▶ same instance: OpenChannel on the agent stream
+                                         ─▶ other instance: NOTIFY kubeify_channels relay
+            agent: docker exec -t (container) or setsid --ctty bash -l (host) in a PTY
+ files      API ─▶ docker_volume_files ─▶ helper container mounting only that volume
+ databases  POST /environments/{id}/databases ─▶ resource kind database + database_settings
+            + encrypted variables ─▶ normal deploy (stop-then-start)
+ cron       scheduler leader (5 s) ─▶ cron_runs + job cron.run ─▶ docker_run_job (app's release)
+```
+
+### Logs
+
+**Choice: Postgres, range-partitioned by day** (`log_lines`, partitions
+`log_lines_pYYYYMMDD`), not compressed chunks: searches with filters,
+cursors and a live tail are plain indexed queries, retention is `DROP
+TABLE` of whole days, and there is no second storage system to back up or
+secure. Compression is left to Postgres (TOAST for long lines).
+
+- **Shipping** (`kubeify_agent::docker::logs`): the agent follows the
+  Docker logs (`--timestamps`) of every managed container with role
+  `replica`, `hook` or `job`, buffers at most 50 000 lines while the
+  control plane is unreachable (oldest dropped), limits each container to
+  1000 lines/s (burst 5000), cuts lines at 16 KiB and sends batches (≤
+  1000 lines / 1 MiB, every 0.5 s) as `LogBatch` frames on its control
+  stream. Per-container cursors advance only when the control plane acks a
+  batch (`LogBatchAck`) and are persisted (`log-cursors.json`), so a
+  restarted agent resumes without gaps; delivery is at least once (a lost
+  ack re-sends one batch). Dropped lines are counted per resource.
+- **Ingest** (`ops::logs::IngestWorker`, per agent stream, in order):
+  lines of resources not placed on that server are dropped (an agent can
+  never write another server's logs); secret values of the line's release
+  and of the resource's current release (secret variables and secret file
+  contents, from the encrypted deployment snapshot) are replaced by
+  `[redacted]` before anything is stored or streamed; a level is guessed
+  (JSON/logfmt `level`, leading `ERROR`/`WARN`/...); timestamps in the
+  future are clamped, older than the retention dropped. The batch, the
+  daily usage (`log_usage`) and a `NOTIFY kubeify_logs` commit together.
+- **Live tail**: every instance `LISTEN`s once and wakes the WebSockets of
+  the resource, which read `seq > last` (plus a 2 s poll); lines appear
+  about a second after the container wrote them.
+- **Search**: filters in SQL; substring with `ILIKE` (escaped); regular
+  expressions are evaluated in Rust (`regex`, linear time, size limits)
+  over at most 50 000 rows per request; 10 s statement timeout.
+- **Retention** (scheduler leader, every minute): partitions for today and
+  the next two days exist; partitions older than the instance retention
+  (default 7 days, max 90) are dropped; a resource's own shorter
+  retention and its size cap (default 256 MiB) delete its oldest days
+  first; logs of deleted resources go.
+- Build and deploy logs stay with their deployment (`deployment_logs`).
+
+### Terminals
+
+- **Path**: browser ─WebSocket─▶ any instance ─▶ the agent's stream. When
+  the instance holds the stream, the `OpenChannel` command and
+  `ChannelInput` frames go straight onto it; otherwise they are relayed over
+  `NOTIFY kubeify_channels` to the holding instance (JSON, base64, 4 KiB
+  output chunks, throttled to 256 KiB/s). Terminals never use
+  `agent_commands` rows: nothing about them is stored except the session
+  row and, if enabled, the encrypted recording. Channels end when the
+  agent's stream ends (they are not re-attached).
+- **Agent**: container terminals are `docker exec` with a TTY into a
+  running container the agent verifies is managed and belongs to the
+  resource; host shells are a PTY (`openpt`) running `setsid --ctty
+  bash -l` as the agent's user (root). Resize, binary-safe I/O, 15 min idle
+  timeout, output throttling (1 MiB/s).
+- **Limits and audit**: 5 open sessions per user, 8 hours per session;
+  `terminal_sessions` rows (who, when, target, client address, bytes,
+  exit status, reason) and `terminal.open` / `terminal.close` audit
+  entries. Host shells need a single-use 60 s ticket issued to a browser
+  session after re-authentication, and an instance switch
+  (`/instance/operations`). Optional recording (asciicast v2) in 64 KiB
+  chunks, encrypted with the org data key (container) or instance key
+  (host shell), kept for the configured days.
+
+### Containers and files
+
+- `docker_resource_status` with `all_roles` lists every managed container
+  (role, resource, usage); `docker_container_action` starts/stops/
+  restarts/removes one container after checking its labels.
+- **File browser: a short-lived helper container** per operation
+  (`kubeify-files-*`, the pinned busybox probe image, no network,
+  read-only root, capabilities dropped except file access, no new
+  privileges) mounting only the requested volume at `/v`, read-only unless
+  the operation writes. Paths are normalized in the API and the agent
+  (`..` refused); symlinks resolve inside the helper's own filesystem, so
+  an escaping link reaches nothing of the host. Listing uses `find
+  -print0` plus Docker's archive stat; reads/writes use Docker's archive API
+  (tar). Contents are wiped from the `agent_commands` row afterwards.
+  Chosen over host-side `openat2` traversal because it needs no access to
+  Docker's data directory (works with any storage driver, rootless or
+  remote engines) and cannot follow links on the host by construction.
+
+### One-click databases
+
+- Resource kind `database` plus `database_settings` (engine, version,
+  public). The curated catalogue (`kubeify_core::ops::database`) pins
+  Postgres 17/16/15, MySQL 8.4, MariaDB 11.8/11.4, MongoDB 8.0/7.0, Redis
+  8/7.4 and Valkey 8 by digest through `mirror.gcr.io`.
+- Generated credentials (32 random characters) are secret variables of the
+  resource (encrypted with the org key): the engine's own variables
+  (`POSTGRES_PASSWORD`, ...) reach the container; `DATABASE_URL`,
+  `DATABASE_HOST/PORT/USER/NAME/PASSWORD` are not injected into it
+  (`runtime: false`) and exist for references: another resource sets
+  `DATABASE_URL=${{ db.DATABASE_URL }}` and reaches the server by its
+  slug on the environment network.
+- The container spec is generated: data volume, health check
+  (`pg_isready` / TCP — the official images only listen on TCP once
+  initialized), Redis/Valkey password from a config file (never on the
+  command line), `stop_first` rollouts (the old server stops before the
+  new one starts: two servers never share a data directory).
+- Public exposure (off by default) publishes the port through the edge
+  router with a host port from the allocator; the host firewall follows
+  the edge routes (the agent refreshes it after every rollout); turning it
+  off releases the port and closes the firewall again.
+- Backups: `backup_hook(engine)` (pg_dump, mysqldump, mariadb-dump,
+  mongodump, RDB) is the Phase 7 interface; nothing runs yet.
+
+### Scheduled jobs
+
+- **Model: per-app entries** (`cron_jobs`, children of an app or service
+  resource), not a `cron` resource kind: a job has no image, deploy or
+  placement of its own — it runs a command in a one-off container from the
+  app's **current release** (pinned image, resolved environment, secret
+  files, volumes, environment network) on the app's server, so deploying
+  the app updates what its jobs run.
+- **Scheduling**: the `scheduler` leader ticks every 5 s, locks due jobs
+  (`FOR UPDATE SKIP LOCKED`), applies the missed-run policy (after downtime
+  only the latest missed slot runs, and only if at most
+  `starting_deadline_seconds` late; the rest is recorded as one `skipped`
+  run with the count), records the run and enqueues `cron.run` with a
+  per-run idempotency key (`cron_runs` also has a unique key per scheduled
+  slot, so a slot runs at most once across leader changes). Schedules use
+  the job's IANA time zone (bundled database); a DST gap runs at the first
+  instant after it, a repeated hour runs once.
+- **Run**: concurrency policy at start (`forbid` → `skipped`, `allow`,
+  `replace` → cancel the running ones), `docker_run_job` (sealed: carries
+  the environment) with the job's timeout (≤ 1 h), output masked by the
+  agent and kept with the command (≤ 1 MiB), exit code and duration in
+  `cron_runs`; the newest 100 runs per job are kept.
+
+### Uninstall purge
+
+`kubeify uninstall --purge` lists every object labelled
+`kubeify.managed=true` on the host (app/database/job containers, edge,
+probe and file helpers, build and registry containers, environment and
+build networks, volumes), asks before removing containers and networks,
+and deletes volumes only after a separate confirmation that `--yes` never
+gives (or `--delete-workload-volumes`). Without `--purge` they are listed
+and kept. Objects without the label are never touched. Decommissioning a
+server (removal in the API) stops its agent but leaves its workloads
+running; `kubeify uninstall --purge` on that host removes them.
+
 ### Extension points
 
-- **Builds** (Dockerfile/Compose/Git): a `Source` variant passes
-  validation, the build service fills the `build`/`push` stages
-  (`queued → building → pushing → deploying`) and sets `image_digest` on the
-  deployment before the job's roll-out step, which then runs unchanged.
-- **Operations** (logs, terminal, databases, cron): reuse the `Docker*`
-  agent commands, the labels, the environment network and the probe/edge
-  helpers; one-off containers follow the hook pattern.
+- **GitHub App sources (Phase 4)**: `Repository::Github` is the reserved
+  slot in `dockerfile`/`compose` sources (rejected with
+  `source_not_supported` today); a Phase 4 resolver produces the same
+  `GitSourceSpec` (URL + credentials) the build service already consumes.
+- **Backups (Phase 7)**: `kubeify_core::ops::database::backup_hook` names
+  the logical dump/restore command per engine (run inside the database
+  container, output streamed); Phase 7 adds destinations, schedules and the
+  restore flow around it.
 - **Phase 4 runtime policies**: replace `deploy::policy::effective` with the
   org → project → environment resolution of stored toggles.
 - **UI**: see "Resource screens" in `docs/api.md`.

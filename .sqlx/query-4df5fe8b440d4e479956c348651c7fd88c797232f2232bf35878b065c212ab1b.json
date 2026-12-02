@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_registry SET tls_cert_pem = $1, tls_key_ciphertext = $2,\n               tls_not_after = $3, signer_cert_pem = $4, signer_key_ciphertext = $5,\n               updated_at = now() WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Timestamptz",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4df5fe8b440d4e479956c348651c7fd88c797232f2232bf35878b065c212ab1b"
+}

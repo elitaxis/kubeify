@@ -459,6 +459,99 @@ impl Authority {
     }
 }
 
+/// PEM armour of DER blocks.
+#[must_use]
+pub fn pem(label: &str, blocks: &[&[u8]]) -> String {
+    use base64::Engine as _;
+    let mut out = String::new();
+    for b in blocks {
+        out.push_str(&format!("-----BEGIN {label}-----\n"));
+        let enc = base64::engine::general_purpose::STANDARD.encode(b);
+        for chunk in enc.as_bytes().chunks(64) {
+            out.push_str(&String::from_utf8_lossy(chunk));
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+    }
+    out
+}
+
+/// A TLS certificate for a Kubeify service on the mesh (the managed
+/// registry): chain and key in PEM.
+pub struct ServiceCert {
+    /// Leaf and intermediate, PEM.
+    pub chain_pem: String,
+    /// PKCS#8 key, PEM.
+    pub key_pem: Zeroizing<String>,
+    /// Validity end.
+    pub not_after: OffsetDateTime,
+}
+
+impl fmt::Debug for ServiceCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceCert")
+            .field("not_after", &self.not_after)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Authority {
+    /// Issues a server certificate (new key) for a service reachable on the
+    /// mesh: `names` become IP or DNS SANs.
+    pub fn issue_service(
+        &self,
+        common_name: &str,
+        names: &[String],
+        validity: time::Duration,
+        now: OffsetDateTime,
+    ) -> Result<ServiceCert, CaError> {
+        let s = self.snapshot();
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = dn(common_name);
+        let mut sans = Vec::new();
+        for n in names {
+            match n.parse::<std::net::IpAddr>() {
+                Ok(ip) => sans.push(SanType::IpAddress(ip)),
+                Err(_) => sans.push(SanType::DnsName(ia5(n)?)),
+            }
+        }
+        params.subject_alt_names = sans;
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(random_serial()?);
+        params.not_before = whole_seconds(now - BACKDATE);
+        let mut not_after = whole_seconds(now + validity);
+        if not_after > s.intermediate.not_after {
+            not_after = s.intermediate.not_after;
+        }
+        params.not_after = not_after;
+        let issuer = Issuer::from_ca_cert_der(
+            &CertificateDer::from(s.intermediate.cert_der.as_slice()),
+            &s.intermediate.key,
+        )?;
+        let cert = params.signed_by(&key, &issuer)?;
+        Ok(ServiceCert {
+            chain_pem: pem(
+                "CERTIFICATE",
+                &[cert.der().as_ref(), s.intermediate.cert_der.as_slice()],
+            ),
+            key_pem: Zeroizing::new(key.serialize_pem()),
+            not_after,
+        })
+    }
+
+    /// The trust anchors (unexpired roots) in PEM.
+    #[must_use]
+    pub fn trust_bundle_pem(&self) -> String {
+        let roots = self.trust_bundle();
+        let refs: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+        pem("CERTIFICATE", &refs)
+    }
+}
+
 async fn load_state(pool: &PgPool, keyring: &Keyring) -> Result<State, CaError> {
     let all = db::ca_unexpired(pool).await?;
     let root = all

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\", min(c.issued_at) AS first\n           FROM server_certificates c\n           WHERE c.server_id = $1\n             AND c.issued_at > (SELECT issued_at FROM server_certificates\n                                WHERE server_id = $1 AND serial = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "first",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "e343eb35ad743fa53cf928a15adcd2f00f834cbdcf57f33dab7e0761fcd7f2fd"
+}

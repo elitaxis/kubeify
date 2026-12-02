@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO registry_settings\n               (org_id, mode, external_url, external_username, credentials_ciphertext,\n                updated_by, updated_at)\n           VALUES ($1, $2, $3, $4, $5, $6, now())\n           ON CONFLICT (org_id) DO UPDATE SET mode = EXCLUDED.mode,\n               external_url = EXCLUDED.external_url,\n               external_username = EXCLUDED.external_username,\n               credentials_ciphertext = EXCLUDED.credentials_ciphertext,\n               updated_by = EXCLUDED.updated_by, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0bfd10cdb26e9fa0cf30d00c89576f88dd48fdf91086c268417738fd03387e17"
+}

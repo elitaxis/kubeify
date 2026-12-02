@@ -177,6 +177,7 @@ impl TailscaleDriver {
             // Kubeify joined it, so `network down` / uninstall leaves it.
             write_private(&self.joined_marker(), b"kubeify joined the tailnet\n")
                 .map_err(|e| MeshError(e.to_string()))?;
+            let _ = std::fs::remove_file(left_marker(&self.paths));
             tracing::info!("joined the tailnet");
         }
         *self.state.lock().await = Some(cfg.clone());
@@ -272,14 +273,28 @@ impl TailscaleDriver {
     /// down`, uninstall) — also from a process that did not apply the
     /// assignment itself. Returns whether it logged out.
     pub async fn down(&self) -> Result<bool, MeshError> {
-        self.leave(false).await
+        let left = self.leave().await?;
+        if left {
+            // Kept with the identity (uninstall with data kept): a reinstall
+            // sees that the control plane still has this node's old tailnet
+            // address and re-keys it, so the node can rejoin.
+            write_private(
+                &left_marker(&self.paths),
+                b"kubeify left the tailnet (network down)\n",
+            )
+            .map_err(|e| MeshError(e.to_string()))?;
+        }
+        Ok(left)
     }
 
-    /// `applied`: also leave when this process applied an assignment
-    /// (decommissioning; installs from before the marker existed).
-    async fn leave(&self, applied: bool) -> Result<bool, MeshError> {
-        let joined =
-            self.joined_marker().exists() || (applied && self.state.lock().await.is_some());
+    /// Logs out only when the `tailscale-joined` marker exists (written
+    /// only after Kubeify itself ran `tailscale up`). Having applied an
+    /// assignment is not enough: on a host the administrator joined
+    /// before installing Kubeify, the agent applies its assignment
+    /// without running `up`, and decommissioning must not log that host
+    /// out of the administrator's tailnet.
+    async fn leave(&self) -> Result<bool, MeshError> {
+        let joined = self.joined_marker().exists();
         let mut out = false;
         if joined && self.cli.version().await.is_some() && self.cli.ip4().await?.is_some() {
             self.cli.logout().await?;
@@ -293,9 +308,19 @@ impl TailscaleDriver {
 
     /// Leaves the tailnet (decommissioning).
     pub async fn teardown(&self) -> Result<(), MeshError> {
-        self.leave(true).await.map(|_| ())
+        self.leave().await.map(|_| ())
     }
 }
+
+/// Marker: `network down` (uninstall) logged this host out of the tailnet
+/// Kubeify had joined. Removed when Kubeify joins again.
+#[must_use]
+pub fn left_marker(paths: &Paths) -> std::path::PathBuf {
+    paths.config_dir.join(TAILSCALE_LEFT_MARKER)
+}
+
+/// File name of [`left_marker`] in the agent's configuration directory.
+pub const TAILSCALE_LEFT_MARKER: &str = "tailscale-left";
 
 /// A fake `tailscale` for tests.
 #[derive(Debug, Default)]
@@ -401,6 +426,10 @@ mod tests {
         assert!(other.down().await.unwrap());
         assert!(fake.address.lock().unwrap().is_none());
         assert!(fake.calls.lock().unwrap().iter().any(|c| c == &["logout"]));
+        // It says so for a later reinstall, until it joins again.
+        assert!(left_marker(&paths).exists());
+        d.apply(&cfg(), Some(&key)).await.unwrap();
+        assert!(!left_marker(&paths).exists());
     }
 
     #[tokio::test]
@@ -419,5 +448,45 @@ mod tests {
         drop(d);
         assert!(!other.down().await.unwrap());
         assert_eq!(fake.address.lock().unwrap().as_deref(), Some("100.64.0.9"));
+    }
+
+    #[tokio::test]
+    async fn decommissioning_a_pre_joined_host_does_not_log_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        let fake = Arc::new(FakeTailscale::default());
+        *fake.address.lock().unwrap() = Some("100.64.0.9".into());
+        // The same process applies an assignment (no `up`: already on the
+        // tailnet), then the server is removed.
+        let d = TailscaleDriver::new(&paths, fake.clone());
+        d.apply(&cfg(), None).await.unwrap();
+        d.teardown().await.unwrap();
+        assert!(
+            !fake.calls.lock().unwrap().iter().any(|c| c == &["logout"]),
+            "no logout without the tailscale-joined marker"
+        );
+        assert_eq!(fake.address.lock().unwrap().as_deref(), Some("100.64.0.9"));
+
+        // A host Kubeify joined is still left on decommission.
+        let joined = Arc::new(FakeTailscale {
+            assign: "100.64.0.10".into(),
+            ..FakeTailscale::default()
+        });
+        let d = TailscaleDriver::new(&paths, joined.clone());
+        let key = SecretString::new("tskey-auth-secret");
+        d.apply(&cfg(), Some(&key)).await.unwrap();
+        d.teardown().await.unwrap();
+        assert!(
+            joined
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == &["logout"])
+        );
+        assert!(joined.address.lock().unwrap().is_none());
     }
 }

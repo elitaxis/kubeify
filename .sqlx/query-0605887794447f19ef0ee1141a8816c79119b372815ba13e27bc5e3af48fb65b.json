@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cron_runs SET state = 'running', started_at = now(), deployment_id = $2, image = $3,\n               agent_command_id = $4\n           WHERE id = $1 AND state = 'queued'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0605887794447f19ef0ee1141a8816c79119b372815ba13e27bc5e3af48fb65b"
+}

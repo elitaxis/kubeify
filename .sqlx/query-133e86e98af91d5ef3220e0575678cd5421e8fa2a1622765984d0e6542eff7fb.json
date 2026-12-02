@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM git_host_keys WHERE org_id = $1 AND host = $2 AND port = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "133e86e98af91d5ef3220e0575678cd5421e8fa2a1622765984d0e6542eff7fb"
+}

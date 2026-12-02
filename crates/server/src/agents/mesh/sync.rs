@@ -28,6 +28,10 @@ use super::super::AgentHub;
 use super::super::commands::{AgentCommand, CommandError};
 use super::super::session::SessionHandle;
 
+/// How many of a server's recent `mesh_error` events a new error is
+/// compared with (deduplication).
+const RECENT_MESH_ERRORS: i64 = 5;
+
 /// How long an `ApplyMesh` may take on the agent.
 pub const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -180,18 +184,41 @@ impl AgentHub {
             if let Err(e) = self.mesh().observe(&mut tx, server, status).await {
                 tracing::warn!(server = %server, error = %e, "cannot update the mesh node");
             }
-            let previous = db::network_status(&mut *tx, server)
+            let previous_status = db::network_status(&mut *tx, server)
                 .await?
-                .and_then(|s| s.mesh_status)
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or_default();
+                .and_then(|s| s.mesh_status);
+            let field = |k: &str| {
+                previous_status
+                    .as_ref()
+                    .and_then(|v| v.get(k).and_then(|e| e.as_str()).map(str::to_owned))
+                    .unwrap_or_default()
+            };
+            let previous = field("error");
+            // A control-plane node whose mesh came up (or went down) changes
+            // the advertised control endpoints: bump the revision so every
+            // instance re-reads them and pushes.
+            let was_up = super::working_address(&field("overlay_address"), &previous);
+            let is_up = super::working_address(&status.overlay_address, &status.error);
             let error: String = status.error.chars().take(500).collect();
-            if !error.is_empty() && !previous.starts_with(&error) {
+            let message = format!("the mesh is not working on this server: {error}");
+            // A node flapping between a few errors records each once (per
+            // day), not on every change.
+            if !error.is_empty()
+                && !previous.starts_with(&error)
+                && !kubeify_db::servers::recent_event_with_message(
+                    &mut *tx,
+                    server,
+                    "mesh_error",
+                    &message,
+                    RECENT_MESH_ERRORS,
+                )
+                .await?
+            {
                 kubeify_db::servers::insert_event(
                     &mut *tx,
                     server,
                     "mesh_error",
-                    &format!("the mesh is not working on this server: {error}"),
+                    &message,
                     Some(self.instance_id()),
                 )
                 .await?;
@@ -205,6 +232,10 @@ impl AgentHub {
                 i64::try_from(status.applied_revision).unwrap_or(0),
             )
             .await?;
+            if was_up != is_up && db::is_control_plane(&mut *tx, server).await? {
+                tracing::info!(server = %server, address = ?is_up, "the control-plane host's mesh state changed");
+                db::bump_revision(&mut tx).await?;
+            }
             tx.commit().await.map_err(kubeify_db::DbError::from)
         }
         .await;

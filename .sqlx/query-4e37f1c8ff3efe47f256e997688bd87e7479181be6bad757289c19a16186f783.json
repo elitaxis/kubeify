@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT log_retention_days, log_max_bytes FROM resources WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "log_retention_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "log_retention_days"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "log_max_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "log_max_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "4e37f1c8ff3efe47f256e997688bd87e7479181be6bad757289c19a16186f783"
+}

@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cron_jobs (id, org_id, resource_id, slug, name, schedule, timezone, command,\n               concurrency, timeout_seconds, starting_deadline_seconds, enabled, next_run_at, created_by)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)\n           ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name,\n               schedule = EXCLUDED.schedule, timezone = EXCLUDED.timezone, command = EXCLUDED.command,\n               concurrency = EXCLUDED.concurrency, timeout_seconds = EXCLUDED.timeout_seconds,\n               starting_deadline_seconds = EXCLUDED.starting_deadline_seconds,\n               enabled = EXCLUDED.enabled, next_run_at = EXCLUDED.next_run_at, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0f82f33b6afb2d29b6ae5752b4be7c4c6d524d20d94a1e8fc2707b24b7e4c2f"
+}

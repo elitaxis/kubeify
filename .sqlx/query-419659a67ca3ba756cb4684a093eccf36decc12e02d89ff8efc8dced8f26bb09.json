@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE database_settings SET version = $2, public = $3, updated_at = now() WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "419659a67ca3ba756cb4684a093eccf36decc12e02d89ff8efc8dced8f26bb09"
+}

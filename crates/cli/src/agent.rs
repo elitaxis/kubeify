@@ -185,6 +185,129 @@ pub fn run_agent(layout: &AgentLayout, args: &[&str]) -> Result<String> {
     }
 }
 
+/// What `kubeify-agent network down` did, per part: a failed mesh
+/// teardown does not hide a restored firewall (or the other way round).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkDown {
+    /// Mesh actions taken.
+    pub mesh_actions: Vec<String>,
+    /// Why the mesh teardown failed.
+    pub mesh_error: Option<String>,
+    /// The firewall was restored to its state before Kubeify.
+    pub firewall_restored: bool,
+    /// Why restoring the firewall failed.
+    pub firewall_error: Option<String>,
+}
+
+impl NetworkDown {
+    /// Parses `network down --json` output.
+    #[must_use]
+    pub fn parse_json(out: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+        let text = |p: &str| {
+            v.pointer(p)
+                .and_then(|e| e.as_str())
+                .filter(|e| !e.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            mesh_actions: v
+                .pointer("/mesh/actions")?
+                .as_array()?
+                .iter()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect(),
+            mesh_error: text("/mesh/error"),
+            firewall_restored: v.pointer("/firewall/result")?.as_str()? == "restored",
+            firewall_error: text("/firewall/error"),
+        })
+    }
+
+    /// Lines for the uninstall summary (a restored firewall is reported
+    /// as `firewall restored ...`).
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = self.mesh_actions.clone();
+        if let Some(e) = &self.mesh_error {
+            out.push(format!("mesh teardown failed: {e}"));
+        }
+        if self.firewall_restored {
+            out.push("firewall restored to its state before Kubeify".to_owned());
+        }
+        if let Some(e) = &self.firewall_error {
+            out.push(format!("could not restore the firewall: {e}"));
+        }
+        out
+    }
+}
+
+/// Runs `kubeify-agent network down --json`, reading its report whatever
+/// the exit code (agents from before `--json` fall back to the text form).
+pub fn network_down(layout: &AgentLayout) -> Result<NetworkDown> {
+    let run = |args: &[&str]| {
+        Command::new(&layout.binary)
+            .arg("--config-dir")
+            .arg(&layout.config_dir)
+            .arg("--state-dir")
+            .arg(&layout.state_dir)
+            .args(args)
+            .env("KUBEIFY_AGENT_LOG", "warn")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| Error::io(&layout.binary, e))
+    };
+    let out = run(&["network", "down", "--json"])?;
+    if let Some(d) = NetworkDown::parse_json(&String::from_utf8_lossy(&out.stdout)) {
+        return Ok(d);
+    }
+    let out = run(&["network", "down"])?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut d = NetworkDown::default();
+    for l in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if l.starts_with("firewall restored") {
+            d.firewall_restored = true;
+        } else if !l.starts_with("firewall:") {
+            d.mesh_actions.push(l.to_owned());
+        }
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        d.mesh_error = Some(
+            err.lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap_or("failed")
+                .trim()
+                .to_owned(),
+        );
+    }
+    Ok(d)
+}
+
+/// The server ID of an enrolled agent (`status.json`, else `agent.toml`).
+#[must_use]
+pub fn enrolled_server_id(layout: &AgentLayout) -> Option<String> {
+    if let Some(s) = status(layout).filter(|s| !s.server_id.is_empty()) {
+        return Some(s.server_id);
+    }
+    let toml = std::fs::read_to_string(layout.config_dir.join("agent.toml")).ok()?;
+    toml.lines().find_map(|l| {
+        let v = l
+            .trim()
+            .strip_prefix("server_id")?
+            .trim_start()
+            .strip_prefix('=')?;
+        let v = v.trim().trim_matches('"');
+        (!v.is_empty()).then(|| v.to_owned())
+    })
+}
+
+/// `network down` logged this host out of the tailnet Kubeify had joined
+/// (the agent's `tailscale-left` marker, kept with its identity).
+#[must_use]
+pub fn left_tailnet(layout: &AgentLayout) -> bool {
+    layout.config_dir.join("tailscale-left").exists()
+}
+
 /// The agent's mesh address (`10.213.128.1`), once its interface is up.
 #[must_use]
 pub fn mesh_address(layout: &AgentLayout) -> Option<String> {
@@ -422,15 +545,10 @@ pub fn remove(layout: &AgentLayout, keep_identity: bool) -> Result<Vec<String>> 
     }
     // With the agent stopped: remove the mesh interface, leave a tailnet
     // Kubeify joined and restore the firewall to its state before Kubeify
-    // (the agent reports what it actually did).
+    // (the agent reports what it actually did, each part on its own).
     if layout.binary.exists() {
-        match run_agent(layout, &["network", "down"]) {
-            Ok(out) => removed.extend(
-                out.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_owned),
-            ),
+        match network_down(layout) {
+            Ok(d) => removed.extend(d.lines()),
             Err(e) => tracing::warn!(error = %e, "cannot tear down the mesh / firewall"),
         }
     }
@@ -516,6 +634,94 @@ mod tests {
         let removed = remove(&layout, false).unwrap();
         assert_eq!(removed.len(), 1, "{removed:?}");
         assert!(!layout.is_present());
+    }
+
+    /// A failed mesh teardown does not hide that the firewall was restored.
+    #[test]
+    fn network_down_reports_the_firewall_on_its_own() {
+        let d = NetworkDown::parse_json(
+            r#"{"mesh":{"ok":false,"actions":[],"error":"mesh: wg: busy"},
+                "firewall":{"ok":true,"result":"restored","error":null}}"#,
+        )
+        .unwrap();
+        assert!(d.firewall_restored);
+        assert_eq!(d.mesh_error.as_deref(), Some("mesh: wg: busy"));
+        let lines = d.lines();
+        assert!(lines.iter().any(|l| l.starts_with("firewall restored")));
+        assert!(lines.iter().any(|l| l.contains("mesh teardown failed")));
+        let d = NetworkDown::parse_json(
+            r#"{"mesh":{"ok":true,"actions":["removed the kubeify0 interface"],"error":null},
+                "firewall":{"ok":false,"result":"failed","error":"firewall: nft: busy"}}"#,
+        )
+        .unwrap();
+        assert!(!d.firewall_restored);
+        assert!(
+            d.lines()
+                .iter()
+                .any(|l| l.contains("could not restore the firewall"))
+        );
+        assert!(NetworkDown::parse_json("removed the kubeify0 interface").is_none());
+    }
+
+    /// The real agent binary is not available here: a script stands in,
+    /// exiting non-zero after restoring the firewall.
+    #[test]
+    fn network_down_reads_the_report_of_a_failing_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("kubeify-agent");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho '{\"mesh\":{\"ok\":false,\"actions\":[],\"error\":\"wg busy\"},\"firewall\":{\"ok\":true,\"result\":\"restored\",\"error\":null}}'\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let layout = AgentLayout {
+            binary: bin,
+            unit: dir.path().join("u"),
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+            systemd: false,
+        };
+        // A concurrently forked test process may briefly hold the new
+        // file open for writing (ETXTBSY): retry.
+        let mut tries = 0;
+        let d = loop {
+            match network_down(&layout) {
+                Ok(d) => break d,
+                Err(e) if tries < 50 => {
+                    tries += 1;
+                    let _ = e;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert!(d.firewall_restored, "{d:?}");
+        assert_eq!(d.mesh_error.as_deref(), Some("wg busy"));
+    }
+
+    #[test]
+    fn enrolled_server_id_falls_back_to_agent_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = AgentLayout {
+            binary: dir.path().join("bin"),
+            unit: dir.path().join("u"),
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+            systemd: false,
+        };
+        assert!(enrolled_server_id(&layout).is_none());
+        std::fs::create_dir_all(&layout.config_dir).unwrap();
+        std::fs::write(
+            layout.config_dir.join("agent.toml"),
+            "server_name = \"cp\"\nserver_id = \"0190-abc\"\n",
+        )
+        .unwrap();
+        assert_eq!(enrolled_server_id(&layout).as_deref(), Some("0190-abc"));
+        assert!(!left_tailnet(&layout));
+        std::fs::write(layout.config_dir.join("tailscale-left"), "x").unwrap();
+        assert!(left_tailnet(&layout));
     }
 
     #[test]

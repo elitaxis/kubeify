@@ -273,6 +273,11 @@ pub async fn time_sync() -> pb::TimeSync {
 }
 
 fn docker(socket: &str) -> Result<bollard::Docker, String> {
+    // A throwaway Engine over TCP (tests only; agents use the socket).
+    if let Some(addr) = socket.strip_prefix("tcp://") {
+        return bollard::Docker::connect_with_http(addr, 20, bollard::API_DEFAULT_VERSION)
+            .map_err(|e| e.to_string());
+    }
     if !Path::new(socket).exists() {
         return Err("no Docker socket".to_owned());
     }

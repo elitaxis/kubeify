@@ -313,6 +313,12 @@ impl Engine {
             .map(|docker| Self { docker })
             .map_err(|e| DockerError::api("connect", e))
     }
+
+    /// The Docker client (workload purge, `crate::workloads`).
+    #[must_use]
+    pub fn client(&self) -> &Docker {
+        &self.docker
+    }
 }
 
 fn status_code(e: &bollard::errors::Error) -> Option<u16> {

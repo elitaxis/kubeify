@@ -125,6 +125,7 @@ pub async fn enroll(
         },
         ca_fingerprint: token.ca_fingerprint_text(),
         docker_socket: "/var/run/docker.sock".to_owned(),
+        docker_certs_dir: None,
         mesh_endpoint: None,
         mesh_listen_port: None,
         firewall: crate::firewall::Settings::default(),

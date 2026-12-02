@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_registry SET gc_started_at = NULL, gc_finished_at = now(), gc_result = $1\n           WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4aa7f3a3105f367023ee6ce3ad1f7ea3377c9933922a1f42e10ae4d8d32ce68f"
+}

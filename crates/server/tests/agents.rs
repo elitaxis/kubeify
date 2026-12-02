@@ -507,6 +507,23 @@ async fn enroll_session_commands_renewal_and_revocation() {
     assert!(matches!(exit, Exit::Decommissioned(_)), "{exit:?}");
     assert!(!kubeify_agent::identity::Identity::exists(&p));
     drop(stop);
+    // Recorded once on the server's timeline.
+    let server_uuid: uuid::Uuid = enrolled.server_id.parse().unwrap();
+    let mut decommissioned = 0_i64;
+    for _ in 0..50 {
+        decommissioned = sqlx::query_scalar(
+            "SELECT count(*) FROM server_events WHERE server_id = $1 AND kind = 'decommissioned'",
+        )
+        .bind(server_uuid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if decommissioned > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(decommissioned, 1);
     // The old identity no longer gets a session.
     let (stop2, task2) = spawn_agent(&copy);
     let exit = tokio::time::timeout(Duration::from_secs(15), task2)

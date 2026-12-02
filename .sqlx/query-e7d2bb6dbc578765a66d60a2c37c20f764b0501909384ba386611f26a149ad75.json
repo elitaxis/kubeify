@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT day, bytes, lines, dropped FROM log_usage WHERE resource_id = $1 ORDER BY day",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "log_usage",
+            "name": "day"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "log_usage",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lines",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "log_usage",
+            "name": "lines"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "dropped",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "log_usage",
+            "name": "dropped"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e7d2bb6dbc578765a66d60a2c37c20f764b0501909384ba386611f26a149ad75"
+}

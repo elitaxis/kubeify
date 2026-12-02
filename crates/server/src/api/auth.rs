@@ -438,6 +438,9 @@ pub async fn sign_in_options(
         .await?
         .into_iter()
         .filter(|p| p.enabled)
+        // A provider whose stored settings cannot be read cannot be used
+        // (sign-in fails closed), so it is not offered either.
+        .filter(|p| oauth::stored_settings(p).is_ok())
         .filter_map(|p| {
             Some(PublicProvider {
                 kind: oauth::ProviderKind::parse(&p.kind)?,

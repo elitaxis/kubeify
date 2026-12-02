@@ -33,6 +33,11 @@ const trail = [{ label: "Settings", href: "/settings" as Route }]
 const providersTrail = [...trail, { label: "Sign-in providers", href: "/settings/instance/providers" as Route }]
 const OIDC_KINDS: ProviderKind[] = ["google", "gitlab", "microsoft", "oidc"]
 const kinds = Object.entries(providerKindLabels).map(([value, label]) => ({ value, label }))
+
+// A provider written by a newer release can have a kind this one does not know (null).
+function kindLabel(kind: ProviderKind | null): string {
+  return kind ? providerKindLabels[kind] : "Unknown"
+}
 const mappableRoles = [
   { value: "admin", label: "Admin" },
   { value: "maintainer", label: "Maintainer" },
@@ -73,7 +78,7 @@ export function ProvidersScreen() {
   const unreadable = list.some((row) => row.settings_unreadable)
   const columns: Column<ProviderView>[] = [
     { key: "name", header: "Provider", cell: (row) => <StackedCell primary={row.name} secondary={row.slug} mono />, sortValue: (row) => row.name },
-    { key: "kind", header: "Type", cell: (row) => providerKindLabels[row.kind], muted: true, hideOnNarrow: true },
+    { key: "kind", header: "Type", cell: (row) => kindLabel(row.kind), muted: true, hideOnNarrow: true },
     { key: "status", header: "Status", cell: providerStatus },
     ...(unreadable
       ? [
@@ -205,7 +210,7 @@ export function ProviderScreen({ providerId }: { providerId: string | null }) {
         meta={
           provider.data ? (
             <>
-              <span>{providerKindLabels[provider.data.kind]}</span>
+              <span>{kindLabel(provider.data.kind)}</span>
               <span>{providerStatus(provider.data)}</span>
             </>
           ) : undefined

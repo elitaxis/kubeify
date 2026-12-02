@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT component, protocol, container_port, host_port FROM port_allocations\n           WHERE resource_id = $1 ORDER BY component, container_port, protocol",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "component",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "component"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "protocol",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "protocol"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "container_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "container_port"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "host_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "port_allocations",
+            "name": "host_port"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9acfafe0ba3cec98349c500621e07811328e648ddc025e9615c17c038e872cb9"
+}

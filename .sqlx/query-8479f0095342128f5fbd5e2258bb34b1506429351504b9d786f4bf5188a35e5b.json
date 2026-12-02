@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_registry SET\n               address = COALESCE($1, address),\n               running_on = COALESCE($2, running_on),\n               config_hash = COALESCE($3, config_hash),\n               ensured_at = CASE WHEN $4::TEXT IS NULL THEN now() ELSE ensured_at END,\n               last_error = $4\n           WHERE id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8479f0095342128f5fbd5e2258bb34b1506429351504b9d786f4bf5188a35e5b"
+}

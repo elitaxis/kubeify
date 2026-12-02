@@ -82,6 +82,17 @@ pub async fn sync_ports(
         db::release_ports(conn, resource).await?;
         return Ok(());
     };
+    // A compose stack's services get their ports when it deploys (the
+    // compose file may live in a repository); only a move releases them.
+    if matches!(
+        spec.source,
+        Some(kubeify_core::deploy::spec::Source::Compose(_))
+    ) {
+        if current.iter().any(|a| a.server_id != server) {
+            db::release_ports(conn, resource).await?;
+        }
+        return Ok(());
+    }
     db::lock_server_ports(conn, server).await?;
     let (start, end) = db::port_range(&mut *conn, server).await?.unwrap_or((
         i32::from(core_ports::DEFAULT_RANGE.0),

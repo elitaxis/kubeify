@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM port_allocations WHERE resource_id = $1 AND component = $2\n               AND protocol = $3 AND container_port = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cab4b294d6c24e626402ac09da5f5845c258263ef2bfa41770e4fdc68467fbc8"
+}

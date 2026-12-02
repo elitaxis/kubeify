@@ -15,9 +15,15 @@
 //! the agent keeps no state of its own apart from the edge routes and file
 //! mounts under its state directory.
 
+pub mod build;
+pub mod channel;
 pub mod edge;
+pub mod files;
+pub mod jobs;
+pub mod logs;
 pub mod ops;
 pub mod probe;
+pub mod registry;
 pub mod rollout;
 
 use std::collections::HashMap;
@@ -110,11 +116,15 @@ pub fn mask(line: &str, secrets: &[String]) -> String {
     out
 }
 
+/// Where the Docker Engine looks for per-registry CA certificates.
+pub const DEFAULT_DOCKER_CERTS_DIR: &str = "/etc/docker/certs.d";
+
 /// The Docker runtime of this server.
 #[derive(Debug, Clone)]
 pub struct Runtime {
     socket: String,
     state_dir: PathBuf,
+    certs_dir: PathBuf,
 }
 
 impl Runtime {
@@ -124,14 +134,60 @@ impl Runtime {
         Self {
             socket: socket.into(),
             state_dir: state_dir.into(),
+            certs_dir: PathBuf::from(DEFAULT_DOCKER_CERTS_DIR),
         }
     }
 
-    /// Connects to the Docker Engine.
+    /// Uses another `certs.d` directory (tests run the Engine in a
+    /// container that mounts it).
+    #[must_use]
+    pub fn with_certs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.certs_dir = dir.into();
+        self
+    }
+
+    /// Connects to the Docker Engine (a Unix socket; `tcp://` only for
+    /// tests against a throwaway Engine).
     pub fn client(&self) -> Result<Docker, RuntimeError> {
+        if let Some(addr) = self.socket.strip_prefix("tcp://") {
+            return Docker::connect_with_http(addr, 300, bollard::API_DEFAULT_VERSION).map_err(
+                |e| RuntimeError::docker("docker_unavailable", "cannot reach Docker", &e),
+            );
+        }
         let path = self.socket.strip_prefix("unix://").unwrap_or(&self.socket);
         Docker::connect_with_unix(path, 300, bollard::API_DEFAULT_VERSION)
             .map_err(|e| RuntimeError::docker("docker_unavailable", "cannot reach Docker", &e))
+    }
+
+    /// Makes the Docker Engine trust `ca_pem` for `registry` (`host:port`)
+    /// by writing `<certs.d>/<registry>/ca.crt` (unchanged files are left
+    /// alone).
+    pub fn trust_registry(&self, registry: &str, ca_pem: &[u8]) -> Result<(), RuntimeError> {
+        use std::os::unix::fs::DirBuilderExt;
+        let ok = !registry.is_empty()
+            && registry.len() <= 255
+            && registry.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+            })
+            && !registry.starts_with('.');
+        if !ok || ca_pem.is_empty() {
+            return Err(RuntimeError::new("invalid_command", "registry trust"));
+        }
+        let io =
+            |e: std::io::Error| RuntimeError::new("registry_trust_failed", format!("certs.d: {e}"));
+        let dir = self.certs_dir.join(registry);
+        let file = dir.join("ca.crt");
+        if std::fs::read(&file).is_ok_and(|cur| cur == ca_pem) {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)
+            .map_err(io)?;
+        let tmp = dir.join(".ca.crt.tmp");
+        std::fs::write(&tmp, ca_pem).map_err(io)?;
+        std::fs::rename(&tmp, &file).map_err(io)
     }
 
     /// File mounts of containers (root-only; contents of secret files).
@@ -244,6 +300,21 @@ pub async fn exec(
         })
 }
 
+/// [`pull`], first making the Engine trust the registry's CA when the
+/// credentials carry one (the managed registry).
+pub async fn pull_trusted(
+    rt: &Runtime,
+    docker: &Docker,
+    image: &str,
+    auth: Option<&pb::RegistryAuth>,
+    report: &dyn Report,
+) -> Result<pb::DockerPulledImage, RuntimeError> {
+    if let Some(a) = auth.filter(|a| !a.ca_pem.is_empty()) {
+        rt.trust_registry(&a.server, &a.ca_pem)?;
+    }
+    pull(docker, image, auth, report).await
+}
+
 /// Pulls `image` (skipped when present locally and pinned) and returns
 /// the pinned reference and image ID.
 pub async fn pull(
@@ -256,14 +327,24 @@ pub async fn pull(
         .map_err(|e| RuntimeError::new("invalid_image", e.to_string()))?;
     let present = docker.inspect_image(image).await.ok();
     if present.is_none() || !parsed.is_pinned() {
-        let creds =
-            auth.filter(|a| !a.username.is_empty())
-                .map(|a| bollard::auth::DockerCredentials {
-                    username: Some(a.username.clone()),
-                    password: Some(a.password.clone()),
-                    serveraddress: Some(a.server.clone()),
-                    ..Default::default()
-                });
+        let creds = auth
+            .filter(|a| !a.username.is_empty() || !a.registry_token.is_empty())
+            .map(|a| {
+                if a.registry_token.is_empty() {
+                    bollard::auth::DockerCredentials {
+                        username: Some(a.username.clone()),
+                        password: Some(a.password.clone()),
+                        serveraddress: Some(a.server.clone()),
+                        ..Default::default()
+                    }
+                } else {
+                    bollard::auth::DockerCredentials {
+                        registrytoken: Some(a.registry_token.clone()),
+                        serveraddress: Some(a.server.clone()),
+                        ..Default::default()
+                    }
+                }
+            });
         let opts = bollard::query_parameters::CreateImageOptions {
             from_image: Some(image.to_owned()),
             ..Default::default()

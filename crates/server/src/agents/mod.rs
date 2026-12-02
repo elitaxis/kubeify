@@ -470,6 +470,12 @@ impl AgentHub {
         &self.pool
     }
 
+    /// The keyring (operations: scrubbing secrets from shipped logs).
+    #[must_use]
+    pub fn keyring(&self) -> &Keyring {
+        &self.keyring
+    }
+
     /// The mesh allocator.
     #[must_use]
     pub fn mesh(&self) -> &Arc<dyn MeshAllocator> {
@@ -554,8 +560,30 @@ impl AgentHub {
         self.trust.revoke(server);
         self.relay.disconnect(server);
         if let Some(h) = self.session(server) {
-            h.decommission("this server was removed from Kubeify");
+            self.decommission(&h);
         }
+    }
+
+    /// Tells a removed server's connected agent to stop (it deletes its
+    /// identity) and records a `decommissioned` event once.
+    fn decommission(&self, h: &SessionHandle) {
+        if !h.decommission("this server was removed from Kubeify") {
+            return;
+        }
+        let (pool, server, instance) = (self.pool.clone(), h.server_id, self.instance_id);
+        tokio::spawn(async move {
+            if let Err(e) = db::insert_event(
+                &pool,
+                server,
+                "decommissioned",
+                "the agent was told this server was removed; it deleted its identity and stopped",
+                Some(instance),
+            )
+            .await
+            {
+                tracing::warn!(server = %server, error = %e, "cannot record the decommission");
+            }
+        });
     }
 
     async fn refresh_revoked(&self) {
@@ -563,7 +591,7 @@ impl AgentHub {
             Ok(ids) => {
                 for id in &ids {
                     if let Some(h) = self.session(*id) {
-                        h.decommission("this server was removed from Kubeify");
+                        self.decommission(&h);
                     }
                 }
                 self.trust.set_revoked(ids);

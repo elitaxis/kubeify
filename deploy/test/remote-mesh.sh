@@ -16,7 +16,10 @@
 #      allowed — the plan reports that proof): kubeify0 on the control-plane
 #      host listening on the non-default port, the agent control channel on
 #      the mesh address, the public control.kubeify.internal route gone
-#      (checked from this machine by SNI on 443 and the bootstrap port),
+#      — removed only after this host's agent was connected through the
+#      mesh endpoint (the install output shows public+mesh, then connected
+#      via the mesh, then mesh only) — (checked from this machine by SNI
+#      on 443 and the bootstrap port),
 #      only 22, 443, 8443 and 51999/udp public, the firewall applied without
 #      breaking SSH, `kubeify status` reporting the mesh-only control
 #      endpoint; removing the control-plane server is refused (409
@@ -141,6 +144,15 @@ grep -q "is running" "$WORK/install.out" || fail "install did not report success
 grep -q "agents now reach the control plane over the mesh" "$WORK/install.out" || fail "the control channel did not move to the mesh"
 grep -q "host firewall applied and confirmed" "$WORK/install.out" || fail "the firewall was not applied"
 grep -q "NOT confirmed" "$WORK/install.out" && fail "--yes left the firewall unconfirmed despite the SSH session"
+say "the public control route was removed only after the mesh endpoint worked"
+line_of() { grep -n "$1" "$WORK/install.out" | head -n 1 | cut -d: -f1; }
+N_BOTH=$(line_of "control route: public and on the mesh address")
+N_CONN=$(line_of "connected through the mesh endpoint")
+N_MESH=$(line_of "control route: mesh only")
+[ -n "$N_BOTH" ] && [ -n "$N_CONN" ] && [ -n "$N_MESH" ] || fail "the route switch steps are missing from the install output"
+[ "$N_BOTH" -lt "$N_CONN" ] && [ "$N_CONN" -lt "$N_MESH" ] || fail "the public control route was removed before the mesh endpoint worked"
+grep -q "control route: public again" "$WORK/install.out" && fail "the switch to the mesh was rolled back"
+echo "public + mesh (line $N_BOTH) -> agent connected via the mesh (line $N_CONN) -> mesh only (line $N_MESH)"
 say "--yes confirmed only because this SSH session's port is allowed (the proof)"
 on "kubeify-agent firewall plan --json --public-tcp 80,443,$PORT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ssh evidence", d["ssh_evidence"], "proven", d["ssh_proven"]); sys.exit(0 if d["ssh_proven"] and d["ssh_evidence"]["session"] in d["ssh_ports"] else 1)' \
   || fail "the plan does not prove the SSH session's port"
@@ -185,6 +197,8 @@ boot_issuer control.kubeify.internal | grep -q "kubeify-server" && fail "the con
 echo "control.kubeify.internal is not routed publicly (443 or $PORT)"
 on "kubeify status" | tee "$WORK/status.out" | sed -n '1,14p'
 grep -q "Agent control: mesh only (10.213.128.1:8445)" "$WORK/status.out" || fail "kubeify status does not report the mesh-only control endpoint"
+on "kubeify status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("healthy", d["healthy"], "control_endpoint_public", d["control_endpoint_public"], d["control_endpoint_public_ports"]); sys.exit(0 if d["healthy"] and not d["control_endpoint_public"] and not d["control_endpoint_public_ports"] else 1)' \
+  || fail "kubeify status --json does not report a healthy, mesh-only control endpoint"
 
 say "the firewall on the control-plane host"
 on "nft list table inet kubeify" | tee "$WORK/cp-nft.txt"

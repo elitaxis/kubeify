@@ -449,19 +449,41 @@ pub async fn update_org<'e>(
     .await?)
 }
 
+/// Outcome of [`set_default_org`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetDefaultOrg {
+    /// `id` is the default now.
+    Changed,
+    /// No such org (nothing changed).
+    NoSuchOrg,
+    /// Another transaction moved the default while this one waited for
+    /// the locks (nothing changed).
+    ChangedConcurrently,
+}
+
 /// Makes `id` the default org (the one OIDC group mappings apply to);
-/// clears the flag on the previous default. Returns `false` if `id` does
-/// not exist (nothing changes then).
-pub async fn set_default_org(conn: &mut PgConnection, id: OrgId) -> Result<bool, DbError> {
-    let exists = sqlx::query_scalar!(
-        r#"SELECT id AS "id: OrgId" FROM orgs WHERE id = $1 FOR UPDATE"#,
+/// clears the flag on the previous default.
+pub async fn set_default_org(conn: &mut PgConnection, id: OrgId) -> Result<SetDefaultOrg, DbError> {
+    // Lock the new and the current default together, ordered by ID (the
+    // order every multi-org lock uses), so two concurrent changes cannot
+    // deadlock locking them in opposite orders.
+    let locked = sqlx::query_scalar!(
+        r#"SELECT id AS "id: OrgId" FROM orgs WHERE id = $1 OR is_default
+           ORDER BY id FOR UPDATE"#,
         id as OrgId
     )
-    .fetch_optional(&mut *conn)
-    .await?
-    .is_some();
-    if !exists {
-        return Ok(false);
+    .fetch_all(&mut *conn)
+    .await?;
+    if !locked.contains(&id) {
+        return Ok(SetDefaultOrg::NoSuchOrg);
+    }
+    // A default that is not among the locked rows was set by a change that
+    // committed while this one waited: report it instead of overriding it.
+    let current = sqlx::query_scalar!(r#"SELECT id AS "id: OrgId" FROM orgs WHERE is_default"#)
+        .fetch_all(&mut *conn)
+        .await?;
+    if current.iter().any(|c| !locked.contains(c)) {
+        return Ok(SetDefaultOrg::ChangedConcurrently);
     }
     sqlx::query!(
         "UPDATE orgs SET is_default = FALSE, updated_at = now() WHERE is_default AND id <> $1",
@@ -475,7 +497,7 @@ pub async fn set_default_org(conn: &mut PgConnection, id: OrgId) -> Result<bool,
     )
     .execute(&mut *conn)
     .await?;
-    Ok(true)
+    Ok(SetDefaultOrg::Changed)
 }
 
 /// Hard-deletes an org and (by cascade) everything in it, including its

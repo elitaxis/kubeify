@@ -29,6 +29,10 @@ pub const LABEL_REPLICA: &str = "kubeify.replica";
 pub const LABEL_ROLE: &str = "kubeify.role";
 /// Hash of the configuration the container was created from.
 pub const LABEL_CONFIG_HASH: &str = "kubeify.config-hash";
+/// Compose service of a replica (absent for single-workload resources).
+pub const LABEL_COMPONENT: &str = "kubeify.component";
+/// Build (deployment) a build container belongs to.
+pub const LABEL_BUILD: &str = "kubeify.build";
 
 /// Role of a workload replica.
 pub const ROLE_REPLICA: &str = "replica";
@@ -38,6 +42,35 @@ pub const ROLE_HOOK: &str = "hook";
 pub const ROLE_EDGE: &str = "edge";
 /// Role of the per-server probe helper.
 pub const ROLE_PROBE: &str = "probe";
+/// Role of a build container (git fetch and BuildKit client).
+pub const ROLE_BUILD: &str = "build";
+/// Role of the BuildKit daemon.
+pub const ROLE_BUILDKIT: &str = "buildkit";
+/// Role of the managed registry.
+pub const ROLE_REGISTRY: &str = "registry";
+/// Role of a scheduled-job (cron) run container.
+pub const ROLE_JOB: &str = "job";
+/// Role of a short-lived volume file-browser helper.
+pub const ROLE_FILES: &str = "files";
+/// Scheduled job a run container belongs to.
+pub const LABEL_CRON_JOB: &str = "kubeify.cron-job";
+/// Run a job container executes.
+pub const LABEL_CRON_RUN: &str = "kubeify.cron-run";
+
+/// The BuildKit daemon on a build server.
+pub const BUILDKIT_CONTAINER: &str = "kubeify-buildkitd";
+/// The BuildKit daemon's state (its own layer cache).
+pub const BUILDKIT_STATE_VOLUME: &str = "kubeify-buildkit-state";
+/// Per resource/branch build caches (exported by the build client).
+pub const BUILD_CACHE_VOLUME: &str = "kubeify-build-cache";
+/// The bridge network of the BuildKit daemon and build containers.
+pub const BUILD_NETWORK: &str = "kubeify-build";
+/// The managed registry container.
+pub const REGISTRY_CONTAINER: &str = "kubeify-registry";
+/// The managed registry's storage.
+pub const REGISTRY_VOLUME: &str = "kubeify-registry-data";
+/// The managed registry's configuration and certificates.
+pub const REGISTRY_CONFIG_VOLUME: &str = "kubeify-registry-config";
 
 /// Name of the per-server edge router container.
 pub const EDGE_CONTAINER: &str = "kubeify-edge";
@@ -60,6 +93,63 @@ pub fn private_volume(resource: Uuid, name: &str) -> String {
 #[must_use]
 pub fn shared_volume(volume_resource: Uuid) -> String {
     format!("kubeify-v{}", volume_resource.simple())
+}
+
+/// The container of one build: `kubeify-build-<deployment>`.
+#[must_use]
+pub fn build_container(build: Uuid) -> String {
+    format!("kubeify-build-{}", build.simple())
+}
+
+/// The scratch workspace volume of one build.
+#[must_use]
+pub fn build_workspace(build: Uuid) -> String {
+    format!("kubeify-build-{}-ws", build.simple())
+}
+
+/// The private network of a compose stack (services find each other by
+/// service name on it).
+#[must_use]
+pub fn stack_network(resource: Uuid) -> String {
+    format!("kubeify-stack-{}", resource.simple())
+}
+
+/// The repository of a resource's built image in the managed registry:
+/// `<org>/<resource>` or `<org>/<resource>-<component>`.
+#[must_use]
+pub fn registry_repository(org: Uuid, resource: Uuid, component: &str) -> String {
+    if component.is_empty() {
+        format!("{}/{}", org.simple(), resource.simple())
+    } else {
+        format!(
+            "{}/{}-{}",
+            org.simple(),
+            resource.simple(),
+            component.replace('_', "-")
+        )
+    }
+}
+
+/// The name prefix of a workload's containers: the resource slug, plus the
+/// compose service.
+#[must_use]
+pub fn workload_prefix(slug: &str, component: &str) -> String {
+    if component.is_empty() {
+        slug.to_owned()
+    } else {
+        format!("{slug}-{component}")
+    }
+}
+
+/// The edge route key of a workload (`<resource>` or
+/// `<resource>_<component>`).
+#[must_use]
+pub fn route_key(resource: &str, component: &str) -> String {
+    if component.is_empty() {
+        resource.to_owned()
+    } else {
+        format!("{resource}_{component}")
+    }
 }
 
 /// A replica container: `<slug>-<generation>-<index>`.
@@ -85,5 +175,14 @@ mod tests {
         );
         assert_eq!(replica_container("api", "a1b2c3d4", 2), "api-a1b2c3d4-2");
         assert!(shared_volume(id).starts_with("kubeify-v"));
+        assert_eq!(
+            registry_repository(id, id, "web_api"),
+            "01900000000070008000000000000001/01900000000070008000000000000001-web-api"
+        );
+        assert_eq!(workload_prefix("shop", "db"), "shop-db");
+        assert_eq!(route_key("r", ""), "r");
+        assert_eq!(route_key("r", "web"), "r_web");
+        assert!(build_container(id).starts_with("kubeify-build-"));
+        assert!(stack_network(id).starts_with("kubeify-stack-"));
     }
 }

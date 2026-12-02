@@ -43,7 +43,7 @@ sha2.workspace = true
 base64.workspace = true
 
 bollard.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["pty", "termios"] }
 
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,208 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, cron_job_id, slot_at, trigger, state, message, missed, deployment_id, image,\n                  job_id, agent_command_id, exit_code, requested_by, created_at, started_at, finished_at\n           FROM cron_runs WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cron_job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "cron_job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "slot_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "slot_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "message"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "missed",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "missed"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "image",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "image"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "agent_command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "agent_command_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "exit_code",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "exit_code"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_runs",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "7701ba4b903df1da0b363e425a55028ba49d1b95e53017c0ca9f3be12b531804"
+}

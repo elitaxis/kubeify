@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.relname::TEXT AS \"name!\" FROM pg_inherits i\n           JOIN pg_class c ON c.oid = i.inhrelid\n           JOIN pg_class p ON p.oid = i.inhparent\n           WHERE p.relname = 'log_lines'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "486d9984a726ecb24040f915610244be6993be557bb7354c308a6c8e33deb441"
+}

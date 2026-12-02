@@ -73,7 +73,11 @@ host :443 (--join-port)  ──▶      │
   documented **bootstrap fallback** (`decisions.md`, D7 note of
   2026-12-02): the installer warns, `kubeify status` prints "control
   endpoint public (mesh not up)" and `GET /mesh`, `/servers/{id}/mesh` and
-  `/servers/{id}/firewall` report `control_endpoint_public: true`.
+  `/servers/{id}/firewall` report `control_endpoint_public: true`. A
+  control-plane host's mesh address is advertised (and the flag cleared)
+  only once its agent reports the mesh working on that address, and the
+  installer removes the public route only after this host's agent is
+  connected through the mesh endpoint.
 - **The way back to the control plane**: the join endpoint is public and
   stable, so an agent whose stored control endpoints all fail (e.g. the
   control-plane host's mesh address changed while the agent was offline)
@@ -407,7 +411,14 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   with the current certificate, or with that acknowledged one while the
   certificate that replaced it is not acknowledged yet (the agent may have
   lost the response: its next stream is answered "renewal pending", it
-  renews with what it has and reconnects). Once the new certificate is
+  renews with what it has and reconnects) — at most three times and within
+  24 hours of the first unacknowledged successor; after that the renewal is
+  refused, recorded as `cert_renew_refused` and audited
+  (`server.certificate_renew_denied`), so a copy of the acknowledged
+  certificate cannot keep minting new ones. The certificate is re-checked
+  under the server's row lock when a control stream opens (and again once a
+  relay stream is registered), so a renewal racing the handshake cannot let
+  the replaced certificate in. Once the new certificate is
   acknowledged, the previous one is refused for everything — a copy of the
   identity taken before a renewal is dead as soon as the real agent
   reconnects or acknowledges. Refused renewals are `cert_renew_refused`
@@ -1111,6 +1122,155 @@ resolved when the deployment starts and recorded in its snapshot);
 rollbacks reuse the digest. Old images are removed only outside the
 rollback window and only if unused.
 
+## Builds (Phase 3): Git credentials, host keys, build secrets, registry
+
+**Deploy keys.** `POST /resources/{id}/git/deploy-key` generates an
+ed25519 key pair in the control plane (seed from the OS RNG, OpenSSH
+format). The private key is encrypted with the org key
+(`resource.git_credentials`) and never returned; only its public key and
+fingerprint are, to add to the Git host (read access is enough). Rotating
+replaces it (the old public key must be removed from the host; the API
+says so). HTTPS tokens are stored the same way. Both reach the build server
+only inside sealed agent commands and are written there into a RAM-backed
+tmpfs (mode 0700) of the build container through `docker exec` stdin —
+never in a command line, environment variable or image layer. git uses
+them through `GIT_SSH_COMMAND -i <file>` / a credential helper that reads
+the token file.
+
+**Git URLs** are validated before use: `ssh://`, `user@host:path` or
+`https://` only; no credentials in the URL; no `http://`, `git://`,
+`file://` or local paths; hosts, users and paths starting with `-` are
+refused (they would become `ssh` options).
+
+**SSH host keys: trust on first use, changes refused.** The first build or
+`POST /resources/{id}/git/check` for a `host:port` scans the host's keys
+(`ssh-keyscan` on the build server), uses exactly those for the fetch
+(`StrictHostKeyChecking=yes`) and records them per org
+(`git_host_keys`). Afterwards fetches use only the recorded keys; a host
+presenting a different key for a recorded type (or none of the recorded
+types) fails with `git_host_key_changed`, naming both fingerprints. Two
+first uses racing record the first and refuse a different second. An admin
+with `provider:manage` can forget a host's keys (`POST
+/orgs/{id}/git-host-keys/forget`, type the host; audited) when a key change
+is expected. *Risk*: the first connection is trusted as presented; compare
+the recorded fingerprints (`GET /resources/{id}/git`) with the host's
+published ones.
+
+**Build secrets.** Secret build variables are delivered as BuildKit
+secrets only (`RUN --mount=type=secret,id=NAME`): they are not build
+arguments, never stored in image layers or history, and every line of
+build output is scrubbed of every secret value (and the deploy key, token
+and registry credentials) on the agent before it leaves the build server
+(`kubeify_core::deploy::build::Scrubber`; values under four characters are
+not masked). Non-secret build variables become build arguments, which are
+visible in the image's history by design. The integration test checks the
+secret is neither in the logs nor in `docker history`/`inspect`.
+
+**BuildKit.** `kubeify-buildkitd` runs privileged (BuildKit needs it to
+create build containers); it is Kubeify's own pinned image, never a user
+workload, and is reachable only through a unix socket on a volume mounted
+into build containers — not a TCP port, because RUN steps share the
+daemon's network namespace (the `kubeify-build` bridge) and must not be
+able to drive the daemon. RUN steps can reach the internet and the build
+server's addresses like any container. Build servers are shared by every
+org that builds there and BuildKit's cache is content-addressed; give
+untrusted tenants their own build servers (`build.server_id`, labels).
+Builds never run on the app's (production) server unless the resource or
+the environment allows it.
+
+**Registry.** The managed registry is published only on its server's mesh
+address (D7; never on a public address — `ss -lntp` on the host shows the
+overlay IP, and the firewall's mesh rules cover it). TLS uses a
+certificate from the internal CA. Authentication is by short-lived ES256
+JWTs signed with a dedicated key (encrypted with the instance key) whose
+self-signed certificate is the registry's only token trust root — node
+certificates and the internal CA cannot mint tokens. Push tokens cover only
+the repositories of one build (valid for the build timeout + 30 min); pull
+tokens cover one repository for an hour. Tokens travel only in sealed
+commands and are scrubbed from output. External registry passwords are
+encrypted with the org key. Images are deployed by digest; garbage
+collection deletes only images no current, in-flight or kept release runs.
+
+## Operations (Phase 3): terminals, logs, files, databases, jobs
+
+**Terminals.**
+- Container terminals need `terminal:open` on the resource; the agent
+  refuses any container that is not labelled `kubeify.managed=true` *and*
+  `kubeify.resource=<that resource>`, so a caller can never exec into
+  another resource's (or a non-Kubeify) container by naming it.
+- Host shells are root shells on the server (the agent runs as root, D5).
+  They need all of: instance admin (`instance:servers`) **and**
+  `host_shell:open` held at org scope; a browser session (API tokens
+  cannot); re-authentication (password, authenticator code or passkey, or
+  a sign-in within the last 10 minutes) to obtain a single-use ticket valid
+  for 60 seconds and bound to that browser session and user; the instance
+  switch `host_shell_enabled` (`PUT /instance/operations`; disable it to
+  turn host shells off for the whole instance). The WebSocket handshake
+  must come from the dashboard's own origin.
+- Every session — both kinds — has a `terminal_sessions` row (user, client
+  address, user agent, target server/container, start/end, bytes in/out,
+  exit status, close reason) and `terminal.open` / `terminal.close` audit
+  entries (host-shell tickets: `host_shell.ticket`). Sessions close after
+  15 minutes without input and after 8 hours; at most 5 per user.
+- **Recording** is off by default (`terminal_recording`). When on, output
+  and resizes are stored as asciicast v2 in chunks encrypted with
+  XChaCha20-Poly1305 under the org's data key (container terminals) or the
+  instance key (host shells), bound to the session ID; they are deleted
+  after `terminal_recording_retention_days` (default 30). Reading one needs
+  `audit:read` in the org (`instance:audit` for host shells) and is
+  audited (`terminal.recording_read`). Keystrokes are not recorded
+  separately (what the terminal echoes is part of the output — a password
+  typed at an echoing prompt is not, one typed into `cat` is).
+- Terminal traffic is never written to `agent_commands`. Between
+  control-plane instances it is relayed through Postgres `NOTIFY` (inside
+  the trusted control-plane network, like all other routing).
+
+**Logs.** Secret values of the release that produced a line (and of the
+resource's current release) — secret variables and secret file contents,
+decrypted from the deployment's sealed snapshot in memory — are replaced
+by `[redacted]` before a line is stored or streamed; values shorter than 4
+bytes are not masked (too noisy), multi-line secrets are also masked line
+by line. Scrubbing is exact matching: a secret the app prints transformed
+(base64, URL-encoded, split) is not caught — don't log secrets. An agent
+can only add lines for resources placed on its own server (checked per
+line). Logs are `log:read`; retention and size caps bound what is kept.
+Job output is masked by the agent the same way before it leaves the host.
+
+**Volume files.** `volume:read` lists and reads, `volume:write` writes,
+creates directories and deletes (audited with path, size and SHA-256 of
+written content). Operations run in a throwaway helper container that
+mounts only the requested volume (read-only unless writing), has no
+network, a read-only root filesystem, all capabilities dropped except file
+ownership/permission overrides, `no-new-privileges`, 64 MiB / 64 PIDs.
+Paths are normalized (no `..`, no control characters) in the API and
+again in the agent; symlinks inside the volume are listed with their
+target but never followed by reads, and anything that resolves through a
+link stays inside the helper's own filesystem — never the host. The agent
+refuses volumes not labelled for the resource. File contents are cleared
+from the command record after each operation.
+
+**Databases.** Credentials are generated (32 random characters from the
+OS RNG) and stored only as encrypted variables; API views mask them
+(`****`) and reveal needs `env:read_secret` (audited as `secret.read`).
+Databases are **not published** by default: only resources of the same
+environment reach them, by name, on the environment network. Publishing
+requires `resource:update` + `deploy:create` and typing the slug; the
+answer carries a warning; the published port comes from the server's
+allocated range and the host firewall opens it (and closes it again when
+unpublished). Redis/Valkey passwords are passed through a config file, not
+the command line (visible in the host's process list). Database rollouts
+stop the old server before starting the new one (no two servers on one
+data directory).
+
+**Scheduled jobs.** Jobs run with the app's environment (sealed agent
+command), as the app's image user, on the app's network — the same
+privileges as the app itself; creating them needs `resource:update`,
+running them `resource:operate`.
+
+**Uninstall purge.** Only objects labelled `kubeify.managed=true` are
+listed and removed; data volumes need a separate confirmation (`--yes`
+never gives it).
+
 ## Not yet built
 
 | Area | Status | Planned |
@@ -1124,7 +1284,12 @@ rollback window and only if unused.
 | Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
 | Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
 | Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
+| Build isolation | shared BuildKit daemon per build server; RUN steps have network access | per-org build servers through `build.server_id`/labels; network-less builds and rootless BuildKit later |
+| Registry access for people | none (tokens are minted for builds and pulls only) | a token endpoint (`docker login` with an API token) later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |
+| Terminal relay across instances | Postgres `NOTIFY` (best effort, 256 KiB/s); tested by unit tests only | a direct instance-to-instance channel if HA control planes need more |
+| Log scrubbing | exact matches of secret values (≥ 4 bytes) | encoded variants (base64/URL) if needed |
+| Database backups | the hook only (`backup.hook`) | Phase 7 |
 
 A full security review (auth flows, RBAC bypass, secret leakage, SSRF,
 container escape vectors) is Phase 10.

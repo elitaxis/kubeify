@@ -60,6 +60,13 @@ pub enum AgentRouting {
         /// Route `relay.kubeify.internal` (WireGuard mesh).
         relay: bool,
     },
+    /// Switching to the mesh: control on the mesh entrypoint **and** still
+    /// on the public ones, until the mesh endpoint is proven to work
+    /// (then [`Self::Mesh`]; on failure back to [`Self::Public`]).
+    Transition {
+        /// Route `relay.kubeify.internal` (WireGuard mesh).
+        relay: bool,
+    },
 }
 /// Mount point of the config directory inside the container.
 pub const CONFIG_DIR: &str = "/etc/traefik";
@@ -174,15 +181,27 @@ pub fn agent_routes(server_host: &str, routing: AgentRouting) -> String {
     let (control_entry, note) = match routing {
         AgentRouting::Public => ("websecure, bootstrap", "public until the mesh is up"),
         AgentRouting::Mesh { .. } => ("mesh", "only on this host's mesh address"),
+        AgentRouting::Transition { .. } => (
+            "websecure, bootstrap, mesh",
+            "public and on this host's mesh address while switching to the mesh",
+        ),
     };
     // The public (bootstrap-time) control route gets the same per-address
     // connection cap as the join route.
-    let control_middlewares = match routing {
-        AgentRouting::Public => "\n      middlewares: [kubeify-agent-conns]",
-        AgentRouting::Mesh { .. } => "",
+    let public_control = matches!(
+        routing,
+        AgentRouting::Public | AgentRouting::Transition { .. }
+    );
+    let control_middlewares = if public_control {
+        "\n      middlewares: [kubeify-agent-conns]"
+    } else {
+        ""
     };
-    let relay = matches!(routing, AgentRouting::Mesh { relay: true });
-    let agent_conns = if routing == AgentRouting::Public || relay {
+    let relay = matches!(
+        routing,
+        AgentRouting::Mesh { relay: true } | AgentRouting::Transition { relay: true }
+    );
+    let agent_conns = if public_control || relay {
         "    # Concurrent agent stream connections per client address.
     kubeify-agent-conns:
       inFlightConn:
@@ -277,6 +296,24 @@ mod tests {
         assert!(s.contains("address: \":8443\""));
         assert!(s.contains("address: \":8440\""));
         assert!(!s.contains("docker"), "no docker provider");
+    }
+
+    /// While switching, the control route is on the public entrypoints and
+    /// the mesh one at once (capped like the public route).
+    #[test]
+    fn transition_routes_keep_the_public_control_route() {
+        let y = agent_routes("server", AgentRouting::Transition { relay: true });
+        let control = y.split("kubeify-agent-control:").nth(1).unwrap();
+        let router = control.split("service:").next().unwrap();
+        assert!(
+            router.contains("entryPoints: [websecure, bootstrap, mesh]"),
+            "{y}"
+        );
+        assert!(router.contains("middlewares: [kubeify-agent-conns]"), "{y}");
+        assert!(y.contains("HostSNI(`relay.kubeify.internal`)"));
+        assert_eq!(y.matches("kubeify-agent-conns:").count(), 1, "{y}");
+        let y = agent_routes("server", AgentRouting::Transition { relay: false });
+        assert!(!y.contains("relay"));
     }
 
     #[test]

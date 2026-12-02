@@ -633,6 +633,42 @@ pub const KEYS: &[Key] = &[
         "30s",
         "How often container status (state, health, restarts, CPU/memory) is collected from servers with resources.",
     ),
+    key(
+        "deploy.buildkit_image",
+        Kind::Str,
+        DEFAULT_BUILDKIT_IMAGE,
+        "BuildKit image on build servers: the BuildKit daemon and each build's container (git, ssh, buildctl). Pin it by digest.",
+    ),
+    key(
+        "deploy.registry_image",
+        Kind::Str,
+        DEFAULT_REGISTRY_IMAGE,
+        "Image of the Kubeify-managed registry (CNCF distribution v3). Pin it by digest.",
+    ),
+    key(
+        "deploy.builder_cache_gb",
+        Kind::Int,
+        "20",
+        "Size (GiB) each build server's BuildKit daemon garbage-collects its own layer cache down to.",
+    ),
+    key(
+        "deploy.git_timeout",
+        Kind::Duration,
+        "2m",
+        "Longest a Git lookup (resolving a ref, reading the compose file, scanning host keys) may take.",
+    ),
+    key(
+        "deploy.registry_bind",
+        Kind::Str,
+        "",
+        "Development and tests only: the address the managed registry binds to instead of its server's mesh address.",
+    ),
+    key(
+        "deploy.registry_gc_interval",
+        Kind::Duration,
+        "24h",
+        "How often the managed registry deletes images no longer used by any resource's kept releases.",
+    ),
 ];
 
 fn find_key(name: &str) -> Option<&'static Key> {
@@ -822,6 +858,12 @@ pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:
 /// Default probe helper image (busybox 1.37, multi-arch index digest).
 pub const DEFAULT_PROBE_IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 
+/// Default BuildKit image (v0.23.2, multi-arch index digest).
+pub const DEFAULT_BUILDKIT_IMAGE: &str = "mirror.gcr.io/moby/buildkit:v0.23.2@sha256:ddd1ca44b21eda906e81ab14a3d467fa6c39cd73b9a39df1196210edcb8db59e";
+/// Default managed registry image (distribution 3.0.0, multi-arch index
+/// digest).
+pub const DEFAULT_REGISTRY_IMAGE: &str = "mirror.gcr.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e";
+
 /// Docker deployments.
 #[derive(Debug, Clone)]
 pub struct DeployConfig {
@@ -833,6 +875,18 @@ pub struct DeployConfig {
     pub rollout_timeout: Duration,
     /// Status collection period.
     pub status_interval: Duration,
+    /// BuildKit image (daemon and build containers).
+    pub buildkit_image: String,
+    /// Managed registry image.
+    pub registry_image: String,
+    /// Bytes each BuildKit daemon keeps in its own cache.
+    pub builder_cache_bytes: u64,
+    /// Longest Git lookup.
+    pub git_timeout: Duration,
+    /// Managed registry garbage collection period.
+    pub registry_gc_interval: Duration,
+    /// Bind address override of the managed registry (tests/dev).
+    pub registry_bind: Option<String>,
 }
 
 /// Agent endpoints, the internal CA and server health settings.
@@ -1519,9 +1573,28 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
     };
     let edge_image = image(r, "deploy.edge_image", DEFAULT_EDGE_IMAGE);
     let probe_image = image(r, "deploy.probe_image", DEFAULT_PROBE_IMAGE);
+    let buildkit_image = image(r, "deploy.buildkit_image", DEFAULT_BUILDKIT_IMAGE);
+    let registry_image = image(r, "deploy.registry_image", DEFAULT_REGISTRY_IMAGE);
+    let builder_cache_gb: u64 = r.int("deploy.builder_cache_gb", 20, 1, 100_000);
     DeployConfig {
         edge_image,
         probe_image,
+        buildkit_image,
+        registry_image,
+        builder_cache_bytes: builder_cache_gb * 1024 * 1024 * 1024,
+        git_timeout: r.duration(
+            "deploy.git_timeout",
+            Duration::from_secs(120),
+            Duration::from_secs(10),
+        ),
+        registry_gc_interval: r.duration(
+            "deploy.registry_gc_interval",
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(60),
+        ),
+        registry_bind: r
+            .string("deploy.registry_bind")
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok()),
         rollout_timeout: r.duration(
             "deploy.rollout_timeout",
             Duration::from_secs(30 * 60),

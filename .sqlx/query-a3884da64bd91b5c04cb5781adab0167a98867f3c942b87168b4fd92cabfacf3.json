@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE git_host_keys SET last_verified_at = now() WHERE org_id = $1 AND host = $2 AND port = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3884da64bd91b5c04cb5781adab0167a98867f3c942b87168b4fd92cabfacf3"
+}

@@ -903,6 +903,19 @@ impl Factors {
 }
 
 /// The user's sign-in methods.
+/// Locks a user's row: serializes changes to the user's sign-in factors
+/// (removing a passkey, unlinking an identity), so that each re-reads them
+/// after the other committed. Returns false for an unknown user.
+pub async fn lock_user(conn: &mut PgConnection, user: UserId) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT 1 AS \"one!\" FROM users WHERE id = $1 FOR UPDATE",
+        user as UserId
+    )
+    .fetch_optional(conn)
+    .await?
+    .is_some())
+}
+
 pub async fn factors<'e>(e: impl PgExecutor<'e>, user: UserId) -> Result<Factors, DbError> {
     let r = sqlx::query!(
         r#"SELECT EXISTS (SELECT 1 FROM user_passwords WHERE user_id = $1) AS "password!",

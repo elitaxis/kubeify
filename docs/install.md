@@ -281,9 +281,20 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | `443/tcp` (or `--join-port`; `0` = not published) | Traefik, public | Agent join endpoint (D7): TLS passthrough for `join.kubeify.internal` (join tokens only) and, with the WireGuard mesh, `relay.kubeify.internal` (agent mTLS, relay for NAT'd servers). Until this host's agent is on the mesh it also routes `control.kubeify.internal`; afterwards that route exists only on the mesh address. With `--join-port 0`, servers join through the dashboard port, which routes the same names. |
 | `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), reachable only over the mesh. |
+| `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
 
 Later phases route apps and the panel domain on 80/443. Agents never listen
 on any TCP port.
+
+**Builds.** The installer does not change for builds: the agent starts the
+BuildKit daemon (`kubeify-buildkitd`) on a build server and the registry on
+the control-plane host the first time something is built, pulling the
+pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
+/ `deploy.registry_image`, e.g. for air-gapped mirrors). Label servers that
+should build with `role=builder`; with a single server, allow builds on it
+per resource (`build.allow_app_server`) or per environment. To build for
+other CPU architectures, install QEMU emulation on the build server
+yourself (`docker run --privileged --rm tonistiigi/binfmt --install all`).
 
 ## Private mesh and firewall
 
@@ -343,8 +354,14 @@ binary only (no tailnet credentials available); treat it as preview.*
 the first agents can connect. It needs a node certificate (mTLS) and allows
 20 connections per address, but it should only be on the mesh (D7): the
 installer prints a warning, `kubeify status` shows "control endpoint public
-(mesh not up)", and re-running `kubeify install` once the mesh works
-removes it.
+(mesh not up)" with the ports it is on (the bootstrap port too, so also
+with `--join-port 0`) and reports the install as degraded while this host's
+agent runs, and re-running `kubeify install` once the mesh works removes it.
+The switch never leaves agents without a route: the installer publishes the
+mesh endpoint while keeping the public route, waits until this host's agent
+is connected through the mesh endpoint (the control plane advertises it
+only once that agent reports its mesh working), and only then removes the
+public route; if anything fails on the way, the public route comes back.
 
 **Host firewall.** After the mesh step the installer shows the rule set the
 agent would apply and asks (`--yes` agrees, `--firewall=skip` skips):
@@ -444,16 +461,34 @@ The installer refuses to:
 kubeify uninstall                 # asks about the agent, the containers, then separately about data
 kubeify uninstall --yes           # removes containers and networks, keeps data
 kubeify uninstall --yes --purge   # also deletes volumes and /etc/kubeify (irreversible)
+kubeify uninstall --purge --delete-workload-volumes   # also app/database data, without asking
 curl -fsSL <url> | sh -s -- --uninstall
 ```
+
+**Workloads.** Apps, databases, scheduled-job runs, the edge router, the
+probe and file helpers, build and registry containers — everything the
+agent created carries `kubeify.managed=true`. Without `--purge`, uninstall
+only says how many there are and leaves them running. With `--purge` it
+lists every such container (name, role, resource, running or stopped) and
+network, asks before removing them (`--yes` answers that), and lists the
+workload volumes (application and database data) separately: they are
+deleted only after their own confirmation, which `--yes` never gives — or
+with `--delete-workload-volumes`. Containers, networks and volumes without
+the label (yours) are never touched. On a server that only joined,
+`kubeify uninstall --purge` removes its workloads the same way.
 
 If the Kubeify agent is installed (a joined server, or the control-plane
 host's own agent), uninstall first asks to remove it: it stops and disables
 `kubeify-agent.service` and `kubeify-network.service`, removes the mesh
-interface, restores the host firewall to its state before Kubeify
-(`kubeify-agent network down`), and deletes the units, the binary,
-`/etc/kubeify-agent` and `/var/lib/kubeify-agent`. On a server that only
-joined, that is all it removes.
+interface, leaves a tailnet Kubeify joined (never one the host was on
+before), restores the host firewall to its state before Kubeify
+(`kubeify-agent network down`; each part is reported on its own, so a
+failed mesh teardown does not hide a restored firewall), and deletes the
+units, the binary, `/etc/kubeify-agent` and `/var/lib/kubeify-agent`. On a
+server that only joined, that is all it removes. On the control-plane host
+with data kept, the agent's identity stays; with Tailscale, a later
+`kubeify install` re-keys this host (it left the tailnet) so it can rejoin
+with the stored auth key.
 
 Uninstall never touches Docker itself, containers it did not create, the
 prerequisites it installed (Docker, wireguard-tools, time sync) or an external

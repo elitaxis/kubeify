@@ -40,6 +40,7 @@ pub fn container_json(c: &pb::ContainerStatus) -> Value {
         "memory_limit_bytes": c.memory_limit_bytes,
         "image": c.image,
         "exit_code": c.exit_code,
+        "component": c.component,
     })
 }
 
@@ -103,6 +104,7 @@ pub async fn collect(state: &AppState, server: kubeify_core::ServerId) -> Result
     let cmd = AgentCommand::DockerResourceStatus(Box::new(pb::DockerResourceStatus {
         resource_ids: resources.iter().map(|r| r.id.to_string()).collect(),
         include_usage: true,
+        all_roles: false,
     }));
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(10),
@@ -122,9 +124,31 @@ pub async fn collect(state: &AppState, server: kubeify_core::ServerId) -> Result
         by.entry(c.resource_id.clone()).or_default().push(c);
     }
     for r in &resources {
-        let desired = serde_json::from_value::<kubeify_core::deploy::ResourceSpec>(r.spec.clone())
-            .map(|s| s.replicas)
-            .unwrap_or(1);
+        let spec =
+            serde_json::from_value::<kubeify_core::deploy::ResourceSpec>(r.spec.clone()).ok();
+        let mut desired = spec.as_ref().map_or(1, |s| s.replicas);
+        // A compose stack: the replicas of every service of its release.
+        if spec
+            .as_ref()
+            .is_some_and(|s| matches!(s.source, Some(kubeify_core::deploy::Source::Compose(_))))
+        {
+            desired = match r.current_deployment_id {
+                Some(id) => db::get_deployment(&state.pool, id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|d| {
+                        d.config["compose"]["services"].as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|s| s["spec"]["replicas"].as_u64())
+                                .map(|n| u32::try_from(n).unwrap_or(0))
+                                .sum()
+                        })
+                    })
+                    .unwrap_or(0),
+                None => 0,
+            };
+        }
         let containers = by.remove(&r.id.to_string()).unwrap_or_default();
         let summary = summarize(desired, &r.desired_state, &containers);
         db::set_status(&state.pool, r.id, &summary)

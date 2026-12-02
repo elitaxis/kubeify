@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM (\n                   SELECT message FROM server_events\n                   WHERE server_id = $1 AND kind = $2 AND at > now() - interval '1 day'\n                   ORDER BY at DESC LIMIT $4\n               ) r WHERE r.message = $3\n           ) AS \"found!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "found!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d1450437e0cd45d6fc45d611b5b5ab3682709b0831326a1c9a0f5d9e5ec74834"
+}

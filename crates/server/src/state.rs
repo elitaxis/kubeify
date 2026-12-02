@@ -47,6 +47,8 @@ pub struct Inner {
     /// Agents and the internal CA (None when `agent.enabled` is off or no
     /// master key is configured).
     pub agents: Option<AgentHub>,
+    /// Operations (live log tails, relayed terminals).
+    pub ops: crate::ops::Ops,
     migrations_ok: AtomicBool,
 }
 
@@ -81,6 +83,7 @@ impl AppState {
             keyring,
             mail,
             agents,
+            ops: crate::ops::Ops::new(),
             migrations_ok: AtomicBool::new(false),
         }))
     }
