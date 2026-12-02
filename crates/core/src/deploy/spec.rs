@@ -1,0 +1,1199 @@
+//! Resource configuration: kinds, sources and the workload spec, with
+//! validation for every field (spec §10 "input validation at the API
+//! boundary").
+//!
+//! The spec is stored as JSON (`resources.spec`) and is the single
+//! description of what a resource runs. Values that are secrets never live
+//! in it: registry credentials and secret file contents are stored
+//! encrypted next to it, environment variables in their own tables.
+//!
+//! Sources: only [`Source::Image`] is deployable in this release. The
+//! `dockerfile`, `compose` and `git` variants are reserved for the build
+//! service; their fields are opaque until then and validation rejects them
+//! with `source_not_supported`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::FieldError;
+use crate::validate::{EnvVarName, ImageRef, Port, Slug};
+
+/// Most replicas per resource (Docker mode: all on one server, D11).
+pub const MAX_REPLICAS: u32 = 50;
+/// Most images kept per resource for rollbacks.
+pub const MAX_KEEP_IMAGES: u32 = 50;
+/// Default images kept per resource.
+pub const DEFAULT_KEEP_IMAGES: u32 = 5;
+/// Most bytes of one file mount.
+pub const MAX_FILE_BYTES: usize = 512 * 1024;
+/// Most file mounts per resource.
+pub const MAX_FILES: usize = 64;
+
+/// What a resource is (spec §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    /// A long-running application (prebuilt image now; builds later).
+    App,
+    /// A one-click database (**reserved**: arrives with the database
+    /// service).
+    Database,
+    /// A long-running supporting service (same runtime as `app`, not
+    /// expected to receive public traffic).
+    Service,
+    /// A scheduled job (**reserved**: arrives with cron jobs).
+    Cron,
+    /// A named Docker volume other resources in the environment mount with
+    /// `shared: true`.
+    Volume,
+}
+
+impl ResourceKind {
+    /// Stable name (stored).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Database => "database",
+            Self::Service => "service",
+            Self::Cron => "cron",
+            Self::Volume => "volume",
+        }
+    }
+
+    /// Parses a stored name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "app" => Self::App,
+            "database" => Self::Database,
+            "service" => Self::Service,
+            "cron" => Self::Cron,
+            "volume" => Self::Volume,
+            _ => return None,
+        })
+    }
+
+    /// Kinds that can be created in this release.
+    #[must_use]
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::App | Self::Service | Self::Volume)
+    }
+
+    /// Kinds that run containers (and therefore deploy).
+    #[must_use]
+    pub const fn runs_containers(self) -> bool {
+        matches!(
+            self,
+            Self::App | Self::Service | Self::Database | Self::Cron
+        )
+    }
+}
+
+/// Where a resource's image comes from (spec §5 "Sources").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Source {
+    /// A prebuilt image from any registry. Deploys resolve the tag to a
+    /// digest and pin it.
+    Image {
+        /// Image reference, e.g. `ghcr.io/acme/api:1.4` or
+        /// `nginx@sha256:...`.
+        image: String,
+    },
+    /// **Reserved** (build service): build a Dockerfile from a repository.
+    Dockerfile(ReservedSource),
+    /// **Reserved** (build service): a Docker Compose stack.
+    Compose(ReservedSource),
+    /// **Reserved** (build service): a generic Git URL with a deploy key.
+    Git(ReservedSource),
+}
+
+/// Fields of a source type that is not deployable yet (kept opaque so the
+/// build service can define them).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ReservedSource {
+    /// Source-specific settings (defined by the build service).
+    #[serde(flatten)]
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+
+impl Source {
+    /// Stable type name.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Image { .. } => "image",
+            Self::Dockerfile(_) => "dockerfile",
+            Self::Compose(_) => "compose",
+            Self::Git(_) => "git",
+        }
+    }
+
+    /// Whether deploying this source needs a build (and push) stage.
+    #[must_use]
+    pub const fn needs_build(&self) -> bool {
+        !matches!(self, Self::Image { .. })
+    }
+}
+
+/// Publishing a container port on the server's address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Publish {
+    /// Host port. Omit to have one assigned from the server's port range.
+    #[serde(default)]
+    pub host_port: Option<u16>,
+}
+
+/// A port the container listens on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PortConfig {
+    /// Container port.
+    pub container_port: u16,
+    /// `tcp` (default) or `udp`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    /// Publish on the server's address (off by default: the port is then
+    /// only reachable by other resources in the environment).
+    #[serde(default)]
+    pub publish: Option<Publish>,
+}
+
+fn default_protocol() -> String {
+    "tcp".to_owned()
+}
+
+/// CPU and memory limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// CPU limit per replica in millicores (1000 = one core).
+    #[serde(default)]
+    pub cpu_millicores: Option<u32>,
+    /// Memory limit per replica in MiB.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+}
+
+/// Docker restart policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    /// Never restart.
+    No,
+    /// Always restart.
+    Always,
+    /// Restart unless stopped by Kubeify (default).
+    #[default]
+    UnlessStopped,
+    /// Restart after a non-zero exit (up to 10 times).
+    OnFailure,
+}
+
+impl RestartPolicy {
+    /// Docker's name.
+    #[must_use]
+    pub const fn as_docker(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Always => "always",
+            Self::UnlessStopped => "unless-stopped",
+            Self::OnFailure => "on-failure",
+        }
+    }
+}
+
+/// How a health check probes a replica.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Probe {
+    /// HTTP `GET`; healthy on a 2xx/3xx answer.
+    Http {
+        /// Container port.
+        port: u16,
+        /// Path (default `/`).
+        #[serde(default = "default_path")]
+        path: String,
+    },
+    /// TCP connect.
+    Tcp {
+        /// Container port.
+        port: u16,
+    },
+    /// A command run inside the container; healthy on exit status 0.
+    Command {
+        /// Program and arguments (no shell unless you call one).
+        command: Vec<String>,
+    },
+}
+
+fn default_path() -> String {
+    "/".to_owned()
+}
+
+/// Health check (gates traffic switching during rollouts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    /// The probe.
+    pub probe: Probe,
+    /// Seconds between probes (1–300, default 5).
+    #[serde(default = "default_interval")]
+    pub interval_seconds: u32,
+    /// Seconds before a probe counts as failed (1–60, default 3).
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u32,
+    /// Consecutive failures that make a replica unhealthy (1–20, default 3).
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Grace period after start during which failures do not count (0–600,
+    /// default 0).
+    #[serde(default)]
+    pub start_period_seconds: u32,
+}
+
+const fn default_interval() -> u32 {
+    5
+}
+const fn default_timeout() -> u32 {
+    3
+}
+const fn default_retries() -> u32 {
+    3
+}
+
+/// A named volume mounted into the container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumeMount {
+    /// Volume name (a slug). With `shared`, the slug of a `volume`
+    /// resource in the same environment (and on the same server);
+    /// otherwise a volume private to this resource.
+    pub name: String,
+    /// Absolute path in the container.
+    pub path: String,
+    /// Mount read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Mount a `volume` resource instead of a private volume.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+/// A file written into the container (content stored separately,
+/// encrypted when `secret`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FileMount {
+    /// Absolute path in the container.
+    pub path: String,
+    /// Permission bits (octal number as decimal, e.g. `256` for `0400`).
+    /// Default `0400` for secrets, `0444` otherwise.
+    #[serde(default)]
+    pub mode: Option<u32>,
+    /// Owner UID inside the container (default 0).
+    #[serde(default)]
+    pub uid: u32,
+    /// Owner GID inside the container (default 0).
+    #[serde(default)]
+    pub gid: u32,
+    /// Content is a secret: stored encrypted, masked in API responses,
+    /// delivered through a RAM-backed file, never through the environment.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl FileMount {
+    /// Effective permission bits.
+    #[must_use]
+    pub fn effective_mode(&self) -> u32 {
+        self.mode.unwrap_or(if self.secret { 0o400 } else { 0o444 })
+    }
+}
+
+/// A host directory or file bind-mounted into the container. Blocked by the
+/// default runtime policy (`block_host_path_mounts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HostMount {
+    /// Absolute path on the server.
+    pub host_path: String,
+    /// Absolute path in the container.
+    pub path: String,
+    /// Mount read-only.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// A pre- or post-deploy command, run as a one-off container from the
+/// release's image with its environment, volumes and network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    /// Program and arguments, e.g. `["sh", "-c", "./migrate up"]`.
+    pub command: Vec<String>,
+    /// Seconds before the hook is killed and the rollout aborted (1–3600,
+    /// default 300).
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_seconds: u32,
+}
+
+const fn default_hook_timeout() -> u32 {
+    300
+}
+
+/// How secret environment variables reach the container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SecretEnvMode {
+    /// As ordinary environment variables (visible to anyone who can run
+    /// `docker inspect` on the server, i.e. root).
+    #[default]
+    Env,
+    /// As files `/run/secrets/<NAME>` (RAM-backed, mode 0400) plus
+    /// `<NAME>_FILE=/run/secrets/<NAME>`; never in the container's
+    /// environment or `docker inspect`.
+    File,
+}
+
+/// Placement in Docker mode (D11: exactly one server per resource).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    /// Server to run on. Omit to pick one automatically (online, Docker
+    /// running, matching `labels`, most free memory).
+    #[serde(default)]
+    pub server_id: Option<uuid::Uuid>,
+    /// Labels the server must carry (automatic placement only).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The configuration of a resource.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSpec {
+    /// Image source (required for `app` and `service`; absent for
+    /// `volume`).
+    #[serde(default)]
+    pub source: Option<Source>,
+    /// Overrides the image's `CMD`.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// Overrides the image's `ENTRYPOINT`.
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
+    /// Working directory.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// User (`uid[:gid]` or a name the image knows).
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Container ports.
+    #[serde(default)]
+    pub ports: Vec<PortConfig>,
+    /// Replicas (0–50, default 1), all on the resource's server (D11).
+    #[serde(default = "default_replicas")]
+    pub replicas: u32,
+    /// CPU and memory limits per replica.
+    #[serde(default)]
+    pub limits: Limits,
+    /// Restart policy.
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    /// Health check gating rollouts. Without one, a replica counts as
+    /// healthy once it has been running for two seconds.
+    #[serde(default)]
+    pub health_check: Option<HealthCheck>,
+    /// Named volumes.
+    #[serde(default)]
+    pub volumes: Vec<VolumeMount>,
+    /// File mounts (contents stored separately).
+    #[serde(default)]
+    pub files: Vec<FileMount>,
+    /// Extra container labels (`kubeify.*`, `com.docker.*` and `traefik.*`
+    /// are reserved).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Runs before the new release receives traffic; failure aborts the
+    /// rollout.
+    #[serde(default)]
+    pub pre_deploy: Option<Hook>,
+    /// Runs after traffic switched, before old replicas stop; failure
+    /// switches traffic back and aborts.
+    #[serde(default)]
+    pub post_deploy: Option<Hook>,
+    /// How secret variables reach the container.
+    #[serde(default)]
+    pub secret_env: SecretEnvMode,
+    /// Seconds a replica gets to stop gracefully (1–300, default 10).
+    #[serde(default = "default_stop_grace")]
+    pub stop_grace_seconds: u32,
+    /// Seconds old replicas keep serving in-flight work after traffic moved
+    /// away from them (0–120, default 2).
+    #[serde(default = "default_drain")]
+    pub drain_seconds: u32,
+    /// Images kept on the server for rollbacks (1–50, default 5).
+    #[serde(default = "default_keep_images")]
+    pub keep_images: u32,
+    /// Run privileged (blocked by the default runtime policy).
+    #[serde(default)]
+    pub privileged: bool,
+    /// Use the host's network namespace (blocked by the default runtime
+    /// policy).
+    #[serde(default)]
+    pub host_network: bool,
+    /// Host path mounts (blocked by the default runtime policy).
+    #[serde(default)]
+    pub host_mounts: Vec<HostMount>,
+}
+
+const fn default_replicas() -> u32 {
+    1
+}
+const fn default_stop_grace() -> u32 {
+    10
+}
+const fn default_drain() -> u32 {
+    2
+}
+const fn default_keep_images() -> u32 {
+    DEFAULT_KEEP_IMAGES
+}
+
+impl Default for ResourceSpec {
+    fn default() -> Self {
+        Self {
+            source: None,
+            command: None,
+            entrypoint: None,
+            working_dir: None,
+            user: None,
+            ports: Vec::new(),
+            replicas: default_replicas(),
+            limits: Limits::default(),
+            restart: RestartPolicy::default(),
+            health_check: None,
+            volumes: Vec::new(),
+            files: Vec::new(),
+            labels: BTreeMap::new(),
+            pre_deploy: None,
+            post_deploy: None,
+            secret_env: SecretEnvMode::default(),
+            stop_grace_seconds: default_stop_grace(),
+            drain_seconds: default_drain(),
+            keep_images: default_keep_images(),
+            privileged: false,
+            host_network: false,
+            host_mounts: Vec::new(),
+        }
+    }
+}
+
+/// Collects field errors under a path prefix.
+#[derive(Debug, Default)]
+pub struct Problems {
+    prefix: String,
+    errors: Vec<FieldError>,
+}
+
+impl Problems {
+    /// Errors reported under `prefix/` (e.g. `spec`).
+    #[must_use]
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Records a failure.
+    pub fn push(&mut self, field: &str, code: &str, message: impl Into<String>) {
+        let field = if self.prefix.is_empty() {
+            field.to_owned()
+        } else if field.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}/{field}", self.prefix)
+        };
+        self.errors.push(FieldError {
+            field,
+            code: code.to_owned(),
+            message: message.into(),
+        });
+    }
+
+    /// Whether nothing failed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// The collected errors.
+    #[must_use]
+    pub fn into_errors(self) -> Vec<FieldError> {
+        self.errors
+    }
+}
+
+/// Validates an absolute container path.
+fn check_container_path(p: &mut Problems, field: &str, path: &str) {
+    if !path.starts_with('/') {
+        p.push(field, "path_not_absolute", "must be an absolute path");
+        return;
+    }
+    if path.len() > 4096 {
+        p.push(field, "path_too_long", "at most 4096 bytes");
+    }
+    if path.chars().any(char::is_control) {
+        p.push(
+            field,
+            "path_control_char",
+            "must not contain control characters",
+        );
+    }
+    if path.split('/').any(|s| s == "..") {
+        p.push(field, "path_parent", "must not contain '..'");
+    }
+    if path == "/" {
+        p.push(field, "path_root", "cannot mount over '/'");
+    }
+    for forbidden in ["/proc", "/sys", "/dev"] {
+        if path == forbidden || path.starts_with(&format!("{forbidden}/")) {
+            p.push(
+                field,
+                "path_forbidden",
+                format!("cannot mount under {forbidden}"),
+            );
+        }
+    }
+}
+
+fn check_args(p: &mut Problems, field: &str, args: &[String], allow_empty: bool) {
+    if args.is_empty() && !allow_empty {
+        p.push(field, "command_empty", "must not be empty");
+    }
+    if args.len() > 256 {
+        p.push(field, "command_too_long", "at most 256 arguments");
+    }
+    for (i, a) in args.iter().enumerate() {
+        if a.len() > 8192 {
+            p.push(
+                &format!("{field}/{i}"),
+                "argument_too_long",
+                "at most 8192 bytes",
+            );
+        }
+        if a.contains('\0') {
+            p.push(
+                &format!("{field}/{i}"),
+                "argument_nul",
+                "must not contain NUL bytes",
+            );
+        }
+    }
+}
+
+fn check_port(p: &mut Problems, field: &str, port: u16) {
+    if Port::new(i64::from(port)).is_err() {
+        p.push(field, "port_out_of_range", "must be between 1 and 65535");
+    }
+}
+
+/// Reserved label prefixes (Kubeify's own labels, Docker's and, from
+/// Phase 5, Traefik routing labels).
+pub const RESERVED_LABEL_PREFIXES: &[&str] = &["kubeify.", "com.docker.", "traefik.", "io.kubeify"];
+
+/// Validates a label key (`[A-Za-z0-9._/-]`, 1–128 characters, starting
+/// with a letter or digit, no reserved prefix).
+pub fn check_label_key(key: &str) -> Result<(), &'static str> {
+    let ok_len = !key.is_empty() && key.len() <= 128;
+    let ok_chars = key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    let ok_start = key
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric());
+    if !(ok_len && ok_chars && ok_start) {
+        return Err("1–128 letters, digits, '.', '_', '/' or '-', starting with a letter or digit");
+    }
+    let lower = key.to_ascii_lowercase();
+    if RESERVED_LABEL_PREFIXES.iter().any(|r| lower.starts_with(r)) {
+        return Err("the kubeify., com.docker., io.kubeify and traefik. prefixes are reserved");
+    }
+    Ok(())
+}
+
+impl ResourceSpec {
+    /// The image reference of an image source.
+    #[must_use]
+    pub fn image(&self) -> Option<&str> {
+        match &self.source {
+            Some(Source::Image { image }) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Ports to publish on the server: `(container_port, protocol, requested host port)`.
+    #[must_use]
+    pub fn published(&self) -> Vec<(u16, &str, Option<u16>)> {
+        self.ports
+            .iter()
+            .filter_map(|p| {
+                p.publish
+                    .as_ref()
+                    .map(|pb| (p.container_port, p.protocol.as_str(), pb.host_port))
+            })
+            .collect()
+    }
+
+    /// Memory the resource reserves on its server (limit × replicas), for
+    /// placement.
+    #[must_use]
+    pub fn reserved_memory_bytes(&self) -> u64 {
+        u64::from(self.limits.memory_mb.unwrap_or(0))
+            * 1024
+            * 1024
+            * u64::from(self.replicas.max(1))
+    }
+
+    /// Validates every field for a resource of `kind`. Errors are reported
+    /// under `prefix` (e.g. `spec/ports/0/container_port`).
+    #[must_use]
+    pub fn validate(&self, kind: ResourceKind, prefix: &str) -> Vec<FieldError> {
+        let mut p = Problems::new(prefix);
+        self.check_source(kind, &mut p);
+        if kind == ResourceKind::Volume {
+            self.check_volume_kind(&mut p);
+            return p.into_errors();
+        }
+        if let Some(c) = &self.command {
+            check_args(&mut p, "command", c, true);
+        }
+        if let Some(c) = &self.entrypoint {
+            check_args(&mut p, "entrypoint", c, true);
+        }
+        if let Some(w) = &self.working_dir {
+            check_container_path(&mut p, "working_dir", w);
+        }
+        if let Some(u) = &self.user {
+            let ok = !u.is_empty()
+                && u.len() <= 64
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'));
+            if !ok {
+                p.push(
+                    "user",
+                    "user_invalid",
+                    "a user name or uid[:gid] (letters, digits, '_', '-', '.', ':')",
+                );
+            }
+        }
+        self.check_ports(&mut p);
+        if self.replicas > MAX_REPLICAS {
+            p.push(
+                "replicas",
+                "replicas_out_of_range",
+                format!("between 0 and {MAX_REPLICAS}"),
+            );
+        }
+        if let Some(c) = self.limits.cpu_millicores
+            && !(10..=256_000).contains(&c)
+        {
+            p.push(
+                "limits/cpu_millicores",
+                "cpu_out_of_range",
+                "between 10 and 256000 millicores",
+            );
+        }
+        if let Some(m) = self.limits.memory_mb
+            && !(6..=1_048_576).contains(&m)
+        {
+            p.push(
+                "limits/memory_mb",
+                "memory_out_of_range",
+                "between 6 and 1048576 MiB",
+            );
+        }
+        if let Some(h) = &self.health_check {
+            check_health(&mut p, h);
+        }
+        self.check_volumes(&mut p);
+        self.check_files(&mut p);
+        for (k, v) in &self.labels {
+            if let Err(m) = check_label_key(k) {
+                p.push(&format!("labels/{k}"), "label_key_invalid", m);
+            }
+            if v.len() > 1024 || v.chars().any(char::is_control) {
+                p.push(
+                    &format!("labels/{k}"),
+                    "label_value_invalid",
+                    "at most 1024 bytes, no control characters",
+                );
+            }
+        }
+        if self.labels.len() > 64 {
+            p.push("labels", "too_many", "at most 64 labels");
+        }
+        for (name, hook) in [
+            ("pre_deploy", &self.pre_deploy),
+            ("post_deploy", &self.post_deploy),
+        ] {
+            if let Some(h) = hook {
+                check_args(&mut p, &format!("{name}/command"), &h.command, false);
+                if !(1..=3600).contains(&h.timeout_seconds) {
+                    p.push(
+                        &format!("{name}/timeout_seconds"),
+                        "out_of_range",
+                        "between 1 and 3600",
+                    );
+                }
+            }
+        }
+        if !(1..=300).contains(&self.stop_grace_seconds) {
+            p.push("stop_grace_seconds", "out_of_range", "between 1 and 300");
+        }
+        if self.drain_seconds > 120 {
+            p.push("drain_seconds", "out_of_range", "between 0 and 120");
+        }
+        if !(1..=MAX_KEEP_IMAGES).contains(&self.keep_images) {
+            p.push(
+                "keep_images",
+                "out_of_range",
+                format!("between 1 and {MAX_KEEP_IMAGES}"),
+            );
+        }
+        for (i, m) in self.host_mounts.iter().enumerate() {
+            if !m.host_path.starts_with('/')
+                || m.host_path.split('/').any(|s| s == "..")
+                || m.host_path.chars().any(char::is_control)
+            {
+                p.push(
+                    &format!("host_mounts/{i}/host_path"),
+                    "path_invalid",
+                    "an absolute path without '..'",
+                );
+            }
+            check_container_path(&mut p, &format!("host_mounts/{i}/path"), &m.path);
+        }
+        if self.host_network && self.ports.iter().any(|x| x.publish.is_some()) {
+            p.push(
+                "ports",
+                "publish_with_host_network",
+                "ports cannot be published when using the host network",
+            );
+        }
+        if self.host_network && self.replicas > 1 {
+            p.push(
+                "replicas",
+                "replicas_with_host_network",
+                "only one replica can use the host network",
+            );
+        }
+        p.into_errors()
+    }
+
+    fn check_source(&self, kind: ResourceKind, p: &mut Problems) {
+        match (&self.source, kind) {
+            (None, ResourceKind::Volume) => {}
+            (Some(_), ResourceKind::Volume) => {
+                p.push("source", "source_not_allowed", "volumes have no source");
+            }
+            (None, _) => p.push("source", "required", "a source is required"),
+            (Some(Source::Image { image }), _) => {
+                if let Err(e) = ImageRef::parse(image.trim()) {
+                    p.push(
+                        "source/image",
+                        crate::error::ValidationFailure::code(&e),
+                        e.to_string(),
+                    );
+                } else if image.trim() != image {
+                    p.push(
+                        "source/image",
+                        "image_whitespace",
+                        "remove surrounding spaces",
+                    );
+                }
+            }
+            (Some(other), _) => p.push(
+                "source/type",
+                "source_not_supported",
+                format!(
+                    "'{}' sources arrive with the build service; use an image for now",
+                    other.type_name()
+                ),
+            ),
+        }
+    }
+
+    fn check_volume_kind(&self, p: &mut Problems) {
+        let defaults = Self::default();
+        let only_defaults = self.command.is_none()
+            && self.entrypoint.is_none()
+            && self.ports.is_empty()
+            && self.health_check.is_none()
+            && self.volumes.is_empty()
+            && self.files.is_empty()
+            && self.pre_deploy.is_none()
+            && self.post_deploy.is_none()
+            && self.host_mounts.is_empty()
+            && !self.privileged
+            && !self.host_network
+            && self.replicas == defaults.replicas;
+        if !only_defaults {
+            p.push(
+                "",
+                "volume_spec",
+                "a volume resource only takes labels; mount it from an app with shared: true",
+            );
+        }
+        for k in self.labels.keys() {
+            if let Err(m) = check_label_key(k) {
+                p.push(&format!("labels/{k}"), "label_key_invalid", m);
+            }
+        }
+    }
+
+    fn check_ports(&self, p: &mut Problems) {
+        let mut seen = BTreeSet::new();
+        if self.ports.len() > 32 {
+            p.push("ports", "too_many", "at most 32 ports");
+        }
+        for (i, port) in self.ports.iter().enumerate() {
+            check_port(p, &format!("ports/{i}/container_port"), port.container_port);
+            if port.protocol != "tcp" && port.protocol != "udp" {
+                p.push(
+                    &format!("ports/{i}/protocol"),
+                    "port_unknown_protocol",
+                    "tcp or udp",
+                );
+            }
+            if !seen.insert((port.container_port, port.protocol.clone())) {
+                p.push(
+                    &format!("ports/{i}"),
+                    "duplicate",
+                    "the same port and protocol is listed twice",
+                );
+            }
+            if let Some(Publish { host_port: Some(h) }) = &port.publish {
+                if *h < 1024 {
+                    p.push(
+                        &format!("ports/{i}/publish/host_port"),
+                        "host_port_privileged",
+                        "host ports below 1024 are reserved (80/443 belong to the edge router)",
+                    );
+                } else if super::ports::RESERVED_HOST_PORTS.contains(h) {
+                    p.push(
+                        &format!("ports/{i}/publish/host_port"),
+                        "host_port_reserved",
+                        format!("port {h} is reserved for Kubeify"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_volumes(&self, p: &mut Problems) {
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        if self.volumes.len() > 32 {
+            p.push("volumes", "too_many", "at most 32 volumes");
+        }
+        for (i, v) in self.volumes.iter().enumerate() {
+            if let Err(e) = Slug::parse(&v.name) {
+                p.push(
+                    &format!("volumes/{i}/name"),
+                    crate::error::ValidationFailure::code(&e),
+                    e.to_string(),
+                );
+            }
+            if !names.insert((v.name.clone(), v.shared)) {
+                p.push(&format!("volumes/{i}/name"), "duplicate", "listed twice");
+            }
+            check_container_path(p, &format!("volumes/{i}/path"), &v.path);
+            if !paths.insert(v.path.clone()) {
+                p.push(&format!("volumes/{i}/path"), "duplicate", "path used twice");
+            }
+        }
+        for f in &self.files {
+            if paths.contains(&f.path) {
+                p.push("files", "duplicate", "a file and a volume share a path");
+            }
+        }
+    }
+
+    fn check_files(&self, p: &mut Problems) {
+        let mut paths = BTreeSet::new();
+        if self.files.len() > MAX_FILES {
+            p.push("files", "too_many", format!("at most {MAX_FILES} files"));
+        }
+        for (i, f) in self.files.iter().enumerate() {
+            check_container_path(p, &format!("files/{i}/path"), &f.path);
+            if f.path.ends_with('/') {
+                p.push(
+                    &format!("files/{i}/path"),
+                    "path_is_dir",
+                    "must name a file",
+                );
+            }
+            if !paths.insert(f.path.clone()) {
+                p.push(&format!("files/{i}/path"), "duplicate", "listed twice");
+            }
+            if let Some(m) = f.mode
+                && m > 0o777
+            {
+                p.push(
+                    &format!("files/{i}/mode"),
+                    "mode_invalid",
+                    "permission bits only (at most 0777 = 511)",
+                );
+            }
+            if f.path.starts_with("/run/secrets/") && self.secret_env == SecretEnvMode::File {
+                p.push(
+                    &format!("files/{i}/path"),
+                    "path_reserved",
+                    "/run/secrets is used for secret variables",
+                );
+            }
+        }
+    }
+}
+
+fn check_health(p: &mut Problems, h: &HealthCheck) {
+    match &h.probe {
+        Probe::Http { port, path } => {
+            check_port(p, "health_check/probe/port", *port);
+            if !path.starts_with('/')
+                || path.len() > 2048
+                || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            {
+                p.push(
+                    "health_check/probe/path",
+                    "path_invalid",
+                    "an absolute URL path without spaces",
+                );
+            }
+        }
+        Probe::Tcp { port } => check_port(p, "health_check/probe/port", *port),
+        Probe::Command { command } => {
+            check_args(p, "health_check/probe/command", command, false);
+        }
+    }
+    if !(1..=300).contains(&h.interval_seconds) {
+        p.push(
+            "health_check/interval_seconds",
+            "out_of_range",
+            "between 1 and 300",
+        );
+    }
+    if !(1..=60).contains(&h.timeout_seconds) {
+        p.push(
+            "health_check/timeout_seconds",
+            "out_of_range",
+            "between 1 and 60",
+        );
+    }
+    if !(1..=20).contains(&h.retries) {
+        p.push("health_check/retries", "out_of_range", "between 1 and 20");
+    }
+    if h.start_period_seconds > 600 {
+        p.push(
+            "health_check/start_period_seconds",
+            "out_of_range",
+            "between 0 and 600",
+        );
+    }
+}
+
+/// Validates a variable name supplied by a user (reserved prefix refused).
+pub fn check_env_name(name: &str) -> Result<EnvVarName, crate::validate::EnvVarNameError> {
+    EnvVarName::parse_user(name)
+}
+
+/// Resource slugs that cannot be used because they are variable reference
+/// namespaces (`${{ environment.X }}`, `${{ shared.g.X }}`).
+pub const RESERVED_RESOURCE_SLUGS: &[&str] = &["environment", "shared", "self"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(json: serde_json::Value) -> ResourceSpec {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn codes(errs: &[FieldError]) -> Vec<(String, String)> {
+        errs.iter()
+            .map(|e| (e.field.clone(), e.code.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn minimal_app_is_valid_with_defaults() {
+        let s = app(serde_json::json!({"source": {"type": "image", "image": "nginx:alpine"}}));
+        assert!(s.validate(ResourceKind::App, "spec").is_empty());
+        assert_eq!(s.replicas, 1);
+        assert_eq!(s.keep_images, 5);
+        assert_eq!(s.restart, RestartPolicy::UnlessStopped);
+        assert_eq!(s.image(), Some("nginx:alpine"));
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let r: Result<ResourceSpec, _> = serde_json::from_value(serde_json::json!({"replica": 2}));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn field_validation_table() {
+        let cases: Vec<(serde_json::Value, &str, &str)> = vec![
+            (serde_json::json!({}), "spec/source", "required"),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "Bad Image"}}),
+                "spec/source/image",
+                "",
+            ),
+            (
+                serde_json::json!({"source": {"type": "dockerfile", "path": "Dockerfile"}}),
+                "spec/source/type",
+                "source_not_supported",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "replicas": 51}),
+                "spec/replicas",
+                "replicas_out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "ports": [{"container_port": 0}]}),
+                "spec/ports/0/container_port",
+                "port_out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "ports": [{"container_port": 80, "protocol": "sctp"}]}),
+                "spec/ports/0/protocol",
+                "port_unknown_protocol",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "ports": [{"container_port": 80}, {"container_port": 80}]}),
+                "spec/ports/1",
+                "duplicate",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "ports": [{"container_port": 80, "publish": {"host_port": 443}}]}),
+                "spec/ports/0/publish/host_port",
+                "host_port_privileged",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "ports": [{"container_port": 80, "publish": {"host_port": 8443}}]}),
+                "spec/ports/0/publish/host_port",
+                "host_port_reserved",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "limits": {"memory_mb": 1}}),
+                "spec/limits/memory_mb",
+                "memory_out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "relative"}]}),
+                "spec/volumes/0/path",
+                "path_not_absolute",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "/proc/x"}]}),
+                "spec/volumes/0/path",
+                "path_forbidden",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "files": [{"path": "/a/../b"}]}),
+                "spec/files/0/path",
+                "path_parent",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "labels": {"kubeify.x": "1"}}),
+                "spec/labels/kubeify.x",
+                "label_key_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "health_check": {"probe": {"type": "http", "port": 80, "path": "no-slash"}}}),
+                "spec/health_check/probe/path",
+                "path_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "health_check": {"probe": {"type": "tcp", "port": 80}, "retries": 0}}),
+                "spec/health_check/retries",
+                "out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "pre_deploy": {"command": []}}),
+                "spec/pre_deploy/command",
+                "command_empty",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "keep_images": 0}),
+                "spec/keep_images",
+                "out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "host_network": true, "replicas": 2}),
+                "spec/replicas",
+                "replicas_with_host_network",
+            ),
+        ];
+        for (json, field, code) in cases {
+            let s = app(json.clone());
+            let errs = codes(&s.validate(ResourceKind::App, "spec"));
+            assert!(
+                errs.iter()
+                    .any(|(f, c)| f == field && (code.is_empty() || c == code)),
+                "{json}: expected {field} {code}, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_kind_takes_no_workload_fields() {
+        let ok = app(serde_json::json!({"labels": {"tier": "data"}}));
+        assert!(ok.validate(ResourceKind::Volume, "spec").is_empty());
+        let bad = app(serde_json::json!({"source": {"type": "image", "image": "nginx"}}));
+        assert!(!bad.validate(ResourceKind::Volume, "spec").is_empty());
+        let bad = app(serde_json::json!({"ports": [{"container_port": 80}]}));
+        assert!(!bad.validate(ResourceKind::Volume, "spec").is_empty());
+    }
+
+    #[test]
+    fn helpers() {
+        let s = app(serde_json::json!({
+            "source": {"type": "image", "image": "nginx"},
+            "ports": [{"container_port": 80, "publish": {}}, {"container_port": 53, "protocol": "udp"}],
+            "limits": {"memory_mb": 64}, "replicas": 3,
+            "files": [{"path": "/a", "secret": true}, {"path": "/b"}]
+        }));
+        assert_eq!(s.published(), vec![(80, "tcp", None)]);
+        assert_eq!(s.reserved_memory_bytes(), 3 * 64 * 1024 * 1024);
+        assert_eq!(s.files[0].effective_mode(), 0o400);
+        assert_eq!(s.files[1].effective_mode(), 0o444);
+        assert!(!Source::Image { image: "x".into() }.needs_build());
+        assert_eq!(ResourceKind::parse("cron"), Some(ResourceKind::Cron));
+        assert!(!ResourceKind::Cron.is_available());
+    }
+}

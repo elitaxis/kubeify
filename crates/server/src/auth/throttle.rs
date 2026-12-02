@@ -34,7 +34,8 @@
 //! **Mail sends** requested anonymously (verification resends, password
 //! reset links) are throttled with the same table: at most
 //! [`SEND_PER_ACCOUNT`] per address and kind and [`SEND_PER_NETWORK`] per
-//! client network per [`SEND_WINDOW`] (see [`allow_send`]). Callers answer
+//! client network per [`SEND_WINDOW`] (see [`reserve_send`] and
+//! [`SendSlot`]). Callers answer
 //! exactly as if the mail was sent, so throttling reveals nothing.
 //!
 //! Reaching a threshold is a **brute-force alert**: an

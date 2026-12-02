@@ -10,10 +10,13 @@
 //!    `kubeify-network`, which restores the mesh and firewall at boot);
 //!    wait until it is connected — with a mesh, over the mesh.
 //! 5. Show the host firewall rule set and, if accepted (`--yes`), apply it
-//!    with a revert timer (`--no-firewall` skips it).
+//!    with a revert timer (`--firewall=skip` skips it).
 //!
 //! Idempotent: a server that is already joined and connected is left
-//! alone (`--force` enrolls again, e.g. after it was removed).
+//! alone (`--force` enrolls again, e.g. after it was removed). A join that
+//! enrolled but could not finish — e.g. the mesh did not come up because
+//! the WireGuard module is missing — is resumed by running `kubeify join`
+//! again: the existing identity is used, no new join token is needed.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -21,7 +24,7 @@ use std::time::Duration;
 use kubeify_core::join_token::JoinToken;
 
 use crate::agent::{self, AgentLayout};
-use crate::cli::{Cli, JoinArgs};
+use crate::cli::{Cli, FirewallMode, JoinArgs};
 use crate::error::{Error, Result};
 use crate::host::{self, FileWriter, Ownership};
 use crate::release::ReleaseSource;
@@ -58,24 +61,34 @@ pub async fn run(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
 async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
     let total = STEPS.len();
     let s = STEPS[0];
-    let text = args.token.as_deref().ok_or_else(|| {
-        Error::Invalid(
-            "missing --token: copy the join command from Servers → Add server in the dashboard"
-                .into(),
-        )
-        .in_step(s)
-    })?;
-    let token = JoinToken::parse(text).map_err(|e| Error::Invalid(e.to_string()).in_step(s))?;
-    let address = match &args.server {
-        Some(a) => kubeify_core::join_token::validate_address(a)
-            .map_err(|_| Error::Invalid(format!("--server '{a}' is not host[:port]")).in_step(s))?,
-        None => token.join_address().to_owned(),
+    let layout = AgentLayout::default();
+    // An identity from an earlier, unfinished join: resume with it.
+    let resume = layout.is_enrolled() && !args.force;
+    let enroll_with = if resume {
+        None
+    } else {
+        let text = args.token.as_deref().ok_or_else(|| {
+            Error::Invalid(
+                "missing join token: copy the join command from Servers → Add server in the \
+                 dashboard (it passes the token as KUBEIFY_JOIN_TOKEN)"
+                    .into(),
+            )
+            .in_step(s)
+        })?;
+        let token = JoinToken::parse(text).map_err(|e| Error::Invalid(e.to_string()).in_step(s))?;
+        let address = match &args.server {
+            Some(a) => kubeify_core::join_token::validate_address(a).map_err(|_| {
+                Error::Invalid(format!("--server '{a}' is not host[:port]")).in_step(s)
+            })?,
+            None => token.join_address().to_owned(),
+        };
+        ui::detail(&format!("join endpoint: {address}"));
+        ui::detail(&format!(
+            "control plane CA (pinned, from the token): {}",
+            token.ca_fingerprint_text()
+        ));
+        Some((text.to_owned(), address))
     };
-    ui::detail(&format!("join endpoint: {address}"));
-    ui::detail(&format!(
-        "control plane CA (pinned, from the token): {}",
-        token.ca_fingerprint_text()
-    ));
     if Layout::new(&cli.state_dir).state_file().exists() {
         return Err(Error::Conflict(
             "this server runs a Kubeify control plane; its agent is managed by `kubeify install`"
@@ -89,8 +102,7 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
         )
         .in_step(s));
     }
-    let layout = AgentLayout::default();
-    if layout.is_enrolled() && !args.force {
+    if resume {
         if let Some(st) = agent::status(&layout).filter(|st| st.state == "connected") {
             ui::out(&format!(
                 "\nThis server already joined Kubeify (server {}) and its agent is connected \
@@ -99,21 +111,10 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
             ));
             return Ok(ExitCode::SUCCESS);
         }
-        ui::detail("this server already has an agent identity; making sure the agent runs");
-        agent::systemctl(&["enable", "--now", "kubeify-agent.service"])
-            .map_err(|e| e.in_step(s))?;
-        let st = tokio::task::spawn_blocking({
-            let layout = layout.clone();
-            move || agent::wait_connected(&layout, Duration::from_secs(60))
-        })
-        .await
-        .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?
-        .map_err(|e| e.in_step(s))?;
-        ui::out(&format!(
-            "\nThe agent is connected (server {}). Use --force to enroll this server again.",
-            st.server_id
-        ));
-        return Ok(ExitCode::SUCCESS);
+        ui::detail(
+            "this server already has an agent identity from an earlier join; resuming with it \
+             (no new join token needed)",
+        );
     }
     ensure_wireguard_tools(args).map_err(|e| e.in_step(s))?;
     if !std::path::Path::new("/var/run/docker.sock").exists() {
@@ -169,31 +170,62 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
 
     let s = STEPS[2];
     ui::step(3, total, s);
-    let enrolled = {
-        let layout = layout.clone();
-        let token = text.to_owned();
-        let address = address.clone();
-        let force = args.force || layout.config_dir.exists();
-        tokio::task::spawn_blocking(move || agent::enroll(&layout, &token, &address, force))
-            .await
-            .map_err(|e| Error::Invalid(format!("enroll task failed: {e}")).in_step(s))?
-            .map_err(|e| e.in_step(s))?
+    let name = match enroll_with {
+        Some((token, address)) => {
+            let enrolled = {
+                let layout = layout.clone();
+                let force = args.force || layout.config_dir.exists();
+                tokio::task::spawn_blocking(move || agent::enroll(&layout, &token, &address, force))
+                    .await
+                    .map_err(|e| Error::Invalid(format!("enroll task failed: {e}")).in_step(s))?
+                    .map_err(|e| e.in_step(s))?
+            };
+            ui::detail(&format!(
+                "enrolled as {} ({}); the private key never left this server",
+                enrolled.server_name, enrolled.server_id
+            ));
+            if let Some(m) = &enrolled.mesh_error {
+                ui::warn(&format!(
+                    "this server is enrolled, but its mesh could not come up yet: {}. The agent \
+                     keeps retrying; fix the cause and, if this join stops, run `kubeify join` \
+                     again (no new join token needed)",
+                    agent::mesh_problem(&layout).unwrap_or_else(|| m.clone())
+                ));
+            }
+            enrolled.server_name
+        }
+        None => {
+            ui::detail("already enrolled (the existing identity is kept)");
+            String::from("this server")
+        }
     };
-    ui::detail(&format!(
-        "enrolled as {} ({}); the private key never left this server",
-        enrolled.server_name, enrolled.server_id
-    ));
 
     let s = STEPS[3];
     ui::step(4, total, s);
     agent::deploy(&writer, &layout, &binary).map_err(|e| e.in_step(s))?;
-    let st = tokio::task::spawn_blocking({
+    let connected = tokio::task::spawn_blocking({
         let layout = layout.clone();
         move || agent::wait_connected(&layout, Duration::from_secs(90))
     })
     .await
-    .map_err(|e| Error::Invalid(format!("wait task failed: {e}")).in_step(s))?
-    .map_err(|e| e.in_step(s))?;
+    .map_err(|e| Error::Invalid(format!("wait task failed: {e}")).in_step(s))?;
+    let st = match connected {
+        Ok(st) => st,
+        Err(e) => {
+            // Usually the mesh: the control endpoint is only on it.
+            let why = agent::mesh_problem(&layout)
+                .map(|m| format!("; the mesh is not up: {m}"))
+                .unwrap_or_default();
+            return Err(Error::Unhealthy {
+                name: "kubeify-agent".into(),
+                detail: format!(
+                    "{e}{why}. The agent keeps retrying; once the cause is fixed, run \
+                     `kubeify join` again to finish (no new join token needed)"
+                ),
+            }
+            .in_step(s));
+        }
+    };
     if let Some(addr) = agent::mesh_address(&layout) {
         ui::detail(&format!(
             "mesh address {addr}; agent connected via {}",
@@ -203,8 +235,8 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
 
     let s = STEPS[4];
     ui::step(5, total, s);
-    if args.no_firewall {
-        ui::detail("not managed (--no-firewall)");
+    if args.no_firewall || args.firewall == FirewallMode::Skip {
+        ui::detail("not managed (--firewall=skip); you manage the host firewall");
     } else {
         let answer = if args.yes {
             crate::prompt::Answer::AssumeYes
@@ -221,8 +253,7 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
          \x20 Connected:  {endpoint} (control-plane instance {instance})\n\
          \x20 Agent:      systemctl status kubeify-agent · kubeify-agent status · kubeify-agent self-check\n\
          \x20 Remove:     remove it under Servers in the dashboard, then `kubeify uninstall` here",
-        name = enrolled.server_name,
-        id = enrolled.server_id,
+        id = st.server_id,
         endpoint = st.endpoint,
         instance = st.instance_id,
     ));

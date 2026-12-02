@@ -520,6 +520,12 @@ pub const KEYS: &[Key] = &[
         "Default lifetime of join tokens (1m-24h; the API may choose another within that range).",
     ),
     key(
+        "agent.pending_expiry",
+        Kind::Duration,
+        "24h",
+        "A server that enrolled but never connected is removed after this long (its mesh address is released, its certificate revoked, a pending_expired event recorded). At least 10m.",
+    ),
+    key(
         "agent.enroll_rate_limit.per_minute",
         Kind::Int,
         "10",
@@ -602,6 +608,30 @@ pub const KEYS: &[Key] = &[
         Kind::Duration,
         "5s",
         "How often a leader verifies its lock connection.",
+    ),
+    key(
+        "deploy.edge_image",
+        Kind::Str,
+        DEFAULT_EDGE_IMAGE,
+        "Image of the per-server edge router (Traefik) that owns published host ports. Pin it by digest.",
+    ),
+    key(
+        "deploy.probe_image",
+        Kind::Str,
+        DEFAULT_PROBE_IMAGE,
+        "Image of the per-server probe helper (busybox) that runs HTTP/TCP health checks. Pin it by digest.",
+    ),
+    key(
+        "deploy.rollout_timeout",
+        Kind::Duration,
+        "30m",
+        "Longest a single rollout (pull, hooks, health gate, switch, drain) may take on a server.",
+    ),
+    key(
+        "deploy.status_interval",
+        Kind::Duration,
+        "30s",
+        "How often container status (state, health, restarts, CPU/memory) is collected from servers with resources.",
     ),
 ];
 
@@ -787,6 +817,24 @@ pub struct LeaderTiming {
     pub check_interval: Duration,
 }
 
+/// Default edge router image (Traefik v3.5, multi-arch index digest).
+pub const DEFAULT_EDGE_IMAGE: &str = "mirror.gcr.io/library/traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2";
+/// Default probe helper image (busybox 1.37, multi-arch index digest).
+pub const DEFAULT_PROBE_IMAGE: &str = "mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
+
+/// Docker deployments.
+#[derive(Debug, Clone)]
+pub struct DeployConfig {
+    /// Edge router image.
+    pub edge_image: String,
+    /// Probe helper image.
+    pub probe_image: String,
+    /// Longest rollout.
+    pub rollout_timeout: Duration,
+    /// Status collection period.
+    pub status_interval: Duration,
+}
+
 /// Agent endpoints, the internal CA and server health settings.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -820,6 +868,8 @@ pub struct AgentConfig {
     pub facts_interval: Duration,
     /// Default join token lifetime.
     pub join_token_ttl: Duration,
+    /// Pending (never connected) servers are removed after this long.
+    pub pending_expiry: Duration,
     /// Enrollment attempts per minute per client.
     pub enroll_per_minute: u32,
     /// Enrollment burst.
@@ -910,6 +960,7 @@ impl Default for AgentConfig {
             metrics_retention: secs(7 * 86_400),
             facts_interval: secs(3600),
             join_token_ttl: secs(15 * 60),
+            pending_expiry: secs(86_400),
             enroll_per_minute: 10,
             enroll_burst: 5,
             mesh: MeshConfig::default(),
@@ -1075,6 +1126,8 @@ pub struct Config {
     pub auth: AuthConfig,
     /// Agents, the internal CA and server health.
     pub agent: AgentConfig,
+    /// Docker deployments.
+    pub deploy: DeployConfig,
 }
 
 /// Result of loading: the config plus non-fatal warnings (to log once
@@ -1438,6 +1491,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let secrets = build_secrets(r);
     let auth = build_auth(r);
     let agent = build_agent(r, &server, warnings);
+    let deploy = build_deploy(r);
     Some(Config {
         server,
         database: database?,
@@ -1448,7 +1502,37 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         secrets,
         auth,
         agent,
+        deploy,
     })
+}
+
+fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
+    let image = |r: &mut Reader<'_>, key: &str, default: &str| {
+        let v = r.string(key).unwrap_or_else(|| default.to_owned());
+        match kubeify_core::validate::ImageRef::parse(v.trim()) {
+            Ok(_) => v.trim().to_owned(),
+            Err(e) => {
+                r.err(key, e);
+                default.to_owned()
+            }
+        }
+    };
+    let edge_image = image(r, "deploy.edge_image", DEFAULT_EDGE_IMAGE);
+    let probe_image = image(r, "deploy.probe_image", DEFAULT_PROBE_IMAGE);
+    DeployConfig {
+        edge_image,
+        probe_image,
+        rollout_timeout: r.duration(
+            "deploy.rollout_timeout",
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(30),
+        ),
+        status_interval: r.duration(
+            "deploy.status_interval",
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        ),
+    }
 }
 
 fn listen_addr(
@@ -1591,6 +1675,7 @@ fn build_agent(
         metrics_retention: r.duration("agent.metrics_retention", d.metrics_retention, secs(3600)),
         facts_interval: r.duration("agent.facts_interval", d.facts_interval, secs(60)),
         join_token_ttl,
+        pending_expiry: r.duration("agent.pending_expiry", d.pending_expiry, secs(600)),
         enroll_per_minute: r.int("agent.enroll_rate_limit.per_minute", 10_u32, 1, 100_000),
         enroll_burst: r.int("agent.enroll_rate_limit.burst", 5_u32, 1, 100_000),
         mesh: build_mesh(r),

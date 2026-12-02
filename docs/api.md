@@ -400,7 +400,10 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   A provider with `assume_email_verified` creates new accounts but never
   links to an existing one automatically. The response shows `redirect_uri` to register at the
   provider and `client_secret_set` (the secret is never returned; omit it
-  on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`.
+  on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`. A provider
+  whose stored settings cannot be read is still listed (and returned by
+  `GET`) with `settings_unreadable: true` and empty `settings`; it cannot
+  be used or edited, only deleted.
 
 ### Servers screen (Phase 2)
 
@@ -414,18 +417,28 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 - Add server: `POST /join-tokens {server_name?, labels?, ttl_seconds?,
   join_address?}` → show `command` once with a copy button, the expiry
   (`expires_at`) and the CA fingerprint (`ca_fingerprint`) the agent will
-  pin. Then poll the list until a server with that name appears.
+  pin. Then poll the list until a server with that name appears. The
+  command passes the token as `KUBEIFY_JOIN_TOKEN` (never as an argument):
+  `curl -fsSL '<install.sh>' | KUBEIFY_JOIN_TOKEN='kbj1_…' sh -s --
+  --version X join --server '<address>'`. A server that enrolls but never
+  connects is removed after `agent.pending_expiry` (24 h) with a
+  `pending_expired` event.
 - Server page: `GET /servers/{id}`, history `GET /servers/{id}/metrics`
   (oldest first, default last 24 h), timeline `GET /servers/{id}/events`
   (newest first: `enrolled`, `online`, `offline`, `cert_renewed`,
-  `cert_expiring`, `removed`, `decommissioned`, and security/mesh events
-  `cert_renew_refused`, `agent_warning`, `mesh_key_rotated`,
+  `cert_expiring`, `removed`, `pending_expired`, and security/mesh events
+  `cert_renew_refused`, `cert_superseded` (a copied, superseded identity
+  tried to connect), `agent_warning`, `mesh_error`, `mesh_key_rotated`,
   `mesh_key_rejected`, `mesh_endpoint_rejected`, `mesh_address_rejected`,
-  `mesh_auth_key_sent`), "Test connection" `POST /servers/{id}/ping`
+  `mesh_auth_key_sent`; label each in plain language, security ones with a
+  warning tone), "Test connection" `POST /servers/{id}/ping`
   (`round_trip_ms`, `relayed_by`), rename/labels `PATCH /servers/{id}
-  {name?, labels?}`, remove `DELETE /servers/{id} {"confirm": name}`
-  (explain: the agent stops, workloads are not touched, run `kubeify
-  uninstall` on the server to remove the agent files).
+  {name?, labels?}` (`409` when the name is taken, also when two renames
+  race), remove `DELETE /servers/{id} {"confirm": name}` (explain: the
+  agent stops, workloads are not touched, run `kubeify uninstall` on the
+  server to remove the agent files; joining it again needs a new token). A
+  control-plane host cannot be removed: `409` with `reason:
+  control_plane_server` — do not offer Remove for it.
 - Tokens: `GET /join-tokens` (`state`: `active`, `used`, `expired`,
   `revoked`), revoke `DELETE /join-tokens/{id}` (`409` once used/revoked).
 
@@ -435,17 +448,128 @@ All need `instance:servers`; changes are audited.
 
 | Route | Purpose |
 |---|---|
-| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port`, `rotation_interval_secs`, `revision`, `control_endpoints`, `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
+| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (agents still reach the control plane over the public route because no control-plane host has a mesh address yet — a bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
 | `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
-| `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes) and the raw `report`. Agents report every metrics interval. |
-| `POST /servers/{id}/mesh/rotate` | `202`: rotate the server's WireGuard key at the next leader tick (staged, no dropped tunnels). `409` for a non-WireGuard server. Audited as `server.mesh_rotate`. |
-| `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`; `reported_at`. Reported every five metrics intervals. |
+| `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public` and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
+| `POST /servers/{id}/mesh/rotate` | `202`. WireGuard: rotate the server's key at the next leader tick (staged, no dropped tunnels). Tailscale: no key is rotated (Tailscale manages node keys); the node's recorded tailnet address is released so it may report a new one, and for an hour it may receive the stored auth key again (e.g. to re-join after a logout). `409` for a server outside the mesh. Audited as `server.mesh_rotate`. |
+| `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`, `error`; `last_error` (why the last apply failed — the agent kept the previous rules and retries every 30 s; `null` when fine); `control_endpoint_public`; `reported_at`. Reported every five metrics intervals. |
 
 UI notes: show per server the overlay IP, a peer table with handshake age
 (stale > 3 minutes is a problem) and a "relay" badge, `in_sync`, and the
 firewall state with a drift warning; instance settings get a Mesh section
 (CIDR read-only once locked, rotation interval, Tailscale key as a
 write-only field).
+
+### Deployments (Phase 3): routes
+
+All need an authenticated caller; permissions are checked on the resource
+(or environment/group) through the central policy; every mutation is
+audited.
+
+| Route | Permission | Notes |
+|---|---|---|
+| `GET/POST /environments/{id}/resources` | `resource:read` / `resource:create` | create: `kind`, `name`, `slug?`, `placement {server_id? , labels}`, `spec`, `registry?`, `files [{path, content}]` |
+| `GET/PATCH/DELETE /resources/{id}`, `POST …/restore` | `resource:read` / `resource:update` / `resource:delete` | PATCH replaces `spec` as a whole; DELETE needs `{"confirm": "<slug>"}` |
+| `PUT/DELETE /resources/{id}/registry-credentials` | `resource:update` | password write-only |
+| `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
+| `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
+| `POST /resources/{id}/deploy` · `/redeploy` | `deploy:create` | body optional: `{"idempotency_key"}`; `202` + deployment |
+| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release |
+| `POST /resources/{id}/restart` · `/stop` · `/start` · `/scale` | `resource:operate` | scale: `{"replicas"}` |
+| `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release |
+| `GET /resources/{id}/deployments` | `resource:read` | newest first; `?before=&limit=` |
+| `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read` |
+| `GET /deployments/{id}/logs?after=` | `log:read` | |
+| `POST /deployments/{id}/cancel` | `deploy:cancel` | |
+| `GET /deployments/{id}/events` (WebSocket) | `resource:read` | `snapshot`, `progress`, `logs` messages |
+| `GET/POST /{environments,resources,variable-groups}/{id}/variables` | `env:read` / `env:write` | secrets always masked |
+| `…/variables/import` · `…/export?reveal=` · `…/history` | `env:write` / `env:read` (+`env:read_secret`) | |
+| `PATCH/DELETE /variables/{id}`, `POST …/reveal` | `env:write` / `env:read_secret` | reveal audited |
+| `GET /resources/{id}/variables/resolved` | `env:read` | effective set with sources + errors |
+| `GET/POST /orgs/{id}/variable-groups`, `GET/PATCH/DELETE /variable-groups/{id}` | `env:read` / `env:write` at the group's level | DELETE needs `confirm` |
+| `GET/PUT /resources/{id}/variable-groups` | `env:read` / `env:write` | ordered `group_ids` |
+| `GET /servers/{id}/ports`, `PUT …/port-range` | pool read / `instance:servers` | owners named only when visible |
+
+**Variable references.** A value can embed other variables:
+
+| Syntax | Resolves to |
+|---|---|
+| `${{ NAME }}` | `NAME` in the effective set of the resource being deployed (falls back to the defining group/environment) |
+| `${{ environment.NAME }}` | the environment-level `NAME` |
+| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group) |
+| `${{ RESOURCE.NAME }}` | `NAME` of another resource in the environment, e.g. `${{ api.PORT }}`, `${{ api.KUBEIFY_HOSTNAME }}` |
+| `$${{` | a literal `${{` |
+
+Layering (later wins): built-ins (`KUBEIFY_RESOURCE`, `KUBEIFY_HOSTNAME`,
+`KUBEIFY_ENVIRONMENT`, `KUBEIFY_PROJECT`) < environment < attached groups
+in order < the resource's own. Values that use a secret are secret. Writes
+that create a cycle are refused (`422 reference_cycle`, naming the chain);
+references to names that do not exist yet are accepted with `warnings` and
+block deploys (`422 reference_unknown`) until fixed. `shared`,
+`environment` and `self` cannot be resource slugs.
+
+**Deployment state.** `state`: `queued → deploying → succeeded` (image
+sources; `building`/`pushing` arrive with builds), or `failed` /
+`cancelled`. `stages[]` lists `queued, build, push, roll_out, healthy`
+with `state` (`pending`, `running`, `succeeded`, `failed`, `skipped`,
+`cancelled`), timestamps and the last message (`roll_out` messages read
+like `health: waiting for the new replicas to become healthy`).
+`error_code` on failure: `health_check_failed`, `pre_deploy_failed`,
+`post_deploy_failed`, `image_pull_failed`, `policy_violation:<rule>`,
+`edge_failed`, `agent_unavailable`, `cancelled`, …; `kept_previous: true`
+means the previous release kept serving.
+
+### Resource screens (Phase 3)
+
+Guide for the dashboard (spec §12: Project > Environment > Resource, tabs
+Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
+
+- **Environment page / resource list**: `GET
+  /environments/{id}/resources`. Each row: name, kind, status dot from
+  `status.state` (`running` green, `degraded` amber, `failed` red,
+  `stopped` grey) and `status.summary` ("Running, 2 of 2 healthy"),
+  current release number, published ports (`ports[]`). Empty state: one
+  "New app" action. "Show deleted" uses `?deleted=true` (needs
+  `resource:delete`; restore inline).
+- **New resource**: kind (`app`, `service`, `volume`); image; ports
+  (publish toggle; host port blank = assigned); placement (auto, or a
+  server from `GET /servers`, or labels); replicas; then create and offer
+  "Deploy now". Field errors arrive as `errors[].field` paths such as
+  `spec/ports/0/container_port`; map them to the inputs. `409` for host
+  port conflicts and "no server available".
+- **Overview tab**: `GET /resources/{id}` + `GET /resources/{id}/containers`
+  (replica table: name, state, health, restarts, CPU %, memory / limit,
+  started). Primary actions: Deploy (`deploy:create`), Restart / Stop /
+  Start / Scale (`resource:operate`) — show only what
+  `GET /me/permissions` allows. Use `GET /resources/{id}/deploy/preview`
+  to show "N changes not deployed" (`changed`) with the diff before
+  deploying (spec §10 dry run).
+- **Deployments tab**: `GET /resources/{id}/deployments` (number,
+  trigger, state, who, when, duration, image digest short, `current`
+  badge). Detail: stages as a horizontal step list with timings, logs
+  (`GET /deployments/{id}/logs`, or live via the `events` WebSocket),
+  config diff (`GET /deployments/{id}/diff`), failure reason
+  (`error_code`, `error_message`, "the previous release kept serving"
+  when `kept_previous`). "Roll back to this" on successful releases
+  (`deploy:rollback`), "Cancel" while in flight (`deploy:cancel`).
+- **Environment tab**: three sections in one place: the resource's own
+  variables (`/resources/{id}/variables`), attached groups (ordered,
+  `PUT /resources/{id}/variable-groups`) and inherited environment
+  variables (read-only here, link to the environment). Show the effective
+  view from `/variables/resolved` (source per variable, errors
+  highlighted). Secrets show as masked; "Reveal" (`env:read_secret`) calls
+  `POST /variables/{id}/reveal` (audited — say so in the tooltip).
+  Import/export `.env` and the history (`…/variables/history`) live in a
+  menu, not separate pages. Show `warnings` after writes.
+- **Settings tab**: placement, limits, restart policy, health check,
+  volumes, file mounts (secret toggle; contents of secrets are write-only
+  in forms, reveal on demand), labels, hooks, drain/stop grace, rollback
+  window, registry credentials (write-only password), and the type-the-
+  slug delete. The policy-gated fields (privileged, host network, host
+  mounts) belong in an "Advanced" disclosure and fail the deploy with
+  `403 policy_violation` naming the rule.
+- **Servers → Ports**: `GET /servers/{id}/ports` lists every assigned
+  host port and its owner; instance admins edit the range.
 
 ### Reason codes
 
@@ -485,6 +609,13 @@ in the server's log lines and trace spans for that request.
   per-client limit (`auth.rate_limit.per_minute`, default 20/min, burst 10).
 - Failed sign-ins lock the account (5 failures) or client network (50)
   with doubling backoff: `429`, `reason: locked`, `Retry-After`.
+- Agent endpoints (gRPC, not `/api`): enrollment 10/min per client address
+  (burst 5), certificate renewal 6/h per server (burst 3), control lookups
+  60/h per server; `POST /servers/{id}/ping` 30/min per caller (burst 10).
+- All of these budgets are kept **per control-plane instance**, in memory:
+  with several instances behind a load balancer a client can get up to one
+  budget per instance. Traefik's connection caps (20 concurrent agent
+  connections per address and route) are per Traefik.
 
 ## WebSockets
 

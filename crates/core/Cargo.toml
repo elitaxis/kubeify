@@ -13,18 +13,21 @@ publish.workspace = true
 default = []
 # Derive `sqlx::Type`/`Encode`/`Decode` for typed IDs (enabled by `kubeify-db`).
 sqlx = ["dep:sqlx"]
+# Derive `utoipa::ToSchema` for API-facing domain types (enabled by `kubeify-server`).
+openapi = ["dep:utoipa"]
 
 [dependencies]
 base64.workspace = true
 ipnet.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 sqlx = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json.workspace = true
 
 [lints]
 workspace = true

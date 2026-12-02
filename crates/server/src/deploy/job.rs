@@ -1,0 +1,776 @@
+//! The `deploy.run` and `resource.teardown` jobs.
+//!
+//! `deploy.run` is idempotent: every agent command it dispatches carries an
+//! idempotency key derived from the deployment (`deploy:<id>:pull`,
+//! `deploy:<id>:rollout`), so a retried or resumed job re-attaches to the
+//! command already running instead of starting a second rollout.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger};
+use kubeify_core::{AgentCommandId, DeploymentId, ResourceId, ServerId};
+use kubeify_db::deploy::{self as db, Deployment, DeploymentOutcome};
+use kubeify_db::queue::{CancelReason, Job, JobContext, JobError, JobHandler, JobState};
+use kubeify_db::servers::CommandState;
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+use super::{close_stages, edge_settings, set_stage, snapshot};
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, CommandOutcome, CommandOutput, DispatchOptions};
+use crate::state::AppState;
+
+/// Runs one deployment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployJob {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+}
+
+impl Job for DeployJob {
+    const KIND: &'static str = "deploy.run";
+    const MAX_ATTEMPTS: u32 = 3;
+}
+
+/// Removes a resource's containers (and optionally volumes) from its
+/// server. Self-contained: works after the resource row is gone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeardownJob {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Its server.
+    pub server_id: ServerId,
+    /// Also remove its volumes.
+    pub remove_volumes: bool,
+    /// Volume names (the agent also finds them by label).
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// Environment network to remove when nothing else uses it.
+    #[serde(default)]
+    pub network: String,
+}
+
+impl Job for TeardownJob {
+    const KIND: &'static str = "resource.teardown";
+    const MAX_ATTEMPTS: u32 = 8;
+}
+
+/// Handler for [`DeployJob`].
+#[derive(Debug, Clone)]
+pub struct DeployHandler {
+    /// Server state.
+    pub state: AppState,
+}
+
+/// Handler for [`TeardownJob`].
+#[derive(Debug, Clone)]
+pub struct TeardownHandler {
+    /// Server state.
+    pub state: AppState,
+}
+
+/// How a deployment ended.
+struct End {
+    state: DeploymentState,
+    code: Option<String>,
+    message: Option<String>,
+    kept_previous: bool,
+    result: Option<Value>,
+}
+
+impl End {
+    fn failed(code: &str, message: impl Into<String>, kept_previous: bool) -> Self {
+        Self {
+            state: DeploymentState::Failed,
+            code: Some(code.to_owned()),
+            message: Some(message.into()),
+            kept_previous,
+            result: None,
+        }
+    }
+}
+
+fn hub(state: &AppState) -> Result<&AgentHub, JobError> {
+    state
+        .agents
+        .as_ref()
+        .ok_or_else(|| JobError::permanent("agents are disabled on this control plane"))
+}
+
+async fn log(state: &AppState, id: DeploymentId, stream: &str, line: &str) {
+    let mut conn = match state.pool.acquire().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot write deployment log");
+            return;
+        }
+    };
+    if let Err(e) = db::append_logs(&mut conn, id, &[(stream, line)]).await {
+        tracing::warn!(error = %e, "cannot write deployment log");
+    }
+}
+
+async fn finish(
+    state: &AppState,
+    d: &Deployment,
+    stages: &mut Value,
+    end: End,
+) -> Result<(), JobError> {
+    match end.state {
+        DeploymentState::Succeeded => {
+            set_stage(stages, Stage::RollOut, StageState::Succeeded, None);
+            set_stage(
+                stages,
+                Stage::Healthy,
+                StageState::Succeeded,
+                Some("serving"),
+            );
+        }
+        DeploymentState::Failed => {
+            set_stage(
+                stages,
+                Stage::RollOut,
+                StageState::Failed,
+                end.message.as_deref(),
+            );
+        }
+        _ => {}
+    }
+    close_stages(stages);
+    let finished = db::finish_deployment(
+        &state.pool,
+        d.id,
+        &DeploymentOutcome {
+            state: end.state,
+            stages,
+            error_code: end.code.as_deref(),
+            error_message: end.message.as_deref(),
+            kept_previous: end.kept_previous,
+            result: end.result.as_ref(),
+        },
+    )
+    .await?;
+    if !finished {
+        return Ok(());
+    }
+    let summary = match end.state {
+        DeploymentState::Succeeded => "deployment succeeded".to_owned(),
+        s => format!(
+            "deployment {}: {}{}",
+            s.as_str(),
+            end.message.as_deref().unwrap_or(""),
+            if end.kept_previous {
+                " (the previous release keeps serving)"
+            } else {
+                ""
+            }
+        ),
+    };
+    log(state, d.id, "system", &summary).await;
+    if end.state == DeploymentState::Succeeded && d.trigger()?.creates_release() {
+        db::set_current_deployment(&state.pool, d.resource_id, d.id).await?;
+        retire_images(state, d).await;
+    }
+    Ok(())
+}
+
+/// Removes images of releases outside the resource's rollback window
+/// (best effort; images in use are kept by Docker).
+async fn retire_images(state: &AppState, d: &Deployment) {
+    let Ok(Some(resource)) = db::get_resource(&state.pool, d.resource_id).await else {
+        return;
+    };
+    let keep = serde_json::from_value::<kubeify_core::deploy::ResourceSpec>(resource.spec.clone())
+        .map(|s| s.keep_images as usize)
+        .unwrap_or(kubeify_core::deploy::spec::DEFAULT_KEEP_IMAGES as usize);
+    let Ok(releases) = db::successful_releases(&state.pool, d.resource_id, 200).await else {
+        return;
+    };
+    let kept: BTreeSet<String> = releases
+        .iter()
+        .take(keep)
+        .filter_map(|r| r.image_digest.clone())
+        .collect();
+    let old: Vec<String> = releases
+        .iter()
+        .skip(keep)
+        .filter_map(|r| r.image_digest.clone())
+        .filter(|i| !kept.contains(i))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let Some(hub) = state.agents.as_ref() else {
+        return;
+    };
+    let cmd = AgentCommand::DockerRemoveImages(Box::new(pb::DockerRemoveImages { images: old }));
+    let opts = DispatchOptions {
+        deliver_within: Duration::from_secs(300),
+        timeout: Some(Duration::from_secs(600)),
+        idempotency_key: Some(format!("deploy:{}:retire", d.id)),
+        requested_by: format!("deployment:{}", d.id),
+    };
+    if let Err(e) = hub.dispatch(d.server_id, &cmd, &opts).await {
+        tracing::warn!(deployment = %d.id, error = %e, "cannot queue image cleanup");
+    }
+}
+
+/// Copies a command's progress and output into the deployment and waits
+/// for its outcome. On user cancellation the agent command is cancelled
+/// (the agent cleans up) and the outcome still awaited.
+async fn relay(
+    state: &AppState,
+    hub: &AgentHub,
+    d: &Deployment,
+    stages: &mut Value,
+    cmd: AgentCommandId,
+    ctx: &JobContext,
+) -> Result<CommandOutcome, JobError> {
+    let mut rx = hub.subscribe();
+    let mut seq = 0;
+    let mut partial = String::new();
+    let mut last_progress: Option<String> = None;
+    let mut cancel_sent = false;
+    loop {
+        for chunk in hub
+            .logs(cmd, seq)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?
+        {
+            seq = chunk.seq;
+            partial.push_str(&String::from_utf8_lossy(&chunk.data));
+            let mut lines: Vec<(String, String)> = Vec::new();
+            while let Some(i) = partial.find('\n') {
+                let line: String = partial.drain(..=i).collect();
+                lines.push((chunk.stream.clone(), line.trim_end().to_owned()));
+            }
+            if !lines.is_empty() {
+                let refs: Vec<(&str, &str)> = lines
+                    .iter()
+                    .map(|(s, l)| (s.as_str(), l.as_str()))
+                    .collect();
+                let mut conn = state
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(kubeify_db::DbError::from)?;
+                db::append_logs(&mut conn, d.id, &refs).await?;
+            }
+        }
+        let outcome = hub
+            .get(cmd)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        if outcome.progress_message != last_progress {
+            last_progress.clone_from(&outcome.progress_message);
+            if let Some(msg) = &outcome.progress_message {
+                let parsed: Value = serde_json::from_str(msg).unwrap_or(json!({"detail": msg}));
+                let detail = parsed["detail"].as_str().unwrap_or_default();
+                let stage = parsed["stage"].as_str().unwrap_or("roll_out");
+                let text = format!("{stage}: {detail}");
+                set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages)
+                    .await?;
+                let pct = outcome.progress_percent.and_then(|p| u8::try_from(p).ok());
+                let _ = ctx.progress(pct, &text).await;
+            }
+        }
+        if outcome.state.is_terminal() {
+            if !partial.trim().is_empty() {
+                log(state, d.id, "system", partial.trim_end()).await;
+            }
+            return Ok(outcome);
+        }
+        tokio::select! {
+            () = ctx.cancelled(), if !cancel_sent => {
+                match ctx.cancel_reason() {
+                    Some(CancelReason::Requested) => {
+                        cancel_sent = true;
+                        log(state, d.id, "system", "cancellation requested").await;
+                        let _ = hub.cancel(cmd, "deployment cancelled").await;
+                    }
+                    // Shutdown or lost lease: the job resumes elsewhere and
+                    // re-attaches to the same command.
+                    _ => return Err(JobError::Cancelled),
+                }
+            }
+            n = rx.recv() => match n {
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => tokio::time::sleep(Duration::from_millis(500)).await,
+            },
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+fn opts(state: &AppState, d: &Deployment, what: &str, timeout: Duration) -> DispatchOptions {
+    let _ = state;
+    DispatchOptions {
+        deliver_within: Duration::from_secs(120),
+        timeout: Some(timeout),
+        idempotency_key: Some(format!("deploy:{}:{what}", d.id)),
+        requested_by: format!("deployment:{}", d.id),
+    }
+}
+
+fn command_failure(o: &CommandOutcome) -> (String, String) {
+    (
+        o.error_code
+            .clone()
+            .unwrap_or_else(|| o.state.as_str().to_owned()),
+        o.error_message
+            .clone()
+            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+    )
+}
+
+async fn registry_auth(
+    state: &AppState,
+    r: &db::Resource,
+) -> Result<Option<pb::RegistryAuth>, JobError> {
+    let Some(ct) = &r.registry_auth else {
+        return Ok(None);
+    };
+    let plain = state
+        .keyring
+        .decrypt(&snapshot::registry_context(r.org_id, r.id), ct)
+        .await
+        .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
+    let auth: snapshot::RegistryAuth = serde_json::from_slice(plain.expose())
+        .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
+    Ok(Some(pb::RegistryAuth {
+        server: auth.server.clone(),
+        username: auth.username.clone(),
+        password: auth.password.clone(),
+    }))
+}
+
+impl DeployHandler {
+    async fn run(&self, d: Deployment, ctx: &JobContext) -> Result<(), JobError> {
+        let state = &self.state;
+        let hub = hub(state)?;
+        let mut stages = d.stages.clone();
+        let Some(resource) = db::get_resource(&state.pool, d.resource_id).await? else {
+            return finish(
+                state,
+                &d,
+                &mut stages,
+                End::failed("resource_deleted", "the resource no longer exists", false),
+            )
+            .await;
+        };
+        if resource.deleted_at.is_some() {
+            return finish(
+                state,
+                &d,
+                &mut stages,
+                End {
+                    state: DeploymentState::Cancelled,
+                    code: Some("resource_deleted".into()),
+                    message: Some("the resource was deleted".into()),
+                    kept_previous: false,
+                    result: None,
+                },
+            )
+            .await;
+        }
+        let trigger = d.trigger()?;
+        set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
+        set_stage(
+            &mut stages,
+            Stage::RollOut,
+            StageState::Running,
+            Some("starting"),
+        );
+        db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages).await?;
+        if ctx.attempt() == 1 {
+            log(
+                state,
+                d.id,
+                "system",
+                &format!(
+                    "deployment #{} ({}) by {} on server {}",
+                    d.number,
+                    trigger.as_str(),
+                    d.requested_label,
+                    d.server_id
+                ),
+            )
+            .await;
+        }
+        let timeout = state.config.deploy.rollout_timeout;
+        let edge = edge_settings(&state.config.deploy);
+
+        if trigger == Trigger::Stop {
+            let cmd = AgentCommand::DockerStopResource(Box::new(pb::DockerStopResource {
+                resource_id: resource.id.to_string(),
+                stop_grace_seconds: snapshot::spec_of(&d.config)
+                    .map(|s| s.stop_grace_seconds)
+                    .unwrap_or(10),
+                edge: Some(edge),
+            }));
+            let rec = hub
+                .dispatch(d.server_id, &cmd, &opts(state, &d, "stop", timeout))
+                .await
+                .map_err(|e| JobError::retryable(e.to_string()))?;
+            db::set_deployment_command(&state.pool, d.id, rec.id).await?;
+            let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+            let end = if out.state == CommandState::Succeeded {
+                End {
+                    state: DeploymentState::Succeeded,
+                    code: None,
+                    message: None,
+                    kept_previous: false,
+                    result: None,
+                }
+            } else {
+                let (c, m) = command_failure(&out);
+                End::failed(&c, m, false)
+            };
+            return finish(state, &d, &mut stages, end).await;
+        }
+
+        let auth = registry_auth(state, &resource).await?;
+        let mut d = d;
+        // Resolve the tag to a digest and pin it in the snapshot.
+        if d.image_digest.is_none() {
+            let image = d
+                .image
+                .clone()
+                .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
+            set_stage(
+                &mut stages,
+                Stage::RollOut,
+                StageState::Running,
+                Some(&format!("pulling {image}")),
+            );
+            db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
+                .await?;
+            let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
+                image: image.clone(),
+                auth: auth.clone(),
+            }));
+            let rec = hub
+                .dispatch(d.server_id, &cmd, &opts(state, &d, "pull", timeout))
+                .await
+                .map_err(|e| JobError::retryable(e.to_string()))?;
+            let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+            let pinned = match (&out.state, &out.output) {
+                (CommandState::Succeeded, Some(CommandOutput::DockerPulledImage(p))) => {
+                    p.pinned.clone()
+                }
+                _ => {
+                    let (c, m) = command_failure(&out);
+                    let end = if out.state == CommandState::Cancelled {
+                        End {
+                            state: DeploymentState::Cancelled,
+                            code: Some(c),
+                            message: Some(m),
+                            kept_previous: true,
+                            result: None,
+                        }
+                    } else {
+                        End::failed(&c, m, true)
+                    };
+                    return finish(state, &d, &mut stages, end).await;
+                }
+            };
+            let mut config = d.config.clone();
+            config["image_digest"] = Value::String(pinned.clone());
+            let hash = snapshot::hash_config(&config);
+            let secrets = d.secrets_ciphertext.clone().unwrap_or_default();
+            db::set_deployment_snapshot(&state.pool, d.id, &pinned, &config, &hash, &secrets)
+                .await?;
+            log(state, d.id, "system", &format!("pinned {pinned}")).await;
+            d.image_digest = Some(pinned);
+            d.config = config;
+            d.config_hash = hash;
+        }
+        let image = d
+            .image_digest
+            .clone()
+            .ok_or_else(|| JobError::permanent("no pinned image"))?;
+        let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
+
+        // The pre-start runtime policy check (authoritative).
+        if let Err(e) = super::policy::enforce(
+            &state.pool,
+            resource.org_id,
+            resource.project_id,
+            resource.environment_id,
+            &spec,
+        )
+        .await
+        {
+            let (code, msg) = match &e {
+                kubeify_core::Error::PolicyViolation { rule, message } => {
+                    (format!("policy_violation:{rule}"), message.clone())
+                }
+                other => ("policy_violation".to_owned(), other.to_string()),
+            };
+            return finish(state, &d, &mut stages, End::failed(&code, msg, true)).await;
+        }
+
+        let secrets = d
+            .secrets_ciphertext
+            .as_deref()
+            .ok_or_else(|| JobError::permanent("the deployment has no snapshot"))?;
+        let bundle = snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets)
+            .await
+            .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+        let workload = super::workload(&resource, &d, &spec, &bundle, &image);
+        let cmd = AgentCommand::DockerRollout(Box::new(pb::DockerRollout {
+            workload: Some(workload),
+            recreate: !matches!(trigger, Trigger::Scale | Trigger::Start),
+            edge: Some(edge),
+            registry_auth: auth,
+            run_hooks: trigger.creates_release(),
+        }));
+        let rec = hub
+            .dispatch(d.server_id, &cmd, &opts(state, &d, "rollout", timeout))
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        db::set_deployment_command(&state.pool, d.id, rec.id).await?;
+        let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+        let result = match &out.output {
+            Some(CommandOutput::DockerRollout(r)) => Some(rollout_json(r)),
+            _ => None,
+        };
+        let kept = match &out.output {
+            Some(CommandOutput::DockerRollout(r)) => r.kept_previous,
+            _ => true,
+        };
+        let end = match out.state {
+            CommandState::Succeeded => End {
+                state: DeploymentState::Succeeded,
+                code: None,
+                message: None,
+                kept_previous: false,
+                result,
+            },
+            CommandState::Cancelled => {
+                let (c, m) = command_failure(&out);
+                End {
+                    state: DeploymentState::Cancelled,
+                    code: Some(c),
+                    message: Some(m),
+                    kept_previous: kept,
+                    result,
+                }
+            }
+            _ => {
+                let (c, m) = command_failure(&out);
+                End {
+                    result,
+                    ..End::failed(&c, m, kept)
+                }
+            }
+        };
+        let cancelled = end.state == DeploymentState::Cancelled;
+        finish(state, &d, &mut stages, end).await?;
+        if cancelled {
+            Err(JobError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn ts(t: Option<&prost_types::Timestamp>) -> Value {
+    t.and_then(|t| time::OffsetDateTime::from_unix_timestamp(t.seconds).ok())
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .map_or(Value::Null, Value::String)
+}
+
+/// The agent's rollout result as stored JSON.
+#[must_use]
+pub fn rollout_json(r: &pb::DockerRolloutResult) -> Value {
+    json!({
+        "kept_previous": r.kept_previous,
+        "containers": r.containers.iter().map(super::status::container_json).collect::<Vec<_>>(),
+        "steps": r.stages.iter().map(|s| json!({
+            "name": s.name, "ok": s.ok, "message": s.message,
+            "started_at": ts(s.started_at.as_ref()), "finished_at": ts(s.finished_at.as_ref()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+impl JobHandler for DeployHandler {
+    type Job = DeployJob;
+
+    async fn handle(&self, job: DeployJob, ctx: JobContext) -> Result<(), JobError> {
+        let Some(d) = db::get_deployment(&self.state.pool, job.deployment_id).await? else {
+            return Ok(());
+        };
+        if d.state()?.is_terminal() {
+            return Ok(());
+        }
+        let mut stages = d.stages.clone();
+        match self.run(d.clone(), &ctx).await {
+            Ok(()) => Ok(()),
+            Err(JobError::Cancelled) if ctx.cancel_reason() == Some(CancelReason::Requested) => {
+                let _ = finish(
+                    &self.state,
+                    &d,
+                    &mut stages,
+                    End {
+                        state: DeploymentState::Cancelled,
+                        code: Some("cancelled".into()),
+                        message: Some("cancelled".into()),
+                        kept_previous: true,
+                        result: None,
+                    },
+                )
+                .await;
+                Err(JobError::Cancelled)
+            }
+            Err(JobError::Cancelled) => Err(JobError::Cancelled),
+            Err(e @ JobError::Permanent { .. }) => {
+                let _ = finish(
+                    &self.state,
+                    &d,
+                    &mut stages,
+                    End::failed("deploy_failed", e.to_string(), true),
+                )
+                .await;
+                Err(e)
+            }
+            Err(e) if ctx.is_final_attempt() => {
+                let _ = finish(
+                    &self.state,
+                    &d,
+                    &mut stages,
+                    End::failed("deploy_failed", e.to_string(), true),
+                )
+                .await;
+                Err(e)
+            }
+            Err(e) => {
+                log(
+                    &self.state,
+                    d.id,
+                    "system",
+                    &format!("attempt {} failed, retrying: {e}", ctx.attempt()),
+                )
+                .await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl JobHandler for TeardownHandler {
+    type Job = TeardownJob;
+
+    async fn handle(&self, job: TeardownJob, ctx: JobContext) -> Result<(), JobError> {
+        let hub = hub(&self.state)?;
+        let cmd = AgentCommand::DockerRemoveResource(Box::new(pb::DockerRemoveResource {
+            resource_id: job.resource_id.to_string(),
+            remove_volumes: job.remove_volumes,
+            volumes: job.volumes.clone(),
+            edge: Some(edge_settings(&self.state.config.deploy)),
+            network: job.network.clone(),
+        }));
+        let opts = DispatchOptions {
+            deliver_within: Duration::from_secs(600),
+            timeout: Some(Duration::from_secs(900)),
+            idempotency_key: Some(format!("teardown:{}:{}", ctx.id(), ctx.attempt())),
+            requested_by: format!("job:{}", ctx.id()),
+        };
+        let out = hub
+            .run(job.server_id, &cmd, &opts)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        if out.state == CommandState::Succeeded {
+            Ok(())
+        } else {
+            let (c, m) = command_failure(&out);
+            Err(JobError::retryable(format!("{c}: {m}")))
+        }
+    }
+}
+
+/// Fails deployments whose job ended (or vanished) without finishing them
+/// (e.g. the job was cancelled while queued, or a crash outlived its
+/// retries).
+pub async fn reconcile_interrupted(state: &AppState) -> Result<(), kubeify_db::DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT d.id AS "id: DeploymentId", j.state AS "job_state?"
+           FROM deployments d LEFT JOIN jobs j ON j.id = d.job_id
+           WHERE d.state IN ('queued', 'building', 'pushing', 'deploying')
+             AND d.created_at < now() - interval '30 seconds'
+             AND (j.id IS NULL OR j.state IN ('succeeded', 'failed', 'cancelled'))"#
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for r in rows {
+        let Some(d) = db::get_deployment(&state.pool, r.id).await? else {
+            continue;
+        };
+        let mut stages = d.stages.clone();
+        let cancelled = r.job_state.as_deref() == Some(JobState::Cancelled.as_str());
+        let end = if cancelled {
+            End {
+                state: DeploymentState::Cancelled,
+                code: Some("cancelled".into()),
+                message: Some("cancelled before it ran".into()),
+                kept_previous: true,
+                result: None,
+            }
+        } else {
+            End::failed(
+                "interrupted",
+                "the deployment job ended without finishing",
+                true,
+            )
+        };
+        if let Err(e) = finish(state, &d, &mut stages, end).await {
+            tracing::warn!(deployment = %d.id, error = %e, "cannot close an interrupted deployment");
+        }
+    }
+    Ok(())
+}
+
+/// Cancels a deployment: a queued one is closed at once; a running one
+/// asks its job (which cancels the agent command; the previous release
+/// keeps serving unless traffic already switched).
+pub async fn cancel(state: &AppState, d: &Deployment) -> Result<(), kubeify_core::Error> {
+    let Some(job) = d.job_id else {
+        return Ok(());
+    };
+    match state.queue.cancel(job, Some("cancelled by user")).await? {
+        kubeify_db::queue::CancelOutcome::Cancelled
+        | kubeify_db::queue::CancelOutcome::NotFound => {
+            let mut stages = d.stages.clone();
+            finish(
+                state,
+                d,
+                &mut stages,
+                End {
+                    state: DeploymentState::Cancelled,
+                    code: Some("cancelled".into()),
+                    message: Some("cancelled before it ran".into()),
+                    kept_previous: true,
+                    result: None,
+                },
+            )
+            .await
+            .map_err(|e| kubeify_core::Error::internal(std::io::Error::other(e.to_string())))?;
+        }
+        kubeify_db::queue::CancelOutcome::Requested
+        | kubeify_db::queue::CancelOutcome::AlreadyFinished(_) => {
+            if let (Some(cmd), Some(hub)) = (d.agent_command_id, state.agents.as_ref()) {
+                let _ = hub.cancel(cmd, "deployment cancelled").await;
+            }
+        }
+    }
+    Ok(())
+}

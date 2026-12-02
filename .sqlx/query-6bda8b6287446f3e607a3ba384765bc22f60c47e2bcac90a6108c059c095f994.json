@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT payload_sealed FROM agent_commands WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "payload_sealed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "payload_sealed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6bda8b6287446f3e607a3ba384765bc22f60c47e2bcac90a6108c059c095f994"
+}

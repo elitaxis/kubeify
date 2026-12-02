@@ -174,6 +174,9 @@ impl TailscaleDriver {
                 .await;
             let _ = std::fs::remove_file(&file);
             r?;
+            // Kubeify joined it, so `network down` / uninstall leaves it.
+            write_private(&self.joined_marker(), b"kubeify joined the tailnet\n")
+                .map_err(|e| MeshError(e.to_string()))?;
             tracing::info!("joined the tailnet");
         }
         *self.state.lock().await = Some(cfg.clone());
@@ -258,20 +261,46 @@ impl TailscaleDriver {
         s
     }
 
+    /// Marker: Kubeify ran `tailscale up` on this host (it then also
+    /// leaves the tailnet on `network down` / uninstall; a tailnet the
+    /// admin joined outside Kubeify is left alone).
+    fn joined_marker(&self) -> std::path::PathBuf {
+        self.paths.config_dir.join("tailscale-joined")
+    }
+
+    /// Leaves the tailnet if Kubeify joined it (decommissioning, `network
+    /// down`, uninstall) — also from a process that did not apply the
+    /// assignment itself. Returns whether it logged out.
+    pub async fn down(&self) -> Result<bool, MeshError> {
+        self.leave(false).await
+    }
+
+    /// `applied`: also leave when this process applied an assignment
+    /// (decommissioning; installs from before the marker existed).
+    async fn leave(&self, applied: bool) -> Result<bool, MeshError> {
+        let joined =
+            self.joined_marker().exists() || (applied && self.state.lock().await.is_some());
+        let mut out = false;
+        if joined && self.cli.version().await.is_some() && self.cli.ip4().await?.is_some() {
+            self.cli.logout().await?;
+            tracing::info!("left the tailnet");
+            out = true;
+        }
+        let _ = std::fs::remove_file(self.joined_marker());
+        *self.state.lock().await = None;
+        Ok(out)
+    }
+
     /// Leaves the tailnet (decommissioning).
     pub async fn teardown(&self) -> Result<(), MeshError> {
-        if self.cli.version().await.is_some() && self.state.lock().await.is_some() {
-            self.cli.logout().await?;
-        }
-        *self.state.lock().await = None;
-        Ok(())
+        self.leave(true).await.map(|_| ())
     }
 }
 
 /// A fake `tailscale` for tests.
 #[derive(Debug, Default)]
 pub struct FakeTailscale {
-    /// Calls made.
+    /// Calls made (`up` arguments; `["logout"]` for a logout).
     pub calls: std::sync::Mutex<Vec<Vec<String>>>,
     /// The address after `up`.
     pub address: std::sync::Mutex<Option<String>>,
@@ -300,6 +329,9 @@ impl TsCli for FakeTailscale {
         Ok(serde_json::json!({"Peer": {}}))
     }
     async fn logout(&self) -> Result<(), MeshError> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(vec!["logout".to_owned()]);
+        }
         if let Ok(mut a) = self.address.lock() {
             *a = None;
         }
@@ -362,5 +394,30 @@ mod tests {
         assert_eq!(s.overlay_address, "100.64.0.7/32");
         assert_eq!(s.applied_revision, 3);
         assert!(s.error.is_empty());
+
+        // `network down` in another process (no applied state there):
+        // Kubeify joined, so it leaves the tailnet.
+        let other = TailscaleDriver::new(&paths, fake.clone());
+        assert!(other.down().await.unwrap());
+        assert!(fake.address.lock().unwrap().is_none());
+        assert!(fake.calls.lock().unwrap().iter().any(|c| c == &["logout"]));
+    }
+
+    #[tokio::test]
+    async fn a_tailnet_joined_outside_kubeify_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        let fake = Arc::new(FakeTailscale::default());
+        *fake.address.lock().unwrap() = Some("100.64.0.9".into());
+        // Already on the tailnet: no `up`, and `down` does not log out.
+        let d = TailscaleDriver::new(&paths, fake.clone());
+        let other = TailscaleDriver::new(&paths, fake.clone());
+        d.apply(&cfg(), None).await.unwrap();
+        drop(d);
+        assert!(!other.down().await.unwrap());
+        assert_eq!(fake.address.lock().unwrap().as_deref(), Some("100.64.0.9"));
     }
 }

@@ -19,7 +19,7 @@ name = "kubeify-server"
 path = "src/main.rs"
 
 [dependencies]
-kubeify-core.workspace = true
+kubeify-core = { workspace = true, features = ["openapi"] }
 kubeify-db.workspace = true
 kubeify-proto.workspace = true
 

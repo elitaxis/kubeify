@@ -1,7 +1,7 @@
 "use client"
 
 import type { Route } from "next"
-import { useMemo } from "react"
+import { createContext, use, useMemo } from "react"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { UsageMeter } from "@/components/ui/meter"
 import { Status } from "@/components/ui/status"
@@ -18,6 +18,24 @@ function size(server: Server): string | null {
 }
 
 const none = <span className={styles.faint}>—</span>
+
+// The clock the time-dependent cells read: the columns stay the same while it ticks.
+const NowContext = createContext(0)
+
+function StatusCell({ server }: { server: Server }) {
+  const state = serverStatus(server, use(NowContext))
+  return <Status tone={state.tone} label={state.label} detail={state.detail} />
+}
+
+function LastSeenCell({ server }: { server: Server }) {
+  const now = use(NowContext)
+  if (server.status === "online") return "Now"
+  return server.last_seen_at ? ago(now - new Date(server.last_seen_at).getTime()).replace(/^./, (c) => c.toUpperCase()) : "Never"
+}
+
+function RemovedCell({ server }: { server: Server }) {
+  return formatRelative(server.removed_at, use(NowContext))
+}
 
 function meter(label: string, ratio: number | undefined, warnAt?: number) {
   return ratio === undefined ? none : <UsageMeter label={label} value={Math.round(ratio * 100)} max={100} variant="compact" warnAt={warnAt} dangerAt={warnAt ? 0.95 : undefined} />
@@ -54,11 +72,8 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
     const status: Column<Server> = {
       key: "status",
       header: "Status",
-      cell: (row) => {
-        const state = serverStatus(row, now)
-        return <Status tone={state.tone} label={state.label} detail={state.detail} />
-      },
-      sortValue: (row) => `${serverStatus(row, now).rank}-${row.name}`,
+      cell: (row) => <StatusCell server={row} />,
+      sortValue: (row) => `${serverStatus(row).rank}-${row.name}`,
     }
     const labels: Column<Server> = {
       key: "labels",
@@ -71,7 +86,7 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
         name,
         status,
         labels,
-        { key: "removed", header: "Removed", cell: (row) => formatRelative(row.removed_at, now), sortValue: (row) => row.removed_at ?? "", align: "end", muted: true },
+        { key: "removed", header: "Removed", cell: (row) => <RemovedCell server={row} />, sortValue: (row) => row.removed_at ?? "", align: "end", muted: true },
       ]
     }
     return [
@@ -93,25 +108,27 @@ export function ServersTable({ servers, loading, now, empty, removed = false, hr
       {
         key: "seen",
         header: "Last seen",
-        cell: (row) => (row.status === "online" ? "Now" : row.last_seen_at ? ago(now - new Date(row.last_seen_at).getTime()).replace(/^./, (c) => c.toUpperCase()) : "Never"),
+        cell: (row) => <LastSeenCell server={row} />,
         sortValue: (row) => row.last_seen_at ?? "",
         align: "end",
         muted: true,
         hideOnNarrow: true,
       },
     ]
-  }, [now, removed])
+  }, [removed])
 
   return (
-    <DataTable
-      label={removed ? "Removed servers" : "Servers"}
-      columns={columns}
-      rows={servers}
-      rowKey={(row) => row.id}
-      loading={loading}
-      rowHref={hrefFor}
-      defaultSort={{ key: removed ? "removed" : "status", direction: removed ? "descending" : "ascending" }}
-      empty={empty}
-    />
+    <NowContext value={now}>
+      <DataTable
+        label={removed ? "Removed servers" : "Servers"}
+        columns={columns}
+        rows={servers}
+        rowKey={(row) => row.id}
+        loading={loading}
+        rowHref={hrefFor}
+        defaultSort={{ key: removed ? "removed" : "status", direction: removed ? "descending" : "ascending" }}
+        empty={empty}
+      />
+    </NowContext>
   )
 }

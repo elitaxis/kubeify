@@ -17,7 +17,7 @@ import type { Workspace } from "./workspace"
 function ShellCommands({ servers }: { servers: readonly Server[] }) {
   const { projects, permissions, instanceAdmin } = useWorkspace()
   const { signOut } = useSession()
-  const canAddServer = permissions.data ? permissions.data.instance_permissions.includes("instance:servers") : instanceAdmin
+  const canAddServer = permissions.data?.instance_permissions.includes("instance:servers") ?? false
 
   const serverGroup = useMemo<PaletteGroup | null>(
     () =>

@@ -30,6 +30,23 @@ service Enrollment {
   // certificate chain and the CA bundle. The token is consumed on success;
   // replaying it fails with `PERMISSION_DENIED`.
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // Where the control endpoints are now. For an enrolled agent whose
+  // stored control endpoints all fail (e.g. the control-plane host's mesh
+  // address changed while it was offline): the join endpoint stays public,
+  // so it is the stable fallback. Requires the node certificate, which the
+  // join endpoint accepts optionally (`Enroll` needs none); the server's
+  // current certificate, or the last one its agent confirmed holding.
+  rpc LocateControl(LocateControlRequest) returns (LocateControlResponse);
+}
+
+message LocateControlRequest {}
+
+message LocateControlResponse {
+  // Current control endpoints, in preference order.
+  repeated string control_endpoints = 1;
+  // TLS server name they present (`control.kubeify.internal`).
+  string control_server_name = 2;
 }
 
 message EnrollRequest {
@@ -155,7 +172,16 @@ message Envelope {
     // control plane -> agent: the server was removed from the pool; the agent
     // must delete its identity and stop (it will be rejected from now on).
     Decommission decommission = 18;
+    // agent -> control plane: the agent stored the certificate a renewal
+    // returned. From then on the certificate it replaced is refused for
+    // everything (including renewals).
+    CertificateAck certificate_ack = 19;
   }
+}
+
+message CertificateAck {
+  // SHA-256 of the DER certificate the agent now uses.
+  bytes fingerprint_sha256 = 1;
 }
 
 message Hello {
@@ -229,11 +255,21 @@ message Command {
     PrepareMeshKey prepare_mesh_key = 16;
     // Report the host firewall state. Answered with `firewall_status`.
     GetFirewallStatus get_firewall_status = 17;
+    // Docker workloads (Phase 3).
+    DockerPullImage docker_pull_image = 18;
+    DockerRollout docker_rollout = 19;
+    DockerStopResource docker_stop_resource = 20;
+    DockerRemoveResource docker_remove_resource = 21;
+    DockerResourceStatus docker_resource_status = 22;
+    DockerRemoveImages docker_remove_images = 23;
   }
 }
 
 message ApplyMesh {
   MeshAssignment assignment = 1;
+  // Current control endpoints, in preference order (the agent persists
+  // them like the ones in `Welcome`; empty = keep what it has).
+  repeated string control_endpoints = 2;
 }
 
 message GetMeshStatus {}
@@ -346,6 +382,10 @@ message CommandResult {
     MeshStatus mesh_status = 14;
     // `get_firewall_status`.
     FirewallStatus firewall_status = 15;
+    DockerPulledImage docker_pulled_image = 16;
+    DockerRolloutResult docker_rollout = 17;
+    DockerResourceStatusReport docker_resource_status = 18;
+    DockerRemoved docker_removed = 19;
   }
 }
 
@@ -433,6 +473,231 @@ message DockerDiskUsage {
   // volumes and build cache), as reported by the Engine.
   uint64 reclaimable_bytes = 5;
 }
+
+// ---------------------------------------------------------------------------
+// Docker workloads (Phase 3)
+//
+// The agent only touches Docker objects carrying `kubeify.managed=true` and
+// the IDs named in the command (see `kubeify_core::deploy::naming`).
+// Commands that carry secrets (`DockerRollout`: environment, secret files,
+// registry credentials) are stored encrypted by the control plane and only
+// travel over the mTLS stream; the agent never logs them and masks secret
+// values in captured hook output.
+// ---------------------------------------------------------------------------
+
+// Credentials for a private registry.
+message RegistryAuth {
+  string server = 1;
+  string username = 2;
+  string password = 3;
+}
+
+// Pulls an image (resolving its tag) and reports the pinned reference.
+message DockerPullImage {
+  string image = 1;
+  RegistryAuth auth = 2;
+}
+
+message DockerPulledImage {
+  // `registry/repository@sha256:...` (the digest Docker pulled).
+  string pinned = 1;
+  // Local image ID.
+  string image_id = 2;
+}
+
+message PortMapping {
+  uint32 container_port = 1;
+  // `tcp` or `udp`.
+  string protocol = 2;
+  // Published host port (0: not published).
+  uint32 host_port = 3;
+}
+
+message HealthCheckSpec {
+  // `http`, `tcp` or `command`.
+  string kind = 1;
+  uint32 port = 2;
+  string path = 3;
+  repeated string command = 4;
+  uint32 interval_seconds = 5;
+  uint32 timeout_seconds = 6;
+  uint32 retries = 7;
+  uint32 start_period_seconds = 8;
+}
+
+message VolumeSpec {
+  // Docker volume name.
+  string name = 1;
+  string path = 2;
+  bool read_only = 3;
+  // Created with the resource's labels (private) or the volume resource's.
+  map<string, string> labels = 4;
+}
+
+message FileSpec {
+  string path = 1;
+  bytes content = 2;
+  uint32 mode = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  bool secret = 6;
+}
+
+message HostMountSpec {
+  string host_path = 1;
+  string path = 2;
+  bool read_only = 3;
+}
+
+message HookSpec {
+  repeated string command = 1;
+  uint32 timeout_seconds = 2;
+}
+
+// Everything needed to run one resource's replicas.
+message Workload {
+  string org_id = 1;
+  string project_id = 2;
+  string environment_id = 3;
+  string resource_id = 4;
+  string resource_slug = 5;
+  // The release (deployment) the replicas run.
+  string deployment_id = 6;
+  // Image, pinned by digest.
+  string image = 7;
+  repeated string command = 8;
+  bool has_command = 9;
+  repeated string entrypoint = 10;
+  bool has_entrypoint = 11;
+  string working_dir = 12;
+  string user = 13;
+  // Runtime environment (secret values included).
+  map<string, string> env = 14;
+  // Names in `env` that are secret.
+  repeated string secret_env = 15;
+  // Deliver secret variables as files under /run/secrets instead of env.
+  bool secret_env_as_files = 16;
+  repeated PortMapping ports = 17;
+  uint32 replicas = 18;
+  uint32 cpu_millicores = 19;
+  uint64 memory_bytes = 20;
+  // Docker restart policy name.
+  string restart_policy = 21;
+  HealthCheckSpec health_check = 22;
+  repeated VolumeSpec volumes = 23;
+  repeated FileSpec files = 24;
+  map<string, string> labels = 25;
+  HookSpec pre_deploy = 26;
+  HookSpec post_deploy = 27;
+  uint32 stop_grace_seconds = 28;
+  uint32 drain_seconds = 29;
+  bool privileged = 30;
+  bool host_network = 31;
+  repeated HostMountSpec host_mounts = 32;
+  string config_hash = 33;
+  // Docker network of the environment, and the names the replicas answer
+  // to on it once healthy.
+  string network = 34;
+  repeated string aliases = 35;
+}
+
+// The per-server edge router and probe helper.
+message EdgeSettings {
+  // Traefik image (pinned).
+  string image = 1;
+  // Probe helper image (busybox, pinned).
+  string probe_image = 2;
+}
+
+// Converges a resource to `workload.replicas` healthy replicas of
+// `workload.deployment_id`, health-gated, with zero downtime.
+message DockerRollout {
+  Workload workload = 1;
+  // Replace every replica (deploy, redeploy, rollback, restart). Otherwise
+  // keep healthy replicas of the same release and configuration (scale,
+  // start).
+  bool recreate = 2;
+  EdgeSettings edge = 3;
+  RegistryAuth registry_auth = 4;
+  // Run the pre/post-deploy hooks (new releases only, not scale/start/restart).
+  bool run_hooks = 5;
+}
+
+message ContainerStatus {
+  string resource_id = 1;
+  string name = 2;
+  string id = 3;
+  string deployment_id = 4;
+  // created, running, restarting, exited, paused, dead.
+  string state = 5;
+  // healthy, unhealthy, starting, none.
+  string health = 6;
+  uint32 restart_count = 7;
+  google.protobuf.Timestamp started_at = 8;
+  double cpu_percent = 9;
+  uint64 memory_bytes = 10;
+  uint64 memory_limit_bytes = 11;
+  string image = 12;
+  uint32 replica = 13;
+  int64 exit_code = 14;
+}
+
+message RolloutStage {
+  // pull, pre_deploy, start, health, switch, post_deploy, drain.
+  string name = 1;
+  google.protobuf.Timestamp started_at = 2;
+  google.protobuf.Timestamp finished_at = 3;
+  bool ok = 4;
+  string message = 5;
+}
+
+message DockerRolloutResult {
+  repeated ContainerStatus containers = 1;
+  // The previous replicas kept serving (set on failures).
+  bool kept_previous = 2;
+  repeated RolloutStage stages = 3;
+}
+
+// Stops every replica of a resource (and takes it out of the edge).
+message DockerStopResource {
+  string resource_id = 1;
+  uint32 stop_grace_seconds = 2;
+  EdgeSettings edge = 3;
+}
+
+// Removes a resource's containers (and, with `remove_volumes`, the named
+// volumes) from this server.
+message DockerRemoveResource {
+  string resource_id = 1;
+  bool remove_volumes = 2;
+  repeated string volumes = 3;
+  EdgeSettings edge = 4;
+  // Also remove the environment network if nothing else uses it.
+  string network = 5;
+}
+
+message DockerRemoved {
+  uint32 containers = 1;
+  uint32 volumes = 2;
+  uint32 images = 3;
+}
+
+// Reports the containers of resources (all managed ones when empty).
+message DockerResourceStatus {
+  repeated string resource_ids = 1;
+  // Also sample CPU and memory (slower).
+  bool include_usage = 2;
+}
+
+message DockerResourceStatusReport {
+  repeated ContainerStatus containers = 1;
+}
+
+// Removes images no container uses (rollback window housekeeping).
+message DockerRemoveImages {
+  repeated string images = 1;
+}
+
 
 // Progress of a running command.
 message Progress {

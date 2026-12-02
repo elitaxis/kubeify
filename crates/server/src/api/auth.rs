@@ -655,6 +655,30 @@ pub async fn login_mfa(
         )
         .await?;
     }
+    // A provider sign-in: the provider may have been disabled or deleted
+    // since the first step. Re-checked under a share lock held until the
+    // session is issued (a concurrent change waits for it).
+    for first in &st.first {
+        let Some(slug) = first.strip_prefix("oauth:") else {
+            continue;
+        };
+        let usable = match db::get_provider_by_slug(&mut *tx, slug).await? {
+            Some(p) => db::share_lock_provider(&mut tx, p.id)
+                .await?
+                .is_some_and(|p| p.enabled && p.slug == slug),
+            None => false,
+        };
+        if !usable {
+            tx.commit().await.map_err(db_err)?;
+            return Err(auth::with_reason(
+                ApiError::new(
+                    ErrorCode::Unauthenticated,
+                    "This sign-in provider is no longer available. Sign in another way.",
+                ),
+                auth::oauth::reasons::PROVIDER_UNAVAILABLE,
+            ));
+        }
+    }
     let mut methods = st.first.clone();
     methods.push(method);
     let issued = session::start(&state, &mut tx, &user, &methods, &meta).await?;

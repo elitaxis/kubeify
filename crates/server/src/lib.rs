@@ -40,6 +40,7 @@ pub mod auth;
 pub mod build_info;
 pub mod ca;
 pub mod config;
+pub mod deploy;
 pub mod error;
 pub mod events;
 pub mod healthcheck;

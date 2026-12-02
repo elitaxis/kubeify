@@ -4,12 +4,14 @@ import type { Route } from "next"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
+import { ConfirmDialog } from "@/components/ui/dialog"
 import { FormField, LabelsInput, NumberField, Segmented, SwitchField, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { notify } from "@/components/ui/toast"
-import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
+import { RequireInstancePermission } from "@/features/settings/instance-gate"
 import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
@@ -36,9 +38,13 @@ export function NetworkScreen() {
     <>
       <PageHeader title="Private network" trail={trail} />
       <SettingsBody>
-        <RequireInstanceAdmin>
+        <RequireInstancePermission
+          permission="instance:servers"
+          title="You can’t change the private network."
+          reason="It needs the instance:servers permission, which instance admins have."
+        >
           <NetworkSettings />
-        </RequireInstanceAdmin>
+        </RequireInstancePermission>
       </SettingsBody>
     </>
   )
@@ -73,6 +79,7 @@ function NetworkForm({ data }: { data: MeshSettings }) {
   const [tags, setTags] = useState<string[]>(data.tailscale?.tags ?? [])
   const [authKey, setAuthKey] = useState("")
   const [replacingKey, setReplacingKey] = useState(false)
+  const [removingKey, setRemovingKey] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
 
@@ -145,6 +152,11 @@ function NetworkForm({ data }: { data: MeshSettings }) {
         }
       }}
     >
+      {data.control_endpoint_public ? (
+        <Notice tone="warning" title="The control endpoint is still public">
+          Agents reach the control plane through the join port until the control-plane server is on the private network. Run kubeify install on it again once its mesh works.
+        </Notice>
+      ) : null}
       <Section id="provider" title="Provider" description="Chosen when Kubeify was installed; it can’t change." layout="aside">
         <DetailList items={providerItems} termWidth="7rem" label="Private network" />
       </Section>
@@ -201,7 +213,13 @@ function NetworkForm({ data }: { data: MeshSettings }) {
             <FormField label="Tags" description="ACL tags servers advertise, like tag:kubeify. Space or Enter adds one." error={errors.tailscale_tags}>
               <LabelsInput defaultValue={data.tailscale?.tags ?? []} onValueChange={setTags} placeholder="tag:kubeify" />
             </FormField>
-            <WriteOnly label="Auth key" isSet={Boolean(data.tailscale?.auth_key_set)} editing={replacingKey} onEdit={() => setReplacingKey(true)}>
+            <WriteOnly
+              label="Auth key"
+              isSet={Boolean(data.tailscale?.auth_key_set)}
+              editing={replacingKey}
+              onEdit={() => setReplacingKey(true)}
+              onRemove={() => setRemovingKey(true)}
+            >
               <FormField
                 label="Auth key"
                 description={data.tailscale?.auth_key_set ? "Replaces the stored key when you save." : "Stored encrypted. It’s never shown again."}
@@ -210,6 +228,19 @@ function NetworkForm({ data }: { data: MeshSettings }) {
                 <TextInput type="password" name="tailscale-auth-key" autoComplete="new-password" value={authKey} onValueChange={(value: string) => setAuthKey(value)} />
               </FormField>
             </WriteOnly>
+            <ConfirmDialog
+              open={removingKey}
+              onOpenChange={setRemovingKey}
+              tone="danger"
+              title="Remove the stored auth key?"
+              description="Servers already on the tailnet stay there. New servers can’t join the tailnet until you set a key again."
+              confirmLabel="Remove key"
+              onConfirm={async () => {
+                const next = await api.patch<MeshSettings>("/mesh", { tailscale_auth_key: "" })
+                setCached("/mesh", next)
+                notify.success("Removed the Tailscale auth key")
+              }}
+            />
           </div>
         </Section>
       ) : null}

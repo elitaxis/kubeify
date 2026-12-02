@@ -66,6 +66,39 @@ test("a passkey-only account confirms a new API token with its passkey", async (
   await page.context().close()
 })
 
+test("a passkey-only account sets a password after its sign-in is no longer recent", async ({ browser }, testInfo) => {
+  const { member } = await newMember("passkey-password", "viewer", testInfo.outputPath("state.json"))
+  const page = await signedInAs(browser, member.statePath)
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("WebAuthn.enable")
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+  })
+  await page.goto("/account/security")
+  await settledPage(page)
+  await page.getByRole("button", { name: "Add passkey" }).click()
+  await page.getByRole("dialog", { name: "Add a passkey" }).getByRole("button", { name: "Continue" }).click()
+  await expect(page.getByRole("table", { name: "Passkeys", exact: true }).getByRole("row")).toHaveCount(2)
+
+  sql(`DELETE FROM user_passwords WHERE user_id = ${userWhere(member.email)}`)
+  ageSessions(member.email)
+  await page.reload()
+  await settledPage(page)
+
+  const section = page.getByRole("region", { name: "Password" })
+  await expect(section.getByLabel("Current password")).toHaveCount(0)
+  await section.getByLabel("New password", { exact: true }).fill("a brand new passphrase 42")
+  await section.getByLabel("Confirm new password").fill("a brand new passphrase 42")
+  await section.getByRole("button", { name: "Set password" }).click()
+  const prompt = page.getByRole("dialog", { name: "Confirm it’s you" })
+  await expect(prompt.getByText("Use your passkey to continue.")).toBeVisible()
+  await prompt.getByRole("button", { name: "Use passkey" }).click()
+  await expect(page.getByText("Password changed")).toBeVisible()
+  expect(sql(`SELECT count(*) FROM user_passwords WHERE user_id = ${userWhere(member.email)}`)).toBe("1")
+  await expect(section.getByLabel("Current password")).toBeVisible()
+  await page.context().close()
+})
+
 test("an account without a password, code or passkey signs in again instead", async ({ browser }, testInfo) => {
   const { member } = await newMember("sso-only", "viewer", testInfo.outputPath("state.json"))
   sql(`DELETE FROM user_passwords WHERE user_id = ${userWhere(member.email)}`)

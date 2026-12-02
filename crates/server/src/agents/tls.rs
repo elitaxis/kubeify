@@ -1,9 +1,12 @@
 //! TLS for the agent endpoints.
 //!
-//! - **Enrollment** (`agent.enroll_listen`): server-authenticated TLS only
-//!   (agents have no certificate yet); the listener presents
+//! - **Enrollment** (`agent.enroll_listen`): server-authenticated TLS
+//!   (new agents have no certificate yet); the listener presents
 //!   leaf → intermediate → root so the agent can find the root whose
-//!   fingerprint its join token pins.
+//!   fingerprint its join token pins. A client certificate is optional
+//!   here: enrolled agents present theirs to `LocateControl` (the stable
+//!   way back to the control plane when every stored control endpoint
+//!   fails); `Enroll` ignores it.
 //! - **Control** (`agent.control_listen`): mutual TLS. Client certificates
 //!   must chain to a trusted root, carry client-auth and name a server in
 //!   this installation's trust domain (`kubeify://<td>/server/<id>`).
@@ -197,19 +200,38 @@ pub fn server_identity(leaf: &[u8], trust_domain: &str) -> Option<ServerId> {
 #[derive(Debug)]
 pub struct NodeVerifier {
     trust: Arc<TrustState>,
+    mandatory: bool,
 }
 
 impl NodeVerifier {
-    /// A verifier over shared trust state.
+    /// A verifier over shared trust state (a client certificate is
+    /// required).
     #[must_use]
     pub fn new(trust: Arc<TrustState>) -> Self {
-        Self { trust }
+        Self {
+            trust,
+            mandatory: true,
+        }
+    }
+
+    /// A verifier that accepts clients without a certificate but verifies
+    /// any certificate presented (the enrollment endpoint).
+    #[must_use]
+    pub fn optional(trust: Arc<TrustState>) -> Self {
+        Self {
+            trust,
+            mandatory: false,
+        }
     }
 }
 
 impl ClientCertVerifier for NodeVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
     }
 
     fn verify_client_cert(
@@ -265,11 +287,14 @@ impl ClientCertVerifier for NodeVerifier {
     }
 }
 
-/// TLS config of the enrollment endpoint.
-pub fn enroll_config(cert: Arc<ReloadableCert>) -> Result<rustls::ServerConfig, rustls::Error> {
+/// TLS config of the enrollment endpoint (client certificate optional).
+pub fn enroll_config(
+    cert: Arc<ReloadableCert>,
+    trust: Arc<TrustState>,
+) -> Result<rustls::ServerConfig, rustls::Error> {
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Arc::new(NodeVerifier::optional(trust)))
         .with_cert_resolver(cert);
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(cfg)
@@ -361,7 +386,9 @@ pub struct ListenerSpec {
     /// Also count established connections against `max_connections` until
     /// they close (unauthenticated listeners).
     pub hold_permits: bool,
-    /// Extract the server identity from the client certificate.
+    /// Extract the server identity from the client certificate (required).
+    /// Otherwise a certificate is identified when the client presents one
+    /// and `trust` is set (optional client authentication).
     pub identify_client: bool,
     /// Trust domain for identities (control listener).
     pub trust: Option<Arc<TrustState>>,
@@ -436,22 +463,20 @@ async fn handshake(
         remote = addr;
     }
     let tls = acceptor.accept(tcp).await?;
-    let (server_id, cert_fingerprint) = if spec.identify_client {
-        let (_, session) = tls.get_ref();
-        let leaf = session
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .ok_or_else(|| io::Error::other("no client certificate"))?;
-        let domain = spec
-            .trust
-            .as_ref()
-            .map(|t| t.trust_domain())
-            .unwrap_or_default();
-        let id = server_identity(leaf, &domain)
-            .ok_or_else(|| io::Error::other("client certificate names no server"))?;
-        (Some(id), Some(crate::ca::fingerprint(leaf)))
-    } else {
-        (None, None)
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec());
+    let (server_id, cert_fingerprint) = match (&leaf, &spec.trust) {
+        (Some(leaf), Some(trust)) => {
+            let id = server_identity(leaf, &trust.trust_domain())
+                .ok_or_else(|| io::Error::other("client certificate names no server"))?;
+            (Some(id), Some(crate::ca::fingerprint(leaf)))
+        }
+        _ if spec.identify_client => return Err(io::Error::other("no client certificate")),
+        _ => (None, None),
     };
     Ok(AgentConn {
         inner: tls,

@@ -181,14 +181,15 @@ systemctl enable --now docker
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-y`, `--yes` | ask | Confirm automatically, including installing prerequisites. Never deletes data. |
+| `-y`, `--yes` | ask | Confirm automatically, including installing prerequisites. Never deletes data. A firewall change is confirmed on its own only with proof that your SSH port stays open (see [Host firewall](#private-mesh-and-firewall)). |
 | `--dry-run` | | Print the preflight and the full plan and exit. Changes nothing and does not need root. |
 | `--mode docker\|k8s` | `docker` | Runtime mode. `k8s` also checks for k3s or `--kubeconfig` (Kubernetes features arrive in a later phase). |
 | `--mesh wireguard\|tailscale` | `wireguard` | Private network between servers (see [Private mesh and firewall](#private-mesh-and-firewall)). Fixed after the first install: a different value is refused. |
 | `--mesh-cidr CIDR` | `10.213.128.0/17` | WireGuard overlay network (private IPv4, /16–/26, must not overlap `--internal-subnet` or Docker's default pools). Fixed once a server has a mesh address. |
 | `--headscale-url URL` | Tailscale's | `--mesh=tailscale`: your Headscale (or other control server). |
 | `--tailscale-auth-key-file FILE` | | `--mesh=tailscale`: auth key servers join the tailnet with (stored encrypted; changeable later in the API). |
-| `--no-firewall` | ask | Do not configure the host firewall. |
+| `--mesh-port PORT` | `51820` | WireGuard UDP port on every server (`--mesh=wireguard`). Fixed after the first install; every node is told to use it and firewalls follow. |
+| `--firewall ask\|skip` | `ask` | `ask`: show the host firewall rule set and ask (`--yes` agrees). `skip`: you manage the firewall yourself; Kubeify never touches it (`--no-firewall` is the old spelling). |
 | `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
 | `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
 | `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=require`). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity and version; never printed or logged. |
@@ -337,8 +338,16 @@ reports its tailnet address; the control endpoint moves to the control
 plane's tailnet address. *Tailscale was tested with a fake `tailscale`
 binary only (no tailnet credentials available); treat it as preview.*
 
+**Until the mesh is up** the agent control endpoint (SNI
+`control.kubeify.internal`) is passed through on the public join port, so
+the first agents can connect. It needs a node certificate (mTLS) and allows
+20 connections per address, but it should only be on the mesh (D7): the
+installer prints a warning, `kubeify status` shows "control endpoint public
+(mesh not up)", and re-running `kubeify install` once the mesh works
+removes it.
+
 **Host firewall.** After the mesh step the installer shows the rule set the
-agent would apply and asks (`--yes` agrees, `--no-firewall` skips):
+agent would apply and asks (`--yes` agrees, `--firewall=skip` skips):
 
 - inbound is dropped except SSH (every port sshd listens on — also a
   socket-activated sshd (`ssh.socket`) — including the one you are
@@ -348,12 +357,29 @@ agent would apply and asks (`--yes` agrees, `--no-firewall` skips):
 - Docker-published ports are limited to those public ports too (Docker's
   own rules are not touched);
 - nftables gets one table, `inet kubeify`; with ufw or firewalld active,
-  Kubeify adds rules through them instead.
+  Kubeify adds rules through them instead. ufw must deny incoming traffic
+  by default (`ufw status verbose` → `Default: deny (incoming)`): if it
+  allows, the installer asks to set it to deny (`--yes` agrees; restored
+  on uninstall). firewalld's default zone must not accept everything
+  (`trusted`, or target `ACCEPT`) — choose another with
+  `firewall-cmd --set-default-zone=public`. Both need **nftables** as
+  well, because Docker-published ports bypass ufw and firewalld: without
+  `nft` the installer does not apply anything and tells you to install it
+  (`apt-get install nftables` / `dnf install nftables`). *ufw and
+  firewalld are unit-tested; tests on real hosts are still pending.*
 
 The change reverts itself after 3 minutes unless confirmed. Interactively
 the installer asks you to open a **new** SSH session first; if your current
 session dies, the timer restores the old rules (the policy Kubeify applied
-before, or your own rules if there was none). Once confirmed, the SSH
+before, or your own rules if there was none). With `--yes` it confirms on
+its own only when the port of the SSH session it runs in is allowed (or,
+without a session, when `sshd -T` and sshd's listening sockets agree on
+allowed ports); otherwise it leaves the change armed, prints a warning and
+you confirm with `kubeify-agent firewall confirm` after checking a new SSH
+session — or let it revert. If an apply fails, the agent keeps the
+previous rules, retries every 30 s and reports the error
+(`kubeify-agent firewall status`, `GET /servers/{id}/firewall` →
+`last_error`). Once confirmed, the SSH
 ports are stored in `/etc/kubeify-agent/agent.toml`
 (`[firewall] confirmed_ssh_ports`); the agent keeps them open in every
 later re-apply (peer changes, reboots) even if it cannot detect sshd then.
@@ -363,15 +389,37 @@ If sshd no longer listens on one of them, remove it there and run
 `kubeify uninstall` restores the original rules. `kubeify join` asks the
 same question (ports 80/443 and SSH).
 
+### Publishing a port
+
+The firewall also governs ports that containers publish on the host
+(`docker run -p 9000:9000`, `ports:` in a compose file): Docker forwards
+them before ufw/nftables input rules would see them, so Kubeify drops every
+forwarded connection whose port is not on its public list. A port you
+publish by hand is therefore **blocked from outside** until you list it:
+
+```sh
+kubeify-agent firewall apply --public-tcp 80,443,8443,9000   # the full list
+kubeify-agent firewall apply --public-udp 3478               # UDP likewise
+kubeify-agent firewall status                                # check
+```
+
+The list replaces the previous one (include 80, 443 and the dashboard/join
+ports), is stored in `/etc/kubeify-agent/agent.toml` and kept across
+reboots; the apply arms the usual revert timer (`kubeify-agent firewall
+confirm`). Containers can always reach each other and the host. Apps
+deployed through Kubeify are routed by Traefik on 80/443 and need no extra
+port.
+
 ### The bootstrap certificate
 
-Phase 0 uses a self-signed ECDSA certificate for the dashboard host/IP,
+The installer uses a self-signed ECDSA certificate for the dashboard host/IP,
 `localhost` and `127.0.0.1`, valid for one year. Repairs reuse it and renew it
 within 30 days of expiry. Your browser warns once. Before you accept the
 warning, compare the SHA-256 fingerprint in the browser with the one the
-installer printed (also shown by `kubeify status`). Moving it to a
-certificate from the internal Kubeify CA (D8) is still to come; agent traffic
-already uses that CA end to end. Once you set a panel domain, Traefik
+installer printed (also shown by `kubeify status`). It stays self-signed for
+now (see the D8 notes in `decisions.md`: Traefik serves this port before the
+server that holds the internal CA runs); agent traffic already uses the
+internal CA end to end. Once you set a panel domain, Traefik
 serves it on 443 with Let's Encrypt.
 
 ## Status, repair and upgrade
@@ -445,11 +493,16 @@ the command it shows, as root, on the new server:
 
 ```sh
 curl -fsSL https://github.com/elitaxis/kubeify/releases/download/vX.Y.Z/install.sh \
-  | sh -s -- --version X.Y.Z join --token 'kbj1_...' --server 'cp.example.com:443'
+  | KUBEIFY_JOIN_TOKEN='kbj1_...' sh -s -- --version X.Y.Z join --server 'cp.example.com:443'
 ```
 
-The token is single use and expires after 15 minutes (configurable per
-token). `kubeify join`:
+The token travels in the environment, so it never shows up in the process
+list (`ps`); start the line with a space if your shell keeps such lines out
+of its history (`HISTCONTROL=ignorespace`). Run it as root (`sudo -i`
+first: plain `sudo sh` drops the variable). The token is single use and
+expires after 15 minutes (configurable per token); a server that enrolled
+but never connected is removed after 24 hours (`agent.pending_expiry`).
+`kubeify join`:
 
 1. checks the token and prints the control plane's CA fingerprint it pins;
 2. downloads the signed release manifest and `kubeify-agent` for this
@@ -459,11 +512,22 @@ token). `kubeify join`:
    CSR is sent, over TLS that must chain to the pinned CA; the certificate,
    key and CA bundle go to `/etc/kubeify-agent/` (root-only);
 4. installs and starts `kubeify-agent.service` (and
-   `kubeify-network.service` for boot) and waits until it is connected —
-   with a mesh, over the mesh; it installs `wireguard-tools` first if
-   missing (asks; `--yes` agrees);
-5. shows the host firewall rule set and applies it if you agree (`--yes`;
-   `--no-firewall` skips), with the same revert timer as `install`.
+   `kubeify-network.service` for boot) and waits until the agent is
+   connected (through the control-plane endpoints the control plane
+   announced: once its mesh is up, that is its mesh address, so the new
+   server must bring its own mesh interface up first); it installs
+   `wireguard-tools` first if missing (asks; `--yes` agrees);
+5. shows the host firewall rule set and applies it if you agree (`--yes`,
+   with the same SSH proof as `install`; `--firewall=skip` skips), with the
+   same revert timer as `install`.
+
+If the mesh cannot come up (e.g. the WireGuard kernel module is missing),
+the server stays enrolled: the agent keeps its identity and the stored
+assignment and retries with backoff, `kubeify-agent self-check` and
+`kubeify-agent mesh status` show the error with a hint, and the control
+plane records a `mesh_error` event once the agent can report. Fix the cause
+and run `kubeify join` again — **no new token is needed**; it resumes with
+the existing identity.
 
 It needs systemd. Docker is not required to join, but apps can only be
 deployed to servers with Docker. Re-running it on a joined, connected server

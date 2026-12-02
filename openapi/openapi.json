@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Kubeify API",
-    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance` and `servers` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments` and `variables` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
     "contact": {
       "name": "The Kubeify Authors"
     },
@@ -673,6 +673,274 @@
         }
       }
     },
+    "/api/v1/deployments/{deployment_id}": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Fetches a deployment with its snapshot (`resource:read`).",
+        "operationId": "getDeployment",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deployment.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{deployment_id}/cancel": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Cancels a queued or running deployment (`deploy:cancel`). A rollout is\ncancelled until traffic switched; the previous release keeps serving.",
+        "operationId": "cancelDeployment",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Cancellation requested (or done).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:cancel.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already finished.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{deployment_id}/diff": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "What changed between a deployment and the previous release (or\n`against`) (`resource:read`; variable values need `env:read`, secret\nvalues are never shown).",
+        "operationId": "diffDeployment",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "against",
+            "in": "query",
+            "description": "Compare with this deployment (default: the release before it).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The diff.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentDiff"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{deployment_id}/events": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Live events of a deployment over WebSocket (`resource:read`; log lines\nneed `log:read`): a snapshot, then progress, log lines and state\nchanges, closing once the deployment finished. Same-origin rules as\n`/jobs/{id}/events`.",
+        "operationId": "deploymentEvents",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to WebSocket; messages are `DeploymentStreamMessage` JSON text frames."
+          },
+          "403": {
+            "description": "Cross-origin handshake.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{deployment_id}/logs": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "A deployment's log (`log:read`).",
+        "operationId": "deploymentLogs",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Lines after this sequence number.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many lines (1–5000, default 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lines.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing log:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dev/jobs/demo": {
       "post": {
         "tags": [
@@ -898,6 +1166,129 @@
         }
       }
     },
+    "/api/v1/environments/{environment_id}/resources": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Lists an environment's resources the caller can see (`resource:read`;\ndeleted ones need `resource:delete`).",
+        "operationId": "listResources",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "deleted",
+            "in": "query",
+            "description": "List soft-deleted resources instead.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resources.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Creates a resource (`resource:create` on the environment). Placement\nis resolved now (automatic: an online server with Docker running and the\nmost free memory); published ports get host ports from the server's\nrange. Nothing runs until it is deployed.",
+        "operationId": "createResource",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateResourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken, no server available, or a host port conflict.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/environments/{environment_id}/restore": {
       "post": {
         "tags": [
@@ -940,6 +1331,303 @@
           },
           "409": {
             "description": "Its slug was reused meanwhile.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/variables": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "listEnvironmentVariables",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "an environment",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Variables.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "createEnvironmentVariable",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "an environment",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVariableRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name exists.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/variables/export": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "exportEnvironmentVariables",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "an environment",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Include secret values (`env:read_secret`; audited). Otherwise\nsecrets are exported as `NAME=` with a `# secret` comment.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read (or env:read_secret with reveal).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/variables/history": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "environmentVariableHistory",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "an environment",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Entries before this ID.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableHistory"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/variables/import": {
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "importEnvironmentVariables",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "an environment",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Imported.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid document or a reference cycle.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4603,6 +5291,120 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/variable-groups": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Lists the org's variable groups the caller can see (`env:read` at the\ngroup's level).",
+        "operationId": "listVariableGroups",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Groups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Creates a shared group (`env:write` at the org, or at the project for a\nproject-level group).",
+        "operationId": "createVariableGroup",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateGroupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableGroup"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken at that level.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/permissions": {
       "get": {
         "tags": [
@@ -5016,6 +5818,1525 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Fetches a resource (`resource:read`).",
+        "operationId": "getResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resource.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Soft-deletes a resource (`resource:delete`; type its slug). Its\ncontainers are removed from the server; its volumes and host ports are\nkept until the recovery window ends.",
+        "operationId": "deleteResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Deleted (restorable until purge_after).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:delete.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Updates a resource (`resource:update`).",
+        "operationId": "updateResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateResourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken, port conflict, or moving a running resource.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/containers": {
+      "get": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Containers of a resource with state, health, restarts and CPU/memory\n(`resource:read`; asks the server now, falls back to the last report).",
+        "operationId": "listResourceContainers",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Containers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/deploy": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Deploys the current configuration (`deploy:create`): variables are resolved and the image tag is pinned to a digest; the rollout is health-gated and zero-downtime.",
+        "operationId": "deployResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:create, or blocked by the runtime policy (`policy_violation` names the rule).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration (e.g. a variable reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/deploy/preview": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Dry run (spec §10): the configuration diff a deploy would apply now,\nagainst the current release (`resource:read`; variable values need\n`env:read`).",
+        "operationId": "previewDeploy",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The diff.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The configuration does not resolve (e.g. a reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/deployments": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "A resource's deployment history, newest first (`resource:read`).",
+        "operationId": "listDeployments",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only deployments numbered below this (paging).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–100, default 25).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deployments.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/files/reveal": {
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Reveals a secret file's content (`env:read_secret`; audited).",
+        "operationId": "revealResourceFile",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevealFileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The content.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevealedFile"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read_secret.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such file.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/redeploy": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Redeploys the current release with fresh containers (`deploy:create`): same image digest and configuration snapshot.",
+        "operationId": "redeployResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration (e.g. a variable reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/registry-credentials": {
+      "put": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Sets private registry credentials (`resource:update`; stored encrypted\nwith the org key, never returned).",
+        "operationId": "setRegistryCredentials",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistryCredentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Removes the registry credentials (`resource:update`).",
+        "operationId": "deleteRegistryCredentials",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/restart": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Rolling restart of the current release (`resource:operate`), health-gated.",
+        "operationId": "restartResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration (e.g. a variable reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/restore": {
+      "post": {
+        "tags": [
+          "resources"
+        ],
+        "summary": "Restores a soft-deleted resource (`resource:delete`). It comes back\nstopped; start or deploy it.",
+        "operationId": "restoreResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored (stopped).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deleted resource.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its slug was reused meanwhile.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/rollback": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Rolls back to a previous successful release (`deploy:rollback`): its\nimage digest and configuration snapshot (secrets included) are deployed\nagain as a new release.",
+        "operationId": "rollbackResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing deploy:rollback.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment of this resource.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not a successful release, or a deployment is in progress.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/scale": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Changes the replica count (`resource:operate`). With a running release\nthe difference is started (health-gated) or drained and stopped.",
+        "operationId": "scaleResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScaleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or stored for the next deploy).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScaleResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid replica count.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/start": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Starts the current release again (`resource:operate`).",
+        "operationId": "startResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration (e.g. a variable reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/stop": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Stops every replica (`resource:operate`); volumes and ports are kept.",
+        "operationId": "stopResource",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued (or the deployment an idempotency key already created).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deployment"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration (e.g. a variable reference cycle).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variable-groups": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Groups attached to a resource (`env:read`).",
+        "operationId": "listAttachedGroups",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attached groups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedGroups"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Sets the groups attached to a resource (`env:write` on the resource and\n`env:read` on each group). Groups must be org-level or belong to the\nresource's project and must not be shadowed by a project group with the\nsame slug.",
+        "operationId": "setAttachedGroups",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachGroupsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Attached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedGroups"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A group cannot be attached here, or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variables": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "listResourceVariables",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "a resource",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Variables.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "createResourceVariable",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "a resource",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVariableRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name exists.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variables/export": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "exportResourceVariables",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "a resource",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Include secret values (`env:read_secret`; audited). Otherwise\nsecrets are exported as `NAME=` with a `# secret` comment.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read (or env:read_secret with reveal).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variables/history": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "resourceVariableHistory",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "a resource",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Entries before this ID.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableHistory"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variables/import": {
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "importResourceVariables",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "a resource",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Imported.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid document or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/variables/resolved": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "The variables a deploy would inject into a resource, with their source\n(`env:read`; secrets masked).",
+        "operationId": "resolvedResourceVariables",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective variables.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolvedVariables"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/roles/{role_id}": {
       "get": {
         "tags": [
@@ -5265,7 +7586,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Removes a server from the pool (`instance:servers`): its certificate is\nrevoked immediately (rejected at the next TLS handshake on every\ncontrol-plane instance), a connected agent is told to delete its\nidentity and stop. Type the server's name to confirm. Workloads on the\nserver are not touched.",
+        "summary": "Removes a server from the pool (`instance:servers`): its certificate is\nrevoked immediately (rejected at the next TLS handshake on every\ncontrol-plane instance), a connected agent is told to delete its\nidentity and stop. Type the server's name to confirm. Workloads on the\nserver are not touched. A control-plane host cannot be removed (409,\n`reason: control_plane_server`): every agent reaches the control plane\nthrough it; uninstall the control plane there instead.",
         "operationId": "removeServer",
         "parameters": [
           {
@@ -5295,6 +7616,16 @@
           },
           "404": {
             "description": "Unknown or already removed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A control-plane host (`reason: control_plane_server`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5449,7 +7780,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "A server's firewall status (`instance:servers`): applied rule set,\nwhen, and whether the live rules drifted.",
+        "summary": "A server's firewall status (`instance:servers`): applied rule set,\nwhen, whether the live rules drifted, and why the last apply failed.",
         "operationId": "getServerFirewall",
         "parameters": [
           {
@@ -5555,7 +7886,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Rotates a server's WireGuard key now (`instance:servers`): the\n`agents` leader runs the staged rotation (new key generated on the\nnode, peers accept both keys, then switch) without dropping tunnels.\nWith Tailscale this re-keys the node instead: it may receive the auth\nkey once more (within an hour) and report a new tailnet address.",
+        "summary": "Rotates a server's mesh key now (`instance:servers`). WireGuard: the\n`agents` leader runs the staged rotation (new key generated on the\nnode, peers accept both keys, then switch) without dropping tunnels.\nTailscale: no key is rotated (Tailscale manages node keys itself);\ninstead the node's recorded tailnet address is released so it may\nreport a new one, and for an hour the control plane may hand it the\nstored auth key again (to re-join after a logout).",
         "operationId": "rotateServerMeshKey",
         "parameters": [
           {
@@ -5743,6 +8074,122 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/port-range": {
+      "put": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Sets the range assigned host ports come from (`instance:servers`).\nExisting allocations outside it are kept.",
+        "operationId": "setServerPortRange",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PortRangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerPorts"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid range.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/ports": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Every host port Kubeify assigned on a server and what owns it (pool\nread: `instance:servers` or org-level `server:read`; owners are named\nonly when the caller can see them).",
+        "operationId": "listServerPorts",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Allocations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerPorts"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No access to the server pool.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup": {
       "get": {
         "tags": [
@@ -5832,6 +8279,621 @@
           },
           "429": {
             "description": "Rate limited or locked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variable-groups/{group_id}": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Fetches a group (`env:read`).",
+        "operationId": "getVariableGroup",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Group ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableGroup"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such group (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Deletes a group, its variables and its attachments (`env:write`; type\nits slug).",
+        "operationId": "deleteVariableGroup",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Group ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Updates a group (`env:write`).",
+        "operationId": "updateVariableGroup",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Group ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateGroupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableGroup"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variable-groups/{group_id}/variables": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "listGroupVariables",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "a shared variable group",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Variables.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "createGroupVariable",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "a shared variable group",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVariableRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name exists.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variable-groups/{group_id}/variables/export": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "exportGroupVariables",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "a shared variable group",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Include secret values (`env:read_secret`; audited). Otherwise\nsecrets are exported as `NAME=` with a `# secret` comment.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read (or env:read_secret with reveal).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variable-groups/{group_id}/variables/history": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "groupVariableHistory",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "a shared variable group",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Entries before this ID.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableHistory"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variable-groups/{group_id}/variables/import": {
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "operationId": "importGroupVariables",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "a shared variable group",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Imported.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid document or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variables/{variable_id}": {
+      "delete": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Deletes a variable (`env:write`).",
+        "operationId": "deleteVariable",
+        "parameters": [
+          {
+            "name": "variable_id",
+            "in": "path",
+            "description": "Variable ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Other variables would form a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Updates a variable (`env:write`; a new revision, recorded in history).",
+        "operationId": "updateVariable",
+        "parameters": [
+          {
+            "name": "variable_id",
+            "in": "path",
+            "description": "Variable ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateVariableRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VariableWriteResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The new name exists.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/variables/{variable_id}/reveal": {
+      "post": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Reveals a variable's value (`env:read_secret` for secrets; every reveal\nis recorded in the audit log).",
+        "operationId": "revealVariable",
+        "parameters": [
+          {
+            "name": "variable_id",
+            "in": "path",
+            "description": "Variable ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The value.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevealedVariable"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read_secret.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6045,6 +9107,40 @@
           "status": {
             "type": "string",
             "description": "`active`, `expired` or `revoked`."
+          }
+        }
+      },
+      "AttachGroupsRequest": {
+        "type": "object",
+        "description": "The groups attached to a resource.",
+        "required": [
+          "group_ids"
+        ],
+        "properties": {
+          "group_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Groups in order (later ones win on name clashes; the resource's own\nvariables win over all)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AttachedGroups": {
+        "type": "object",
+        "description": "Attached groups.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VariableGroup"
+            },
+            "description": "In order."
           }
         }
       },
@@ -6447,6 +9543,116 @@
         },
         "additionalProperties": false
       },
+      "ContainerList": {
+        "type": "object",
+        "description": "Live container status of a resource.",
+        "properties": {
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was reported."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceStatusView",
+                "description": "Status (refreshed from the server when it is reachable)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ContainerView": {
+        "type": "object",
+        "description": "One container of a resource.",
+        "required": [
+          "name",
+          "id",
+          "deployment_id",
+          "replica",
+          "state",
+          "health",
+          "restart_count",
+          "cpu_percent",
+          "memory_bytes",
+          "memory_limit_bytes",
+          "image",
+          "exit_code"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "CPU usage (percent of one core × cores)."
+          },
+          "deployment_id": {
+            "type": "string",
+            "description": "Release it runs."
+          },
+          "exit_code": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last exit code."
+          },
+          "health": {
+            "type": "string",
+            "description": "`healthy`, `unhealthy`, `starting`, `none`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Short container ID."
+          },
+          "image": {
+            "type": "string",
+            "description": "Image."
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory in use.",
+            "minimum": 0
+          },
+          "memory_limit_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory limit.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Container name."
+          },
+          "replica": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replica index.",
+            "minimum": 0
+          },
+          "restart_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Restarts since creation.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Start time."
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `exited`, `restarting`, ..."
+          }
+        }
+      },
       "CreateEnvironmentRequest": {
         "type": "object",
         "description": "Create an environment.",
@@ -6468,6 +9674,39 @@
               "null"
             ],
             "description": "Slug; derived from the name when omitted."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateGroupRequest": {
+        "type": "object",
+        "description": "Create a group.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Project for a project-level group (omit for org-level)."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug (derived from the name when omitted)."
           }
         },
         "additionalProperties": false
@@ -6669,6 +9908,62 @@
         },
         "additionalProperties": false
       },
+      "CreateResourceRequest": {
+        "type": "object",
+        "description": "Create a resource.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileContent"
+            },
+            "description": "Contents of the files listed in `spec.files`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ResourceKind",
+            "description": "Kind (`app`, `service`, `volume`; `database` and `cron` arrive later)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "placement": {
+            "$ref": "#/components/schemas/Placement",
+            "description": "Placement (default: automatic)."
+          },
+          "registry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RegistryCredentials",
+                "description": "Private registry credentials."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug (unique in the environment; its hostname for other resources).\nDerived from the name when omitted."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ResourceSpec",
+            "description": "Configuration."
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateTokenRequest": {
         "type": "object",
         "description": "Create an API token.",
@@ -6726,6 +10021,37 @@
               "null"
             ],
             "description": "Re-authentication: a current TOTP code."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateVariableRequest": {
+        "type": "object",
+        "description": "Create a variable.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Available to builds (default false)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (`[A-Za-z_][A-Za-z0-9_]*`; `KUBEIFY_` is reserved)."
+          },
+          "runtime": {
+            "type": "boolean",
+            "description": "Injected at runtime (default true)."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Secret."
+          },
+          "value": {
+            "type": "string",
+            "description": "Value (may reference others: `${{ NAME }}`, `${{ environment.NAME }}`,\n`${{ shared.GROUP.NAME }}`, `${{ RESOURCE.NAME }}`; `$${{` is a literal)."
           }
         },
         "additionalProperties": false
@@ -6884,6 +10210,288 @@
           }
         },
         "additionalProperties": false
+      },
+      "DeployPreview": {
+        "type": "object",
+        "description": "What a deploy would change.",
+        "required": [
+          "config_hash",
+          "changed",
+          "diff"
+        ],
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "Whether deploying would change anything (besides re-resolving the\nimage tag)."
+          },
+          "config_hash": {
+            "type": "string",
+            "description": "Hash of the configuration a deploy would use now."
+          },
+          "current_config_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Hash of the current release (if any)."
+          },
+          "diff": {
+            "description": "Field-level diff (variable values only with `env:read`; secret\nvalues never)."
+          }
+        }
+      },
+      "Deployment": {
+        "type": "object",
+        "description": "A deployment.",
+        "required": [
+          "id",
+          "resource_id",
+          "environment_id",
+          "server_id",
+          "number",
+          "trigger",
+          "state",
+          "stages",
+          "release_id",
+          "config_hash",
+          "replicas",
+          "current",
+          "kept_previous",
+          "requested_label",
+          "created_at"
+        ],
+        "properties": {
+          "config_hash": {
+            "type": "string",
+            "description": "SHA-256 of the configuration snapshot."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether this is the resource's current release."
+          },
+          "duration_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Duration in seconds (finished deployments)."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Error code (failures)."
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Error message (failures)."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Finished."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image as configured."
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image pinned by digest (set once resolved)."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The job running it (progress also streams at `/deployments/{id}/events`)."
+          },
+          "kept_previous": {
+            "type": "boolean",
+            "description": "After a failure: the previous release kept serving."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number (per resource)."
+          },
+          "release_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The release it runs (itself for deploy/redeploy/rollback)."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas."
+          },
+          "requested_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who started it."
+          },
+          "requested_label": {
+            "type": "string",
+            "description": "Who started it (label)."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          },
+          "result": {
+            "description": "Rollout details (containers, steps)."
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "source_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The deployment whose snapshot was reused (redeploy, rollback)."
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StageView"
+            },
+            "description": "Stages with timing."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Started."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeploymentState",
+            "description": "State."
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/Trigger",
+            "description": "What started it."
+          }
+        }
+      },
+      "DeploymentDetail": {
+        "type": "object",
+        "description": "A deployment with its configuration snapshot.",
+        "required": [
+          "deployment",
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "description": "Its configuration snapshot (spec, placement, ports, volumes, files;\nvariables with non-secret values when the caller has `env:read`,\nnames and flags only otherwise; secret values never)."
+          },
+          "deployment": {
+            "$ref": "#/components/schemas/Deployment",
+            "description": "The deployment."
+          }
+        }
+      },
+      "DeploymentDiff": {
+        "type": "object",
+        "description": "A configuration diff between two deployments.",
+        "required": [
+          "to",
+          "diff"
+        ],
+        "properties": {
+          "diff": {
+            "description": "Field-level changes."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The older deployment (absent for a first release)."
+          },
+          "to": {
+            "type": "string",
+            "format": "uuid",
+            "description": "This deployment."
+          }
+        }
+      },
+      "DeploymentList": {
+        "type": "object",
+        "description": "A page of deployments.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Deployment"
+            },
+            "description": "Newest first."
+          },
+          "next_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Cursor for the next page."
+          }
+        }
+      },
+      "DeploymentState": {
+        "type": "string",
+        "description": "Lifecycle state of a deployment.",
+        "enum": [
+          "queued",
+          "building",
+          "pushing",
+          "deploying",
+          "succeeded",
+          "failed",
+          "cancelled"
+        ]
       },
       "DockerFactsView": {
         "type": "object",
@@ -7104,6 +10712,24 @@
           "csv"
         ]
       },
+      "ExportResult": {
+        "type": "object",
+        "description": "An exported `.env` document.",
+        "required": [
+          "dotenv",
+          "secrets_included"
+        ],
+        "properties": {
+          "dotenv": {
+            "type": "string",
+            "description": "The document."
+          },
+          "secrets_included": {
+            "type": "boolean",
+            "description": "Whether secret values are included."
+          }
+        }
+      },
       "FieldError": {
         "type": "object",
         "description": "OpenAPI schema of [`FieldError`].",
@@ -7124,6 +10750,97 @@
           "message": {
             "type": "string",
             "description": "Human-readable explanation."
+          }
+        }
+      },
+      "FileContent": {
+        "type": "object",
+        "description": "File content supplied with a create/update.",
+        "required": [
+          "path",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "UTF-8 content (at most 512 KiB)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path (must be listed in `spec.files`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileMount": {
+        "type": "object",
+        "description": "A file written into the container (content stored separately,\nencrypted when `secret`).",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "gid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Owner GID inside the container (default 0).",
+            "minimum": 0
+          },
+          "mode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Permission bits (octal number as decimal, e.g. `256` for `0400`).\nDefault `0400` for secrets, `0444` otherwise.",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path in the container."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Content is a secret: stored encrypted, masked in API responses,\ndelivered through a RAM-backed file, never through the environment."
+          },
+          "uid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Owner UID inside the container (default 0).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileView": {
+        "type": "object",
+        "description": "A file mount.",
+        "required": [
+          "path",
+          "secret"
+        ],
+        "properties": {
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Content (non-secret files only)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path in the container."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Secret (content masked; reveal with `POST /resources/{id}/files/reveal`)."
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Size in bytes (secret files: of the ciphertext's plaintext is not\ndisclosed; `null`).",
+            "minimum": 0
           }
         }
       },
@@ -7181,6 +10898,22 @@
           "link"
         ]
       },
+      "GroupList": {
+        "type": "object",
+        "description": "Groups.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VariableGroup"
+            },
+            "description": "Org-level first, then by project."
+          }
+        }
+      },
       "GroupRoleMapping": {
         "type": "object",
         "description": "One group → role rule.",
@@ -7200,6 +10933,44 @@
         },
         "additionalProperties": false
       },
+      "HealthCheck": {
+        "type": "object",
+        "description": "Health check (gates traffic switching during rollouts).",
+        "required": [
+          "probe"
+        ],
+        "properties": {
+          "interval_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds between probes (1–300, default 5).",
+            "minimum": 0
+          },
+          "probe": {
+            "$ref": "#/components/schemas/Probe",
+            "description": "The probe."
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Consecutive failures that make a replica unhealthy (1–20, default 3).",
+            "minimum": 0
+          },
+          "start_period_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Grace period after start during which failures do not count (0–600,\ndefault 0).",
+            "minimum": 0
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds before a probe counts as failed (1–60, default 3).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "HealthResponse": {
         "type": "object",
         "description": "Liveness response.",
@@ -7213,6 +10984,29 @@
             "example": "ok"
           }
         }
+      },
+      "Hook": {
+        "type": "object",
+        "description": "A pre- or post-deploy command, run as a one-off container from the\nrelease's image with its environment, volumes and network.",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Program and arguments, e.g. `[\"sh\", \"-c\", \"./migrate up\"]`."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds before the hook is killed and the rollout aborted (1–3600,\ndefault 300).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "HostFactsView": {
         "type": "object",
@@ -7299,6 +11093,29 @@
           }
         }
       },
+      "HostMount": {
+        "type": "object",
+        "description": "A host directory or file bind-mounted into the container. Blocked by the\ndefault runtime policy (`block_host_path_mounts`).",
+        "required": [
+          "host_path",
+          "path"
+        ],
+        "properties": {
+          "host_path": {
+            "type": "string",
+            "description": "Absolute path on the server."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path in the container."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Mount read-only."
+          }
+        },
+        "additionalProperties": false
+      },
       "IdentityView": {
         "type": "object",
         "description": "A linked identity.",
@@ -7343,6 +11160,36 @@
             "description": "Provider name."
           }
         }
+      },
+      "ImportRequest": {
+        "type": "object",
+        "description": "Import a `.env` document.",
+        "required": [
+          "dotenv"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Build-time flag for the imported variables."
+          },
+          "dotenv": {
+            "type": "string",
+            "description": "The document (`NAME=value` lines; quotes, `export` and comments\naccepted)."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Replace existing variables with the same name (default: skip them)."
+          },
+          "runtime": {
+            "type": "boolean",
+            "description": "Runtime flag for the imported variables (default true)."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Store new variables as secrets (existing secrets stay secret)."
+          }
+        },
+        "additionalProperties": false
       },
       "InstancePermissionInfo": {
         "type": "object",
@@ -7817,6 +11664,83 @@
           "revoked"
         ]
       },
+      "Limits": {
+        "type": "object",
+        "description": "CPU and memory limits.",
+        "properties": {
+          "cpu_millicores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "CPU limit per replica in millicores (1000 = one core).",
+            "minimum": 0
+          },
+          "memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory limit per replica in MiB.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogLineView": {
+        "type": "object",
+        "description": "A log line.",
+        "required": [
+          "seq",
+          "stream",
+          "line",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "line": {
+            "type": "string",
+            "description": "Text (secret values masked by the agent)."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sequence number."
+          },
+          "stream": {
+            "type": "string",
+            "description": "`system`, `stdout`, `stderr`."
+          }
+        }
+      },
+      "LogPage": {
+        "type": "object",
+        "description": "Deployment log lines.",
+        "required": [
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogLineView"
+            },
+            "description": "Lines."
+          },
+          "next_after": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pass as `after` for more."
+          }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "description": "Sign in with email and password.",
@@ -8152,12 +12076,17 @@
           "rotation_interval_secs",
           "revision",
           "control_endpoints",
+          "control_endpoint_public",
           "updated_at"
         ],
         "properties": {
           "cidr_locked": {
             "type": "boolean",
             "description": "The CIDR can no longer change (a node has an address)."
+          },
+          "control_endpoint_public": {
+            "type": "boolean",
+            "description": "The control endpoint is still public: agents reach it through the\njoin address on 443 because no control-plane host has a mesh\naddress yet (or there is no mesh). A bootstrap fallback until the\nmesh is up (`docs/decisions.md`, D7 note)."
           },
           "control_endpoints": {
             "type": "array",
@@ -8817,6 +12746,186 @@
           }
         }
       },
+      "Placement": {
+        "type": "object",
+        "description": "Placement in Docker mode (D11: exactly one server per resource).",
+        "properties": {
+          "labels": {
+            "type": "object",
+            "description": "Labels the server must carry (automatic placement only).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server to run on. Omit to pick one automatically (online, Docker\nrunning, matching `labels`, most free memory)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PortConfig": {
+        "type": "object",
+        "description": "A port the container listens on.",
+        "required": [
+          "container_port"
+        ],
+        "properties": {
+          "container_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Container port.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tcp` (default) or `udp`."
+          },
+          "publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Publish",
+                "description": "Publish on the server's address (off by default: the port is then\nonly reachable by other resources in the environment)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PortRangeRequest": {
+        "type": "object",
+        "description": "A server's host port range.",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Last port (inclusive; at most 50 000 ports).",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "First port (≥ 1024).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PortView": {
+        "type": "object",
+        "description": "A published port.",
+        "required": [
+          "protocol",
+          "host_port",
+          "container_port"
+        ],
+        "properties": {
+          "container_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Container port it reaches."
+          },
+          "host_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Host port on the resource's server."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tcp` or `udp`."
+          }
+        }
+      },
+      "Probe": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "HTTP `GET`; healthy on a 2xx/3xx answer.",
+            "required": [
+              "port",
+              "type"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Path (default `/`)."
+              },
+              "port": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Container port.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "http"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "TCP connect.",
+            "required": [
+              "port",
+              "type"
+            ],
+            "properties": {
+              "port": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Container port.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "tcp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A command run inside the container; healthy on exit status 0.",
+            "required": [
+              "command",
+              "type"
+            ],
+            "properties": {
+              "command": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Program and arguments (no shell unless you call one)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "command"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How a health check probes a replica."
+      },
       "Problem": {
         "type": "object",
         "description": "RFC 9457 problem details (wire format).",
@@ -9055,6 +13164,7 @@
           "client_id",
           "client_secret_set",
           "settings",
+          "settings_unreadable",
           "created_at",
           "updated_at"
         ],
@@ -9098,7 +13208,11 @@
           },
           "settings": {
             "$ref": "#/components/schemas/ProviderSettings",
-            "description": "Kind-specific settings."
+            "description": "Kind-specific settings (empty when `settings_unreadable`)."
+          },
+          "settings_unreadable": {
+            "type": "boolean",
+            "description": "The stored settings could not be read (written by another version,\nor damaged): the provider cannot be used or edited, and its group\nmapping is never applied. Delete it and configure it again."
           },
           "slug": {
             "type": "string",
@@ -9133,6 +13247,22 @@
             "description": "URL key (`/auth/oauth/{slug}/start`)."
           }
         }
+      },
+      "Publish": {
+        "type": "object",
+        "description": "Publishing a container port on the server's address.",
+        "properties": {
+          "host_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Host port. Omit to have one assigned from the server's port range.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "PutMailRequest": {
         "type": "object",
@@ -9329,6 +13459,50 @@
           "open"
         ]
       },
+      "RegistryCredentials": {
+        "type": "object",
+        "description": "Credentials for a private registry.",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Password or access token (stored encrypted, never returned)."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Registry host (default: the image's registry)."
+          },
+          "username": {
+            "type": "string",
+            "description": "User name."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RegistryView": {
+        "type": "object",
+        "description": "Registry credentials as shown (never the password).",
+        "required": [
+          "server",
+          "username"
+        ],
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Registry host."
+          },
+          "username": {
+            "type": "string",
+            "description": "User name."
+          }
+        }
+      },
       "RenameRequest": {
         "type": "object",
         "description": "Rename a passkey.",
@@ -9358,6 +13532,13 @@
         },
         "additionalProperties": false
       },
+      "ReservedSource": {
+        "type": "object",
+        "description": "Fields of a source type that is not deployable yet (kept opaque so the\nbuild service can define them).",
+        "additionalProperties": {
+          "description": "Source-specific settings (defined by the build service)."
+        }
+      },
       "ResetPasswordRequest": {
         "type": "object",
         "description": "Choose a new password with a reset token.",
@@ -9378,6 +13559,557 @@
           }
         },
         "additionalProperties": false
+      },
+      "ResolveProblem": {
+        "type": "object",
+        "description": "A variable that does not resolve.",
+        "required": [
+          "field",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`reference_cycle`, `reference_unknown`, `reference_invalid`,\n`reference_too_large`."
+          },
+          "field": {
+            "type": "string",
+            "description": "`variables/<NAME>`."
+          },
+          "message": {
+            "type": "string",
+            "description": "What is wrong (names the chain for cycles)."
+          }
+        }
+      },
+      "ResolvedVariableView": {
+        "type": "object",
+        "description": "An effective variable of a resource.",
+        "required": [
+          "name",
+          "secret",
+          "build",
+          "runtime",
+          "source"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Build-time."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "runtime": {
+            "type": "boolean",
+            "description": "Runtime."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Secret (itself or through a reference)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/VarSource",
+            "description": "Where the winning definition lives."
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Final value (`null` for secrets and for values derived from secrets)."
+          }
+        }
+      },
+      "ResolvedVariables": {
+        "type": "object",
+        "description": "The effective variables of a resource.",
+        "required": [
+          "items",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResolveProblem"
+            },
+            "description": "Problems (cycles, unknown references) that would fail a deploy."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResolvedVariableView"
+            },
+            "description": "Variables that resolve."
+          }
+        }
+      },
+      "Resource": {
+        "type": "object",
+        "description": "A resource.",
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "environment_id",
+          "kind",
+          "slug",
+          "name",
+          "description",
+          "placement",
+          "spec",
+          "ports",
+          "files",
+          "desired_state",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "current_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Current release."
+          },
+          "deleted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Soft-deleted at."
+          },
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "desired_state": {
+            "type": "string",
+            "description": "`running` or `stopped`."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileView"
+            },
+            "description": "File mounts."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ResourceKind",
+            "description": "Kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org."
+          },
+          "placement": {
+            "$ref": "#/components/schemas/Placement",
+            "description": "Requested placement."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortView"
+            },
+            "description": "Published host ports."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project."
+          },
+          "purge_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Purged after."
+          },
+          "registry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RegistryView",
+                "description": "Private registry credentials (password never returned)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server it runs on (D11: exactly one)."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Slug (also its hostname inside the environment)."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ResourceSpec",
+            "description": "Configuration."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceStatusView",
+                "description": "Last reported status."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the status was reported."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          }
+        }
+      },
+      "ResourceKind": {
+        "type": "string",
+        "description": "What a resource is (spec §4).",
+        "enum": [
+          "app",
+          "database",
+          "service",
+          "cron",
+          "volume"
+        ]
+      },
+      "ResourceList": {
+        "type": "object",
+        "description": "A list of resources.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Resource"
+            },
+            "description": "Resources visible to the caller."
+          }
+        }
+      },
+      "ResourceSpec": {
+        "type": "object",
+        "description": "The configuration of a resource.",
+        "properties": {
+          "command": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Overrides the image's `CMD`."
+          },
+          "drain_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds old replicas keep serving in-flight work after traffic moved\naway from them (0–120, default 2).",
+            "minimum": 0
+          },
+          "entrypoint": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Overrides the image's `ENTRYPOINT`."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileMount"
+            },
+            "description": "File mounts (contents stored separately)."
+          },
+          "health_check": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthCheck",
+                "description": "Health check gating rollouts. Without one, a replica counts as\nhealthy once it has been running for two seconds."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host_mounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostMount"
+            },
+            "description": "Host path mounts (blocked by the default runtime policy)."
+          },
+          "host_network": {
+            "type": "boolean",
+            "description": "Use the host's network namespace (blocked by the default runtime\npolicy)."
+          },
+          "keep_images": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Images kept on the server for rollbacks (1–50, default 5).",
+            "minimum": 0
+          },
+          "labels": {
+            "type": "object",
+            "description": "Extra container labels (`kubeify.*`, `com.docker.*` and `traefik.*`\nare reserved).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits",
+            "description": "CPU and memory limits per replica."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortConfig"
+            },
+            "description": "Container ports."
+          },
+          "post_deploy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hook",
+                "description": "Runs after traffic switched, before old replicas stop; failure\nswitches traffic back and aborts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pre_deploy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hook",
+                "description": "Runs before the new release receives traffic; failure aborts the\nrollout."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "privileged": {
+            "type": "boolean",
+            "description": "Run privileged (blocked by the default runtime policy)."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas (0–50, default 1), all on the resource's server (D11).",
+            "minimum": 0
+          },
+          "restart": {
+            "$ref": "#/components/schemas/RestartPolicy",
+            "description": "Restart policy."
+          },
+          "secret_env": {
+            "$ref": "#/components/schemas/SecretEnvMode",
+            "description": "How secret variables reach the container."
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Source",
+                "description": "Image source (required for `app` and `service`; absent for\n`volume`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stop_grace_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds a replica gets to stop gracefully (1–300, default 10).",
+            "minimum": 0
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User (`uid[:gid]` or a name the image knows)."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeMount"
+            },
+            "description": "Named volumes."
+          },
+          "working_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Working directory."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ResourceStatusView": {
+        "type": "object",
+        "description": "Reported status of a resource.",
+        "required": [
+          "state",
+          "desired",
+          "running",
+          "healthy",
+          "summary",
+          "containers"
+        ],
+        "properties": {
+          "containers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContainerView"
+            },
+            "description": "Containers."
+          },
+          "desired": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas wanted.",
+            "minimum": 0
+          },
+          "healthy": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas running and not unhealthy.",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas running.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `degraded`, `failed`, `stopped`."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Plain-language summary (\"Running, 2 of 2 healthy\")."
+          }
+        }
+      },
+      "RestartPolicy": {
+        "type": "string",
+        "description": "Docker restart policy.",
+        "enum": [
+          "no",
+          "always",
+          "unless_stopped",
+          "on_failure"
+        ]
+      },
+      "RevealFileRequest": {
+        "type": "object",
+        "description": "Which file to reveal.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path of a secret file mount."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RevealedFile": {
+        "type": "object",
+        "description": "A revealed file.",
+        "required": [
+          "path",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Content."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path."
+          }
+        }
+      },
+      "RevealedVariable": {
+        "type": "object",
+        "description": "A revealed secret.",
+        "required": [
+          "id",
+          "name",
+          "value"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "value": {
+            "type": "string",
+            "description": "Value."
+          }
+        }
       },
       "RevokeAllRequest": {
         "type": "object",
@@ -9521,6 +14253,28 @@
         },
         "additionalProperties": false
       },
+      "RollbackRequest": {
+        "type": "object",
+        "description": "Roll back to a release.",
+        "required": [
+          "deployment_id"
+        ],
+        "properties": {
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A previous successful deploy/redeploy/rollback of this resource."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Idempotency key."
+          }
+        },
+        "additionalProperties": false
+      },
       "RotateKeysResponse": {
         "type": "object",
         "description": "Result of a rotation.",
@@ -9589,6 +14343,55 @@
           }
         }
       },
+      "ScaleRequest": {
+        "type": "object",
+        "description": "Scale a resource.",
+        "required": [
+          "replicas"
+        ],
+        "properties": {
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Idempotency key."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas (0–50), all on the resource's server.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScaleResponse": {
+        "type": "object",
+        "description": "Result of a scale request.",
+        "required": [
+          "replicas"
+        ],
+        "properties": {
+          "deployment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Deployment",
+                "description": "The deployment applying it (absent when nothing is deployed yet:\nthe next deploy uses the new count)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The new replica count.",
+            "minimum": 0
+          }
+        }
+      },
       "ScopeLevelDto": {
         "type": "string",
         "description": "Scope level.",
@@ -9642,6 +14445,14 @@
             "description": "Level."
           }
         }
+      },
+      "SecretEnvMode": {
+        "type": "string",
+        "description": "How secret environment variables reach the container.",
+        "enum": [
+          "env",
+          "file"
+        ]
       },
       "SecretVisibilityDto": {
         "type": "string",
@@ -9819,7 +14630,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,\n`removed`, `decommissioned`."
+            "description": "`enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,\n`cert_renew_refused`, `cert_superseded`, `agent_warning`,\n`mesh_key_rejected`, `mesh_endpoint_rejected`,\n`mesh_address_rejected`, `pending_expired`, `removed`."
           },
           "message": {
             "type": "string",
@@ -9830,7 +14641,21 @@
       "ServerFirewallView": {
         "type": "object",
         "description": "A server's host firewall as its agent reported it.",
+        "required": [
+          "control_endpoint_public"
+        ],
         "properties": {
+          "control_endpoint_public": {
+            "type": "boolean",
+            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the agent's last firewall apply failed (it keeps the previous\nrules and retries every 30 s); `null` when the last apply worked."
+          },
           "report": {
             "oneOf": [
               {
@@ -9864,6 +14689,7 @@
           "applied_revision",
           "in_sync",
           "relay_in_use",
+          "control_endpoint_public",
           "peers"
         ],
         "properties": {
@@ -9871,6 +14697,10 @@
             "type": "integer",
             "format": "int64",
             "description": "Revision the node applied last."
+          },
+          "control_endpoint_public": {
+            "type": "boolean",
+            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`)."
           },
           "endpoints": {
             "type": "array",
@@ -9961,6 +14791,103 @@
               "null"
             ],
             "description": "Key rotation stage (`prepared`, `committed`) or `null`."
+          }
+        }
+      },
+      "ServerPortView": {
+        "type": "object",
+        "description": "A host port on a server and what owns it.",
+        "required": [
+          "protocol",
+          "host_port",
+          "container_port",
+          "owner_deleted",
+          "created_at"
+        ],
+        "properties": {
+          "container_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Container port."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Since."
+          },
+          "environment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Its environment (when visible)."
+          },
+          "host_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Host port."
+          },
+          "owner_deleted": {
+            "type": "boolean",
+            "description": "Whether the owner is deleted (port held until the purge)."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tcp` or `udp`."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Owning resource (when the caller can see it)."
+          },
+          "resource_slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its slug (when visible)."
+          }
+        }
+      },
+      "ServerPorts": {
+        "type": "object",
+        "description": "Host ports of a server.",
+        "required": [
+          "range_start",
+          "range_end",
+          "reserved",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerPortView"
+            },
+            "description": "Allocations."
+          },
+          "range_end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Range end."
+          },
+          "range_start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Range for assigned ports (inclusive)."
+          },
+          "reserved": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Ports Kubeify never assigns."
           }
         }
       },
@@ -10400,6 +15327,137 @@
           }
         }
       },
+      "Source": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A prebuilt image from any registry. Deploys resolve the tag to a\ndigest and pin it.",
+            "required": [
+              "image",
+              "type"
+            ],
+            "properties": {
+              "image": {
+                "type": "string",
+                "description": "Image reference, e.g. `ghcr.io/acme/api:1.4` or\n`nginx@sha256:...`."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "image"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ReservedSource",
+                "description": "**Reserved** (build service): build a Dockerfile from a repository."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "dockerfile"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "**Reserved** (build service): build a Dockerfile from a repository."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ReservedSource",
+                "description": "**Reserved** (build service): a Docker Compose stack."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "compose"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "**Reserved** (build service): a Docker Compose stack."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ReservedSource",
+                "description": "**Reserved** (build service): a generic Git URL with a deploy key."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "git"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "**Reserved** (build service): a generic Git URL with a deploy key."
+          }
+        ],
+        "description": "Where a resource's image comes from (spec §5 \"Sources\")."
+      },
+      "StageView": {
+        "type": "object",
+        "description": "One pipeline stage.",
+        "required": [
+          "stage",
+          "state",
+          "message"
+        ],
+        "properties": {
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Finished."
+          },
+          "message": {
+            "type": "string",
+            "description": "Last message."
+          },
+          "stage": {
+            "type": "string",
+            "description": "`queued`, `build`, `push`, `roll_out`, `healthy`."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Started."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`."
+          }
+        }
+      },
       "StatusReply": {
         "type": "object",
         "description": "Status reply.",
@@ -10524,6 +15582,33 @@
           }
         }
       },
+      "Trigger": {
+        "type": "string",
+        "description": "What started a deployment.",
+        "enum": [
+          "deploy",
+          "redeploy",
+          "rollback",
+          "restart",
+          "stop",
+          "start",
+          "scale"
+        ]
+      },
+      "TriggerRequest": {
+        "type": "object",
+        "description": "Options of a trigger.",
+        "properties": {
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repeating a request with the same key returns the deployment it\ncreated instead of starting another."
+          }
+        },
+        "additionalProperties": false
+      },
       "TwoFactorView": {
         "type": "object",
         "description": "Two-factor status.",
@@ -10625,6 +15710,34 @@
               "null"
             ],
             "description": "Slug."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateGroupRequest": {
+        "type": "object",
+        "description": "Change a group.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Description."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug (references `${{ shared.<old>.X }}` must be updated by hand)."
           }
         },
         "additionalProperties": false
@@ -10830,6 +15943,63 @@
         },
         "additionalProperties": false
       },
+      "UpdateResourceRequest": {
+        "type": "object",
+        "description": "Change a resource (omitted fields unchanged; `spec` is replaced as a\nwhole). Changes take effect with the next deploy.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Description."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileContent"
+            },
+            "description": "New contents for files listed in the spec."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display name."
+          },
+          "placement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Placement",
+                "description": "Placement (moving to another server requires the resource to be\nstopped; volume data is not moved)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug."
+          },
+          "spec": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceSpec",
+                "description": "Configuration (replaced as a whole)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateServerRequest": {
         "type": "object",
         "description": "Change a server's name or labels (omitted fields unchanged).",
@@ -10856,6 +16026,388 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdateVariableRequest": {
+        "type": "object",
+        "description": "Change a variable (omitted fields unchanged).",
+        "properties": {
+          "build": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Build-time flag."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New name."
+          },
+          "runtime": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Runtime flag."
+          },
+          "secret": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Secret flag."
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New value (required when turning a secret into a non-secret)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VarSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Injected by Kubeify.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "builtin"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The environment.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "environment"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A shared group.",
+            "required": [
+              "slug",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "group"
+                ]
+              },
+              "slug": {
+                "type": "string",
+                "description": "Group slug."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The resource itself.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "resource"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where a variable is defined."
+      },
+      "Variable": {
+        "type": "object",
+        "description": "A variable (secret values are always masked here; reveal them with\n`POST /variables/{id}/reveal`).",
+        "required": [
+          "id",
+          "owner",
+          "name",
+          "secret",
+          "build",
+          "runtime",
+          "references",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Available to builds."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "owner": {
+            "$ref": "#/components/schemas/VariableOwnerView",
+            "description": "Owner."
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "References made by the value (non-secrets only)."
+          },
+          "runtime": {
+            "type": "boolean",
+            "description": "Injected into running containers."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Secret: encrypted at rest, masked, revealed only with\n`env:read_secret` (audited)."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Last writer."
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value (`null` for secrets)."
+          }
+        }
+      },
+      "VariableChangeView": {
+        "type": "object",
+        "description": "One change.",
+        "required": [
+          "id",
+          "name",
+          "action",
+          "secret",
+          "flags",
+          "actor_label",
+          "at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`create`, `update`, `delete`."
+          },
+          "actor_label": {
+            "type": "string",
+            "description": "Who (label)."
+          },
+          "actor_user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "flags": {
+            "description": "Flags after the change."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sequence."
+          },
+          "name": {
+            "type": "string",
+            "description": "Variable name."
+          },
+          "new_value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value after (non-secrets)."
+          },
+          "old_value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value before (non-secrets)."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Secret (values then omitted)."
+          }
+        }
+      },
+      "VariableGroup": {
+        "type": "object",
+        "description": "A shared variable group.",
+        "required": [
+          "id",
+          "org_id",
+          "slug",
+          "name",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Project (`null`: org-level)."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Slug (`${{ shared.<slug>.NAME }}`; a project group shadows an org\ngroup with the same slug)."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          }
+        }
+      },
+      "VariableHistory": {
+        "type": "object",
+        "description": "A page of changes.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VariableChangeView"
+            },
+            "description": "Newest first."
+          }
+        }
+      },
+      "VariableList": {
+        "type": "object",
+        "description": "Variables of an owner.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Variable"
+            },
+            "description": "By name."
+          }
+        }
+      },
+      "VariableOwnerView": {
+        "type": "object",
+        "description": "Where a variable is defined.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Its ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`environment`, `resource` or `group`."
+          }
+        }
+      },
+      "VariableWriteResult": {
+        "type": "object",
+        "description": "A change with what resolution found wrong elsewhere (unknown\nreferences are allowed until deploy time).",
+        "required": [
+          "items",
+          "warnings"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Variable"
+            },
+            "description": "The variable(s) written."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Problems resolution reports now (e.g. references to variables that\ndo not exist yet); a deploy fails until they are fixed."
+          }
+        }
       },
       "VersionResponse": {
         "type": "object",
@@ -10886,6 +16438,33 @@
             "example": "0.1.0"
           }
         }
+      },
+      "VolumeMount": {
+        "type": "object",
+        "description": "A named volume mounted into the container.",
+        "required": [
+          "name",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Volume name (a slug). With `shared`, the slug of a `volume`\nresource in the same environment (and on the same server);\notherwise a volume private to this resource."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path in the container."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Mount read-only."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Mount a `volume` resource instead of a private volume."
+          }
+        },
+        "additionalProperties": false
       }
     }
   },
@@ -10929,6 +16508,18 @@
     {
       "name": "servers",
       "description": "The server pool: servers enrolled with join tokens, their health (facts, metrics, events), join tokens. Reads need `instance:servers` or an org-level `server:read`; changes need `instance:servers`."
+    },
+    {
+      "name": "resources",
+      "description": "Apps, services and volumes in an environment (databases and cron jobs arrive later): configuration, placement on one server, published host ports, registry credentials, file mounts, container status. Soft delete with a recovery window."
+    },
+    {
+      "name": "deployments",
+      "description": "Deploy, redeploy, roll back, restart, stop, start and scale; deployment history with stages, timing, config diffs and logs; cancellation; live events over WebSocket."
+    },
+    {
+      "name": "variables",
+      "description": "Environment variables of environments, resources and shared groups: references, build/runtime flags, secrets (encrypted, masked, audited reveals), `.env` import/export, change history."
     },
     {
       "name": "jobs",

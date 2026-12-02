@@ -34,6 +34,8 @@ pub struct Maintenance {
     pub interval: Duration,
     /// Finished-job retention.
     pub retention: Duration,
+    /// Shared state for deployment housekeeping.
+    pub state: crate::state::AppState,
 }
 
 struct LeaderGauge(Arc<Metrics>);
@@ -104,6 +106,15 @@ impl Maintenance {
             Err(e) => {
                 self.metrics.maintenance_run("purge_auth", false);
                 tracing::warn!(error = %e, "purging expired authentication rows failed");
+            }
+        }
+        // Before projects/environments are purged: their resources' workloads
+        // must be torn down while the rows still say where they run.
+        match crate::deploy::housekeeping(&self.state).await {
+            Ok(()) => self.metrics.maintenance_run("deploy_housekeeping", true),
+            Err(e) => {
+                self.metrics.maintenance_run("deploy_housekeeping", false);
+                tracing::warn!(error = %e, "deployment housekeeping failed");
             }
         }
         match crate::tenancy::purge_expired(&self.pool).await {

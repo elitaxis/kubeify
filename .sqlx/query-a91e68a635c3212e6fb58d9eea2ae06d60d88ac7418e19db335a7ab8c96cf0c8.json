@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE resources SET registry_auth = $2, registry_username = $3, registry_server = $4,\n                  updated_at = now()\n           WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a91e68a635c3212e6fb58d9eea2ae06d60d88ac7418e19db335a7ab8c96cf0c8"
+}

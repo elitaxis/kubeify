@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::host::{DEFAULT_LOG_FILE, DEFAULT_STATE_DIR};
 use crate::preflight::{Mesh, Mode};
@@ -113,6 +113,16 @@ pub struct PreflightArgs {
     pub yes: bool,
 }
 
+/// `--firewall`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum FirewallMode {
+    /// Show the rule set and ask.
+    #[default]
+    Ask,
+    /// Never touch the host firewall.
+    Skip,
+}
+
 /// `kubeify join`.
 #[derive(Debug, Args)]
 pub struct JoinArgs {
@@ -132,11 +142,19 @@ pub struct JoinArgs {
     /// Enroll again even if this server already has an agent identity.
     #[arg(long)]
     pub force: bool,
-    /// Answer yes to confirmations (the firewall prompt).
+    /// Answer yes to confirmations (the firewall prompt). The firewall
+    /// change is then confirmed automatically only when the SSH port of
+    /// this session (or a consistent sshd detection) is allowed; otherwise
+    /// it stays armed to revert and the command prints how to confirm.
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Do not configure the host firewall.
-    #[arg(long)]
+    /// Host firewall: `ask` (show the rule set and ask; `--yes` accepts)
+    /// or `skip` (you manage the firewall yourself; Kubeify never touches
+    /// it).
+    #[arg(long, value_enum, default_value_t = FirewallMode::Ask, value_name = "MODE")]
+    pub firewall: FirewallMode,
+    /// Same as `--firewall=skip`.
+    #[arg(long, hide = true)]
     pub no_firewall: bool,
     /// Base URL of the release files (mirror of GitHub Releases, or
     /// `file:///path`).
@@ -258,10 +276,19 @@ pub struct InstallArgs {
     #[arg(long, value_name = "FILE")]
     pub tailscale_auth_key_file: Option<PathBuf>,
 
-    /// Do not configure the host firewall (by default the installer shows
-    /// the rule set and asks; `--yes` accepts).
-    #[arg(long)]
+    /// Host firewall: `ask` (show the rule set and ask; `--yes` accepts,
+    /// confirming on its own only with proof that your SSH port stays
+    /// open) or `skip` (you manage the firewall yourself).
+    #[arg(long, value_enum, default_value_t = FirewallMode::Ask, value_name = "MODE")]
+    pub firewall: FirewallMode,
+    /// Same as `--firewall=skip`.
+    #[arg(long, hide = true)]
     pub no_firewall: bool,
+
+    /// UDP port of the built-in WireGuard mesh on every server [default:
+    /// 51820]. Fixed after the first install.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub mesh_port: Option<u16>,
 
     /// Pull images through this registry mirror (`host[:port][/path]`).
     /// Images are still pinned by digest.

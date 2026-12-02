@@ -1,0 +1,410 @@
+//! Docker deployments (Phase 3): the control-plane side.
+//!
+//! ```text
+//!  API (deploy/redeploy/rollback/restart/start/stop/scale)
+//!    └─ ops::start: snapshot (variables resolved, secrets sealed), policy check,
+//!       deployment row (queued) + `deploy.run` job, in one audited transaction
+//!  job `deploy.run` (any instance, durable, idempotent)
+//!    ├─ docker_pull_image   tag → digest, pinned in the snapshot   (deploy only)
+//!    ├─ runtime policy      authoritative pre-start check
+//!    ├─ docker_rollout      sealed command: health-gated rolling update on the agent
+//!    │     progress / logs ─▶ deployment stages, logs, job progress (WebSocket)
+//!    └─ outcome             succeeded → current release; failed → previous keeps serving
+//!  status loop (each instance, for the agents it holds)
+//!    └─ docker_resource_status → resources.status
+//!  housekeeping (maintenance leader)
+//!    └─ teardown of deleted resources (`resource.teardown`), interrupted deployments
+//! ```
+//!
+//! Extension points for later work: [`snapshot`] (build/push stages for
+//! the build service, which sets `image_digest` before roll-out), the
+//! agent commands in [`crate::agents::commands::AgentCommand`] (`Docker*`,
+//! reusable by operations: status, stop, remove), [`policy::effective`]
+//! (Phase 4 runtime policy toggles).
+
+pub mod job;
+pub mod ops;
+pub mod placement;
+pub mod policy;
+pub mod snapshot;
+pub mod status;
+
+use std::sync::Arc;
+
+use kubeify_core::deploy::spec::ResourceSpec;
+use kubeify_core::deploy::{ResourceKind, Stage, StageState, naming};
+use kubeify_db::DbError;
+use kubeify_db::deploy::{Deployment, Resource};
+use kubeify_db::queue::{EnqueueOptions, JobRegistry};
+use kubeify_proto::agent::v1 as pb;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use crate::config::DeployConfig;
+use crate::jobs::Instrumented;
+use crate::metrics::Metrics;
+use crate::state::AppState;
+
+pub use job::{DeployHandler, DeployJob, TeardownHandler, TeardownJob};
+
+/// Registers the deployment job handlers.
+pub fn register(
+    registry: &mut JobRegistry,
+    state: &AppState,
+    metrics: &Arc<Metrics>,
+) -> Result<(), DbError> {
+    registry.register(Instrumented::new(
+        DeployHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    registry.register(Instrumented::new(
+        TeardownHandler {
+            state: state.clone(),
+        },
+        metrics.clone(),
+    ))?;
+    Ok(())
+}
+
+/// Edge router and probe images for agents.
+#[must_use]
+pub fn edge_settings(cfg: &DeployConfig) -> pb::EdgeSettings {
+    pb::EdgeSettings {
+        image: cfg.edge_image.clone(),
+        probe_image: cfg.probe_image.clone(),
+    }
+}
+
+fn now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Initial stage list: `queued` running; build/push skipped for images.
+#[must_use]
+pub fn initial_stages(needs_build: bool) -> Value {
+    let skipped = if needs_build {
+        StageState::Pending
+    } else {
+        StageState::Skipped
+    };
+    Value::Array(
+        Stage::ALL
+            .iter()
+            .map(|s| {
+                let state = match s {
+                    Stage::Queued => StageState::Running,
+                    Stage::Build | Stage::Push => skipped,
+                    _ => StageState::Pending,
+                };
+                json!({
+                    "stage": s, "state": state,
+                    "started_at": (*s == Stage::Queued).then(now),
+                    "finished_at": Value::Null, "message": ""
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Updates one stage (timestamps follow the state).
+pub fn set_stage(stages: &mut Value, stage: Stage, state: StageState, message: Option<&str>) {
+    let Some(list) = stages.as_array_mut() else {
+        return;
+    };
+    let key = serde_json::to_value(stage).unwrap_or(Value::Null);
+    for s in list.iter_mut() {
+        if s["stage"] == key {
+            if state == StageState::Running && s["started_at"].is_null() {
+                s["started_at"] = Value::String(now());
+            }
+            if matches!(
+                state,
+                StageState::Succeeded | StageState::Failed | StageState::Cancelled
+            ) {
+                if s["started_at"].is_null() {
+                    s["started_at"] = Value::String(now());
+                }
+                s["finished_at"] = Value::String(now());
+            }
+            s["state"] = serde_json::to_value(state).unwrap_or(Value::Null);
+            if let Some(m) = message {
+                s["message"] = Value::String(m.to_owned());
+            }
+        }
+    }
+}
+
+/// Marks every pending stage `cancelled` (the deployment ended early).
+pub fn close_stages(stages: &mut Value) {
+    if let Some(list) = stages.as_array_mut() {
+        for s in list.iter_mut() {
+            if s["state"] == "pending" || s["state"] == "running" {
+                s["state"] = json!("cancelled");
+                if s["finished_at"].is_null() {
+                    s["finished_at"] = Value::String(now());
+                }
+            }
+        }
+    }
+}
+
+/// Docker volume names a resource owns (for teardown).
+#[must_use]
+pub fn owned_volumes(resource: &Resource) -> Vec<String> {
+    if resource.kind == ResourceKind::Volume.as_str() {
+        return vec![naming::shared_volume(resource.id.as_uuid())];
+    }
+    serde_json::from_value::<ResourceSpec>(resource.spec.clone())
+        .map(|s| {
+            s.volumes
+                .iter()
+                .filter(|v| !v.shared)
+                .map(|v| naming::private_volume(resource.id.as_uuid(), &v.name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Queues the removal of a resource's containers (and, with
+/// `remove_volumes`, its volumes) from its server, in `conn`'s
+/// transaction.
+pub async fn queue_teardown(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    resource: &Resource,
+    remove_volumes: bool,
+) -> Result<(), DbError> {
+    let Some(server) = resource.server_id else {
+        return Ok(());
+    };
+    let job = TeardownJob {
+        resource_id: resource.id,
+        server_id: server,
+        remove_volumes,
+        volumes: owned_volumes(resource),
+        network: naming::environment_network(resource.environment_id.as_uuid()),
+    };
+    // Volumes removal happens once (the rows go away afterwards); stopping
+    // may happen again after a restore, so its key changes with the row.
+    let key = if remove_volumes {
+        format!("teardown:{}:volumes", resource.id)
+    } else {
+        format!(
+            "teardown:{}:{}",
+            resource.id,
+            resource.updated_at.unix_timestamp_nanos()
+        )
+    };
+    state
+        .queue
+        .enqueue_in(conn, &job, EnqueueOptions::new().idempotency_key(key))
+        .await?;
+    Ok(())
+}
+
+/// Builds the agent workload of a deployment.
+pub fn workload(
+    resource: &Resource,
+    d: &Deployment,
+    spec: &ResourceSpec,
+    bundle: &snapshot::SecretBundle,
+    image: &str,
+) -> pb::Workload {
+    let cfg = &d.config;
+    let ports = cfg["ports"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| pb::PortMapping {
+            container_port: p["container_port"].as_u64().unwrap_or(0) as u32,
+            protocol: p["protocol"].as_str().unwrap_or("tcp").to_owned(),
+            host_port: p["host_port"].as_u64().unwrap_or(0) as u32,
+        })
+        .chain(
+            spec.ports
+                .iter()
+                .filter(|p| p.publish.is_none())
+                .map(|p| pb::PortMapping {
+                    container_port: u32::from(p.container_port),
+                    protocol: p.protocol.clone(),
+                    host_port: 0,
+                }),
+        )
+        .collect();
+    let volumes = cfg["volumes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|v| {
+            let owner = v["resource_id"]
+                .as_str()
+                .map_or_else(|| resource.id.to_string(), str::to_owned);
+            pb::VolumeSpec {
+                name: v["docker_name"].as_str().unwrap_or_default().to_owned(),
+                path: v["path"].as_str().unwrap_or_default().to_owned(),
+                read_only: v["read_only"].as_bool().unwrap_or(false),
+                labels: [
+                    (naming::LABEL_RESOURCE.to_owned(), owner),
+                    (
+                        naming::LABEL_ENVIRONMENT.to_owned(),
+                        resource.environment_id.to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }
+        })
+        .collect();
+    let hc = spec.health_check.as_ref().map(|h| {
+        let (kind, port, path, command) = match &h.probe {
+            kubeify_core::deploy::spec::Probe::Http { port, path } => {
+                ("http", u32::from(*port), path.clone(), Vec::new())
+            }
+            kubeify_core::deploy::spec::Probe::Tcp { port } => {
+                ("tcp", u32::from(*port), String::new(), Vec::new())
+            }
+            kubeify_core::deploy::spec::Probe::Command { command } => {
+                ("command", 0, String::new(), command.clone())
+            }
+        };
+        pb::HealthCheckSpec {
+            kind: kind.to_owned(),
+            port,
+            path,
+            command,
+            interval_seconds: h.interval_seconds,
+            timeout_seconds: h.timeout_seconds,
+            retries: h.retries,
+            start_period_seconds: h.start_period_seconds,
+        }
+    });
+    let hook = |h: &Option<kubeify_core::deploy::spec::Hook>| {
+        h.as_ref().map(|h| pb::HookSpec {
+            command: h.command.clone(),
+            timeout_seconds: h.timeout_seconds,
+        })
+    };
+    pb::Workload {
+        org_id: resource.org_id.to_string(),
+        project_id: resource.project_id.to_string(),
+        environment_id: resource.environment_id.to_string(),
+        resource_id: resource.id.to_string(),
+        resource_slug: resource.slug.clone(),
+        deployment_id: d.release_id.unwrap_or(d.id).to_string(),
+        image: image.to_owned(),
+        command: spec.command.clone().unwrap_or_default(),
+        has_command: spec.command.is_some(),
+        entrypoint: spec.entrypoint.clone().unwrap_or_default(),
+        has_entrypoint: spec.entrypoint.is_some(),
+        working_dir: spec.working_dir.clone().unwrap_or_default(),
+        user: spec.user.clone().unwrap_or_default(),
+        env: bundle.env.clone().into_iter().collect(),
+        secret_env: bundle.secret_env.clone(),
+        secret_env_as_files: spec.secret_env == kubeify_core::deploy::spec::SecretEnvMode::File,
+        ports,
+        replicas: u32::try_from(d.replicas.max(0)).unwrap_or(0),
+        cpu_millicores: spec.limits.cpu_millicores.unwrap_or(0),
+        memory_bytes: u64::from(spec.limits.memory_mb.unwrap_or(0)) * 1024 * 1024,
+        restart_policy: spec.restart.as_docker().to_owned(),
+        health_check: hc,
+        volumes,
+        files: bundle
+            .files
+            .iter()
+            .map(|f| pb::FileSpec {
+                path: f.path.clone(),
+                content: f.content.clone(),
+                mode: f.mode,
+                uid: f.uid,
+                gid: f.gid,
+                secret: f.secret,
+            })
+            .collect(),
+        labels: spec.labels.clone().into_iter().collect(),
+        pre_deploy: hook(&spec.pre_deploy),
+        post_deploy: hook(&spec.post_deploy),
+        stop_grace_seconds: spec.stop_grace_seconds,
+        drain_seconds: spec.drain_seconds,
+        privileged: spec.privileged,
+        host_network: spec.host_network,
+        host_mounts: spec
+            .host_mounts
+            .iter()
+            .map(|m| pb::HostMountSpec {
+                host_path: m.host_path.clone(),
+                path: m.path.clone(),
+                read_only: m.read_only,
+            })
+            .collect(),
+        config_hash: d.config_hash.clone(),
+        network: naming::environment_network(resource.environment_id.as_uuid()),
+        aliases: vec![resource.slug.clone()],
+    }
+}
+
+/// Housekeeping run by the maintenance leader: tears down resources whose
+/// recovery window passed (and those of deleted projects/environments),
+/// and fails deployments whose job ended without finishing them.
+pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
+    use kubeify_db::deploy as db;
+    // Resources of deleted projects/environments: stop them (keep data
+    // until the scope is purged; then remove everything).
+    for r in db::resources_in_deleted_scopes(&state.pool).await? {
+        let Some(full) = db::get_resource(&state.pool, r.id).await? else {
+            continue;
+        };
+        let mut tx = state.pool.begin().await?;
+        let purging = sqlx::query_scalar!(
+            r#"SELECT (e.purge_after <= now() + interval '1 minute'
+                       OR p.purge_after <= now() + interval '1 minute') AS "purging!"
+               FROM environments e JOIN projects p ON p.id = e.project_id
+               WHERE e.id = $1"#,
+            full.environment_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(true);
+        queue_teardown(state, &mut tx, &full, purging).await?;
+        db::set_desired_state(&mut *tx, full.id, "stopped").await?;
+        tx.commit().await?;
+    }
+    // Resources past their recovery window.
+    let purged = db::purge_resources(&state.pool, 100).await?;
+    for p in purged {
+        let mut tx = state.pool.begin().await?;
+        if let Some(server) = p.server_id {
+            // Volumes are found by their resource label on the server.
+            let job = TeardownJob {
+                resource_id: p.id,
+                server_id: server,
+                remove_volumes: true,
+                volumes: Vec::new(),
+                network: String::new(),
+            };
+            state
+                .queue
+                .enqueue_in(
+                    &mut tx,
+                    &job,
+                    EnqueueOptions::new().idempotency_key(format!("teardown:{}:volumes", p.id)),
+                )
+                .await?;
+        }
+        crate::audit::record_system(
+            &mut tx,
+            crate::audit::AuditEntry::new(
+                "resource.purge",
+                crate::audit::AuditTarget::org(p.org_id, "resource", p.id, &p.slug),
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    job::reconcile_interrupted(state).await
+}

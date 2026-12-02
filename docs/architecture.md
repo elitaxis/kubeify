@@ -47,11 +47,11 @@ Phase 1 and Phase 2 parts are called out where they appear.
 
 | Crate | Contents | I/O? |
 |---|---|---|
-| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators, **`authz`** (permission catalogue, built-in/custom roles, scopes, `Actor`, the central `authorize` policy, `authorize_pool_read`), `secret` (non-printing secret types), `registration` (sign-up policy), `join_token` (the `kbj1_` format shared by server, CLI and agent), `node` (node identity URIs, TLS server names, server labels) | none |
+| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators, **`authz`** (permission catalogue, built-in/custom roles, scopes, `Actor`, the central `authorize` policy, `authorize_pool_read`), `secret` (non-printing secret types), `registration` (sign-up policy), `join_token` (the `kbj1_` format shared by server, CLI and agent), `node` (node identity URIs, TLS server names, server labels), **`deploy`** (Phase 3: resource spec and validation, variable references and resolution, `.env`, deployment state machine, runtime policies, port allocation, placement, Docker object naming) | none |
 | `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases; typed queries for `tenancy` (users, orgs, projects, environments, roles, memberships, invites, instance settings), `auth` (sessions, passwords, second factors, providers, identities, API tokens, throttling), `audit`, `keys` (wrapped data keys), `mail`, and **`servers`** (CA certificates, servers, join tokens, control-plane instances, agent commands, health samples, server events) | Postgres |
 | `crates/proto` | gRPC definitions for enrollment and the agent control stream (wire-stable, additive changes only) | none |
 | `crates/server` | the `kubeify-server` binary and library (below) | everything |
-| `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh slot | host |
+| `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh slot; **Phase 3** `docker` (rollouts, edge router, probes, status/stop/remove) | host |
 | `crates/cli` | `kubeify` | host, API |
 | `xtask` | release and dev automation | — |
 
@@ -79,6 +79,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
+| `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
 
@@ -279,8 +280,14 @@ running from a previous stream; `Welcome` carries the heartbeat interval,
 the instance ID and current control endpoints. Heartbeats flow both ways;
 three missed ones end the stream. The agent reconnects with exponential
 backoff (1 s → 60 s) and ±50 % jitter, trying announced endpoints first and
-its join address last, and renews its certificate (new key) once half of its
-lifetime has passed (only the current certificate may renew). A removed
+its join address last; when a whole round fails it asks the public join
+endpoint where control is now (`Enrollment.LocateControl`, node
+certificate). Control endpoints reach the agent with `Welcome`, every
+`ApplyMesh` push and renewals, and are persisted each time. It renews its
+certificate (new key) once half of its lifetime has passed; only the
+current certificate opens control and relay streams, and the previous one
+may renew only until the agent acknowledges the new one (reconnecting with
+it, or a `CertificateAck` frame). A removed
 server's agent gets `Decommission` or `PERMISSION_DENIED` — both over the
 server-authenticated channel — deletes its identity and exits with status
 78, which systemd does not restart. A `certificate_revoked` alert during
@@ -372,6 +379,174 @@ provider later is refused):
 See `docs/security.md` (mesh trust model, relay, firewall) and
 `docs/install.md` (flags, prompts).
 
+## Docker deployments (Phase 3)
+
+```text
+ API: deploy / redeploy / rollback / restart / stop / start / scale
+   └─ deploy::ops::start (one audited transaction)
+        snapshot: spec + variables resolved (secrets sealed) + files + ports + volumes
+        policy check (early) ─ deployment row `queued` ─ job `deploy.run` (idempotency key)
+ job `deploy.run` (any instance; durable, retried, cancellable)
+   ├─ docker_pull_image   tag → digest, pinned into the snapshot        (deploy only)
+   ├─ runtime policy      authoritative pre-start check (deploy::policy::effective)
+   ├─ docker_rollout      sealed agent command, idempotency key deploy:<id>:rollout
+   │    agent progress/log ─▶ deployment stages + logs ─▶ job progress (job events WS)
+   └─ outcome             succeeded → current release (+ image retention)
+                          failed / cancelled → previous release keeps serving
+ status loop (each instance, agents it holds, deploy.status_interval)
+   └─ docker_resource_status → resources.status ("Running, 2 of 2 healthy")
+ maintenance leader: teardown of deleted resources (job `resource.teardown`),
+                     deployments whose job ended without finishing them → failed
+```
+
+**Resource model** (`kubeify_core::deploy::spec`, migration
+`20261210120000_resources_and_deployments.sql`). A resource (`app`,
+`service`, `volume`; `database` and `cron` are reserved kinds) belongs to an
+environment and is placed on **exactly one server** (D11): chosen, or picked
+automatically among online servers with Docker running and matching labels,
+by most free memory after the memory limits already placed there
+(`kubeify_core::deploy::placement`). Its `ResourceSpec` (JSON, validated
+field by field) holds the source (`image` now; `dockerfile`, `compose`,
+`git` are reserved variants rejected with `source_not_supported`),
+command/entrypoint, ports, replicas, CPU/memory limits, restart policy,
+health check (HTTP/TCP/command with interval, timeout, retries, start
+period), volumes (private per resource, or a `volume` resource mounted with
+`shared: true`), file mounts, labels, pre/post-deploy hooks, drain and stop
+grace, the rollback window (`keep_images`) and the policy-gated fields
+(`privileged`, `host_network`, `host_mounts`). Secrets never live in the
+spec: registry credentials, secret file contents and secret variable values
+are stored encrypted beside it.
+
+**Host ports.** Published ports get a host port from the server's range
+(`servers.port_range_start/end`, default 20000–29999, `PUT
+/servers/{id}/port-range`) or an explicit one; `port_allocations` (primary
+key server/protocol/port) records the owner of every port and makes
+conflicts impossible; reserved ports (22, 53, 80, 443, 5432, 6443,
+8443–8446, 10250, 51820, …) are never assigned.
+
+**Variables** (`kubeify_core::deploy::vars`): environment variables, shared
+groups (org- or project-level, attached to resources in order) and resource
+variables layer into each resource's effective set; `${{ NAME }}`,
+`${{ environment.NAME }}`, `${{ shared.GROUP.NAME }}` and
+`${{ RESOURCE.NAME }}` reference other variables, resolved at deploy time in
+the deploying resource's context, with cycle detection naming the chain,
+secret taint, and size/depth limits. See `docs/api.md` for the syntax table.
+
+**Deployments.** A deployment is an immutable snapshot (non-secret
+`config` + `config_hash`; the resolved runtime environment and file
+contents sealed with the org key, bound to the resource so redeploys and
+rollbacks reuse it) plus the pinned image digest, a state machine
+(`kubeify_core::deploy::state`: `queued → building → pushing → deploying →
+succeeded`, or `failed`/`cancelled`; image sources go straight from
+`queued` to `deploying`) and per-stage timing (`queued`, `build`, `push`,
+`roll_out`, `healthy`; build and push are `skipped` for images). One
+deployment per resource is in flight (partial unique index). Triggers:
+`deploy` (current config, tag re-resolved), `redeploy` (current release's
+snapshot, fresh containers), `rollback` (any previous successful release),
+`restart` (rolling), `stop`, `start`, `scale`. Logs are stored per
+deployment (10 000 lines); config diffs compare snapshots
+(`deploy::snapshot::diff`, secret values never shown).
+
+**Agent commands** (`proto: Docker*`, `agents::commands::AgentCommand`):
+`DockerPullImage`, `DockerRollout`, `DockerStopResource`,
+`DockerRemoveResource`, `DockerResourceStatus`, `DockerRemoveImages`.
+Commands that carry secrets are **sealed**: their payload is stored
+encrypted with the instance data key (`agent_commands.payload_sealed`) and
+decrypted by the holding instance right before it goes onto the agent's
+mTLS stream. The agent finds everything by label (`kubeify.managed`,
+`kubeify.resource`, …; `kubeify_core::deploy::naming`) and never touches
+other Docker objects.
+
+### Rollout and traffic switching
+
+The agent converges a resource to N healthy replicas of a release
+(`kubeify_agent::docker::rollout`):
+
+1. ensure the environment network and volumes; pull (pinned digest);
+2. pre-deploy hook as a one-off container (new releases only; failure
+   aborts, nothing changed);
+3. start the new replicas under **unique container names only** (they are
+   on the environment network but do not answer to the service name yet);
+4. **health gate**: HTTP/TCP probes run from `kubeify-probe` (a busybox
+   helper on the environment network), command probes inside the replica;
+   failures count once per interval after the start period; a replica that
+   exits or restarts fails at once. Failure → the new replicas are removed
+   and the old ones never stopped serving (`kept_previous`);
+5. **switch**: new replicas are reconnected with the service alias (the
+   resource slug) and, for published ports, the edge router's backend set
+   is replaced and the change confirmed through its API;
+6. post-deploy hook; failure switches traffic back and removes the new
+   replicas;
+7. **drain**: old replicas leave the edge first, keep running for
+   `drain_seconds`, then stop gracefully (`stop_grace_seconds`, the image's
+   stop signal).
+
+Cancellation is honoured until the switch; afterwards the rollout
+completes. Scale and start keep healthy replicas of the same release and
+config hash and only add or drain the difference.
+
+**Choice: alias swap for internal traffic + a per-server edge router for
+published ports.** Internal service discovery uses Docker's embedded DNS on
+a per-environment bridge network (`kubeify-env-<environment id>`): a
+resource is reachable as `<slug>` by the other resources of its
+environment, and environments (and so projects) are isolated from each
+other by Docker's inter-network isolation. Published ports are owned by
+`kubeify-edge`, a Kubeify-managed Traefik per server (file provider,
+dynamic configuration uploaded into the container through Docker's archive
+API into a staging directory and then renamed into the watched one, so
+Traefik never reads a half-written file — an earlier in-place write
+briefly dropped the TCP routers on a real host and the entrypoint answered
+404; API bound to the container's loopback): replicas never bind host
+ports, so any number of replicas, and old and new generations during a
+rollout, serve one published port; switching is an atomic dynamic
+configuration change, confirmed before old replicas are drained. Measured:
+zero failed requests across scale, rolling update, failed rollout and
+rollback (integration test `tests/deploy.rs`, and on a real host).
+
+Limits (documented, for later phases to lift):
+
+- **Internal traffic** switches by DNS: a client that resolved an old
+  replica's address before it stopped may see a refused connection during
+  that replica's shutdown (clients that re-resolve per connection — most
+  HTTP clients — are unaffected; long-lived connections are closed by the
+  old replica's graceful shutdown). Kubernetes mode (Phase 6) uses Services.
+- The edge router's **entrypoints are static**: publishing a *new* host
+  port (or removing the last one) recreates `kubeify-edge`, interrupting the
+  server's other published ports for about a second. Rollouts, scaling and
+  stop/start never recreate it.
+- Published ports are raw TCP/UDP. **Phase 5** adds `web`/`websecure`
+  entrypoints (80/443), HTTP routers for domains, middlewares and the
+  certificates the control plane issues (D12) to the same container and
+  configuration directory; on the control-plane host it must coordinate
+  with the installer's Traefik, which already owns 443/8443.
+- A host-network workload (policy-gated) is replaced stop-then-start.
+
+### Status and housekeeping
+
+Each instance asks the agents it holds for container status (state,
+health, restarts, CPU/memory) every `deploy.status_interval` and stores a
+summary per resource (`running`, `degraded`, `failed`, `stopped`). The
+maintenance leader queues `resource.teardown` for resources of deleted
+projects/environments (stop; remove volumes once the scope is purged) and
+for resources past their recovery window (containers, volumes by label,
+network when unused), and closes deployments whose job ended without
+finishing them. After a successful release, images of releases outside the
+resource's rollback window (`keep_images`, default 5) are removed if no
+container uses them.
+
+### Extension points
+
+- **Builds** (Dockerfile/Compose/Git): a `Source` variant passes
+  validation, the build service fills the `build`/`push` stages
+  (`queued → building → pushing → deploying`) and sets `image_digest` on the
+  deployment before the job's roll-out step, which then runs unchanged.
+- **Operations** (logs, terminal, databases, cron): reuse the `Docker*`
+  agent commands, the labels, the environment network and the probe/edge
+  helpers; one-off containers follow the hook pattern.
+- **Phase 4 runtime policies**: replace `deploy::policy::effective` with the
+  org → project → environment resolution of stored toggles.
+- **UI**: see "Resource screens" in `docs/api.md`.
+
 ## High availability and leader election
 
 - Any number of `kubeify-server` instances can run against one Postgres;
@@ -409,10 +584,15 @@ Per D7–D9 and spec §1:
   `server.allow_public_bind=true`, and then logs a security warning. The
   intended use of the override is a container whose network namespace is
   isolated (port not published, or published only to `127.0.0.1`/the mesh).
-- Public ports are only Traefik's (443, the bootstrap port 8443 for the
-  dashboard with an internal-CA certificate, D8), the narrow join endpoint
-  on 443 that accepts only join tokens (D7), and the WireGuard UDP port
-  (51820 by default, nftables-restricted to known peers, D7).
+- Public ports are only Traefik's: 443 and the bootstrap port (8443 by
+  default; the dashboard with the installer's **self-signed** certificate,
+  see the D8 notes) carrying, by SNI passthrough, the narrow join endpoint
+  (join tokens; enrolled agents may also look up the control endpoints
+  there with their node certificate, D7), the mTLS relay (WireGuard mesh)
+  and — only until the control-plane host's mesh is up — the mTLS control
+  endpoint (a documented bootstrap fallback, D7 note); plus the WireGuard
+  UDP port (51820 by default, `--mesh-port`; firewall-restricted to known
+  peers, D7).
 - Traefik serves `/api` and the web app on the same origin, so session
   cookies can be `Secure` and no CORS is needed. WebSocket handshakes (not
   covered by CORS) must carry a same-origin `Origin` (`docs/api.md`). `/metrics`, `/healthz` and

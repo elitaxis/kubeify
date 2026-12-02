@@ -26,14 +26,20 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
     tracing::info!("kubeify uninstall started");
     let layout = Layout::new(&cli.state_dir);
     let control_plane = layout.state_file().exists() || layout.base.join("secrets").exists();
+    // Ask the agent before it goes away whether it manages the firewall.
+    let agent_layout = AgentLayout::default();
+    let fw_managed = agent_layout.binary.exists() && crate::agent::firewall_managed(&agent_layout);
     // On a control-plane host whose data is kept, keep the agent's identity
     // too: a reinstall reconnects as the same server.
-    let agent_removed = remove_agent(args, control_plane)?;
+    let (agent_removed, fw_reverted) = remove_agent(args, control_plane)?;
+    let fw_note = firewall_note(fw_managed, fw_reverted);
     let engine = match super::connect_docker().await {
         Ok((e, _)) => e,
         // A server that only joined may not even have Docker.
         Err(_) if !control_plane => {
-            if !agent_removed {
+            if agent_removed || fw_managed {
+                ui::out(fw_note);
+            } else {
                 ui::out("Kubeify is not installed on this server; nothing to remove.");
             }
             return Ok(ExitCode::SUCCESS);
@@ -44,7 +50,7 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
     let prefix = st
         .as_ref()
         .map_or_else(|| DEFAULT_PREFIX.to_owned(), |s| s.prefix.clone());
-    let result = uninstall(&engine, &layout, &prefix, args).await;
+    let result = uninstall(&engine, &layout, &prefix, args, fw_note).await;
     if result.is_ok()
         && let Some(st) = &st
     {
@@ -65,11 +71,11 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
 }
 
 /// Removes the agent if present (asking first unless `--yes`). Returns
-/// whether it was removed.
-fn remove_agent(args: &UninstallArgs, control_plane: bool) -> Result<bool> {
+/// whether it was removed and whether its firewall rules were reverted.
+fn remove_agent(args: &UninstallArgs, control_plane: bool) -> Result<(bool, bool)> {
     let layout = AgentLayout::default();
     if !layout.is_present() {
-        return Ok(false);
+        return Ok((false, false));
     }
     let who = crate::agent::status(&layout)
         .map(|s| format!(" (server {})", s.server_id))
@@ -101,9 +107,11 @@ fn remove_agent(args: &UninstallArgs, control_plane: bool) -> Result<bool> {
     };
     if !prompt::confirm(answer, "Remove the Kubeify agent?")? {
         ui::out("Keeping the agent.");
-        return Ok(false);
+        return Ok((false, false));
     }
+    let mut fw_reverted = false;
     for line in crate::agent::remove(&layout, keep_identity)? {
+        fw_reverted |= line.starts_with("firewall restored");
         ui::detail(&line);
     }
     if !control_plane {
@@ -112,7 +120,24 @@ fn remove_agent(args: &UninstallArgs, control_plane: bool) -> Result<bool> {
              it is still listed) so its certificate is revoked.",
         );
     }
-    Ok(true)
+    Ok((true, fw_reverted))
+}
+
+/// What happened to the host firewall, truthfully (`reverted`: the
+/// removed agent restored it).
+fn firewall_note(managed: bool, reverted: bool) -> &'static str {
+    match (managed, reverted) {
+        (true, true) => {
+            "Host firewall: the rules Kubeify added were removed with the agent; the firewall \
+             is back to its state before Kubeify."
+        }
+        (true, false) => {
+            "Host firewall: Kubeify's rules are still in place (the agent was kept, or it could \
+             not restore them). To remove them: `kubeify-agent firewall revert` (or run \
+             `kubeify uninstall` again and remove the agent)."
+        }
+        (false, _) => "Host firewall: Kubeify did not manage it here; nothing to revert.",
+    }
 }
 
 async fn uninstall(
@@ -120,6 +145,7 @@ async fn uninstall(
     layout: &Layout,
     prefix: &str,
     args: &UninstallArgs,
+    fw_note: &str,
 ) -> Result<ExitCode> {
     let names = Names::new(prefix);
     let containers = docker.list_containers(&[(LABEL_INSTANCE, prefix)]).await?;
@@ -154,9 +180,9 @@ async fn uninstall(
     ));
     summary.push_str(
         "Docker itself, other containers and prerequisites the installer added (Docker, \
-         wireguard-tools, time sync) are not touched. No firewall rules were changed by the \
-         installer, so none are reverted.",
+         wireguard-tools, time sync) are not touched.\n",
     );
+    summary.push_str(fw_note);
     ui::out(&summary);
 
     let answer = if args.yes {
@@ -243,6 +269,15 @@ fn remove_state(layout: &Layout) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_messages_say_what_happened() {
+        assert!(firewall_note(true, true).contains("removed with the agent"));
+        let kept = firewall_note(true, false);
+        assert!(kept.contains("still in place") && kept.contains("kubeify-agent firewall revert"));
+        assert!(firewall_note(false, true).contains("did not manage"));
+        assert!(firewall_note(false, false).contains("nothing to revert"));
+    }
     use crate::reconcile::tests::FakeDocker;
     use crate::reconcile::{ApplyOptions, apply, plan};
     use crate::stack::tests::{config, images};
@@ -268,7 +303,9 @@ mod tests {
             yes: true,
             purge: false,
         };
-        let _ = uninstall(&d, &layout, "kubeify", &args).await.unwrap();
+        let _ = uninstall(&d, &layout, "kubeify", &args, firewall_note(false, false))
+            .await
+            .unwrap();
         assert!(
             d.list_containers(&[(LABEL_INSTANCE, "kubeify")])
                 .await
@@ -282,7 +319,9 @@ mod tests {
             yes: true,
             purge: true,
         };
-        let _ = uninstall(&d, &layout, "kubeify", &args).await.unwrap();
+        let _ = uninstall(&d, &layout, "kubeify", &args, firewall_note(true, true))
+            .await
+            .unwrap();
         assert!(d.volume("kubeify-postgres-data").await.unwrap().is_none());
         assert!(!layout.base.exists());
     }

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { review, settledPage } from "./support/ui"
+import { Api, sql } from "./support/backend"
 
 // Every Phase 1 screen not already covered by a flow: axe in both themes and screenshots.
 const signedIn = [
@@ -49,6 +50,33 @@ test("adding an OIDC provider shows its fields and, once saved, the redirect URI
   await expect(page.getByRole("region", { name: "Credentials" }).getByText("Set", { exact: true })).toBeVisible()
   await expect(page.getByRole("button", { name: "Replace" })).toBeVisible()
   await review(page, "instance-provider")
+})
+
+test("a provider whose settings can't be read is listed with only a delete action", async ({ page }) => {
+  const owner = Api.forPage(page)
+  const slug = `broken${Date.now().toString(36)}`
+  const created = await owner.send<{ id: string }>("POST", "/instance/auth/providers", {
+    kind: "github",
+    slug,
+    name: "Broken GitHub",
+    enabled: false,
+    client_id: "broken-client",
+    client_secret: "broken-secret",
+    settings: {},
+  })
+  sql(`UPDATE auth_providers SET settings = '{"written_by_a_newer_release": true}' WHERE id = '${created.id}'`)
+
+  await page.goto("/settings/instance/providers")
+  await settledPage(page)
+  const row = page.getByRole("row", { name: new RegExp(slug) })
+  await expect(row.getByText("Settings unreadable — delete and recreate")).toBeVisible()
+  await expect(row.getByRole("link")).toHaveCount(0)
+  await row.getByRole("button", { name: "Delete" }).click()
+  const confirm = page.getByRole("alertdialog")
+  await confirm.getByRole("textbox").fill(slug)
+  await confirm.getByRole("button", { name: "Delete provider" }).click()
+  await expect(confirm).toBeHidden()
+  await expect(page.getByRole("row", { name: new RegExp(slug) })).toHaveCount(0)
 })
 
 test.describe("signed out", () => {

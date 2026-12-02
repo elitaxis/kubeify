@@ -1,14 +1,27 @@
 //! `Enrollment.Enroll`: a new server exchanges a join token and a CSR for
 //! its node certificate (spec §1 "Joining a server", D7).
 //!
-//! Exposed only on the enrollment listener (TLS, no client certificate),
-//! which serves no other RPC. Every attempt is rate limited per client
-//! address (`agent.enroll_rate_limit.*`) and every outcome is audited.
-//! The token is consumed atomically in the same transaction that creates
-//! the server, so it can never enroll two servers; invalid, expired,
-//! revoked, replayed and unknown tokens get the same answer. The CSR is
-//! only signed after the token was found valid (inside that transaction),
-//! so unauthenticated callers cannot make the CA do any work.
+//! Exposed only on the enrollment listener (TLS; a client certificate is
+//! optional), which serves no other service. Every attempt is rate limited
+//! per client address (`agent.enroll_rate_limit.*`, per control-plane
+//! instance) and audited: successes one row each; denials one row for the
+//! first attempt of an address per [`DENIAL_WINDOW`] and one summary row
+//! with the count of the repeats (the audit log cannot grow by one row per
+//! probe). The token is consumed atomically in the same transaction that
+//! creates the server, so it can never enroll two servers; invalid,
+//! expired, revoked, replayed and unknown tokens get the same answer. The
+//! CSR is only signed after the token was found valid (inside that
+//! transaction), so unauthenticated callers cannot make the CA do any work.
+//!
+//! `LocateControl` answers enrolled agents (node certificate presented)
+//! with the current control endpoints: the join endpoint is public and
+//! stable, so an agent whose stored control endpoints all fail finds its
+//! way back through it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kubeify_core::ServerId;
 use kubeify_core::join_token::JoinToken;
@@ -21,9 +34,21 @@ use tonic::{Request, Response, Status};
 use super::AgentHub;
 use super::commands;
 use super::mesh::MeshError;
+use super::session::{CertUse, check_cert};
 use super::tls::PeerInfo;
 use crate::actor::RequestMeta;
 use crate::audit::{self, AuditEntry, AuditTarget};
+use crate::http::rate_limit::KeyedLimiter;
+
+/// Denied enrollments of one address within this window are audited as
+/// one row for the first attempt plus one summary row with the count.
+pub const DENIAL_WINDOW: Duration = Duration::from_secs(600);
+/// Addresses tracked at once; more share one summary bucket.
+const MAX_DENIAL_ADDRESSES: usize = 4096;
+/// `LocateControl` calls per server and hour.
+const LOCATE_PER_HOUR: u32 = 60;
+/// Burst of [`LOCATE_PER_HOUR`].
+const LOCATE_BURST: u32 = 10;
 
 /// Domain-separated SHA-256 of a join token secret (what is stored).
 #[must_use]
@@ -34,17 +59,153 @@ pub fn secret_hash(secret: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Repeated denials of one address in the current window.
+#[derive(Debug, Clone)]
+struct DenialWindow {
+    started: Instant,
+    label: String,
+    meta: RequestMeta,
+    /// Denials after the first one.
+    repeats: u64,
+    reasons: BTreeMap<String, u64>,
+    first_at: time::OffsetDateTime,
+    last_at: time::OffsetDateTime,
+}
+
+/// What [`Denials::note`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Noted {
+    /// First denial of this address in the window: audit it now.
+    First,
+    /// A repeat: counted for the window's summary row.
+    Counted,
+}
+
+/// Per-address aggregation of denied enrollments (this instance).
+#[derive(Debug, Default)]
+struct Denials {
+    windows: Mutex<HashMap<IpAddr, DenialWindow>>,
+}
+
+impl Denials {
+    fn note(
+        &self,
+        ip: IpAddr,
+        label: &str,
+        meta: &RequestMeta,
+        reason: &str,
+        now: Instant,
+    ) -> Noted {
+        let Ok(mut w) = self.windows.lock() else {
+            return Noted::First;
+        };
+        let key = if w.contains_key(&ip) || w.len() < MAX_DENIAL_ADDRESSES {
+            ip
+        } else {
+            IpAddr::from([0, 0, 0, 0])
+        };
+        let at = time::OffsetDateTime::now_utc();
+        match w.get_mut(&key) {
+            Some(d) if now.duration_since(d.started) < DENIAL_WINDOW => {
+                d.repeats += 1;
+                *d.reasons.entry(reason.to_owned()).or_default() += 1;
+                d.last_at = at;
+                Noted::Counted
+            }
+            // An expired window not flushed yet starts over (its summary is
+            // still written by the next flush).
+            _ => {
+                w.insert(
+                    key,
+                    DenialWindow {
+                        started: now,
+                        label: label.to_owned(),
+                        meta: meta.clone(),
+                        repeats: 0,
+                        reasons: BTreeMap::new(),
+                        first_at: at,
+                        last_at: at,
+                    },
+                );
+                Noted::First
+            }
+        }
+    }
+
+    /// Removes windows older than [`DENIAL_WINDOW`] (all of them with
+    /// `all`) and returns those with repeats.
+    fn take_expired(&self, now: Instant, all: bool) -> Vec<(IpAddr, DenialWindow)> {
+        let Ok(mut w) = self.windows.lock() else {
+            return Vec::new();
+        };
+        let expired: Vec<IpAddr> = w
+            .iter()
+            .filter(|(_, d)| all || now.duration_since(d.started) >= DENIAL_WINDOW)
+            .map(|(ip, _)| *ip)
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|ip| w.remove(&ip).map(|d| (ip, d)))
+            .filter(|(_, d)| d.repeats > 0)
+            .collect()
+    }
+}
+
 /// The `Enrollment` service.
 #[derive(Debug, Clone)]
 pub struct EnrollService {
     hub: AgentHub,
+    denials: Arc<Denials>,
+    locate_limiter: Arc<KeyedLimiter<ServerId>>,
 }
 
 impl EnrollService {
-    /// Wraps the hub.
+    /// Wraps the hub and starts the task that writes the denial summaries
+    /// (until the hub stops, then once more).
     #[must_use]
     pub fn new(hub: AgentHub) -> Self {
-        Self { hub }
+        let nz = |n: u32| std::num::NonZeroU32::new(n).unwrap_or(std::num::NonZeroU32::MIN);
+        let svc = Self {
+            hub,
+            denials: Arc::new(Denials::default()),
+            locate_limiter: Arc::new(KeyedLimiter::per_hour(
+                nz(LOCATE_PER_HOUR),
+                nz(LOCATE_BURST),
+            )),
+        };
+        let flusher = svc.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = flusher.hub.stopping() => break,
+                    _ = tick.tick() => flusher.flush_denials(false).await,
+                }
+            }
+            flusher.flush_denials(true).await;
+        });
+        svc
+    }
+
+    /// Writes the summary rows of finished denial windows.
+    async fn flush_denials(&self, all: bool) {
+        for (ip, d) in self.denials.take_expired(Instant::now(), all) {
+            let entry = AuditEntry::new(
+                "server.enroll_denied",
+                AuditTarget::instance("join_token", None, "join token"),
+            )
+            .metadata(serde_json::json!({
+                "reason": "repeated",
+                "count": d.repeats,
+                "reasons": d.reasons,
+                "first_at": d.first_at.unix_timestamp(),
+                "last_at": d.last_at.unix_timestamp(),
+                "window_secs": DENIAL_WINDOW.as_secs(),
+                "address": ip.to_string(),
+            }));
+            self.write_denial(&d.label, &d.meta, entry).await;
+        }
     }
 }
 
@@ -258,6 +419,37 @@ impl pb::enrollment_server::Enrollment for EnrollService {
             control_server_name: CONTROL_SERVER_NAME.to_owned(),
         }))
     }
+
+    async fn locate_control(
+        &self,
+        request: Request<pb::LocateControlRequest>,
+    ) -> Result<Response<pb::LocateControlResponse>, Status> {
+        let info = request
+            .extensions()
+            .get::<PeerInfo>()
+            .copied()
+            .ok_or_else(|| Status::internal("missing connection info"))?;
+        let server = info.server_id.ok_or_else(|| {
+            Status::unauthenticated(
+                "present this server's node certificate to locate the control plane",
+            )
+        })?;
+        let hub = &self.hub;
+        if hub.is_revoked(server) {
+            return Err(Status::permission_denied("this server was removed"));
+        }
+        if let Err(retry) = self.locate_limiter.check(&server) {
+            return Err(Status::resource_exhausted(format!(
+                "too many lookups; retry in {retry} s"
+            )));
+        }
+        check_cert(hub, &info, server, CertUse::Locate).await?;
+        tracing::info!(server = %server, peer = %info.remote, "an agent looked up the control endpoints");
+        Ok(Response::new(pb::LocateControlResponse {
+            control_endpoints: hub.control_endpoints(),
+            control_server_name: CONTROL_SERVER_NAME.to_owned(),
+        }))
+    }
 }
 
 fn enrolled_entry(
@@ -286,11 +478,23 @@ fn enrolled_entry(
 
 impl EnrollService {
     async fn audit_denied(&self, label: &str, meta: &RequestMeta, reason: &str) {
+        let ip = meta.ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        if self.denials.note(ip, label, meta, reason, Instant::now()) == Noted::Counted {
+            tracing::debug!(%ip, reason, "repeated denied enrollment (counted for the summary)");
+            return;
+        }
         let entry = AuditEntry::new(
             "server.enroll_denied",
             AuditTarget::instance("join_token", None, "join token"),
         )
-        .metadata(serde_json::json!({ "reason": reason }));
+        .metadata(serde_json::json!({
+            "reason": reason,
+            "window_secs": DENIAL_WINDOW.as_secs(),
+        }));
+        self.write_denial(label, meta, entry).await;
+    }
+
+    async fn write_denial(&self, label: &str, meta: &RequestMeta, entry: AuditEntry) {
         let r = async {
             let mut conn = self
                 .hub
@@ -317,6 +521,46 @@ mod tests {
         assert_eq!(sanitize_name("  héllo wörld "), "hllowrld");
         assert_eq!(sanitize_name(""), "server");
         assert_eq!(sanitize_name(&"a".repeat(100)).len(), 63);
+    }
+
+    #[test]
+    fn denials_are_aggregated_per_address_and_window() {
+        let d = Denials::default();
+        let meta = RequestMeta::default();
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        let t0 = Instant::now();
+        assert_eq!(
+            d.note(a, "agent@x", &meta, "invalid_token", t0),
+            Noted::First
+        );
+        for _ in 0..50 {
+            assert_eq!(
+                d.note(a, "agent@x", &meta, "invalid_token", t0),
+                Noted::Counted
+            );
+        }
+        assert_eq!(d.note(a, "agent@x", &meta, "bad_csr", t0), Noted::Counted);
+        assert_eq!(
+            d.note(b, "agent@y", &meta, "invalid_token", t0),
+            Noted::First
+        );
+        // Nothing to summarize before the window ends.
+        assert!(d.take_expired(t0, false).is_empty());
+        let later = t0 + DENIAL_WINDOW;
+        let done = d.take_expired(later, false);
+        // b had no repeats: no summary row.
+        assert_eq!(done.len(), 1);
+        let (ip, w) = &done[0];
+        assert_eq!(*ip, a);
+        assert_eq!(w.repeats, 51);
+        assert_eq!(w.reasons["invalid_token"], 50);
+        assert_eq!(w.reasons["bad_csr"], 1);
+        // A new window starts with a fresh first row.
+        assert_eq!(
+            d.note(a, "agent@x", &meta, "invalid_token", later),
+            Noted::First
+        );
     }
 
     #[test]

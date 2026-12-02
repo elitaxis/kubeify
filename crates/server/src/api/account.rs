@@ -1065,19 +1065,36 @@ pub async fn unlink_identity(
         ));
     }
     let id = IdentityId::from_uuid(id);
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let Some(slug) = db::unlink_identity(m.conn(), id, user.id).await? else {
-        return Err(CoreError::NotFound {
+    let not_found = || -> ApiError {
+        CoreError::NotFound {
             kind: "identity",
             id: id.to_string(),
         }
-        .into());
+        .into()
     };
-    m.commit(
-        AuditEntry::new("auth.identity_unlink", user_target(&user))
-            .metadata(json!({"identity_id": id, "provider": slug})),
-    )
-    .await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Lock order of sign-in's group mapping: the provider (share), the
+    // identity, then orgs by ID and memberships.
+    let provider = db::identity_provider(m.conn(), id, user.id)
+        .await?
+        .ok_or_else(not_found)?;
+    db::share_lock_provider(m.conn(), provider).await?;
+    let Some(slug) = db::unlink_identity(m.conn(), id, user.id).await? else {
+        return Err(not_found());
+    };
+    // Memberships the provider's group mapping gave this user are only
+    // justified by the identity: they go with it, in this transaction.
+    let removed =
+        crate::auth::oauth::remove_unlinked_memberships(m.conn(), provider, &slug, user.id).await?;
+    let mut entries = vec![
+        AuditEntry::new("auth.identity_unlink", user_target(&user)).metadata(json!({
+            "identity_id": id,
+            "provider": slug,
+            "memberships_removed": removed.len(),
+        })),
+    ];
+    entries.extend(removed);
+    m.commit_many(entries).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

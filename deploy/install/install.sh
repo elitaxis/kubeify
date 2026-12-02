@@ -8,6 +8,9 @@
 #   curl -fsSL <same URL> | sh -s -- --version 0.2.0        # a specific release
 #   curl -fsSL <same URL> | sh -s -- --dry-run --mode=k8s   # preflight + plan only
 #   curl -fsSL <same URL> | sh -s -- --uninstall            # or any kubeify subcommand
+#   curl -fsSL <same URL> | KUBEIFY_JOIN_TOKEN='kbj1_...' sh -s -- join --server cp:443
+#                          # add a server (the dashboard shows this command; the
+#                          # token stays out of every process's arguments)
 #
 # Environment:
 #   KUBEIFY_VERSION        release to install (default: latest; same as --version)
@@ -15,6 +18,8 @@
 #   KUBEIFY_NO_COSIGN=1    skip cosign verification even if cosign is installed
 #   KUBEIFY_ALLOW_INSECURE_HTTP=1  permit a plain http:// mirror (default: https
 #                          only, plus file:// with curl)
+#   KUBEIFY_JOIN_TOKEN     join token for `join` (read by the kubeify CLI; passed
+#                          through untouched, never put on a command line)
 set -eu
 
 BASE_URL="${KUBEIFY_DOWNLOAD_URL:-https://github.com/elitaxis/kubeify/releases}"

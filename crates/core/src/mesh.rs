@@ -361,10 +361,11 @@ impl WgNode {
 }
 
 /// Whether an address is globally routable (not private, loopback,
-/// link-local, CGNAT, documentation or unspecified).
+/// link-local, CGNAT, documentation or unspecified). IPv4-mapped IPv6
+/// addresses (`::ffff:a.b.c.d`) are judged as the IPv4 address they carry.
 #[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             !(v4.is_private()
@@ -548,6 +549,38 @@ pub fn wg_sources(me: &str, nodes: &[WgNode]) -> (Vec<String>, bool) {
         unknown |= !any;
     }
     (set.into_iter().map(|i| i.to_string()).collect(), unknown)
+}
+
+/// `node` with `port` as its WireGuard port (the control plane's
+/// configured port is authoritative): endpoints on the node's previous port
+/// move to `port` (others, e.g. an operator's NAT mapping, stay).
+#[must_use]
+pub fn with_listen_port(mut node: WgNode, port: u16) -> WgNode {
+    if node.listen_port != port {
+        node.endpoints = move_endpoint_port(node.endpoints, Some(node.listen_port), port);
+        node.listen_port = port;
+    }
+    node
+}
+
+/// Endpoints with port `from` rewritten to `to` (deduplicated). `from:
+/// None` leaves them as they are.
+#[must_use]
+pub fn move_endpoint_port(endpoints: Vec<String>, from: Option<u16>, to: u16) -> Vec<String> {
+    let Some(from) = from.filter(|f| *f != to) else {
+        return endpoints;
+    };
+    let mut out: Vec<String> = Vec::new();
+    for e in endpoints {
+        let e = match e.parse::<SocketAddr>() {
+            Ok(a) if a.port() == from => SocketAddr::new(a.ip(), to).to_string(),
+            _ => e,
+        };
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
 }
 
 /// Builds `me`'s configuration. `None` if `me` is not in `nodes` or has no
@@ -852,6 +885,40 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_port_is_authoritative() {
+        let mut b = node("b", 2, 2, &["93.184.216.34:51820", "93.184.216.35:40000"]);
+        b.observed_ips = vec![
+            "93.184.216.36"
+                .parse()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ];
+        let nodes: Vec<WgNode> = vec![node("a", 1, 1, &["93.184.216.30:51820"]), b]
+            .into_iter()
+            .map(|n| with_listen_port(n, 51999))
+            .collect();
+        let cfg = config_for("a", &nodes, net(), 1, None).unwrap_or_else(|| unreachable!());
+        assert_eq!(cfg.listen_port, 51999);
+        // The peer is dialed on the configured port (observed address).
+        assert_eq!(
+            cfg.peers[0].endpoint.as_deref(),
+            Some("93.184.216.36:51999")
+        );
+        // Endpoints on the old default port moved; a distinct (NAT) port stayed.
+        assert_eq!(
+            nodes[1].endpoints,
+            vec!["93.184.216.34:51999", "93.184.216.35:40000"]
+        );
+        assert_eq!(
+            move_endpoint_port(vec!["10.0.0.1:1".into(), "10.0.0.1:2".into()], Some(1), 2),
+            vec!["10.0.0.1:2"]
+        );
+        assert_eq!(
+            move_endpoint_port(vec!["10.0.0.1:1".into()], None, 2),
+            vec!["10.0.0.1:1"]
+        );
+    }
+
+    #[test]
     fn rotation_due_respects_interval_and_stage() {
         let mut n = node("a", 1, 1, &[]);
         n.key_since = Some(1_000);
@@ -894,6 +961,11 @@ mod tests {
         assert!(!p("fd00::1"));
         assert!(!p("fe80::1"));
         assert!(p("2a01:4f8::1"));
+        // IPv4-mapped IPv6 is the IPv4 address it carries.
+        assert!(!p("::ffff:127.0.0.1"));
+        assert!(!p("::ffff:10.0.0.1"));
+        assert!(!p("::ffff:192.168.1.1"));
+        assert!(p("::ffff:1.1.1.1"));
     }
 
     #[test]

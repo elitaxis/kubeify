@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM resource_files WHERE resource_id = $1 AND NOT (path = ANY($2))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d18404d3807af706a542772325690f3cc9153f9ccc529f5b2c2de23fbf6fcd4"
+}

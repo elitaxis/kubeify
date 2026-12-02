@@ -1,0 +1,504 @@
+//! Docker workloads (Phase 3): the agent side of deployments.
+//!
+//! - [`rollout`]: health-gated, zero-downtime rollouts of one resource's
+//!   replicas (pull, pre-deploy hook, new replicas, health gate, traffic
+//!   switch, post-deploy hook, drain).
+//! - [`edge`]: the per-server edge router (`kubeify-edge`, Traefik with
+//!   the file provider) that owns published host ports and switches their
+//!   traffic between replicas.
+//! - [`probe`]: health probes (HTTP/TCP from the `kubeify-probe` helper on
+//!   the environment network, commands inside the replica).
+//! - [`ops`]: status, stop, remove and image housekeeping.
+//!
+//! The agent only touches Docker objects labelled `kubeify.managed=true`
+//! (see `kubeify_core::deploy::naming`); everything is found by label, so
+//! the agent keeps no state of its own apart from the edge routes and file
+//! mounts under its state directory.
+
+pub mod edge;
+pub mod ops;
+pub mod probe;
+pub mod rollout;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use bollard::Docker;
+use bollard::models::ExecConfig;
+use bollard::query_parameters::ListContainersOptions;
+use futures::StreamExt;
+use kubeify_core::deploy::naming;
+use kubeify_proto::agent::v1 as pb;
+
+/// A failed Docker operation: a stable code for the control plane and a
+/// message safe to show (never secret values).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct RuntimeError {
+    /// Stable code (e.g. `health_check_failed`).
+    pub code: &'static str,
+    /// What happened.
+    pub message: String,
+}
+
+impl RuntimeError {
+    /// A new error.
+    #[must_use]
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Wraps a Docker API error.
+    #[must_use]
+    pub fn docker(code: &'static str, what: &str, e: &bollard::errors::Error) -> Self {
+        Self::new(code, format!("{what}: {}", docker_message(e)))
+    }
+}
+
+/// The message of a Docker API error without request details.
+#[must_use]
+pub fn docker_message(e: &bollard::errors::Error) -> String {
+    match e {
+        bollard::errors::Error::DockerResponseServerError { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// HTTP status of a Docker API error, if it was an API answer.
+#[must_use]
+pub fn docker_status(e: &bollard::errors::Error) -> Option<u16> {
+    match e {
+        bollard::errors::Error::DockerResponseServerError { status_code, .. } => Some(*status_code),
+        _ => None,
+    }
+}
+
+/// Where command output goes (progress and log lines for the control
+/// plane).
+pub trait Report: Send + Sync {
+    /// A progress update; `message` is JSON `{"stage": ..., "detail": ...}`.
+    fn progress(&self, percent: Option<u32>, message: String);
+    /// One output line.
+    fn log(&self, stream: pb::log_chunk::Stream, line: &str);
+}
+
+/// Reports a stage change.
+pub fn stage(report: &dyn Report, percent: u32, stage: &str, detail: &str) {
+    report.progress(
+        Some(percent),
+        serde_json::json!({"stage": stage, "detail": detail}).to_string(),
+    );
+    report.log(
+        pb::log_chunk::Stream::System,
+        &format!("[{stage}] {detail}"),
+    );
+}
+
+/// Replaces every secret value in `line` with `[redacted]`.
+#[must_use]
+pub fn mask(line: &str, secrets: &[String]) -> String {
+    let mut out = line.to_owned();
+    for s in secrets {
+        if s.len() >= 4 && out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "[redacted]");
+        }
+    }
+    out
+}
+
+/// The Docker runtime of this server.
+#[derive(Debug, Clone)]
+pub struct Runtime {
+    socket: String,
+    state_dir: PathBuf,
+}
+
+impl Runtime {
+    /// A runtime using the Docker socket and the agent's state directory.
+    #[must_use]
+    pub fn new(socket: impl Into<String>, state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            state_dir: state_dir.into(),
+        }
+    }
+
+    /// Connects to the Docker Engine.
+    pub fn client(&self) -> Result<Docker, RuntimeError> {
+        let path = self.socket.strip_prefix("unix://").unwrap_or(&self.socket);
+        Docker::connect_with_unix(path, 300, bollard::API_DEFAULT_VERSION)
+            .map_err(|e| RuntimeError::docker("docker_unavailable", "cannot reach Docker", &e))
+    }
+
+    /// File mounts of containers (root-only; contents of secret files).
+    #[must_use]
+    pub fn files_dir(&self) -> PathBuf {
+        self.state_dir.join("files")
+    }
+
+    /// Edge router routes.
+    #[must_use]
+    pub fn edge_dir(&self) -> PathBuf {
+        self.state_dir.join("edge")
+    }
+}
+
+/// Label filter for `list_containers`.
+#[must_use]
+pub fn label_filter(labels: &[(&str, &str)]) -> HashMap<String, Vec<String>> {
+    let mut v = vec![format!("{}=true", naming::LABEL_MANAGED)];
+    v.extend(labels.iter().map(|(k, val)| format!("{k}={val}")));
+    HashMap::from([("label".to_owned(), v)])
+}
+
+/// Managed containers matching labels (all states).
+pub async fn list_managed(
+    docker: &Docker,
+    labels: &[(&str, &str)],
+) -> Result<Vec<bollard::models::ContainerSummary>, RuntimeError> {
+    docker
+        .list_containers(Some(ListContainersOptions {
+            all: true,
+            filters: Some(label_filter(labels)),
+            ..Default::default()
+        }))
+        .await
+        .map_err(|e| RuntimeError::docker("docker_failed", "listing containers", &e))
+}
+
+/// The container's name without Docker's leading `/`.
+#[must_use]
+pub fn summary_name(c: &bollard::models::ContainerSummary) -> String {
+    c.names
+        .as_ref()
+        .and_then(|n| n.first())
+        .map(|n| n.trim_start_matches('/').to_owned())
+        .unwrap_or_default()
+}
+
+/// Output of a command run with `docker exec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Exit status (`-1` when unknown).
+    pub exit_code: i64,
+    /// Combined stdout and stderr (capped at 16 KiB).
+    pub output: String,
+}
+
+/// Runs a command in a running container and waits (bounded by
+/// `timeout`).
+pub async fn exec(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    timeout: Duration,
+) -> Result<ExecOutput, RuntimeError> {
+    let work = async {
+        let created = docker
+            .create_exec(
+                container,
+                ExecConfig {
+                    cmd: Some(cmd),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?;
+        let mut output = String::new();
+        if let bollard::exec::StartExecResults::Attached {
+            output: mut out, ..
+        } = docker
+            .start_exec(&created.id, None)
+            .await
+            .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?
+        {
+            while let Some(chunk) = out.next().await {
+                let Ok(chunk) = chunk else { break };
+                if output.len() < 16 * 1024 {
+                    output.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+                }
+            }
+        }
+        let inspect = docker
+            .inspect_exec(&created.id)
+            .await
+            .map_err(|e| RuntimeError::docker("exec_failed", "exec", &e))?;
+        Ok(ExecOutput {
+            exit_code: inspect.exit_code.unwrap_or(-1),
+            output,
+        })
+    };
+    tokio::time::timeout(timeout, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(RuntimeError::new(
+                "exec_timeout",
+                format!("timed out after {} s", timeout.as_secs()),
+            ))
+        })
+}
+
+/// Pulls `image` (skipped when present locally and pinned) and returns
+/// the pinned reference and image ID.
+pub async fn pull(
+    docker: &Docker,
+    image: &str,
+    auth: Option<&pb::RegistryAuth>,
+    report: &dyn Report,
+) -> Result<pb::DockerPulledImage, RuntimeError> {
+    let parsed = kubeify_core::validate::ImageRef::parse(image)
+        .map_err(|e| RuntimeError::new("invalid_image", e.to_string()))?;
+    let present = docker.inspect_image(image).await.ok();
+    if present.is_none() || !parsed.is_pinned() {
+        let creds =
+            auth.filter(|a| !a.username.is_empty())
+                .map(|a| bollard::auth::DockerCredentials {
+                    username: Some(a.username.clone()),
+                    password: Some(a.password.clone()),
+                    serveraddress: Some(a.server.clone()),
+                    ..Default::default()
+                });
+        let opts = bollard::query_parameters::CreateImageOptions {
+            from_image: Some(image.to_owned()),
+            ..Default::default()
+        };
+        let mut stream = docker.create_image(Some(opts), None, creds);
+        let mut last = String::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(info) => {
+                    if let Some(status) = info.status
+                        && status != last
+                        && (status.starts_with("Digest")
+                            || status.starts_with("Status")
+                            || status.contains("complete"))
+                    {
+                        report.log(pb::log_chunk::Stream::System, &status);
+                        last = status;
+                    }
+                }
+                Err(e) => {
+                    return Err(RuntimeError::docker(
+                        "image_pull_failed",
+                        &format!("pulling {image}"),
+                        &e,
+                    ));
+                }
+            }
+        }
+    }
+    let inspect = docker
+        .inspect_image(image)
+        .await
+        .map_err(|e| RuntimeError::docker("image_pull_failed", "inspecting the image", &e))?;
+    let digest = inspect
+        .repo_digests
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|d| {
+            let r = kubeify_core::validate::ImageRef::parse(&d).ok()?;
+            (r.name() == parsed.name())
+                .then(|| r.digest().cloned())
+                .flatten()
+        })
+        .next()
+        .or_else(|| parsed.digest().cloned())
+        .ok_or_else(|| {
+            RuntimeError::new(
+                "image_digest_unknown",
+                format!("the registry reported no digest for {image}"),
+            )
+        })?;
+    Ok(pb::DockerPulledImage {
+        pinned: parsed.with_digest(digest).to_string(),
+        image_id: inspect.id.unwrap_or_default(),
+    })
+}
+
+/// Ensures a user-defined bridge network exists.
+pub async fn ensure_network(
+    docker: &Docker,
+    name: &str,
+    labels: HashMap<String, String>,
+) -> Result<(), RuntimeError> {
+    if docker
+        .inspect_network(
+            name,
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    match docker
+        .create_network(bollard::models::NetworkCreateRequest {
+            name: name.to_owned(),
+            driver: Some("bridge".to_owned()),
+            labels: Some(labels),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(_) => Ok(()),
+        // Created concurrently.
+        Err(e) if docker_status(&e) == Some(409) => Ok(()),
+        Err(e) => Err(RuntimeError::docker(
+            "network_failed",
+            &format!("creating network {name}"),
+            &e,
+        )),
+    }
+}
+
+/// Connects a container to a network (no-op if already connected).
+pub async fn connect(
+    docker: &Docker,
+    network: &str,
+    container: &str,
+    aliases: Option<Vec<String>>,
+) -> Result<(), RuntimeError> {
+    match docker
+        .connect_network(
+            network,
+            bollard::models::NetworkConnectRequest {
+                container: container.to_owned(),
+                endpoint_config: Some(bollard::models::EndpointSettings {
+                    aliases,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e)
+            if docker_status(&e) == Some(403) || docker_message(&e).contains("already exists") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(RuntimeError::docker(
+            "network_failed",
+            &format!("connecting {container} to {network}"),
+            &e,
+        )),
+    }
+}
+
+/// Disconnects a container from a network (no-op if not connected).
+pub async fn disconnect(
+    docker: &Docker,
+    network: &str,
+    container: &str,
+) -> Result<(), RuntimeError> {
+    match docker
+        .disconnect_network(
+            network,
+            bollard::models::NetworkDisconnectRequest {
+                container: container.to_owned(),
+                force: Some(true),
+            },
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(docker_status(&e), Some(404 | 403)) => Ok(()),
+        Err(e) => Err(RuntimeError::docker(
+            "network_failed",
+            &format!("disconnecting {container} from {network}"),
+            &e,
+        )),
+    }
+}
+
+/// Stops (gracefully, `grace`) and removes a container; missing is fine.
+pub async fn stop_and_remove(docker: &Docker, name: &str, grace: u32) -> Result<(), RuntimeError> {
+    match docker
+        .stop_container(
+            name,
+            Some(bollard::query_parameters::StopContainerOptions {
+                t: Some(i32::try_from(grace).unwrap_or(i32::MAX)),
+                signal: None,
+            }),
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(e) if matches!(docker_status(&e), Some(304 | 404)) => {}
+        Err(e) => {
+            return Err(RuntimeError::docker(
+                "container_stop_failed",
+                &format!("stopping {name}"),
+                &e,
+            ));
+        }
+    }
+    match docker
+        .remove_container(
+            name,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                v: false,
+                link: false,
+            }),
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(docker_status(&e), Some(404 | 409)) => Ok(()),
+        Err(e) => Err(RuntimeError::docker(
+            "container_remove_failed",
+            &format!("removing {name}"),
+            &e,
+        )),
+    }
+}
+
+/// Last `lines` log lines of a container (both streams).
+pub async fn tail_logs(docker: &Docker, name: &str, lines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stream = docker.logs(
+        name,
+        Some(bollard::query_parameters::LogsOptions {
+            stdout: true,
+            stderr: true,
+            tail: lines.to_string(),
+            ..Default::default()
+        }),
+    );
+    while let Some(Ok(chunk)) = stream.next().await {
+        for l in String::from_utf8_lossy(&chunk.into_bytes()).lines() {
+            out.push(l.to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masking_and_filters() {
+        let secrets = vec!["hunter22".to_owned(), "abc".to_owned()];
+        assert_eq!(
+            mask("password=hunter22 short=abc", &secrets),
+            "password=[redacted] short=abc",
+            "values shorter than 4 bytes are not masked (too noisy)"
+        );
+        let f = label_filter(&[("kubeify.resource", "x")]);
+        assert_eq!(
+            f["label"],
+            vec![
+                "kubeify.managed=true".to_owned(),
+                "kubeify.resource=x".to_owned()
+            ]
+        );
+    }
+}

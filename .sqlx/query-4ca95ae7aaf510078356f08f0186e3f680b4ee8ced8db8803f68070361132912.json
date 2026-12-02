@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id AS \"id: MembershipId\", m.user_id AS \"user_id: UserId\", u.email,\n                  m.org_id AS \"org_id: OrgId\", m.role_id AS \"role_id: RoleId\",\n                  m.managed_by_provider AS \"provider_id!: AuthProviderId\",\n                  CASE WHEN i.id IS NULL THEN '{}'::text[]\n                       WHEN i.groups_synced_at IS NULL THEN NULL\n                       ELSE i.groups END AS \"groups?: Vec<String>\"\n           FROM memberships m\n           JOIN users u ON u.id = m.user_id\n           LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider\n           WHERE m.managed_by_provider = $1 AND m.user_id = $2\n           ORDER BY m.created_at, m.id\n           FOR UPDATE OF m",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: MembershipId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "role_id: RoleId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "provider_id!: AuthProviderId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "managed_by_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "groups?: Vec<String>",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "4ca95ae7aaf510078356f08f0186e3f680b4ee8ced8db8803f68070361132912"
+}

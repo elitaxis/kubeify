@@ -50,6 +50,16 @@ impl Identity {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
 
+    /// SHA-256 of the leaf certificate (DER).
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        self.chain
+            .first()
+            .map(|c| sha2::Sha256::digest(c.as_ref()).into())
+            .unwrap_or_default()
+    }
+
     /// Whether the certificate should be renewed at `now`: less than half
     /// of its lifetime is left.
     #[must_use]

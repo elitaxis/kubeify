@@ -76,7 +76,7 @@ export function SecurityScreen() {
           <SkeletonLines lines={6} label="Loading security settings…" />
         ) : (
           <div>
-            <PasswordSection account={account.data} />
+            <PasswordSection account={account.data} run={reauth.run} />
             <TwoFactorSection account={account.data} run={reauth.run} onChange={onFactorChange} />
             <PasskeysSection run={reauth.run} onChange={onFactorChange} />
             <IdentitiesSection run={reauth.run} />
@@ -88,7 +88,9 @@ export function SecurityScreen() {
   )
 }
 
-function PasswordSection({ account }: { account: AccountView }) {
+// Setting or changing the password is a sensitive change: with a password the current one is the proof;
+// without one (passkey or provider sign-in only) a stale session confirms through the re-auth prompt.
+function PasswordSection({ account, run }: { account: AccountView; run: ReturnType<typeof useReauth>["run"] }) {
   const [current, setCurrent] = useState("")
   const [next, setNext] = useState("")
   const [confirm, setConfirm] = useState("")
@@ -105,15 +107,16 @@ function PasswordSection({ account }: { account: AccountView }) {
             return
           }
           try {
-            await api.post("/me/password", { current_password: account.has_password ? current : null, new_password: next })
+            await run((proof) => api.post("/me/password", { ...proof, current_password: account.has_password ? current : (proof.current_password ?? null), new_password: next }))
             setCurrent("")
             setNext("")
             setConfirm("")
             notify.success("Password changed", { description: "Your other sessions were signed out." })
             await refreshAccount()
           } catch (caught) {
+            if (quiet(caught)) return
             const byField = fieldErrors(caught)
-            if (caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
+            if (account.has_password && caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
             if (byField.password && !byField.new_password) byField.new_password = byField.password
             setErrors(byField)
             if (Object.keys(byField).length === 0) notify.error("Couldn’t change the password", { description: errorMessage(caught) })

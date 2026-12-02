@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployment_logs (deployment_id, seq, stream, line)\n           SELECT $1, $2::INTEGER + ord::INTEGER, s, l FROM UNNEST($3::TEXT[], $4::TEXT[]) WITH ORDINALITY AS t(s, l, ord)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6697b8750e83f54137930375435f9aa43114ad0bd75f10d761b8e1147312d5f7"
+}

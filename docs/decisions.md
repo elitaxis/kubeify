@@ -45,3 +45,24 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   jitter). Accepted trade-off while multi-instance control planes need an
   external HA Postgres (D10) and are not the default; cross-instance
   forwarding is listed under "Not yet built" in `docs/security.md`.
+- **2026-12-02, D7 (after the Phase 2 review): public control endpoint
+  before the mesh is up.** D7 says the control channel is mesh-only. Until
+  the control-plane host's own agent has a mesh address, the installer
+  keeps a TLS-passthrough route for SNI `control.kubeify.internal` on the
+  public join port (443) and the bootstrap port, so the first agents can
+  connect at all. *Risk*: the control listener is reachable from the
+  internet; it still requires a valid, current node certificate (mTLS,
+  checked before any RPC), Traefik caps it at 20 concurrent connections
+  per client address (like the join route), and a superseded or revoked
+  certificate opens nothing. *When it exists*: from the first install
+  until step "Private mesh and host firewall" sees this host's mesh
+  address — normally seconds; longer only if the mesh cannot come up
+  (missing WireGuard module, blocked UDP). *How it closes*: the installer
+  then publishes the `mesh` entrypoint on the overlay address only and
+  removes the public route; agents learn the mesh endpoint (`Welcome`,
+  `ApplyMesh`) and reconnect. Until then the installer prints a warning,
+  `kubeify status` reports "control endpoint public (mesh not up)" and the
+  API's mesh/firewall views report `control_endpoint_public`. After the
+  switch, an agent that lost its way uses the stable public join endpoint
+  only to *look up* the control endpoints (`LocateControl`, node
+  certificate required), never to carry the control stream.

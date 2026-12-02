@@ -1,5 +1,6 @@
+import AxeBuilder from "@axe-core/playwright"
 import { expect, test, type Browser, type Page } from "@playwright/test"
-import { palette } from "./helpers"
+import { palette, useSavedTheme } from "./helpers"
 import { Api, defaultOrg, ownerStatePath, unique } from "./support/backend"
 import { phaseTwoShots, review, settledPage } from "./support/ui"
 
@@ -70,10 +71,12 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   await review(page, "add-server-form", phaseTwoShots)
   await dialog.getByRole("button", { name: "Create join command" }).click()
 
-  const command = dialog.locator("code").filter({ hasText: "join --token" })
+  const command = dialog.locator("code").filter({ hasText: "KUBEIFY_JOIN_TOKEN=" })
   await expect(command).toBeVisible()
-  await expect(command).toContainText("'kbj1_")
+  await expect(command).toContainText("KUBEIFY_JOIN_TOKEN='kbj1_")
   await expect(command).toContainText("--server")
+  // The token goes through the environment, never on a command line (ps, /proc/*/cmdline).
+  await expect(command).not.toContainText("--token")
   await expect(dialog.getByRole("button", { name: "Copy join command" })).toBeVisible()
   await expect(dialog.getByText("Waiting for the server to join")).toBeVisible()
   await expect(dialog.getByText(/Expires in (59|60):\d\d/)).toBeVisible()
@@ -94,7 +97,7 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   await expect(dialog).toBeHidden()
   await page.getByRole("button", { name: "Add server" }).click()
   await expect(dialog.getByRole("button", { name: "Create join command" })).toBeVisible()
-  await expect(dialog.locator("code").filter({ hasText: "join --token" })).toHaveCount(0)
+  await expect(dialog.locator("code").filter({ hasText: "KUBEIFY_JOIN_TOKEN=" })).toHaveCount(0)
   await page.keyboard.press("Escape")
   await expect(dialog).toBeHidden()
 
@@ -104,7 +107,17 @@ test("Add server shows the join command once, then it can be revoked", async ({ 
   await expect(row).toContainText("role=builder")
   await review(page, "servers-join-commands", phaseTwoShots)
 
+  // Revoking asks first; cancelling keeps the command.
   await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
+  const confirm = page.getByRole("alertdialog", { name: `Revoke the join command for ${name}?` })
+  await expect(confirm).toContainText("Servers that already joined are not affected")
+  await review(page, "servers-revoke-confirm", phaseTwoShots)
+  await confirm.getByRole("button", { name: "Cancel" }).click()
+  await expect(confirm).toBeHidden()
+  await expect(row).toBeVisible()
+  expect((await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("active")
+  await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
+  await confirm.getByRole("button", { name: "Revoke" }).click()
   await expect(page.getByText(`Revoked the join command for ${name}`)).toBeVisible()
   await expect(row).toHaveCount(0)
   await expect.poll(async () => (await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("revoked")
@@ -119,7 +132,7 @@ test("labels that the API would refuse are caught in the form", async ({ page })
   await page.keyboard.type("Role=Builder")
   await dialog.getByRole("button", { name: "Create join command" }).click()
   await expect(dialog.getByText(/“Role” isn’t a valid key/)).toBeVisible()
-  await expect(dialog.locator("code").filter({ hasText: "join --token" })).toHaveCount(0)
+  await expect(dialog.locator("code").filter({ hasText: "KUBEIFY_JOIN_TOKEN=" })).toHaveCount(0)
   await page.keyboard.press("Escape")
 })
 
@@ -168,6 +181,24 @@ test("people without instance:servers can look but not add or revoke", async ({ 
   await owner.dispose()
 })
 
+for (const theme of ["light", "dark"] as const) {
+  test(`the revoke confirmation has no axe violations (${theme})`, async ({ page }) => {
+    const owner = await Api.as(ownerStatePath, baseURL)
+    const name = unique("axe")
+    const token = await owner.send<JoinToken>("POST", "/join-tokens", { server_name: name }, 201)
+    await useSavedTheme(page, theme, "/servers")
+    await settledPage(page)
+    await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
+    await expect(page.getByRole("alertdialog")).toBeVisible()
+    await page.waitForTimeout(300)
+    const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]).analyze()
+    expect(results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([])
+    await page.keyboard.press("Escape")
+    await owner.send("DELETE", `/join-tokens/${token.id}`)
+    await owner.dispose()
+  })
+}
+
 // Populated states come from the real components with sample data until an agent can join in CI.
 test("sample servers list and server overview", async ({ page }) => {
   await page.goto("/_gallery/screens/server-pool")
@@ -210,4 +241,15 @@ test("sample servers list and server overview", async ({ page }) => {
   }
   await page.getByRole("tab", { name: "Updates" }).click()
   await review(page, "server-updates-sample", phaseTwoShots)
+})
+
+test("server events read in plain language, security ones stand out", async ({ page }) => {
+  await page.goto("/_gallery/screens/server-host")
+  await settledPage(page)
+  const events = page.getByRole("table", { name: "Recent events" })
+  const copied = events.getByRole("row").filter({ hasText: "Copied identity refused" })
+  await expect(copied).toBeVisible()
+  await expect(copied).toContainText("superseded certificate")
+  await expect(events).not.toContainText("cert_superseded")
+  await expect(events.getByRole("row").filter({ hasText: "Joined" })).toBeVisible()
 })

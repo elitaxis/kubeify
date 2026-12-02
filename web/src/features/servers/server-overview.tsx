@@ -18,7 +18,7 @@ import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerF
 import { formatDate, formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
 import { bytes, DISK_WARN, diskRatio, duration, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
 import { MANAGE_REASON } from "./access"
-import { ago } from "./parts"
+import { ago, UpdatedAgo } from "./parts"
 import styles from "./servers.module.css"
 
 const none = <span className={styles.faint}>—</span>
@@ -28,6 +28,13 @@ export interface Loaded<T> {
   data?: T
   error?: unknown
   loading?: boolean
+  // When the data was last fetched (shown so a panel below the fold never looks live when it isn't).
+  updatedAt?: number
+}
+
+// "Updated 30 s ago", or "couldn't refresh" when the last poll failed but older data is shown.
+function freshness<T>(loaded: Loaded<T>): ReactNode {
+  return loaded.updatedAt ? <UpdatedAgo at={loaded.updatedAt} failed={Boolean(loaded.error)} /> : undefined
 }
 
 export interface ServerOverviewProps {
@@ -247,14 +254,30 @@ function Connection({ server, now, onPing }: { server: Server; now: number; onPi
   )
 }
 
-const eventNames: Record<string, string> = {
-  enrolled: "Enrolled",
-  online: "Connected",
-  offline: "Disconnected",
-  cert_renewed: "Certificate renewed",
-  cert_expiring: "Certificate expiring",
-  removed: "Removed",
-  decommissioned: "Agent stopped",
+// Every kind the control plane records, in plain words. `tone` marks the ones worth a look;
+// security events (someone used an old identity, a key or address was refused) get the warning tone.
+export const eventNames: Record<string, { label: string; tone?: "warning" | "danger" }> = {
+  enrolled: { label: "Joined" },
+  online: { label: "Connected" },
+  offline: { label: "Disconnected", tone: "warning" },
+  cert_renewed: { label: "Certificate renewed" },
+  cert_expiring: { label: "Certificate expiring", tone: "warning" },
+  cert_renew_refused: { label: "Old certificate refused", tone: "warning" },
+  cert_superseded: { label: "Copied identity refused", tone: "danger" },
+  agent_warning: { label: "Agent warning", tone: "warning" },
+  mesh_error: { label: "Private network down", tone: "warning" },
+  mesh_key_rotated: { label: "Mesh key rotated" },
+  mesh_key_rejected: { label: "Mesh key refused", tone: "danger" },
+  mesh_endpoint_rejected: { label: "Mesh address ignored", tone: "warning" },
+  mesh_address_rejected: { label: "Tailnet address refused", tone: "warning" },
+  mesh_auth_key_sent: { label: "Tailscale key handed out" },
+  pending_expired: { label: "Removed: never connected", tone: "warning" },
+  removed: { label: "Removed" },
+  decommissioned: { label: "Agent stopped" },
+}
+
+function eventLabel(kind: string): { label: string; tone?: "warning" | "danger" } {
+  return eventNames[kind] ?? { label: capitalize(kind.replaceAll("_", " ")) }
 }
 
 const eventColumns: Column<ServerEvent>[] = [
@@ -262,9 +285,8 @@ const eventColumns: Column<ServerEvent>[] = [
     key: "event",
     header: "Event",
     cell: (row) => {
-      const name = eventNames[row.kind] ?? row.kind
-      const flagged = row.kind === "offline" || row.kind === "cert_expiring"
-      return <StackedCell primary={flagged ? <Status tone="warning" label={name} /> : name} secondary={row.message || undefined} />
+      const { label, tone } = eventLabel(row.kind)
+      return <StackedCell primary={tone ? <Status tone={tone} label={label} /> : label} secondary={row.message || undefined} />
     },
   },
   { key: "at", header: "When", cell: (row) => <time dateTime={row.at}>{formatTimestamp(row.at)}</time>, mono: true, muted: true, align: "end" },
@@ -272,7 +294,7 @@ const eventColumns: Column<ServerEvent>[] = [
 
 function Events({ events }: { events: Loaded<ServerEvent[]> }) {
   return (
-    <Section id="events" title="Recent events">
+    <Section id="events" title="Recent events" description={freshness(events)}>
       {events.error && !events.data ? (
         <p className={styles.error}>Couldn’t load events. {errorMessage(events.error)}</p>
       ) : (
@@ -356,11 +378,12 @@ function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: (
       </Section>
     )
   }
+  const fresh = freshness(mesh)
   const data = mesh.data
   if (!data) return null
   if (data.provider === "none") {
     return (
-      <Section id="mesh" title="Private network">
+      <Section id="mesh" title="Private network" description={fresh}>
         <p className={styles.quiet}>Not part of a mesh. Agents talk to the control plane over mutual TLS.</p>
       </Section>
     )
@@ -400,8 +423,9 @@ function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: (
   }
   items.push({ term: "Reported", value: data.reported_at ? formatRelative(data.reported_at) : <span className={styles.muted}>Not yet</span> })
   return (
-    <Section id="mesh" title="Private network" actions={wireguard ? <RotateKey onRotate={onRotateKey} blocked={rotating ? "A rotation is in progress." : undefined} /> : undefined}>
+    <Section id="mesh" title="Private network" description={fresh} actions={wireguard ? <RotateKey onRotate={onRotateKey} blocked={rotating ? "A rotation is in progress." : undefined} /> : undefined}>
       <div className={styles.blocks}>
+        {data.control_endpoint_public ? <ControlPublic /> : null}
         <DetailList items={items} termWidth="7rem" label="Mesh" />
         {data.peers.length > 0 ? (
           <DataTable label="Mesh peers" columns={peerColumns} rows={data.peers} rowKey={(row) => `${row.server_id}-${row.public_key}`} defaultSort={{ key: "peer", direction: "ascending" }} dense />
@@ -410,6 +434,15 @@ function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: (
         )}
       </div>
     </Section>
+  )
+}
+
+// The bootstrap fallback (docs/decisions.md, D7): agents still use the public control route.
+function ControlPublic() {
+  return (
+    <Notice tone="warning" title="The control endpoint is still public">
+      Agents reach the control plane through the join port until the control-plane server is on the private network. Run kubeify install on it again once its mesh works.
+    </Notice>
   )
 }
 
@@ -454,6 +487,7 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
     )
   }
   const reportedAt = firewall.data.reported_at
+  const lastError = firewall.data.last_error
   const items: DetailItem[] = [
     { term: "State", value: firewallState(report) },
     { term: "Backend", value: report.backend ? <span className="mono">{report.backend}</span> : none },
@@ -461,8 +495,13 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
     { term: "Reported", value: reportedAt ? formatRelative(reportedAt) : <span className={styles.muted}>Not yet</span> },
   ]
   return (
-    <Section id="firewall" title="Firewall">
+    <Section id="firewall" title="Firewall" description={freshness(firewall)}>
       <div className={styles.blocks}>
+        {lastError ? (
+          <Notice tone="danger" title="The last firewall change didn’t apply">
+            The previous rules stay in place and the agent tries again every 30 seconds. {lastError}
+          </Notice>
+        ) : null}
         {report.managed && report.drift && !report.error ? (
           <>
             <Notice tone="warning" title="The live rules differ from what Kubeify applied">

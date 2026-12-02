@@ -5,8 +5,18 @@
 //! has passed (`RenewCertificate`, new key every time), open
 //! `AgentControl.Session`, send `Hello` (with in-flight commands), wait for
 //! `Welcome`, then exchange heartbeats and execute commands until the
-//! stream ends. Endpoints announced by the control plane are tried in
-//! order, the join address last.
+//! stream ends. Endpoints announced by the control plane (`Welcome`,
+//! `ApplyMesh`, renewals) are tried in order, the join address last. When
+//! a whole round of them failed, the agent asks the join endpoint — public
+//! and stable — where the control plane is now (`Enrollment.LocateControl`,
+//! with its node certificate) at most every [`LOCATE_EVERY`].
+//!
+//! Certificates: only the current certificate opens streams. After a
+//! renewal the agent reconnects with the new certificate (at start) or
+//! acknowledges it on the open stream (`CertificateAck`), after which the
+//! old one is refused everywhere. If a renewal's response was lost, the
+//! control plane answers the next stream with "renewal pending" and the
+//! agent renews again with the certificate it still has.
 //!
 //! When the control plane says this server was removed — a `Decommission`
 //! frame or `PERMISSION_DENIED`, both received over the channel whose
@@ -49,6 +59,9 @@ pub enum Exit {
     Decommissioned(String),
 }
 
+/// Shortest time between two `LocateControl` lookups.
+pub const LOCATE_EVERY: Duration = Duration::from_secs(120);
+
 /// Reconnect timing.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -87,6 +100,11 @@ enum End {
     Stopped,
     Decommissioned(String),
     Lost(String, Duration),
+    /// Renewed before opening the stream (lost renewal response): reconnect
+    /// right away with the new certificate.
+    Renewed,
+    /// The control plane refused the certificate as superseded.
+    Superseded(String),
 }
 
 struct StatusWriter {
@@ -125,14 +143,15 @@ pub async fn run(
         docker_socket: config.docker_socket.clone(),
         root: "/".into(),
     })
-    .with_network(mesh.clone(), firewall.clone());
+    .with_network(mesh.clone(), firewall.clone())
+    .with_docker(crate::docker::Runtime::new(
+        config.docker_socket.clone(),
+        paths.state_dir.clone(),
+    ));
     // Bring the mesh back first (reboot, agent upgrade): the control
-    // endpoint is normally on it.
-    match mesh.restore().await {
-        Ok(true) => tracing::info!("restored the mesh from the last assignment"),
-        Ok(false) => {}
-        Err(e) => tracing::warn!(error = %e, "cannot restore the mesh"),
-    }
+    // endpoint is normally on it. A failure is retried in the background
+    // and reported with the next connection.
+    let mesh_failure = crate::mesh::restore_or_retry(mesh.clone(), stop.clone()).await;
     let mut status = StatusWriter {
         paths: paths.clone(),
         status: Status {
@@ -152,12 +171,34 @@ pub async fn run(
     let mut attempt: usize = 0;
     // Reported in the next Hello (then cleared).
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(e) = mesh_failure {
+        warnings.push(format!(
+            "the mesh could not be brought up when the agent started (retrying): {e}"
+        ));
+    }
+    let mut last_locate: Option<Instant> = None;
     loop {
         if stop.is_cancelled() {
             break;
         }
         let config = AgentConfig::load(&paths)?;
         let endpoints = config.endpoints();
+        // A whole round failed: ask the join endpoint where control is.
+        if attempt > 0
+            && attempt.is_multiple_of(endpoints.len().max(1))
+            && last_locate.is_none_or(|t| t.elapsed() >= LOCATE_EVERY)
+        {
+            last_locate = Some(Instant::now());
+            match locate(&paths, &config, timing.connect_timeout).await {
+                Ok(true) => {
+                    tracing::info!("the control endpoints changed; trying them");
+                    attempt = 0;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "cannot look up the control endpoints"),
+            }
+        }
         let endpoint = endpoints[attempt % endpoints.len().max(1)].clone();
         attempt = attempt.wrapping_add(1);
         let end = session(
@@ -184,6 +225,36 @@ pub async fn run(
                     backoff = timing.initial_backoff;
                     attempt = 0;
                 }
+            }
+            Ok(End::Renewed) => {
+                // Reconnect at once with the new certificate, same endpoint.
+                attempt = attempt.wrapping_sub(1);
+                continue;
+            }
+            Ok(End::Superseded(why)) => {
+                // Another holder of this identity renewed it: only joining
+                // again helps. Keep trying slowly (the admin may also have
+                // restored the right identity).
+                tracing::error!(%endpoint, reason = %why, "the control plane refused this certificate as superseded");
+                status.set(
+                    State::Suspended,
+                    &endpoint,
+                    "",
+                    Some(format!(
+                        "suspended: the control plane refused this server's certificate as \
+                         superseded ({why}); if its identity was copied, remove the server and \
+                         join it again"
+                    )),
+                );
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let wait = Duration::from_millis(
+                    (timing.suspended_backoff.as_millis() as f64 * jitter()) as u64,
+                );
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                continue;
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -280,6 +351,17 @@ async fn session(
             Ok(i) => {
                 status.status.cert_not_after = Some(i.not_after);
                 identity = i;
+                // Only the new (current) certificate opens streams: open
+                // the session on a new connection that presents it.
+                let channel = crate::tls::connect(
+                    endpoint,
+                    &config.control_server_name,
+                    crate::tls::control_config(&identity)?,
+                    timing.connect_timeout,
+                )
+                .await?;
+                client = pb::agent_control_client::AgentControlClient::new(channel)
+                    .max_decoding_message_size(8 * 1024 * 1024);
             }
             Err(e) if is_denied(&e) => return Ok(End::Decommissioned(e.to_string())),
             Err(e) => tracing::warn!(error = %e, "certificate renewal failed; will retry"),
@@ -306,6 +388,26 @@ async fn session(
         Err(s) if s.code() == tonic::Code::PermissionDenied => {
             return Ok(End::Decommissioned(s.message().to_owned()));
         }
+        // A renewal replaced this certificate but its response never
+        // arrived: renew again with it (allowed until the new one is
+        // acknowledged), then reconnect with the result.
+        Err(s) if is_renewal_pending(&s) => {
+            tracing::warn!(
+                "the control plane has a newer certificate for this server (lost renewal response); renewing"
+            );
+            return match renew(&mut client, paths, &identity).await {
+                Ok(i) => {
+                    status.status.cert_not_after = Some(i.not_after);
+                    Ok(End::Renewed)
+                }
+                Err(e) if is_denied(&e) => Ok(End::Decommissioned(e.to_string())),
+                Err(e) => Ok(End::Lost(
+                    format!("certificate renewal failed: {e}"),
+                    Duration::ZERO,
+                )),
+            };
+        }
+        Err(s) if is_superseded(&s) => return Ok(End::Superseded(s.message().to_owned())),
         Err(s) => {
             return Err(AgentError::Connect {
                 endpoint: endpoint.to_owned(),
@@ -420,6 +522,14 @@ async fn session(
                     match renew(&mut client, paths, &identity).await {
                         Ok(i) => {
                             status.status.cert_not_after = Some(i.not_after);
+                            // Stored: tell the control plane, which then
+                            // refuses the old certificate everywhere.
+                            let ack = envelope("", Payload::CertificateAck(pb::CertificateAck {
+                                fingerprint_sha256: i.fingerprint().to_vec(),
+                            }));
+                            if tx.send(ack).await.is_err() {
+                                break End::Lost("stream closed".into(), started.elapsed());
+                            }
                             identity = i;
                         }
                         Err(e) if is_denied(&e) => break End::Decommissioned(e.to_string()),
@@ -481,6 +591,59 @@ fn status_text(s: &tonic::Status) -> String {
 
 fn is_denied(e: &AgentError) -> bool {
     matches!(e, AgentError::Decommissioned(_))
+}
+
+/// "renewal pending: ..." (see the control plane's certificate rules).
+fn is_renewal_pending(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::FailedPrecondition && s.message().starts_with("renewal pending")
+}
+
+fn is_superseded(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::FailedPrecondition && s.message().contains("superseded")
+}
+
+/// Asks the join endpoint where the control plane is now
+/// (`Enrollment.LocateControl`, presenting the node certificate; the join
+/// endpoint is verified against the CA bundle like the control endpoint).
+/// Stores new endpoints; returns whether they changed.
+pub async fn locate(
+    paths: &Paths,
+    config: &AgentConfig,
+    timeout: Duration,
+) -> Result<bool, AgentError> {
+    let identity = Identity::load(paths)?;
+    let channel = crate::tls::connect(
+        &config.join_address,
+        kubeify_core::node::JOIN_SERVER_NAME,
+        crate::tls::control_config(&identity)?,
+        timeout,
+    )
+    .await?;
+    let resp = pb::enrollment_client::EnrollmentClient::new(channel)
+        .locate_control(pb::LocateControlRequest {})
+        .await
+        .map_err(|s| {
+            if s.code() == tonic::Code::PermissionDenied {
+                AgentError::Decommissioned(s.message().to_owned())
+            } else {
+                AgentError::Refused(status_text(&s))
+            }
+        })?
+        .into_inner();
+    if resp.control_endpoints.is_empty() {
+        return Ok(false);
+    }
+    let mut cfg = AgentConfig::load(paths)?;
+    if cfg.control_endpoints == resp.control_endpoints {
+        return Ok(false);
+    }
+    tracing::info!(endpoints = ?resp.control_endpoints, "the join endpoint named new control endpoints");
+    cfg.control_endpoints = resp.control_endpoints;
+    if !resp.control_server_name.is_empty() {
+        cfg.control_server_name = resp.control_server_name;
+    }
+    cfg.save(paths)?;
+    Ok(true)
 }
 
 /// Renews the node certificate over an open control channel (new key),

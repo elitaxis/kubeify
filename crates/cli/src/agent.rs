@@ -277,6 +277,34 @@ pub struct Enrolled {
     pub certificate_not_after: i64,
     /// Pinned CA fingerprint.
     pub ca_fingerprint: String,
+    /// Enrolled, but the mesh could not come up yet (the agent retries).
+    #[serde(default)]
+    pub mesh_error: Option<String>,
+}
+
+/// Why this host's mesh is not up, with a hint (`kubeify-agent mesh status`).
+#[must_use]
+pub fn mesh_problem(layout: &AgentLayout) -> Option<String> {
+    let out = run_agent(layout, &["mesh", "status", "--json"]).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let e = v.get("error")?.as_str()?.trim();
+    if e.is_empty() {
+        return None;
+    }
+    Some(match v.get("hint").and_then(|h| h.as_str()) {
+        Some(h) => format!("{e} ({h})"),
+        None => e.to_owned(),
+    })
+}
+
+/// Whether Kubeify manages the host firewall (`kubeify-agent firewall
+/// status`; false when the agent cannot tell).
+#[must_use]
+pub fn firewall_managed(layout: &AgentLayout) -> bool {
+    run_agent(layout, &["firewall", "status", "--json"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o).ok())
+        .is_some_and(|v| v["managed"] == true)
 }
 
 /// Runs `kubeify-agent enroll` (the token goes through the environment,
@@ -392,13 +420,16 @@ pub fn remove(layout: &AgentLayout, keep_identity: bool) -> Result<Vec<String>> 
     if layout.systemd && layout.network_unit().exists() {
         let _ = systemctl(&["disable", NETWORK_UNIT_NAME]);
     }
-    // With the agent stopped: remove the mesh interface and restore the
-    // firewall to its state before Kubeify.
+    // With the agent stopped: remove the mesh interface, leave a tailnet
+    // Kubeify joined and restore the firewall to its state before Kubeify
+    // (the agent reports what it actually did).
     if layout.binary.exists() {
         match run_agent(layout, &["network", "down"]) {
-            Ok(_) => removed.push(
-                "removed the mesh interface and restored the firewall to its state before Kubeify"
-                    .to_owned(),
+            Ok(out) => removed.extend(
+                out.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned),
             ),
             Err(e) => tracing::warn!(error = %e, "cannot tear down the mesh / firewall"),
         }

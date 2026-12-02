@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT port_range_start, port_range_end FROM servers WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "port_range_start",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "port_range_start"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "port_range_end",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "port_range_end"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "343a5095edae556c7a2a560e827e9b8bb719246769c99819f8bbfc6d81dcc976"
+}

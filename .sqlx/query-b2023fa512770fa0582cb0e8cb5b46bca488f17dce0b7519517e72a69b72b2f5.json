@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cert_serial, cert_acked_serial, removed_at IS NOT NULL AS \"removed!\"\n           FROM servers WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cert_serial",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "cert_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cert_acked_serial",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "cert_acked_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "removed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "b2023fa512770fa0582cb0e8cb5b46bca488f17dce0b7519517e72a69b72b2f5"
+}

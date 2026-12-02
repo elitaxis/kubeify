@@ -1,0 +1,209 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT v.id AS \"id: VariableId\", v.org_id AS \"org_id: OrgId\",\n                  v.environment_id AS \"environment_id: EnvironmentId\",\n                  v.resource_id AS \"resource_id: ResourceId\", v.group_id AS \"group_id: VariableGroupId\",\n                  v.name, v.value, v.ciphertext, v.secret, v.build, v.runtime, v.revision,\n                  v.created_by AS \"created_by: UserId\", v.updated_by AS \"updated_by: UserId\",\n                  v.created_at, v.updated_at\n           FROM variables v\n           LEFT JOIN resources r ON r.id = v.resource_id\n           WHERE v.org_id = $1\n             AND (v.environment_id = $2\n                  OR (r.environment_id = $2 AND r.deleted_at IS NULL)\n                  OR v.group_id IS NOT NULL)\n           ORDER BY v.name, v.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: VariableId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "group_id: VariableGroupId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "group_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "value",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "value"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ciphertext",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "secret",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "secret"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "build",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "build"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "runtime",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "runtime"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "revision",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "updated_by"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "variables",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "bc146a1529cacf8bedc66aa7d5ae1827c408938b195b2e07caef31927b74b062"
+}

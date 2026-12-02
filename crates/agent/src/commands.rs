@@ -48,6 +48,46 @@ pub struct Executor {
     facts: FactsSource,
     mesh: Option<Arc<dyn crate::mesh::MeshAgent>>,
     firewall: Option<Arc<crate::firewall::Manager>>,
+    docker: Option<crate::docker::Runtime>,
+}
+
+/// How long a cooperative command (Docker rollouts) may keep running after
+/// cancellation or its timeout to clean up after itself.
+pub const CLEANUP_GRACE: Duration = Duration::from_secs(120);
+
+/// Routes Docker progress and output to the control plane.
+struct ExecReport {
+    exec: Executor,
+    request_id: String,
+    offset: Mutex<u64>,
+}
+
+impl crate::docker::Report for ExecReport {
+    fn progress(&self, percent: Option<u32>, message: String) {
+        self.exec.progress(&self.request_id, percent, message);
+    }
+
+    fn log(&self, stream: pb::log_chunk::Stream, line: &str) {
+        let mut data = line.as_bytes().to_vec();
+        data.push(b'\n');
+        let len = u64::try_from(data.len()).unwrap_or(0);
+        let offset = match self.offset.lock() {
+            Ok(mut o) => {
+                let cur = *o;
+                *o += len;
+                cur
+            }
+            Err(_) => 0,
+        };
+        self.exec.emit(envelope(
+            &self.request_id,
+            Payload::LogChunk(pb::LogChunk {
+                stream: stream.into(),
+                data,
+                offset,
+            }),
+        ));
+    }
 }
 
 impl std::fmt::Debug for Executor {
@@ -107,7 +147,15 @@ impl Executor {
             facts,
             mesh: None,
             firewall: None,
+            docker: None,
         }
+    }
+
+    /// The Docker runtime for workload commands.
+    #[must_use]
+    pub fn with_docker(mut self, runtime: crate::docker::Runtime) -> Self {
+        self.docker = Some(runtime);
+        self
     }
 
     /// Mesh and firewall for the network commands.
@@ -184,17 +232,47 @@ impl Executor {
         let exec = self.clone();
         tokio::spawn(async move {
             let timeout = duration(command.timeout.as_ref());
-            let work = exec.execute(&request_id, command, cancel.clone());
-            let r = tokio::select! {
-                r = work => r,
-                () = cancel.cancelled() => result(pb::command_result::Status::Cancelled, "cancelled", "cancelled"),
-                () = async {
-                    match timeout {
-                        Some(t) => tokio::time::sleep(t).await,
-                        None => std::future::pending().await,
-                    }
-                } => result(pb::command_result::Status::TimedOut, "the command ran past its timeout", "timed_out"),
+            // Docker workload commands observe cancellation themselves and
+            // clean up (remove half-started replicas) before returning; they
+            // get a grace period instead of being dropped mid-way.
+            let cooperative = matches!(
+                command.kind,
+                Some(pb::command::Kind::DockerRollout(_))
+                    | Some(pb::command::Kind::DockerPullImage(_))
+            );
+            let grace = if cooperative {
+                CLEANUP_GRACE
+            } else {
+                Duration::ZERO
             };
+            let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let timer = timeout.map(|t| {
+                let cancel = cancel.clone();
+                let flag = timed_out.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(t).await;
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancel.cancel();
+                })
+            });
+            let work = exec.execute(&request_id, command, cancel.clone());
+            let mut r = tokio::select! {
+                r = work => r,
+                () = async {
+                    cancel.cancelled().await;
+                    tokio::time::sleep(grace).await;
+                } => result(pb::command_result::Status::Cancelled, "cancelled", "cancelled"),
+            };
+            if let Some(t) = timer {
+                t.abort();
+            }
+            if timed_out.load(std::sync::atomic::Ordering::SeqCst)
+                && r.status != i32::from(pb::command_result::Status::Succeeded)
+            {
+                r.status = pb::command_result::Status::TimedOut.into();
+                r.error_code = "timed_out".to_owned();
+                r.error_message = "the command ran past its timeout".to_owned();
+            }
             if let Ok(mut s) = exec.state.lock() {
                 s.running.remove(&request_id);
                 if !key.is_empty() {
@@ -299,6 +377,9 @@ impl Executor {
                 let Some(assignment) = a.assignment else {
                     return result(Status::Failed, "empty mesh assignment", "invalid_command");
                 };
+                // Where the control plane is now (persisted even if the
+                // assignment itself cannot be applied).
+                mesh.store_control_endpoints(&a.control_endpoints).await;
                 let applied = mesh.apply(&assignment).await;
                 let status = mesh.status().await.unwrap_or_default();
                 match applied {
@@ -326,9 +407,143 @@ impl Executor {
                 Some(f) => ok(Output::FirewallStatus(f.status().await)),
                 None => ok(Output::FirewallStatus(pb::FirewallStatus::default())),
             },
+            Some(
+                k @ (Kind::DockerPullImage(_)
+                | Kind::DockerRollout(_)
+                | Kind::DockerStopResource(_)
+                | Kind::DockerRemoveResource(_)
+                | Kind::DockerResourceStatus(_)
+                | Kind::DockerRemoveImages(_)),
+            ) => self.execute_docker(request_id, k, cancel).await,
             None => result(
                 Status::Unsupported,
                 "this agent does not support the command (update the agent)",
+                "unsupported_command",
+            ),
+        }
+    }
+
+    async fn execute_docker(
+        &self,
+        request_id: &str,
+        kind: pb::command::Kind,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        // Published ports may have changed: the host firewall follows the
+        // edge router's routes (when Kubeify manages it).
+        let changes_ports = matches!(
+            kind,
+            pb::command::Kind::DockerRollout(_)
+                | pb::command::Kind::DockerStopResource(_)
+                | pb::command::Kind::DockerRemoveResource(_)
+        );
+        let r = self.run_docker(request_id, kind, cancel).await;
+        if changes_ports
+            && let Some(fw) = &self.firewall
+            && let Err(e) = fw.refresh().await
+        {
+            tracing::warn!(error = %e, "cannot update the firewall for published ports");
+        }
+        r
+    }
+
+    async fn run_docker(
+        &self,
+        request_id: &str,
+        kind: pb::command::Kind,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        use pb::command::Kind;
+        use pb::command_result::{Output, Status};
+        let ok = |output| pb::CommandResult {
+            status: Status::Succeeded.into(),
+            error_message: String::new(),
+            error_code: String::new(),
+            output: Some(output),
+        };
+        let failed = |e: crate::docker::RuntimeError, output: Option<Output>| pb::CommandResult {
+            status: if e.code == "cancelled" {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            }
+            .into(),
+            error_message: e.message,
+            error_code: e.code.to_owned(),
+            output,
+        };
+        let Some(rt) = &self.docker else {
+            return result(
+                Status::Failed,
+                "Docker is not available on this agent",
+                "docker_unavailable",
+            );
+        };
+        let report = ExecReport {
+            exec: self.clone(),
+            request_id: request_id.to_owned(),
+            offset: Mutex::new(0),
+        };
+        match kind {
+            Kind::DockerPullImage(p) => {
+                let docker = match rt.client() {
+                    Ok(d) => d,
+                    Err(e) => return failed(e, None),
+                };
+                let pull = crate::docker::pull(&docker, &p.image, p.auth.as_ref(), &report);
+                tokio::select! {
+                    r = pull => match r {
+                        Ok(out) => ok(Output::DockerPulledImage(out)),
+                        Err(e) => failed(e, None),
+                    },
+                    () = cancel.cancelled() => result(Status::Cancelled, "cancelled", "cancelled"),
+                }
+            }
+            Kind::DockerRollout(r) => {
+                match crate::docker::rollout::rollout(rt, &r, &report, &cancel).await {
+                    Ok(out) => ok(Output::DockerRollout(out)),
+                    Err((e, partial)) => failed(e, Some(Output::DockerRollout(partial))),
+                }
+            }
+            Kind::DockerStopResource(s) => {
+                match crate::docker::ops::stop_resource(rt, &s, &report).await {
+                    Ok(out) => ok(Output::DockerRemoved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::DockerRemoveResource(r) => {
+                match crate::docker::ops::remove_resource(rt, &r, &report).await {
+                    Ok(out) => ok(Output::DockerRemoved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::DockerResourceStatus(s) => {
+                let docker = match rt.client() {
+                    Ok(d) => d,
+                    Err(e) => return failed(e, None),
+                };
+                match crate::docker::ops::container_statuses(
+                    &docker,
+                    &s.resource_ids,
+                    s.include_usage,
+                )
+                .await
+                {
+                    Ok(containers) => ok(Output::DockerResourceStatus(
+                        pb::DockerResourceStatusReport { containers },
+                    )),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::DockerRemoveImages(i) => {
+                match crate::docker::ops::remove_images(rt, &i.images).await {
+                    Ok(out) => ok(Output::DockerRemoved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            _ => result(
+                Status::Unsupported,
+                "not a Docker command",
                 "unsupported_command",
             ),
         }

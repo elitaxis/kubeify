@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO agent_commands (id, server_id, kind, payload, idempotency_key,\n                                       requested_by, deliver_by, deadline)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT (server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING\n           RETURNING id AS \"id: AgentCommandId\", server_id AS \"server_id: ServerId\", kind, payload,\n           idempotency_key, state, holder_instance AS \"holder_instance: InstanceId\", requested_by,\n           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,\n           cancel_reason, progress_percent, progress_message, result, error_code, error_message,\n           log_bytes",
+  "query": "INSERT INTO agent_commands (id, server_id, kind, payload, idempotency_key,\n                                       requested_by, deliver_by, deadline, payload_sealed)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n           ON CONFLICT (server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING\n           RETURNING id AS \"id: AgentCommandId\", server_id AS \"server_id: ServerId\", kind, payload,\n           idempotency_key, state, holder_instance AS \"holder_instance: InstanceId\", requested_by,\n           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,\n           cancel_reason, progress_percent, progress_message, result, error_code, error_message,\n           log_bytes",
   "describe": {
     "columns": [
       {
@@ -244,7 +244,8 @@
         "Text",
         "Text",
         "Timestamptz",
-        "Timestamptz"
+        "Timestamptz",
+        "Bool"
       ]
     },
     "nullable": [
@@ -271,5 +272,5 @@
       false
     ]
   },
-  "hash": "ff5e115e3900fee68fd0002e7dab1d5a706ac52063ad4c6486c69bc0c37cd906"
+  "hash": "cebb3bd853a5c330fe710ff27db544a6e225e98b7e669efef4de4fda553029c9"
 }

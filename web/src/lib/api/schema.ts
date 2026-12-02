@@ -300,6 +300,103 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/deployments/{deployment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a deployment with its snapshot (`resource:read`). */
+        get: operations["getDeployment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployments/{deployment_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a queued or running deployment (`deploy:cancel`). A rollout is
+         *     cancelled until traffic switched; the previous release keeps serving.
+         */
+        post: operations["cancelDeployment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployments/{deployment_id}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What changed between a deployment and the previous release (or
+         *     `against`) (`resource:read`; variable values need `env:read`, secret
+         *     values are never shown).
+         */
+        get: operations["diffDeployment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployments/{deployment_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Live events of a deployment over WebSocket (`resource:read`; log lines
+         *     need `log:read`): a snapshot, then progress, log lines and state
+         *     changes, closing once the deployment finished. Same-origin rules as
+         *     `/jobs/{id}/events`.
+         */
+        get: operations["deploymentEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployments/{deployment_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A deployment's log (`log:read`). */
+        get: operations["deploymentLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dev/jobs/demo": {
         parameters: {
             query?: never;
@@ -344,6 +441,32 @@ export interface paths {
         patch: operations["updateEnvironment"];
         trace?: never;
     };
+    "/api/v1/environments/{environment_id}/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists an environment's resources the caller can see (`resource:read`;
+         *     deleted ones need `resource:delete`).
+         */
+        get: operations["listResources"];
+        put?: never;
+        /**
+         * Creates a resource (`resource:create` on the environment). Placement
+         *     is resolved now (automatic: an online server with Docker running and the
+         *     most free memory); published ports get host ports from the server's
+         *     range. Nothing runs until it is deployed.
+         */
+        post: operations["createResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/environments/{environment_id}/restore": {
         parameters: {
             query?: never;
@@ -355,6 +478,70 @@ export interface paths {
         put?: never;
         /** Restores a soft-deleted environment (`environment:delete`). */
         post: operations["restoreEnvironment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/variables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listEnvironmentVariables"];
+        put?: never;
+        post: operations["createEnvironmentVariable"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/variables/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["exportEnvironmentVariables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/variables/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["environmentVariableHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/variables/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["importEnvironmentVariables"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1322,6 +1509,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/variable-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the org's variable groups the caller can see (`env:read` at the
+         *     group's level).
+         */
+        get: operations["listVariableGroups"];
+        put?: never;
+        /**
+         * Creates a shared group (`env:write` at the org, or at the project for a
+         *     project-level group).
+         */
+        post: operations["createVariableGroup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/permissions": {
         parameters: {
             query?: never;
@@ -1420,6 +1631,378 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a resource (`resource:read`). */
+        get: operations["getResource"];
+        put?: never;
+        post?: never;
+        /**
+         * Soft-deletes a resource (`resource:delete`; type its slug). Its
+         *     containers are removed from the server; its volumes and host ports are
+         *     kept until the recovery window ends.
+         */
+        delete: operations["deleteResource"];
+        options?: never;
+        head?: never;
+        /** Updates a resource (`resource:update`). */
+        patch: operations["updateResource"];
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/containers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Containers of a resource with state, health, restarts and CPU/memory
+         *     (`resource:read`; asks the server now, falls back to the last report).
+         */
+        get: operations["listResourceContainers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Deploys the current configuration (`deploy:create`): variables are resolved and the image tag is pinned to a digest; the rollout is health-gated and zero-downtime. */
+        post: operations["deployResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/deploy/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dry run (spec §10): the configuration diff a deploy would apply now,
+         *     against the current release (`resource:read`; variable values need
+         *     `env:read`).
+         */
+        get: operations["previewDeploy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A resource's deployment history, newest first (`resource:read`). */
+        get: operations["listDeployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/files/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reveals a secret file's content (`env:read_secret`; audited). */
+        post: operations["revealResourceFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/redeploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Redeploys the current release with fresh containers (`deploy:create`): same image digest and configuration snapshot. */
+        post: operations["redeployResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/registry-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Sets private registry credentials (`resource:update`; stored encrypted
+         *     with the org key, never returned).
+         */
+        put: operations["setRegistryCredentials"];
+        post?: never;
+        /** Removes the registry credentials (`resource:update`). */
+        delete: operations["deleteRegistryCredentials"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rolling restart of the current release (`resource:operate`), health-gated. */
+        post: operations["restartResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restores a soft-deleted resource (`resource:delete`). It comes back
+         *     stopped; start or deploy it.
+         */
+        post: operations["restoreResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rolls back to a previous successful release (`deploy:rollback`): its
+         *     image digest and configuration snapshot (secrets included) are deployed
+         *     again as a new release.
+         */
+        post: operations["rollbackResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/scale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the replica count (`resource:operate`). With a running release
+         *     the difference is started (health-gated) or drained and stopped.
+         */
+        post: operations["scaleResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts the current release again (`resource:operate`). */
+        post: operations["startResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stops every replica (`resource:operate`); volumes and ports are kept. */
+        post: operations["stopResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variable-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Groups attached to a resource (`env:read`). */
+        get: operations["listAttachedGroups"];
+        /**
+         * Sets the groups attached to a resource (`env:write` on the resource and
+         *     `env:read` on each group). Groups must be org-level or belong to the
+         *     resource's project and must not be shadowed by a project group with the
+         *     same slug.
+         */
+        put: operations["setAttachedGroups"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listResourceVariables"];
+        put?: never;
+        post: operations["createResourceVariable"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variables/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["exportResourceVariables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variables/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["resourceVariableHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variables/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["importResourceVariables"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/variables/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The variables a deploy would inject into a resource, with their source
+         *     (`env:read`; secrets masked).
+         */
+        get: operations["resolvedResourceVariables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/roles/{role_id}": {
         parameters: {
             query?: never;
@@ -1479,7 +2062,9 @@ export interface paths {
          *     revoked immediately (rejected at the next TLS handshake on every
          *     control-plane instance), a connected agent is told to delete its
          *     identity and stop. Type the server's name to confirm. Workloads on the
-         *     server are not touched.
+         *     server are not touched. A control-plane host cannot be removed (409,
+         *     `reason: control_plane_server`): every agent reaches the control plane
+         *     through it; uninstall the control plane there instead.
          */
         delete: operations["removeServer"];
         options?: never;
@@ -1514,7 +2099,7 @@ export interface paths {
         };
         /**
          * A server's firewall status (`instance:servers`): applied rule set,
-         *     when, and whether the live rules drifted.
+         *     when, whether the live rules drifted, and why the last apply failed.
          */
         get: operations["getServerFirewall"];
         put?: never;
@@ -1552,11 +2137,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Rotates a server's WireGuard key now (`instance:servers`): the
+         * Rotates a server's mesh key now (`instance:servers`). WireGuard: the
          *     `agents` leader runs the staged rotation (new key generated on the
          *     node, peers accept both keys, then switch) without dropping tunnels.
-         *     With Tailscale this re-keys the node instead: it may receive the auth
-         *     key once more (within an hour) and report a new tailnet address.
+         *     Tailscale: no key is rotated (Tailscale manages node keys itself);
+         *     instead the node's recorded tailnet address is released so it may
+         *     report a new one, and for an hour the control plane may hand it the
+         *     stored auth key again (to re-join after a logout).
          */
         post: operations["rotateServerMeshKey"];
         delete?: never;
@@ -1603,6 +2190,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/port-range": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Sets the range assigned host ports come from (`instance:servers`).
+         *     Existing allocations outside it are kept.
+         */
+        put: operations["setServerPortRange"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/ports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every host port Kubeify assigned on a server and what owns it (pool
+         *     read: `instance:servers` or org-level `server:read`; owners are named
+         *     only when the caller can see them).
+         */
+        get: operations["listServerPorts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/setup": {
         parameters: {
             query?: never;
@@ -1618,6 +2246,130 @@ export interface paths {
          *     disabled once an owner exists.
          */
         post: operations["completeSetup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/variable-groups/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a group (`env:read`). */
+        get: operations["getVariableGroup"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a group, its variables and its attachments (`env:write`; type
+         *     its slug).
+         */
+        delete: operations["deleteVariableGroup"];
+        options?: never;
+        head?: never;
+        /** Updates a group (`env:write`). */
+        patch: operations["updateVariableGroup"];
+        trace?: never;
+    };
+    "/api/v1/variable-groups/{group_id}/variables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listGroupVariables"];
+        put?: never;
+        post: operations["createGroupVariable"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/variable-groups/{group_id}/variables/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["exportGroupVariables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/variable-groups/{group_id}/variables/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["groupVariableHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/variable-groups/{group_id}/variables/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["importGroupVariables"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/variables/{variable_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes a variable (`env:write`). */
+        delete: operations["deleteVariable"];
+        options?: never;
+        head?: never;
+        /** Updates a variable (`env:write`; a new revision, recorded in history). */
+        patch: operations["updateVariable"];
+        trace?: never;
+    };
+    "/api/v1/variables/{variable_id}/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reveals a variable's value (`env:read_secret` for secrets; every reveal
+         *     is recorded in the audit log).
+         */
+        post: operations["revealVariable"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1742,6 +2494,19 @@ export interface components {
             prefix: string;
             /** @description `active`, `expired` or `revoked`. */
             status: string;
+        };
+        /** @description The groups attached to a resource. */
+        AttachGroupsRequest: {
+            /**
+             * @description Groups in order (later ones win on name clashes; the resource's own
+             *     variables win over all).
+             */
+            group_ids: string[];
+        };
+        /** @description Attached groups. */
+        AttachedGroups: {
+            /** @description In order. */
+            items: components["schemas"]["VariableGroup"][];
         };
         /** @description Who performed an audited action. */
         AuditActorView: {
@@ -1920,6 +2685,62 @@ export interface components {
             /** @description Must equal the slug of the resource being deleted. */
             confirm: string;
         };
+        /** @description Live container status of a resource. */
+        ContainerList: {
+            /**
+             * Format: date-time
+             * @description When it was reported.
+             */
+            reported_at?: string | null;
+            status?: components["schemas"]["ResourceStatusView"] | null;
+        };
+        /** @description One container of a resource. */
+        ContainerView: {
+            /**
+             * Format: double
+             * @description CPU usage (percent of one core × cores).
+             */
+            cpu_percent: number;
+            /** @description Release it runs. */
+            deployment_id: string;
+            /**
+             * Format: int64
+             * @description Last exit code.
+             */
+            exit_code: number;
+            /** @description `healthy`, `unhealthy`, `starting`, `none`. */
+            health: string;
+            /** @description Short container ID. */
+            id: string;
+            /** @description Image. */
+            image: string;
+            /**
+             * Format: int64
+             * @description Memory in use.
+             */
+            memory_bytes: number;
+            /**
+             * Format: int64
+             * @description Memory limit.
+             */
+            memory_limit_bytes: number;
+            /** @description Container name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Replica index.
+             */
+            replica: number;
+            /**
+             * Format: int32
+             * @description Restarts since creation.
+             */
+            restart_count: number;
+            /** @description Start time. */
+            started_at?: string | null;
+            /** @description `running`, `exited`, `restarting`, ... */
+            state: string;
+        };
         /** @description Create an environment. */
         CreateEnvironmentRequest: {
             /** @description Display name. */
@@ -1930,6 +2751,20 @@ export interface components {
              */
             protected?: boolean;
             /** @description Slug; derived from the name when omitted. */
+            slug?: string | null;
+        };
+        /** @description Create a group. */
+        CreateGroupRequest: {
+            /** @description Description. */
+            description?: string;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Project for a project-level group (omit for org-level).
+             */
+            project_id?: string | null;
+            /** @description Slug (derived from the name when omitted). */
             slug?: string | null;
         };
         /** @description Invite someone by email. */
@@ -2023,6 +2858,27 @@ export interface components {
             /** @description URL key (default: derived from the kind, e.g. `github`). */
             slug?: string | null;
         };
+        /** @description Create a resource. */
+        CreateResourceRequest: {
+            /** @description Description. */
+            description?: string;
+            /** @description Contents of the files listed in `spec.files`. */
+            files?: components["schemas"]["FileContent"][];
+            /** @description Kind (`app`, `service`, `volume`; `database` and `cron` arrive later). */
+            kind: components["schemas"]["ResourceKind"];
+            /** @description Display name. */
+            name: string;
+            /** @description Placement (default: automatic). */
+            placement?: components["schemas"]["Placement"];
+            registry?: components["schemas"]["RegistryCredentials"] | null;
+            /**
+             * @description Slug (unique in the environment; its hostname for other resources).
+             *     Derived from the name when omitted.
+             */
+            slug?: string | null;
+            /** @description Configuration. */
+            spec?: components["schemas"]["ResourceSpec"];
+        };
         /** @description Create an API token. */
         CreateTokenRequest: {
             /**
@@ -2045,6 +2901,22 @@ export interface components {
             permissions?: string[];
             /** @description Re-authentication: a current TOTP code. */
             totp_code?: string | null;
+        };
+        /** @description Create a variable. */
+        CreateVariableRequest: {
+            /** @description Available to builds (default false). */
+            build?: boolean;
+            /** @description Name (`[A-Za-z_][A-Za-z0-9_]*`; `KUBEIFY_` is reserved). */
+            name: string;
+            /** @description Injected at runtime (default true). */
+            runtime?: boolean;
+            /** @description Secret. */
+            secret?: boolean;
+            /**
+             * @description Value (may reference others: `${{ NAME }}`, `${{ environment.NAME }}`,
+             *     `${{ shared.GROUP.NAME }}`, `${{ RESOURCE.NAME }}`; `$${{` is a literal).
+             */
+            value: string;
         };
         /** @description A newly created invite. `token` and `accept_url` are shown only once. */
         CreatedInvite: {
@@ -2115,6 +2987,161 @@ export interface components {
              */
             steps: number;
         };
+        /** @description What a deploy would change. */
+        DeployPreview: {
+            /**
+             * @description Whether deploying would change anything (besides re-resolving the
+             *     image tag).
+             */
+            changed: boolean;
+            /** @description Hash of the configuration a deploy would use now. */
+            config_hash: string;
+            /** @description Hash of the current release (if any). */
+            current_config_hash?: string | null;
+            /**
+             * @description Field-level diff (variable values only with `env:read`; secret
+             *     values never).
+             */
+            diff: unknown;
+        };
+        /** @description A deployment. */
+        Deployment: {
+            /** @description SHA-256 of the configuration snapshot. */
+            config_hash: string;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Whether this is the resource's current release. */
+            current: boolean;
+            /**
+             * Format: int64
+             * @description Duration in seconds (finished deployments).
+             */
+            duration_seconds?: number | null;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /** @description Error code (failures). */
+            error_code?: string | null;
+            /** @description Error message (failures). */
+            error_message?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Image as configured. */
+            image?: string | null;
+            /** @description Image pinned by digest (set once resolved). */
+            image_digest?: string | null;
+            /**
+             * Format: uuid
+             * @description The job running it (progress also streams at `/deployments/{id}/events`).
+             */
+            job_id?: string | null;
+            /** @description After a failure: the previous release kept serving. */
+            kept_previous: boolean;
+            /**
+             * Format: int32
+             * @description Number (per resource).
+             */
+            number: number;
+            /**
+             * Format: uuid
+             * @description The release it runs (itself for deploy/redeploy/rollback).
+             */
+            release_id: string;
+            /**
+             * Format: int32
+             * @description Replicas.
+             */
+            replicas: number;
+            /**
+             * Format: uuid
+             * @description Who started it.
+             */
+            requested_by?: string | null;
+            /** @description Who started it (label). */
+            requested_label: string;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+            /** @description Rollout details (containers, steps). */
+            result?: unknown;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /**
+             * Format: uuid
+             * @description The deployment whose snapshot was reused (redeploy, rollback).
+             */
+            source_deployment_id?: string | null;
+            /** @description Stages with timing. */
+            stages: components["schemas"]["StageView"][];
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /** @description State. */
+            state: components["schemas"]["DeploymentState"];
+            /** @description What started it. */
+            trigger: components["schemas"]["Trigger"];
+        };
+        /** @description A deployment with its configuration snapshot. */
+        DeploymentDetail: {
+            /**
+             * @description Its configuration snapshot (spec, placement, ports, volumes, files;
+             *     variables with non-secret values when the caller has `env:read`,
+             *     names and flags only otherwise; secret values never).
+             */
+            config: unknown;
+            /** @description The deployment. */
+            deployment: components["schemas"]["Deployment"];
+        };
+        /** @description A configuration diff between two deployments. */
+        DeploymentDiff: {
+            /** @description Field-level changes. */
+            diff: unknown;
+            /**
+             * Format: uuid
+             * @description The older deployment (absent for a first release).
+             */
+            from?: string | null;
+            /**
+             * Format: uuid
+             * @description This deployment.
+             */
+            to: string;
+        };
+        /** @description A page of deployments. */
+        DeploymentList: {
+            /** @description Newest first. */
+            items: components["schemas"]["Deployment"][];
+            /**
+             * Format: int32
+             * @description Cursor for the next page.
+             */
+            next_before?: number | null;
+        };
+        /**
+         * @description Lifecycle state of a deployment.
+         * @enum {string}
+         */
+        DeploymentState: "queued" | "building" | "pushing" | "deploying" | "succeeded" | "failed" | "cancelled";
         /** @description Docker Engine facts. */
         DockerFactsView: {
             /** @description API version. */
@@ -2226,6 +3253,13 @@ export interface components {
          * @enum {string}
          */
         ExportFormat: "ndjson" | "csv";
+        /** @description An exported `.env` document. */
+        ExportResult: {
+            /** @description The document. */
+            dotenv: string;
+            /** @description Whether secret values are included. */
+            secrets_included: boolean;
+        };
         /** @description OpenAPI schema of [`FieldError`]. */
         FieldError: {
             /** @description Stable machine code of the failure. */
@@ -2234,6 +3268,56 @@ export interface components {
             field: string;
             /** @description Human-readable explanation. */
             message: string;
+        };
+        /** @description File content supplied with a create/update. */
+        FileContent: {
+            /** @description UTF-8 content (at most 512 KiB). */
+            content: string;
+            /** @description Path (must be listed in `spec.files`). */
+            path: string;
+        };
+        /**
+         * @description A file written into the container (content stored separately,
+         *     encrypted when `secret`).
+         */
+        FileMount: {
+            /**
+             * Format: int32
+             * @description Owner GID inside the container (default 0).
+             */
+            gid?: number;
+            /**
+             * Format: int32
+             * @description Permission bits (octal number as decimal, e.g. `256` for `0400`).
+             *     Default `0400` for secrets, `0444` otherwise.
+             */
+            mode?: number | null;
+            /** @description Absolute path in the container. */
+            path: string;
+            /**
+             * @description Content is a secret: stored encrypted, masked in API responses,
+             *     delivered through a RAM-backed file, never through the environment.
+             */
+            secret?: boolean;
+            /**
+             * Format: int32
+             * @description Owner UID inside the container (default 0).
+             */
+            uid?: number;
+        };
+        /** @description A file mount. */
+        FileView: {
+            /** @description Content (non-secret files only). */
+            content?: string | null;
+            /** @description Path in the container. */
+            path: string;
+            /** @description Secret (content masked; reveal with `POST /resources/{id}/files/reveal`). */
+            secret: boolean;
+            /**
+             * @description Size in bytes (secret files: of the ciphertext's plaintext is not
+             *     disclosed; `null`).
+             */
+            size?: number | null;
         };
         /** @description The host firewall as a node reported it. */
         FirewallReport: {
@@ -2260,6 +3344,11 @@ export interface components {
          * @enum {string}
          */
         FlowMode: "login" | "link";
+        /** @description Groups. */
+        GroupList: {
+            /** @description Org-level first, then by project. */
+            items: components["schemas"]["VariableGroup"][];
+        };
         /** @description One group → role rule. */
         GroupRoleMapping: {
             /** @description Group name as it appears in the groups claim. */
@@ -2271,6 +3360,32 @@ export interface components {
              */
             role: string;
         };
+        /** @description Health check (gates traffic switching during rollouts). */
+        HealthCheck: {
+            /**
+             * Format: int32
+             * @description Seconds between probes (1–300, default 5).
+             */
+            interval_seconds?: number;
+            /** @description The probe. */
+            probe: components["schemas"]["Probe"];
+            /**
+             * Format: int32
+             * @description Consecutive failures that make a replica unhealthy (1–20, default 3).
+             */
+            retries?: number;
+            /**
+             * Format: int32
+             * @description Grace period after start during which failures do not count (0–600,
+             *     default 0).
+             */
+            start_period_seconds?: number;
+            /**
+             * Format: int32
+             * @description Seconds before a probe counts as failed (1–60, default 3).
+             */
+            timeout_seconds?: number;
+        };
         /** @description Liveness response. */
         HealthResponse: {
             /**
@@ -2278,6 +3393,20 @@ export interface components {
              * @example ok
              */
             status: string;
+        };
+        /**
+         * @description A pre- or post-deploy command, run as a one-off container from the
+         *     release's image with its environment, volumes and network.
+         */
+        Hook: {
+            /** @description Program and arguments, e.g. `["sh", "-c", "./migrate up"]`. */
+            command: string[];
+            /**
+             * Format: int32
+             * @description Seconds before the hook is killed and the rollout aborted (1–3600,
+             *     default 300).
+             */
+            timeout_seconds?: number;
         };
         /** @description Host facts collected by the agent (`host_facts` command). */
         HostFactsView: {
@@ -2326,6 +3455,18 @@ export interface components {
              */
             uptime_seconds: number;
         };
+        /**
+         * @description A host directory or file bind-mounted into the container. Blocked by the
+         *     default runtime policy (`block_host_path_mounts`).
+         */
+        HostMount: {
+            /** @description Absolute path on the server. */
+            host_path: string;
+            /** @description Absolute path in the container. */
+            path: string;
+            /** @description Mount read-only. */
+            read_only?: boolean;
+        };
         /** @description A linked identity. */
         IdentityView: {
             /**
@@ -2349,6 +3490,22 @@ export interface components {
             provider: string;
             /** @description Provider name. */
             provider_name: string;
+        };
+        /** @description Import a `.env` document. */
+        ImportRequest: {
+            /** @description Build-time flag for the imported variables. */
+            build?: boolean;
+            /**
+             * @description The document (`NAME=value` lines; quotes, `export` and comments
+             *     accepted).
+             */
+            dotenv: string;
+            /** @description Replace existing variables with the same name (default: skip them). */
+            overwrite?: boolean;
+            /** @description Runtime flag for the imported variables (default true). */
+            runtime?: boolean;
+            /** @description Store new variables as secrets (existing secrets stay secret). */
+            secret?: boolean;
         };
         /** @description One instance permission. */
         InstancePermissionInfo: {
@@ -2604,6 +3761,46 @@ export interface components {
          * @enum {string}
          */
         JoinTokenState: "active" | "used" | "expired" | "revoked";
+        /** @description CPU and memory limits. */
+        Limits: {
+            /**
+             * Format: int32
+             * @description CPU limit per replica in millicores (1000 = one core).
+             */
+            cpu_millicores?: number | null;
+            /**
+             * Format: int32
+             * @description Memory limit per replica in MiB.
+             */
+            memory_mb?: number | null;
+        };
+        /** @description A log line. */
+        LogLineView: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description Text (secret values masked by the agent). */
+            line: string;
+            /**
+             * Format: int32
+             * @description Sequence number.
+             */
+            seq: number;
+            /** @description `system`, `stdout`, `stderr`. */
+            stream: string;
+        };
+        /** @description Deployment log lines. */
+        LogPage: {
+            /** @description Lines. */
+            items: components["schemas"]["LogLineView"][];
+            /**
+             * Format: int32
+             * @description Pass as `after` for more.
+             */
+            next_after: number;
+        };
         /** @description Sign in with email and password. */
         LoginRequest: {
             /** @description Email. */
@@ -2750,6 +3947,13 @@ export interface components {
         MeshSettingsView: {
             /** @description The CIDR can no longer change (a node has an address). */
             cidr_locked: boolean;
+            /**
+             * @description The control endpoint is still public: agents reach it through the
+             *     join address on 443 because no control-plane host has a mesh
+             *     address yet (or there is no mesh). A bootstrap fallback until the
+             *     mesh is up (`docs/decisions.md`, D7 note).
+             */
+            control_endpoint_public: boolean;
             /** @description Control endpoints agents use (mesh addresses of control-plane nodes). */
             control_endpoints: string[];
             /**
@@ -3065,6 +4269,83 @@ export interface components {
              */
             round_trip_ms: number;
         };
+        /** @description Placement in Docker mode (D11: exactly one server per resource). */
+        Placement: {
+            /** @description Labels the server must carry (automatic placement only). */
+            labels?: {
+                [key: string]: string;
+            };
+            /**
+             * Format: uuid
+             * @description Server to run on. Omit to pick one automatically (online, Docker
+             *     running, matching `labels`, most free memory).
+             */
+            server_id?: string | null;
+        };
+        /** @description A port the container listens on. */
+        PortConfig: {
+            /**
+             * Format: int32
+             * @description Container port.
+             */
+            container_port: number;
+            /** @description `tcp` (default) or `udp`. */
+            protocol?: string;
+            publish?: components["schemas"]["Publish"] | null;
+        };
+        /** @description A server's host port range. */
+        PortRangeRequest: {
+            /**
+             * Format: int32
+             * @description Last port (inclusive; at most 50 000 ports).
+             */
+            end: number;
+            /**
+             * Format: int32
+             * @description First port (≥ 1024).
+             */
+            start: number;
+        };
+        /** @description A published port. */
+        PortView: {
+            /**
+             * Format: int32
+             * @description Container port it reaches.
+             */
+            container_port: number;
+            /**
+             * Format: int32
+             * @description Host port on the resource's server.
+             */
+            host_port: number;
+            /** @description `tcp` or `udp`. */
+            protocol: string;
+        };
+        /** @description How a health check probes a replica. */
+        Probe: {
+            /** @description Path (default `/`). */
+            path?: string;
+            /**
+             * Format: int32
+             * @description Container port.
+             */
+            port: number;
+            /** @enum {string} */
+            type: "http";
+        } | {
+            /**
+             * Format: int32
+             * @description Container port.
+             */
+            port: number;
+            /** @enum {string} */
+            type: "tcp";
+        } | {
+            /** @description Program and arguments (no shell unless you call one). */
+            command: string[];
+            /** @enum {string} */
+            type: "command";
+        };
         /** @description RFC 9457 problem details (wire format). */
         Problem: {
             code?: components["schemas"]["ErrorCode"] | null;
@@ -3202,8 +4483,14 @@ export interface components {
              *     until `server.public_base_url` is set.
              */
             redirect_uri?: string | null;
-            /** @description Kind-specific settings. */
+            /** @description Kind-specific settings (empty when `settings_unreadable`). */
             settings: components["schemas"]["ProviderSettings"];
+            /**
+             * @description The stored settings could not be read (written by another version,
+             *     or damaged): the provider cannot be used or edited, and its group
+             *     mapping is never applied. Delete it and configure it again.
+             */
+            settings_unreadable: boolean;
             /** @description URL key. */
             slug: string;
             /**
@@ -3220,6 +4507,14 @@ export interface components {
             name: string;
             /** @description URL key (`/auth/oauth/{slug}/start`). */
             slug: string;
+        };
+        /** @description Publishing a container port on the server's address. */
+        Publish: {
+            /**
+             * Format: int32
+             * @description Host port. Omit to have one assigned from the server's port range.
+             */
+            host_port?: number | null;
         };
         /** @description Configure the mail provider. */
         PutMailRequest: {
@@ -3288,6 +4583,22 @@ export interface components {
          * @enum {string}
          */
         RegistrationMode: "disabled" | "invite_only" | "email_domain" | "open";
+        /** @description Credentials for a private registry. */
+        RegistryCredentials: {
+            /** @description Password or access token (stored encrypted, never returned). */
+            password: string;
+            /** @description Registry host (default: the image's registry). */
+            server?: string | null;
+            /** @description User name. */
+            username: string;
+        };
+        /** @description Registry credentials as shown (never the password). */
+        RegistryView: {
+            /** @description Registry host. */
+            server: string;
+            /** @description User name. */
+            username: string;
+        };
         /** @description Rename a passkey. */
         RenameRequest: {
             /** @description New name. */
@@ -3301,6 +4612,13 @@ export interface components {
              */
             api_key?: string | null;
         };
+        /**
+         * @description Fields of a source type that is not deployable yet (kept opaque so the
+         *     build service can define them).
+         */
+        ReservedSource: {
+            [key: string]: unknown;
+        };
         /** @description Choose a new password with a reset token. */
         ResetPasswordRequest: {
             /**
@@ -3313,6 +4631,245 @@ export interface components {
              * @description The token from the link (`#token=kbr_...`) or from `admin reset`.
              */
             token: string;
+        };
+        /** @description A variable that does not resolve. */
+        ResolveProblem: {
+            /**
+             * @description `reference_cycle`, `reference_unknown`, `reference_invalid`,
+             *     `reference_too_large`.
+             */
+            code: string;
+            /** @description `variables/<NAME>`. */
+            field: string;
+            /** @description What is wrong (names the chain for cycles). */
+            message: string;
+        };
+        /** @description An effective variable of a resource. */
+        ResolvedVariableView: {
+            /** @description Build-time. */
+            build: boolean;
+            /** @description Name. */
+            name: string;
+            /** @description Runtime. */
+            runtime: boolean;
+            /** @description Secret (itself or through a reference). */
+            secret: boolean;
+            /** @description Where the winning definition lives. */
+            source: components["schemas"]["VarSource"];
+            /** @description Final value (`null` for secrets and for values derived from secrets). */
+            value?: string | null;
+        };
+        /** @description The effective variables of a resource. */
+        ResolvedVariables: {
+            /** @description Problems (cycles, unknown references) that would fail a deploy. */
+            errors: components["schemas"]["ResolveProblem"][];
+            /** @description Variables that resolve. */
+            items: components["schemas"]["ResolvedVariableView"][];
+        };
+        /** @description A resource. */
+        Resource: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Current release.
+             */
+            current_deployment_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Soft-deleted at.
+             */
+            deleted_at?: string | null;
+            /** @description Description. */
+            description: string;
+            /** @description `running` or `stopped`. */
+            desired_state: string;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /** @description File mounts. */
+            files: components["schemas"]["FileView"][];
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["ResourceKind"];
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /** @description Requested placement. */
+            placement: components["schemas"]["Placement"];
+            /** @description Published host ports. */
+            ports: components["schemas"]["PortView"][];
+            /**
+             * Format: uuid
+             * @description Project.
+             */
+            project_id: string;
+            /**
+             * Format: date-time
+             * @description Purged after.
+             */
+            purge_after?: string | null;
+            registry?: components["schemas"]["RegistryView"] | null;
+            /**
+             * Format: uuid
+             * @description Server it runs on (D11: exactly one).
+             */
+            server_id?: string | null;
+            /** @description Slug (also its hostname inside the environment). */
+            slug: string;
+            /** @description Configuration. */
+            spec: components["schemas"]["ResourceSpec"];
+            status?: components["schemas"]["ResourceStatusView"] | null;
+            /**
+             * Format: date-time
+             * @description When the status was reported.
+             */
+            status_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /**
+         * @description What a resource is (spec §4).
+         * @enum {string}
+         */
+        ResourceKind: "app" | "database" | "service" | "cron" | "volume";
+        /** @description A list of resources. */
+        ResourceList: {
+            /** @description Resources visible to the caller. */
+            items: components["schemas"]["Resource"][];
+        };
+        /** @description The configuration of a resource. */
+        ResourceSpec: {
+            /** @description Overrides the image's `CMD`. */
+            command?: string[] | null;
+            /**
+             * Format: int32
+             * @description Seconds old replicas keep serving in-flight work after traffic moved
+             *     away from them (0–120, default 2).
+             */
+            drain_seconds?: number;
+            /** @description Overrides the image's `ENTRYPOINT`. */
+            entrypoint?: string[] | null;
+            /** @description File mounts (contents stored separately). */
+            files?: components["schemas"]["FileMount"][];
+            health_check?: components["schemas"]["HealthCheck"] | null;
+            /** @description Host path mounts (blocked by the default runtime policy). */
+            host_mounts?: components["schemas"]["HostMount"][];
+            /**
+             * @description Use the host's network namespace (blocked by the default runtime
+             *     policy).
+             */
+            host_network?: boolean;
+            /**
+             * Format: int32
+             * @description Images kept on the server for rollbacks (1–50, default 5).
+             */
+            keep_images?: number;
+            /**
+             * @description Extra container labels (`kubeify.*`, `com.docker.*` and `traefik.*`
+             *     are reserved).
+             */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description CPU and memory limits per replica. */
+            limits?: components["schemas"]["Limits"];
+            /** @description Container ports. */
+            ports?: components["schemas"]["PortConfig"][];
+            post_deploy?: components["schemas"]["Hook"] | null;
+            pre_deploy?: components["schemas"]["Hook"] | null;
+            /** @description Run privileged (blocked by the default runtime policy). */
+            privileged?: boolean;
+            /**
+             * Format: int32
+             * @description Replicas (0–50, default 1), all on the resource's server (D11).
+             */
+            replicas?: number;
+            /** @description Restart policy. */
+            restart?: components["schemas"]["RestartPolicy"];
+            /** @description How secret variables reach the container. */
+            secret_env?: components["schemas"]["SecretEnvMode"];
+            source?: components["schemas"]["Source"] | null;
+            /**
+             * Format: int32
+             * @description Seconds a replica gets to stop gracefully (1–300, default 10).
+             */
+            stop_grace_seconds?: number;
+            /** @description User (`uid[:gid]` or a name the image knows). */
+            user?: string | null;
+            /** @description Named volumes. */
+            volumes?: components["schemas"]["VolumeMount"][];
+            /** @description Working directory. */
+            working_dir?: string | null;
+        };
+        /** @description Reported status of a resource. */
+        ResourceStatusView: {
+            /** @description Containers. */
+            containers: components["schemas"]["ContainerView"][];
+            /**
+             * Format: int32
+             * @description Replicas wanted.
+             */
+            desired: number;
+            /**
+             * Format: int32
+             * @description Replicas running and not unhealthy.
+             */
+            healthy: number;
+            /**
+             * Format: int32
+             * @description Replicas running.
+             */
+            running: number;
+            /** @description `running`, `degraded`, `failed`, `stopped`. */
+            state: string;
+            /** @description Plain-language summary ("Running, 2 of 2 healthy"). */
+            summary: string;
+        };
+        /**
+         * @description Docker restart policy.
+         * @enum {string}
+         */
+        RestartPolicy: "no" | "always" | "unless_stopped" | "on_failure";
+        /** @description Which file to reveal. */
+        RevealFileRequest: {
+            /** @description Path of a secret file mount. */
+            path: string;
+        };
+        /** @description A revealed file. */
+        RevealedFile: {
+            /** @description Content. */
+            content: string;
+            /** @description Path. */
+            path: string;
+        };
+        /** @description A revealed secret. */
+        RevealedVariable: {
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Name. */
+            name: string;
+            /** @description Value. */
+            value: string;
         };
         /** @description Sign out everywhere. */
         RevokeAllRequest: {
@@ -3383,6 +4940,16 @@ export interface components {
              */
             permissions: string[];
         };
+        /** @description Roll back to a release. */
+        RollbackRequest: {
+            /**
+             * Format: uuid
+             * @description A previous successful deploy/redeploy/rollback of this resource.
+             */
+            deployment_id: string;
+            /** @description Idempotency key. */
+            idempotency_key?: string | null;
+        };
         /** @description Result of a rotation. */
         RotateKeysResponse: {
             /** @description New key versions. */
@@ -3409,6 +4976,25 @@ export interface components {
         RotationRequested: {
             /** @description The rotation starts at the next leader tick (within ~15 s). */
             requested: boolean;
+        };
+        /** @description Scale a resource. */
+        ScaleRequest: {
+            /** @description Idempotency key. */
+            idempotency_key?: string | null;
+            /**
+             * Format: int32
+             * @description Replicas (0–50), all on the resource's server.
+             */
+            replicas: number;
+        };
+        /** @description Result of a scale request. */
+        ScaleResponse: {
+            deployment?: components["schemas"]["Deployment"] | null;
+            /**
+             * Format: int32
+             * @description The new replica count.
+             */
+            replicas: number;
         };
         /**
          * @description Scope level.
@@ -3440,6 +5026,11 @@ export interface components {
             /** @description Level. */
             type: components["schemas"]["ScopeType"];
         };
+        /**
+         * @description How secret environment variables reach the container.
+         * @enum {string}
+         */
+        SecretEnvMode: "env" | "file";
         /**
          * @description Whether secret values are shown or masked.
          * @enum {string}
@@ -3526,7 +5117,9 @@ export interface components {
             id: number;
             /**
              * @description `enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,
-             *     `removed`, `decommissioned`.
+             *     `cert_renew_refused`, `cert_superseded`, `agent_warning`,
+             *     `mesh_key_rejected`, `mesh_endpoint_rejected`,
+             *     `mesh_address_rejected`, `pending_expired`, `removed`.
              */
             kind: string;
             /** @description Plain-language detail. */
@@ -3534,6 +5127,16 @@ export interface components {
         };
         /** @description A server's host firewall as its agent reported it. */
         ServerFirewallView: {
+            /**
+             * @description Agents still reach the control plane over the public route (see
+             *     `MeshSettings.control_endpoint_public`).
+             */
+            control_endpoint_public: boolean;
+            /**
+             * @description Why the agent's last firewall apply failed (it keeps the previous
+             *     rules and retries every 30 s); `null` when the last apply worked.
+             */
+            last_error?: string | null;
             report?: components["schemas"]["FirewallReport"] | null;
             /**
              * Format: date-time
@@ -3548,6 +5151,11 @@ export interface components {
              * @description Revision the node applied last.
              */
             applied_revision: number;
+            /**
+             * @description Agents still reach the control plane over the public route (see
+             *     `MeshSettings.control_endpoint_public`).
+             */
+            control_endpoint_public: boolean;
             /** @description Candidate endpoints reported by the node. */
             endpoints: string[];
             /** @description The node has the current configuration. */
@@ -3584,6 +5192,57 @@ export interface components {
             rotation_requested: boolean;
             /** @description Key rotation stage (`prepared`, `committed`) or `null`. */
             rotation_stage?: string | null;
+        };
+        /** @description A host port on a server and what owns it. */
+        ServerPortView: {
+            /**
+             * Format: int32
+             * @description Container port.
+             */
+            container_port: number;
+            /**
+             * Format: date-time
+             * @description Since.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Its environment (when visible).
+             */
+            environment_id?: string | null;
+            /**
+             * Format: int32
+             * @description Host port.
+             */
+            host_port: number;
+            /** @description Whether the owner is deleted (port held until the purge). */
+            owner_deleted: boolean;
+            /** @description `tcp` or `udp`. */
+            protocol: string;
+            /**
+             * Format: uuid
+             * @description Owning resource (when the caller can see it).
+             */
+            resource_id?: string | null;
+            /** @description Its slug (when visible). */
+            resource_slug?: string | null;
+        };
+        /** @description Host ports of a server. */
+        ServerPorts: {
+            /** @description Allocations. */
+            items: components["schemas"]["ServerPortView"][];
+            /**
+             * Format: int32
+             * @description Range end.
+             */
+            range_end: number;
+            /**
+             * Format: int32
+             * @description Range for assigned ports (inclusive).
+             */
+            range_start: number;
+            /** @description Ports Kubeify never assigns. */
+            reserved: number[];
         };
         /**
          * @description Server state.
@@ -3788,6 +5447,38 @@ export interface components {
             /** @description Username. */
             username?: string | null;
         };
+        /** @description Where a resource's image comes from (spec §5 "Sources"). */
+        Source: {
+            /**
+             * @description Image reference, e.g. `ghcr.io/acme/api:1.4` or
+             *     `nginx@sha256:...`.
+             */
+            image: string;
+            /** @enum {string} */
+            type: "image";
+        } | (components["schemas"]["ReservedSource"] & {
+            /** @enum {string} */
+            type: "dockerfile";
+        }) | (components["schemas"]["ReservedSource"] & {
+            /** @enum {string} */
+            type: "compose";
+        }) | (components["schemas"]["ReservedSource"] & {
+            /** @enum {string} */
+            type: "git";
+        });
+        /** @description One pipeline stage. */
+        StageView: {
+            /** @description Finished. */
+            finished_at?: string | null;
+            /** @description Last message. */
+            message: string;
+            /** @description `queued`, `build`, `push`, `roll_out`, `healthy`. */
+            stage: string;
+            /** @description Started. */
+            started_at?: string | null;
+            /** @description `pending`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`. */
+            state: string;
+        };
         /** @description Status reply. */
         StatusReply: {
             /** @description What happened. */
@@ -3837,6 +5528,19 @@ export interface components {
             /** @description Base32 secret (for manual entry). */
             secret: string;
         };
+        /**
+         * @description What started a deployment.
+         * @enum {string}
+         */
+        Trigger: "deploy" | "redeploy" | "rollback" | "restart" | "stop" | "start" | "scale";
+        /** @description Options of a trigger. */
+        TriggerRequest: {
+            /**
+             * @description Repeating a request with the same key returns the deployment it
+             *     created instead of starting another.
+             */
+            idempotency_key?: string | null;
+        };
         /** @description Two-factor status. */
         TwoFactorView: {
             /** @description TOTP or at least one passkey. */
@@ -3877,6 +5581,15 @@ export interface components {
             /** @description Protected; changing it requires `settings:manage`. */
             protected?: boolean | null;
             /** @description Slug. */
+            slug?: string | null;
+        };
+        /** @description Change a group. */
+        UpdateGroupRequest: {
+            /** @description Description. */
+            description?: string | null;
+            /** @description Name. */
+            name?: string | null;
+            /** @description Slug (references `${{ shared.<old>.X }}` must be updated by hand). */
             slug?: string | null;
         };
         /** @description Change instance settings (omitted fields unchanged). */
@@ -3955,6 +5668,22 @@ export interface components {
             /** @description URL key (changes the redirect URI). */
             slug?: string | null;
         };
+        /**
+         * @description Change a resource (omitted fields unchanged; `spec` is replaced as a
+         *     whole). Changes take effect with the next deploy.
+         */
+        UpdateResourceRequest: {
+            /** @description Description. */
+            description?: string | null;
+            /** @description New contents for files listed in the spec. */
+            files?: components["schemas"]["FileContent"][];
+            /** @description Display name. */
+            name?: string | null;
+            placement?: components["schemas"]["Placement"] | null;
+            /** @description Slug. */
+            slug?: string | null;
+            spec?: components["schemas"]["ResourceSpec"] | null;
+        };
         /** @description Change a server's name or labels (omitted fields unchanged). */
         UpdateServerRequest: {
             /** @description Replaces all labels. */
@@ -3963,6 +5692,180 @@ export interface components {
             } | null;
             /** @description New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool). */
             name?: string | null;
+        };
+        /** @description Change a variable (omitted fields unchanged). */
+        UpdateVariableRequest: {
+            /** @description Build-time flag. */
+            build?: boolean | null;
+            /** @description New name. */
+            name?: string | null;
+            /** @description Runtime flag. */
+            runtime?: boolean | null;
+            /** @description Secret flag. */
+            secret?: boolean | null;
+            /** @description New value (required when turning a secret into a non-secret). */
+            value?: string | null;
+        };
+        /** @description Where a variable is defined. */
+        VarSource: {
+            /** @enum {string} */
+            kind: "builtin";
+        } | {
+            /** @enum {string} */
+            kind: "environment";
+        } | {
+            /** @enum {string} */
+            kind: "group";
+            /** @description Group slug. */
+            slug: string;
+        } | {
+            /** @enum {string} */
+            kind: "resource";
+        };
+        /**
+         * @description A variable (secret values are always masked here; reveal them with
+         *     `POST /variables/{id}/reveal`).
+         */
+        Variable: {
+            /** @description Available to builds. */
+            build: boolean;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Name. */
+            name: string;
+            /** @description Owner. */
+            owner: components["schemas"]["VariableOwnerView"];
+            /** @description References made by the value (non-secrets only). */
+            references: string[];
+            /** @description Injected into running containers. */
+            runtime: boolean;
+            /**
+             * @description Secret: encrypted at rest, masked, revealed only with
+             *     `env:read_secret` (audited).
+             */
+            secret: boolean;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+            /**
+             * Format: uuid
+             * @description Last writer.
+             */
+            updated_by?: string | null;
+            /** @description Value (`null` for secrets). */
+            value?: string | null;
+        };
+        /** @description One change. */
+        VariableChangeView: {
+            /** @description `create`, `update`, `delete`. */
+            action: string;
+            /** @description Who (label). */
+            actor_label: string;
+            /**
+             * Format: uuid
+             * @description Who.
+             */
+            actor_user_id?: string | null;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description Flags after the change. */
+            flags: unknown;
+            /**
+             * Format: int64
+             * @description Sequence.
+             */
+            id: number;
+            /** @description Variable name. */
+            name: string;
+            /** @description Value after (non-secrets). */
+            new_value?: string | null;
+            /** @description Value before (non-secrets). */
+            old_value?: string | null;
+            /** @description Secret (values then omitted). */
+            secret: boolean;
+        };
+        /** @description A shared variable group. */
+        VariableGroup: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Description. */
+            description: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: uuid
+             * @description Project (`null`: org-level).
+             */
+            project_id?: string | null;
+            /**
+             * @description Slug (`${{ shared.<slug>.NAME }}`; a project group shadows an org
+             *     group with the same slug).
+             */
+            slug: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /** @description A page of changes. */
+        VariableHistory: {
+            /** @description Newest first. */
+            items: components["schemas"]["VariableChangeView"][];
+        };
+        /** @description Variables of an owner. */
+        VariableList: {
+            /** @description By name. */
+            items: components["schemas"]["Variable"][];
+        };
+        /** @description Where a variable is defined. */
+        VariableOwnerView: {
+            /**
+             * Format: uuid
+             * @description Its ID.
+             */
+            id: string;
+            /** @description `environment`, `resource` or `group`. */
+            kind: string;
+        };
+        /**
+         * @description A change with what resolution found wrong elsewhere (unknown
+         *     references are allowed until deploy time).
+         */
+        VariableWriteResult: {
+            /** @description The variable(s) written. */
+            items: components["schemas"]["Variable"][];
+            /**
+             * @description Problems resolution reports now (e.g. references to variables that
+             *     do not exist yet); a deploy fails until they are fixed.
+             */
+            warnings: string[];
         };
         /** @description Build information. */
         VersionResponse: {
@@ -3981,6 +5884,21 @@ export interface components {
              */
             version: string;
         };
+        /** @description A named volume mounted into the container. */
+        VolumeMount: {
+            /**
+             * @description Volume name (a slug). With `shared`, the slug of a `volume`
+             *     resource in the same environment (and on the same server);
+             *     otherwise a volume private to this resource.
+             */
+            name: string;
+            /** @description Absolute path in the container. */
+            path: string;
+            /** @description Mount read-only. */
+            read_only?: boolean;
+            /** @description Mount a `volume` resource instead of a private volume. */
+            shared?: boolean;
+        };
     };
     responses: never;
     parameters: never;
@@ -3993,6 +5911,8 @@ export type SchemaAccepted = components['schemas']['Accepted'];
 export type SchemaAccountView = components['schemas']['AccountView'];
 export type SchemaAddMemberRequest = components['schemas']['AddMemberRequest'];
 export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
+export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsRequest'];
+export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
 export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
@@ -4006,19 +5926,30 @@ export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest']
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
 export type SchemaConfirmRequest = components['schemas']['ConfirmRequest'];
+export type SchemaContainerList = components['schemas']['ContainerList'];
+export type SchemaContainerView = components['schemas']['ContainerView'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
+export type SchemaCreateGroupRequest = components['schemas']['CreateGroupRequest'];
 export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
 export type SchemaCreateJoinTokenRequest = components['schemas']['CreateJoinTokenRequest'];
 export type SchemaCreateOrgRequest = components['schemas']['CreateOrgRequest'];
 export type SchemaCreateProjectRequest = components['schemas']['CreateProjectRequest'];
 export type SchemaCreateProviderRequest = components['schemas']['CreateProviderRequest'];
+export type SchemaCreateResourceRequest = components['schemas']['CreateResourceRequest'];
 export type SchemaCreateTokenRequest = components['schemas']['CreateTokenRequest'];
+export type SchemaCreateVariableRequest = components['schemas']['CreateVariableRequest'];
 export type SchemaCreatedInvite = components['schemas']['CreatedInvite'];
 export type SchemaCreatedJoinToken = components['schemas']['CreatedJoinToken'];
 export type SchemaCreatedToken = components['schemas']['CreatedToken'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
+export type SchemaDeployPreview = components['schemas']['DeployPreview'];
+export type SchemaDeployment = components['schemas']['Deployment'];
+export type SchemaDeploymentDetail = components['schemas']['DeploymentDetail'];
+export type SchemaDeploymentDiff = components['schemas']['DeploymentDiff'];
+export type SchemaDeploymentList = components['schemas']['DeploymentList'];
+export type SchemaDeploymentState = components['schemas']['DeploymentState'];
 export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
 export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
@@ -4027,13 +5958,22 @@ export type SchemaEnvironment = components['schemas']['Environment'];
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
+export type SchemaExportResult = components['schemas']['ExportResult'];
 export type SchemaFieldError = components['schemas']['FieldError'];
+export type SchemaFileContent = components['schemas']['FileContent'];
+export type SchemaFileMount = components['schemas']['FileMount'];
+export type SchemaFileView = components['schemas']['FileView'];
 export type SchemaFirewallReport = components['schemas']['FirewallReport'];
 export type SchemaFlowMode = components['schemas']['FlowMode'];
+export type SchemaGroupList = components['schemas']['GroupList'];
 export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
+export type SchemaHealthCheck = components['schemas']['HealthCheck'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
+export type SchemaHook = components['schemas']['Hook'];
 export type SchemaHostFactsView = components['schemas']['HostFactsView'];
+export type SchemaHostMount = components['schemas']['HostMount'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
+export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
 export type SchemaInvite = components['schemas']['Invite'];
@@ -4044,6 +5984,9 @@ export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
+export type SchemaLimits = components['schemas']['Limits'];
+export type SchemaLogLineView = components['schemas']['LogLineView'];
+export type SchemaLogPage = components['schemas']['LogPage'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
@@ -4071,6 +6014,11 @@ export type SchemaPeerReport = components['schemas']['PeerReport'];
 export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog'];
 export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
 export type SchemaPingResult = components['schemas']['PingResult'];
+export type SchemaPlacement = components['schemas']['Placement'];
+export type SchemaPortConfig = components['schemas']['PortConfig'];
+export type SchemaPortRangeRequest = components['schemas']['PortRangeRequest'];
+export type SchemaPortView = components['schemas']['PortView'];
+export type SchemaProbe = components['schemas']['Probe'];
 export type SchemaProblem = components['schemas']['Problem'];
 export type SchemaProject = components['schemas']['Project'];
 export type SchemaProjectDetail = components['schemas']['ProjectDetail'];
@@ -4079,6 +6027,7 @@ export type SchemaProviderKind = components['schemas']['ProviderKind'];
 export type SchemaProviderSettings = components['schemas']['ProviderSettings'];
 export type SchemaProviderView = components['schemas']['ProviderView'];
 export type SchemaPublicProvider = components['schemas']['PublicProvider'];
+export type SchemaPublish = components['schemas']['Publish'];
 export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
@@ -4087,26 +6036,47 @@ export type SchemaRecoveryCodes = components['schemas']['RecoveryCodes'];
 export type SchemaRegisterPasskeyRequest = components['schemas']['RegisterPasskeyRequest'];
 export type SchemaRegisteredPasskey = components['schemas']['RegisteredPasskey'];
 export type SchemaRegistrationMode = components['schemas']['RegistrationMode'];
+export type SchemaRegistryCredentials = components['schemas']['RegistryCredentials'];
+export type SchemaRegistryView = components['schemas']['RegistryView'];
 export type SchemaRenameRequest = components['schemas']['RenameRequest'];
 export type SchemaResendInput = components['schemas']['ResendInput'];
+export type SchemaReservedSource = components['schemas']['ReservedSource'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
+export type SchemaResolveProblem = components['schemas']['ResolveProblem'];
+export type SchemaResolvedVariableView = components['schemas']['ResolvedVariableView'];
+export type SchemaResolvedVariables = components['schemas']['ResolvedVariables'];
+export type SchemaResource = components['schemas']['Resource'];
+export type SchemaResourceKind = components['schemas']['ResourceKind'];
+export type SchemaResourceList = components['schemas']['ResourceList'];
+export type SchemaResourceSpec = components['schemas']['ResourceSpec'];
+export type SchemaResourceStatusView = components['schemas']['ResourceStatusView'];
+export type SchemaRestartPolicy = components['schemas']['RestartPolicy'];
+export type SchemaRevealFileRequest = components['schemas']['RevealFileRequest'];
+export type SchemaRevealedFile = components['schemas']['RevealedFile'];
+export type SchemaRevealedVariable = components['schemas']['RevealedVariable'];
 export type SchemaRevokeAllRequest = components['schemas']['RevokeAllRequest'];
 export type SchemaRevokedCount = components['schemas']['RevokedCount'];
 export type SchemaRole = components['schemas']['Role'];
 export type SchemaRoleList = components['schemas']['RoleList'];
 export type SchemaRoleRequest = components['schemas']['RoleRequest'];
+export type SchemaRollbackRequest = components['schemas']['RollbackRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
 export type SchemaRotatedKey = components['schemas']['RotatedKey'];
 export type SchemaRotatedReply = components['schemas']['RotatedReply'];
 export type SchemaRotationRequested = components['schemas']['RotationRequested'];
+export type SchemaScaleRequest = components['schemas']['ScaleRequest'];
+export type SchemaScaleResponse = components['schemas']['ScaleResponse'];
 export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
 export type SchemaScopeType = components['schemas']['ScopeType'];
 export type SchemaScopeView = components['schemas']['ScopeView'];
+export type SchemaSecretEnvMode = components['schemas']['SecretEnvMode'];
 export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
 export type SchemaServer = components['schemas']['Server'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
+export type SchemaServerPortView = components['schemas']['ServerPortView'];
+export type SchemaServerPorts = components['schemas']['ServerPorts'];
 export type SchemaServerState = components['schemas']['ServerState'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
@@ -4119,6 +6089,8 @@ export type SchemaSignupRequest = components['schemas']['SignupRequest'];
 export type SchemaSmtpInput = components['schemas']['SmtpInput'];
 export type SchemaSmtpSecurity = components['schemas']['SmtpSecurity'];
 export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
+export type SchemaSource = components['schemas']['Source'];
+export type SchemaStageView = components['schemas']['StageView'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
@@ -4127,17 +6099,31 @@ export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
 export type SchemaTotpConfirmRequest = components['schemas']['TotpConfirmRequest'];
 export type SchemaTotpEnrollment = components['schemas']['TotpEnrollment'];
+export type SchemaTrigger = components['schemas']['Trigger'];
+export type SchemaTriggerRequest = components['schemas']['TriggerRequest'];
 export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
 export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
+export type SchemaUpdateGroupRequest = components['schemas']['UpdateGroupRequest'];
 export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
 export type SchemaUpdateMeshSettingsRequest = components['schemas']['UpdateMeshSettingsRequest'];
 export type SchemaUpdateOrgRequest = components['schemas']['UpdateOrgRequest'];
 export type SchemaUpdateProjectRequest = components['schemas']['UpdateProjectRequest'];
 export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderRequest'];
+export type SchemaUpdateResourceRequest = components['schemas']['UpdateResourceRequest'];
 export type SchemaUpdateServerRequest = components['schemas']['UpdateServerRequest'];
+export type SchemaUpdateVariableRequest = components['schemas']['UpdateVariableRequest'];
+export type SchemaVarSource = components['schemas']['VarSource'];
+export type SchemaVariable = components['schemas']['Variable'];
+export type SchemaVariableChangeView = components['schemas']['VariableChangeView'];
+export type SchemaVariableGroup = components['schemas']['VariableGroup'];
+export type SchemaVariableHistory = components['schemas']['VariableHistory'];
+export type SchemaVariableList = components['schemas']['VariableList'];
+export type SchemaVariableOwnerView = components['schemas']['VariableOwnerView'];
+export type SchemaVariableWriteResult = components['schemas']['VariableWriteResult'];
 export type SchemaVersionResponse = components['schemas']['VersionResponse'];
+export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type $defs = Record<string, never>;
 export interface operations {
     resendVerification: {
@@ -4678,6 +6664,199 @@ export interface operations {
             };
         };
     };
+    getDeployment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The deployment. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentDetail"];
+                };
+            };
+            /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelDeployment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested (or done). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing deploy:cancel. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already finished. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    diffDeployment: {
+        parameters: {
+            query?: {
+                /** @description Compare with this deployment (default: the release before it). */
+                against?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The diff. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentDiff"];
+                };
+            };
+            /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deploymentEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket; messages are `DeploymentStreamMessage` JSON text frames. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Cross-origin handshake. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deploymentLogs: {
+        parameters: {
+            query?: {
+                /** @description Lines after this sequence number. */
+                after?: number;
+                /** @description At most this many lines (1–5000, default 1000). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lines. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogPage"];
+                };
+            };
+            /** @description Missing log:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     enqueueDemoJob: {
         parameters: {
             query?: never;
@@ -4844,6 +7023,95 @@ export interface operations {
             };
         };
     };
+    listResources: {
+        parameters: {
+            query?: {
+                /** @description List soft-deleted resources instead. */
+                deleted?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resources. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceList"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateResourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description Missing resource:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken, no server available, or a host port conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     restoreEnvironment: {
         parameters: {
             query?: never;
@@ -4876,6 +7144,221 @@ export interface operations {
             };
             /** @description Its slug was reused meanwhile. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listEnvironmentVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description an environment */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Variables. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableList"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createEnvironmentVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description an environment */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVariableRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportEnvironmentVariables: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Include secret values (`env:read_secret`; audited). Otherwise
+                 *     secrets are exported as `NAME=` with a `# secret` comment.
+                 */
+                reveal?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description an environment */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The document. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportResult"];
+                };
+            };
+            /** @description Missing env:read (or env:read_secret with reveal). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    environmentVariableHistory: {
+        parameters: {
+            query?: {
+                /** @description Entries before this ID. */
+                before?: number;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description an environment */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Changes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableHistory"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importEnvironmentVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description an environment */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid document or a reference cycle. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7691,6 +10174,92 @@ export interface operations {
             };
         };
     };
+    listVariableGroups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Groups. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupList"];
+                };
+            };
+            /** @description No such org. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createVariableGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableGroup"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken at that level. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getPermissionCatalog: {
         parameters: {
             query?: never;
@@ -8010,6 +10579,1121 @@ export interface operations {
             };
         };
     };
+    getResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resource. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted (restorable until purge_after). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description Missing resource:delete. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateResourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken, port conflict, or moving a running resource. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listResourceContainers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Containers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContainerList"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deployResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing deploy:create, or blocked by the runtime policy (`policy_violation` names the rule). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, or nothing to act on. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration (e.g. a variable reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    previewDeploy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The diff. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeployPreview"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration does not resolve (e.g. a reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDeployments: {
+        parameters: {
+            query?: {
+                /** @description Only deployments numbered below this (paging). */
+                before?: number;
+                /** @description Page size (1–100, default 25). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deployments. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentList"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revealResourceFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevealFileRequest"];
+            };
+        };
+        responses: {
+            /** @description The content. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevealedFile"];
+                };
+            };
+            /** @description Missing env:read_secret. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    redeployResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing deploy:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, or nothing to act on. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration (e.g. a variable reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setRegistryCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegistryCredentials"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteRegistryCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restartResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, or nothing to act on. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration (e.g. a variable reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restored (stopped). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Resource"];
+                };
+            };
+            /** @description No such deleted resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its slug was reused meanwhile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rollbackResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing deploy:rollback. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such deployment of this resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a successful release, or a deployment is in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scaleResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScaleRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or stored for the next deploy). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScaleResponse"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid replica count. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    startResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, or nothing to act on. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration (e.g. a variable reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stopResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriggerRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued (or the deployment an idempotency key already created). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Deployment"];
+                };
+            };
+            /** @description Missing resource:operate. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress, or nothing to act on. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration (e.g. a variable reference cycle). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAttachedGroups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Attached groups. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedGroups"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setAttachedGroups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachGroupsRequest"];
+            };
+        };
+        responses: {
+            /** @description Attached. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedGroups"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A group cannot be attached here, or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listResourceVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a resource */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Variables. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableList"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createResourceVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a resource */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVariableRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportResourceVariables: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Include secret values (`env:read_secret`; audited). Otherwise
+                 *     secrets are exported as `NAME=` with a `# secret` comment.
+                 */
+                reveal?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description a resource */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The document. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportResult"];
+                };
+            };
+            /** @description Missing env:read (or env:read_secret with reveal). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resourceVariableHistory: {
+        parameters: {
+            query?: {
+                /** @description Entries before this ID. */
+                before?: number;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description a resource */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Changes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableHistory"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importResourceVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a resource */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid document or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resolvedResourceVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Effective variables. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolvedVariables"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getRole: {
         parameters: {
             query?: never;
@@ -8224,6 +11908,15 @@ export interface operations {
             };
             /** @description Unknown or already removed. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A control-plane host (`reason: control_plane_server`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8550,6 +12243,92 @@ export interface operations {
             };
         };
     };
+    setServerPortRange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PortRangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerPorts"];
+                };
+            };
+            /** @description Missing instance:servers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listServerPorts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Allocations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerPorts"];
+                };
+            };
+            /** @description No access to the server pool. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getSetupStatus: {
         parameters: {
             query?: never;
@@ -8630,6 +12409,466 @@ export interface operations {
             };
             /** @description Rate limited or locked. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getVariableGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Group ID */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The group. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableGroup"];
+                };
+            };
+            /** @description No such group (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteVariableGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Group ID */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateVariableGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Group ID */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableGroup"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGroupVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a shared variable group */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Variables. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableList"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createGroupVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a shared variable group */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVariableRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportGroupVariables: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Include secret values (`env:read_secret`; audited). Otherwise
+                 *     secrets are exported as `NAME=` with a `# secret` comment.
+                 */
+                reveal?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description a shared variable group */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The document. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportResult"];
+                };
+            };
+            /** @description Missing env:read (or env:read_secret with reveal). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    groupVariableHistory: {
+        parameters: {
+            query?: {
+                /** @description Entries before this ID. */
+                before?: number;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description a shared variable group */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Changes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableHistory"];
+                };
+            };
+            /** @description Missing env:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importGroupVariables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description a shared variable group */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid document or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Variable ID */
+                variable_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Other variables would form a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Variable ID */
+                variable_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateVariableRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VariableWriteResult"];
+                };
+            };
+            /** @description Missing env:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The new name exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input or a reference cycle. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revealVariable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Variable ID */
+                variable_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The value. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevealedVariable"];
+                };
+            };
+            /** @description Missing env:read_secret. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

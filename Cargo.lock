@@ -2378,6 +2378,7 @@ dependencies = [
  "bollard",
  "clap",
  "curve25519-dalek",
+ "futures",
  "getrandom 0.3.4",
  "http",
  "hyper-util",
@@ -2451,6 +2452,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
+ "utoipa",
  "uuid",
  "zeroize",
 ]

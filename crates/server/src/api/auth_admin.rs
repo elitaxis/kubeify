@@ -163,8 +163,12 @@ pub struct ProviderView {
     pub client_id: String,
     /// Whether a client secret is stored.
     pub client_secret_set: bool,
-    /// Kind-specific settings.
+    /// Kind-specific settings (empty when `settings_unreadable`).
     pub settings: ProviderSettings,
+    /// The stored settings could not be read (written by another version,
+    /// or damaged): the provider cannot be used or edited, and its group
+    /// mapping is never applied. Delete it and configure it again.
+    pub settings_unreadable: bool,
     /// Register this redirect (callback) URI at the provider. Absent
     /// until `server.public_base_url` is set.
     pub redirect_uri: Option<String>,
@@ -187,6 +191,30 @@ fn provider_kind(r: &ProviderRow) -> Result<ProviderKind, ApiError> {
 }
 
 fn provider_view(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiError> {
+    let settings = oauth::stored_settings(r)?;
+    view_with(state, r, settings, false)
+}
+
+/// For reading (list, get): a provider whose settings cannot be read is
+/// still shown, flagged `settings_unreadable` (so it can be deleted)
+/// instead of failing the whole list. Everything that acts on the
+/// settings keeps failing closed ([`oauth::stored_settings`]).
+fn provider_listing(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiError> {
+    match oauth::stored_settings(r) {
+        Ok(settings) => view_with(state, r, settings, false),
+        Err(_) => {
+            tracing::warn!(provider = %r.slug, "stored sign-in provider settings are unreadable");
+            view_with(state, r, ProviderSettings::default(), true)
+        }
+    }
+}
+
+fn view_with(
+    state: &AppState,
+    r: &ProviderRow,
+    settings: ProviderSettings,
+    settings_unreadable: bool,
+) -> Result<ProviderView, ApiError> {
     Ok(ProviderView {
         id: r.id.as_uuid(),
         kind: provider_kind(r)?,
@@ -195,7 +223,8 @@ fn provider_view(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiE
         enabled: r.enabled,
         client_id: r.client_id.clone(),
         client_secret_set: r.client_secret.is_some(),
-        settings: oauth::stored_settings(r)?,
+        settings,
+        settings_unreadable,
         redirect_uri: oauth::redirect_uri(state, &r.slug),
         created_at: r.created_at,
         updated_at: r.updated_at,
@@ -219,7 +248,7 @@ pub async fn list_providers(
         db::list_providers(&state.pool)
             .await?
             .iter()
-            .map(|r| provider_view(&state, r))
+            .map(|r| provider_listing(&state, r))
             .collect::<Result<_, _>>()?,
     ))
 }
@@ -254,7 +283,7 @@ pub async fn get_provider(
 ) -> Result<Json<ProviderView>, ApiError> {
     caller.authorize_instance(InstancePermission::AuthProviders)?;
     let row = load(&state, id).await?;
-    provider_view(&state, &row).map(Json)
+    provider_listing(&state, &row).map(Json)
 }
 
 /// Configure a new provider.
