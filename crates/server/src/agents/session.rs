@@ -167,10 +167,12 @@ impl SessionHandle {
         }
     }
 
-    fn route(&self, request_id: &str, frame: Frame) {
+    /// Routes a frame to its request. Returns false when no request on this
+    /// stream is waiting for it.
+    fn route(&self, request_id: &str, frame: Frame) -> bool {
         let terminal = matches!(frame, Frame::Result(_));
         let Ok(mut r) = self.requests.lock() else {
-            return;
+            return false;
         };
         match r.get(request_id) {
             Some(tx) => {
@@ -178,9 +180,11 @@ impl SessionHandle {
                 if terminal {
                     r.remove(request_id);
                 }
+                true
             }
             None => {
-                tracing::debug!(server = %self.server_id, request_id, "frame for an unknown request")
+                tracing::debug!(server = %self.server_id, request_id, "frame for an unknown request");
+                false
             }
         }
     }
@@ -288,6 +292,25 @@ impl pb::agent_control_server::AgentControl for ControlService {
             agent_version = %hello.agent.as_ref().map(|a| a.agent_version.as_str()).unwrap_or(""),
             "agent connected"
         );
+        // The address the control plane sees the node connect from (PROXY
+        // header or TCP peer) is what peers should prefer for its endpoint.
+        let observer = hub.clone();
+        let ip = info.remote.ip();
+        tokio::spawn(async move {
+            let r = async {
+                let mut tx = observer.pool().begin().await.map_err(DbError::from)?;
+                observer
+                    .mesh()
+                    .observe_address(&mut tx, server_id, ip)
+                    .await?;
+                tx.commit().await.map_err(DbError::from)?;
+                Ok::<(), super::mesh::MeshError>(())
+            }
+            .await;
+            if let Err(e) = r {
+                tracing::debug!(server = %server_id, error = %e, "cannot record the agent's address");
+            }
+        });
         tokio::spawn(run(hub, handle, inbound, opened));
         let closer = rx;
         Ok(Response::new(Box::pin(ReceiverStream::new(closer))))
@@ -298,9 +321,47 @@ impl pb::agent_control_server::AgentControl for ControlService {
         request: Request<pb::RenewCertificateRequest>,
     ) -> Result<Response<pb::EnrollResponse>, Status> {
         let (info, server_id) = peer(&request)?;
-        let req = request.into_inner();
         let hub = &self.hub;
+        if hub.is_revoked(server_id) {
+            return Err(Status::permission_denied("this server was removed"));
+        }
+        if let Err(retry) = hub.renew_limiter.check(&server_id) {
+            tracing::warn!(server = %server_id, "certificate renewal rate limited");
+            return Err(Status::resource_exhausted(format!(
+                "too many certificate renewals; retry in {retry} s"
+            )));
+        }
+        let presented = info
+            .cert_fingerprint
+            .ok_or_else(|| Status::unauthenticated("no verified client certificate"))?;
+        let req = request.into_inner();
         let now = time::OffsetDateTime::now_utc();
+        let mut tx = hub.pool().begin().await.map_err(internal)?;
+        let server = db::lock_server(&mut tx, server_id)
+            .await
+            .map_err(internal)?
+            .filter(|s| s.removed_at.is_none())
+            .ok_or_else(|| Status::permission_denied("this server was removed"))?;
+        // Only the server's current certificate may renew — or the one a
+        // renewal just replaced, for a short while (the agent may not have
+        // stored the new certificate). A superseded certificate (e.g. a
+        // copy taken from the host earlier) cannot mint new ones.
+        let presented = db::certificate_by_fingerprint(&mut *tx, server_id, &presented)
+            .await
+            .map_err(internal)?;
+        let latest = db::latest_certificates(&mut *tx, server_id)
+            .await
+            .map_err(internal)?;
+        if let Err(why) = renewal_allowed(
+            presented.as_ref(),
+            server.cert_serial.as_deref(),
+            &latest,
+            now,
+        ) {
+            drop(tx);
+            refuse_renewal(hub, server_id, &server.name, &info, presented.as_ref(), why).await;
+            return Err(Status::failed_precondition(why));
+        }
         let issued = hub
             .ca()
             .issue_node(
@@ -313,12 +374,6 @@ impl pb::agent_control_server::AgentControl for ControlService {
                 crate::ca::CaError::BadCsr(m) => Status::invalid_argument(m),
                 other => internal(other),
             })?;
-        let mut tx = hub.pool().begin().await.map_err(internal)?;
-        let server = db::lock_server(&mut tx, server_id)
-            .await
-            .map_err(internal)?
-            .filter(|s| s.removed_at.is_none())
-            .ok_or_else(|| Status::permission_denied("this server was removed"))?;
         db::record_certificate(
             &mut tx,
             &db::NewServerCertificate {
@@ -350,6 +405,7 @@ impl pb::agent_control_server::AgentControl for ControlService {
             )
             .metadata(serde_json::json!({
                 "serial": issued.serial,
+                "previous_serial": presented.as_ref().map(|c| c.serial.clone()),
                 "not_after": issued.not_after.unix_timestamp(),
                 "peer": info.remote.ip().to_string(),
             })),
@@ -368,6 +424,81 @@ impl pb::agent_control_server::AgentControl for ControlService {
             mesh: None,
             control_server_name: CONTROL_SERVER_NAME.to_owned(),
         }))
+    }
+}
+
+/// Whether the presented certificate may renew: it is the server's current
+/// certificate, or the one the latest renewal replaced and that renewal is
+/// younger than [`super::RENEW_PREVIOUS_GRACE`].
+fn renewal_allowed(
+    presented: Option<&db::IssuedCertificate>,
+    current_serial: Option<&str>,
+    latest: &[db::IssuedCertificate],
+    now: time::OffsetDateTime,
+) -> Result<(), &'static str> {
+    let Some(p) = presented else {
+        return Err("this certificate is not on record for this server");
+    };
+    if current_serial == Some(p.serial.as_str()) {
+        return Ok(());
+    }
+    let grace =
+        time::Duration::try_from(super::RENEW_PREVIOUS_GRACE).unwrap_or(time::Duration::ZERO);
+    match latest {
+        [newest, previous, ..]
+            if current_serial == Some(newest.serial.as_str())
+                && previous.serial == p.serial
+                && now - newest.issued_at <= grace =>
+        {
+            Ok(())
+        }
+        _ => Err("this certificate was superseded by a newer one and can no longer be renewed"),
+    }
+}
+
+/// Records a refused renewal (security event + audit).
+async fn refuse_renewal(
+    hub: &AgentHub,
+    server: ServerId,
+    name: &str,
+    info: &PeerInfo,
+    presented: Option<&db::IssuedCertificate>,
+    why: &str,
+) {
+    tracing::warn!(server = %server, peer = %info.remote, reason = why,
+        "refused a certificate renewal with a superseded certificate");
+    let r = async {
+        let mut tx = hub.pool().begin().await?;
+        db::insert_event(
+            &mut *tx,
+            server,
+            "cert_renew_refused",
+            &format!(
+                "refused a certificate renewal from {}: {why}",
+                info.remote.ip()
+            ),
+            Some(hub.instance_id()),
+        )
+        .await?;
+        crate::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "server.certificate_renew_denied",
+                AuditTarget::instance("server", Some(server.to_string()), name),
+            )
+            .metadata(serde_json::json!({
+                "presented_serial": presented.map(|c| c.serial.clone()),
+                "reason": why,
+                "peer": info.remote.ip().to_string(),
+            })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<(), DbError>(())
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "cannot record a refused certificate renewal");
     }
 }
 
@@ -402,10 +533,29 @@ async fn open(hub: &AgentHub, handle: &SessionHandle, hello: &pb::Hello) -> Resu
         // Removed (or unknown) between the handshake and now.
         return Err(Status::permission_denied("this server was removed"));
     };
-    let (reattached, failed) =
-        db::reattach_commands(&mut tx, handle.server_id, hub.instance_id(), &in_flight)
-            .await
-            .map_err(internal)?;
+    let (reattached, failed) = db::reattach_commands(
+        &mut tx,
+        handle.server_id,
+        hub.instance_id(),
+        handle.session_id,
+        &in_flight,
+    )
+    .await
+    .map_err(internal)?;
+    // What the agent noticed while it could not report it (bounded).
+    for w in hello.warnings.iter().take(5) {
+        let text: String = w.chars().take(500).collect();
+        tracing::warn!(server = %handle.server_id, warning = %text, "agent warning");
+        db::insert_event(
+            &mut *tx,
+            handle.server_id,
+            "agent_warning",
+            &text,
+            Some(hub.instance_id()),
+        )
+        .await
+        .map_err(internal)?;
+    }
     if previous != ServerStatus::Online {
         let message = if previous == ServerStatus::Pending {
             "connected for the first time"
@@ -459,7 +609,7 @@ async fn run(
     for record in opened.reattached {
         let rx = handle.attach(record.id.to_string());
         let (h, hb) = (handle.clone(), hub.clone());
-        tokio::spawn(async move { hb.relay(h, record, rx).await });
+        tokio::spawn(async move { hb.relay(h, record, rx, true).await });
     }
     hub.deliver_pending().await;
     let collector = tokio::spawn(collect(hub.clone(), handle.clone()));
@@ -508,10 +658,16 @@ async fn run(
                                 }
                             }
                         }
-                        Some(Payload::Progress(p)) => handle.route(&request_id, Frame::Progress(p)),
-                        Some(Payload::LogChunk(c)) => handle.route(&request_id, Frame::Log(c)),
+                        Some(Payload::Progress(p)) => {
+                            handle.route(&request_id, Frame::Progress(p));
+                        }
+                        Some(Payload::LogChunk(c)) => {
+                            handle.route(&request_id, Frame::Log(c));
+                        }
                         Some(Payload::CommandResult(r)) => {
-                            handle.route(&request_id, Frame::Result(Box::new(r)));
+                            if !handle.route(&request_id, Frame::Result(Box::new(r.clone()))) {
+                                hub.finish_orphan(handle.server_id, &request_id, &r).await;
+                            }
                         }
                         Some(Payload::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
                         _ => tracing::debug!("ignoring an unexpected frame from the agent"),
@@ -610,4 +766,35 @@ pub async fn refresh_facts(
         .await
         .map_err(|e: DbError| CommandError::Db(e))?;
     Ok(view)
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    fn cert(serial: &str, at: time::OffsetDateTime) -> db::IssuedCertificate {
+        db::IssuedCertificate {
+            serial: serial.into(),
+            issued_at: at,
+        }
+    }
+
+    #[test]
+    fn only_the_current_or_just_replaced_certificate_renews() {
+        let now = time::OffsetDateTime::now_utc();
+        let c1 = cert("01", now - time::Duration::days(8));
+        let c2 = cert("02", now - time::Duration::minutes(5));
+        let latest = vec![c2.clone(), c1.clone()];
+        assert!(renewal_allowed(Some(&c2), Some("02"), &latest, now).is_ok());
+        // The previous certificate within the grace window after a renewal.
+        assert!(renewal_allowed(Some(&c1), Some("02"), &latest, now).is_ok());
+        // ... but not once the window passed.
+        let later = now + time::Duration::hours(1);
+        assert!(renewal_allowed(Some(&c1), Some("02"), &latest, later).is_err());
+        // An older certificate never.
+        let c0 = cert("00", now - time::Duration::days(20));
+        assert!(renewal_allowed(Some(&c0), Some("02"), &latest, now).is_err());
+        // Unknown certificate.
+        assert!(renewal_allowed(None, Some("02"), &latest, now).is_err());
+    }
 }

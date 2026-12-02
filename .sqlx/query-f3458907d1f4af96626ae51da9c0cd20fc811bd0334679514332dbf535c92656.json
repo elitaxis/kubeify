@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n               SELECT c.id,\n                      CASE\n                          WHEN c.state = 'pending' THEN\n                              CASE WHEN c.deliver_by < now() THEN 'agent_unavailable' END\n                          WHEN c.deadline IS NOT NULL\n                               AND c.deadline + make_interval(secs => $1) < now()\n                              THEN 'timed_out'\n                          WHEN c.started_at < now() - make_interval(secs => $1)\n                               AND (c.holder_instance IS NULL OR c.holder_instance NOT IN\n                                    (SELECT id FROM control_plane_instances\n                                     WHERE heartbeat_at >= $3))\n                              THEN 'control_plane_instance_lost'\n                          WHEN c.holder_session IS NOT NULL\n                               AND c.holder_session IS DISTINCT FROM s.session_id\n                               AND COALESCE(c.detached_at, c.started_at)\n                                   < now() - make_interval(secs => $2)\n                              THEN 'agent_disconnected'\n                          WHEN c.detached_at IS NOT NULL\n                               AND c.detached_at < now() - make_interval(secs => $2)\n                              THEN 'agent_disconnected'\n                      END AS code\n               FROM agent_commands c\n               LEFT JOIN servers s ON s.id = c.server_id\n               WHERE c.state IN ('pending', 'running')\n           )\n           UPDATE agent_commands a\n           SET state = CASE WHEN due.code = 'timed_out' THEN 'timed_out' ELSE 'failed' END,\n               error_code = due.code,\n               error_message = CASE due.code\n                   WHEN 'agent_unavailable'\n                       THEN 'the agent did not connect before the delivery deadline'\n                   WHEN 'timed_out' THEN 'the command ran past its deadline'\n                   WHEN 'control_plane_instance_lost'\n                       THEN 'the control-plane instance relaying this command stopped'\n                   ELSE 'the agent''s connection ended and it did not resume this command' END,\n               finished_at = now()\n           FROM due\n           WHERE a.id = due.id AND due.code IS NOT NULL AND a.state IN ('pending', 'running')\n           RETURNING a.id AS \"id: AgentCommandId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: AgentCommandId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_commands",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Float8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f3458907d1f4af96626ae51da9c0cd20fc811bd0334679514332dbf535c92656"
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memberships SET managed_by_provider = NULL, updated_at = now()\n           WHERE managed_by_provider = $1 RETURNING id AS \"id: MembershipId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: MembershipId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "122ca7824a1be550eb4844b7f50516600659dea8d3a55188e02fc17e2c4fc223"
+}

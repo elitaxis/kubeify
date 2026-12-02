@@ -45,7 +45,7 @@ use kubeify_core::authz::BuiltinRole;
 use kubeify_core::registration::RegistrationPolicy;
 use kubeify_core::validate::DisplayName;
 use kubeify_core::{
-    AuthProviderId, Error as CoreError, ErrorCode, SecretString, SessionId, UserId,
+    AuthProviderId, Error as CoreError, ErrorCode, OrgId, SecretString, SessionId, UserId,
 };
 use kubeify_db::auth::{self as db, NewChallenge, NewIdentity, ProviderRow};
 use kubeify_db::tenancy::{self, NewUser, User, UserStatus};
@@ -430,6 +430,19 @@ pub fn validate_settings(kind: ProviderKind, s: &ProviderSettings) -> Vec<(Strin
     errs
 }
 
+/// A stored provider's settings. Unreadable settings are an error, never
+/// silently "no settings" (that would read as "no group rules" and take
+/// away every membership the provider manages).
+pub fn stored_settings(row: &ProviderRow) -> Result<ProviderSettings, ApiError> {
+    serde_json::from_value(row.settings.clone()).map_err(|e| {
+        CoreError::internal(std::io::Error::other(format!(
+            "stored settings of sign-in provider {} are unreadable: {e}",
+            row.slug
+        )))
+        .into()
+    })
+}
+
 /// Loads a provider by slug with its secret.
 pub async fn load(state: &AppState, slug: &str) -> Result<Option<Provider>, ApiError> {
     let Some(row) = db::get_provider_by_slug(&state.pool, slug).await? else {
@@ -438,8 +451,7 @@ pub async fn load(state: &AppState, slug: &str) -> Result<Option<Provider>, ApiE
     let Some(kind) = ProviderKind::parse(&row.kind) else {
         return Ok(None);
     };
-    let settings: ProviderSettings =
-        serde_json::from_value(row.settings.clone()).unwrap_or_default();
+    let settings = stored_settings(&row)?;
     let client_secret = match &row.client_secret {
         Some(ct) => Some(
             state
@@ -577,6 +589,8 @@ pub mod reasons {
     pub const REGISTRATION_CLOSED: &str = "registration_closed";
     /// The identity is already linked to another user.
     pub const IDENTITY_IN_USE: &str = "identity_in_use";
+    /// Linking: the provider's verified email belongs to another account.
+    pub const IDENTITY_BELONGS_TO_OTHER_ACCOUNT: &str = "identity_belongs_to_other_account";
 }
 
 /// Login or link.
@@ -1255,9 +1269,24 @@ async fn resolve(
         let Some(user_id) = flow.link_user else {
             return Ok(Callback::Error(reasons::INVALID_STATE));
         };
-        let Some(user) = tenancy::get_user(&mut *conn, user_id).await? else {
+        // The account may have been disabled while the user was at the
+        // provider.
+        let Some(user) = tenancy::get_user(&mut *conn, user_id)
+            .await?
+            .filter(|u| u.status == UserStatus::Active)
+        else {
             return Ok(Callback::Error(reasons::ACCOUNT_DISABLED));
         };
+        // An identity whose verified email is another account's belongs to
+        // that account: never attach it here.
+        if ext.email_verified
+            && let Some(email) = &email
+            && tenancy::find_user_by_email(&mut *conn, email)
+                .await?
+                .is_some_and(|other| other.id != user.id)
+        {
+            return Ok(Callback::Error(reasons::IDENTITY_BELONGS_TO_OTHER_ACCOUNT));
+        }
         let linked = db::link_identity(
             &mut *conn,
             &NewIdentity {
@@ -1431,10 +1460,34 @@ pub fn mapped_role(settings: &ProviderSettings, groups: &[String]) -> Option<Bui
         .min()
 }
 
+/// The default org, locked. Re-checked after the lock: a concurrent
+/// default-org change may have committed while this waited for it.
+async fn lock_default_org(conn: &mut PgConnection) -> Result<Option<OrgId>, ApiError> {
+    for _ in 0..3 {
+        let Some(org) = db::default_org(&mut *conn).await? else {
+            return Ok(None);
+        };
+        if tenancy::lock_org(&mut *conn, org)
+            .await?
+            .is_some_and(|o| o.is_default)
+        {
+            return Ok(Some(org));
+        }
+    }
+    Err(CoreError::Conflict("the default organization is changing; try again".to_owned()).into())
+}
+
 /// Applies the provider's group → role rules to the user's org-scope
 /// membership in the default org. Memberships assigned by hand are never
 /// touched; a provider-managed one follows the groups (and is removed when
 /// no rule matches), except that the last owner is never removed.
+///
+/// The rules applied are the provider's current ones, re-read under a
+/// share lock in the caller's transaction (not the ones loaded when the
+/// sign-in started): a rule removed, or the provider disabled, while the
+/// user was at the provider is never applied, and a concurrent change
+/// waits for this transaction and then reconciles its result. Lock order
+/// everywhere: provider, then orgs (by ID), then memberships.
 pub async fn sync_groups(
     conn: &mut PgConnection,
     p: &Provider,
@@ -1445,16 +1498,22 @@ pub async fn sync_groups(
     if !p.kind.is_oidc() {
         return Ok(());
     }
-    // Kept so mapping changes can be reconciled before the next sign-in.
-    db::set_identity_groups(&mut *conn, user.id, p.row.id, groups).await?;
-    if p.settings.group_roles.is_empty() {
-        return Ok(());
-    }
-    let Some(org) = db::default_org(&mut *conn).await? else {
+    let Some(current) = db::share_lock_provider(&mut *conn, p.row.id).await? else {
         return Ok(());
     };
-    tenancy::lock_org(&mut *conn, org).await?;
-    let desired = mapped_role(&p.settings, groups);
+    // Kept so mapping changes can be reconciled before the next sign-in.
+    db::set_identity_groups(&mut *conn, user.id, p.row.id, groups).await?;
+    if !current.enabled {
+        return Ok(());
+    }
+    let settings = stored_settings(&current)?;
+    if settings.group_roles.is_empty() {
+        return Ok(());
+    }
+    let Some(org) = lock_default_org(conn).await? else {
+        return Ok(());
+    };
+    let desired = mapped_role(&settings, groups);
     let current = db::org_membership(&mut *conn, user.id, org).await?;
     let principal = super::user_principal(user.id);
     let entry = |action: &str, id: kubeify_core::MembershipId, role: Option<BuiltinRole>| {
@@ -1537,11 +1596,15 @@ pub enum MappingState<'a> {
 ///   membership is outside the default org: removed;
 /// - otherwise the role that the groups recorded at the member's last
 ///   sign-in map to: none → removed; a less privileged role → downgraded.
-///   More privileged roles are only granted at sign-in.
+///   More privileged roles are only granted at sign-in. When those groups
+///   are unknown (recorded before groups were tracked), the membership is
+///   left alone and re-evaluated at the member's next sign-in.
 ///
-/// The last org owner is never removed or downgraded. Runs in the caller's
-/// transaction and returns the audit entries to record with it (`reason`
-/// says why, e.g. `provider_deleted`).
+/// The last org owner is never removed or downgraded. Lock the provider
+/// row first (as [`sync_groups`] does); the affected orgs are locked here,
+/// in ID order, before the memberships. Runs in the caller's transaction
+/// and returns the audit entries to record with it (`reason` says why,
+/// e.g. `provider_deleted`).
 pub async fn reconcile_managed_memberships(
     conn: &mut PgConnection,
     provider_id: AuthProviderId,
@@ -1549,13 +1612,22 @@ pub async fn reconcile_managed_memberships(
     mapping: MappingState<'_>,
     reason: &str,
 ) -> Result<Vec<AuditEntry>, ApiError> {
-    let members = db::lock_managed_memberships(&mut *conn, provider_id).await?;
-    if members.is_empty() {
+    let orgs = db::managed_membership_orgs(&mut *conn, provider_id).await?;
+    if orgs.is_empty() {
         return Ok(Vec::new());
     }
+    for org in &orgs {
+        tenancy::lock_org(&mut *conn, *org).await?;
+    }
+    let members = db::lock_managed_memberships(&mut *conn, provider_id).await?;
     let default_org = db::default_org(&mut *conn).await?;
     let mut entries = Vec::new();
     for m in members {
+        // Created after the orgs were read: made under the current
+        // mapping, and its org is not locked here.
+        if !orgs.contains(&m.org_id) {
+            continue;
+        }
         let current = BuiltinRole::from_id(m.role_id);
         let desired = match mapping {
             MappingState::Active(kind, settings)
@@ -1563,7 +1635,11 @@ pub async fn reconcile_managed_memberships(
                     && !settings.group_roles.is_empty()
                     && Some(m.org_id) == default_org =>
             {
-                mapped_role(settings, &m.groups)
+                match &m.groups {
+                    Some(groups) => mapped_role(settings, groups),
+                    // Only the groups decide here, and they are unknown.
+                    None => continue,
+                }
             }
             _ => None,
         };

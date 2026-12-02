@@ -32,6 +32,29 @@ use super::relay::Relay;
 use super::wg::{PeerSpec, WgBackend};
 use crate::config::Paths;
 
+/// Peer keys of `cfg` that belong to more than one server, or equal this
+/// node's own key.
+#[must_use]
+pub fn conflicting_keys(cfg: &WgConfig) -> HashSet<PublicKey> {
+    let mut owner: HashMap<PublicKey, &str> = HashMap::new();
+    let mut bad = HashSet::new();
+    for p in &cfg.peers {
+        if p.public_key == cfg.self_public_key {
+            bad.insert(p.public_key);
+        }
+        match owner.get(&p.public_key) {
+            Some(o) if *o != p.server_id => {
+                bad.insert(p.public_key);
+            }
+            Some(_) => {}
+            None => {
+                owner.insert(p.public_key, &p.server_id);
+            }
+        }
+    }
+    bad
+}
+
 /// How often handshakes are checked.
 pub const MONITOR_EVERY: Duration = Duration::from_secs(10);
 /// A new peer must complete a handshake within this time, or it is relayed.
@@ -201,7 +224,19 @@ impl WireguardDriver {
         self.relay.set_wg_port(cfg.listen_port);
 
         let mut st = self.state.lock().await;
-        let wanted: HashSet<PublicKey> = cfg.peers.iter().map(|p| p.public_key).collect();
+        // Backstop for the control plane's uniqueness check: one WireGuard
+        // peer per key, so a key claimed by two servers (or equal to ours)
+        // would let one take over the other's route. Skip such entries.
+        let bad = conflicting_keys(cfg);
+        if !bad.is_empty() {
+            tracing::error!(keys = ?bad, "the mesh assignment has peers sharing a key; leaving them out");
+        }
+        let peers: Vec<&kubeify_core::mesh::WgPeer> = cfg
+            .peers
+            .iter()
+            .filter(|p| !bad.contains(&p.public_key))
+            .collect();
+        let wanted: HashSet<PublicKey> = peers.iter().map(|p| p.public_key).collect();
         for p in &dev.peers {
             if !wanted.contains(&p.public_key) {
                 self.backend.remove_peer(INTERFACE, &p.public_key).await?;
@@ -219,7 +254,7 @@ impl WireguardDriver {
         let relay_on = cfg.relay.is_some() && self.connector.is_some();
         // Entries that gain addresses first, so moving an address between
         // a peer's old and new key never leaves it unrouted.
-        let mut order: Vec<&kubeify_core::mesh::WgPeer> = cfg.peers.iter().collect();
+        let mut order: Vec<&kubeify_core::mesh::WgPeer> = peers.clone();
         order.sort_by_key(|p| p.allowed_ips.is_empty());
         let now = now_unix();
         for p in order {
@@ -264,7 +299,7 @@ impl WireguardDriver {
                     .await?;
             }
         }
-        let ids: Vec<String> = cfg.peers.iter().map(|p| p.server_id.clone()).collect();
+        let ids: Vec<String> = peers.iter().map(|p| p.server_id.clone()).collect();
         self.relay.retain(&ids);
         if let (Some(info), Some(connector)) = (&cfg.relay, &self.connector) {
             let info = info.clone();
@@ -559,6 +594,40 @@ mod tests {
 
     fn never_connects() -> RelayConnector {
         Arc::new(|_| Box::pin(async { Err::<tonic::transport::Channel, _>("test".to_owned()) }))
+    }
+
+    #[tokio::test]
+    async fn peers_sharing_a_key_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeWg::with_host_addresses(vec![]));
+        let d = Arc::new(WireguardDriver::new(
+            &paths(dir.path()),
+            fake.clone(),
+            None,
+            None,
+            51820,
+        ));
+        let adv = d.advertise().await.unwrap();
+        let me = PublicKey::from_slice(&adv[kubeify_core::mesh::keys::WG_PUBLIC_KEY]).unwrap();
+        // "evil" claims b's key to take over 10.213.128.2; another entry
+        // claims this node's own key.
+        let mut mine = peer("x", 0, 8, Some("198.51.100.8:51820"), true);
+        mine.public_key = me;
+        let cfg = config(
+            me,
+            vec![
+                peer("b", 2, 2, Some("198.51.100.2:51820"), true),
+                peer("evil", 2, 9, Some("198.51.100.9:51820"), true),
+                peer("c", 3, 3, Some("198.51.100.3:51820"), true),
+                mine,
+            ],
+            false,
+        );
+        assert_eq!(conflicting_keys(&cfg), [PublicKey([2; 32]), me].into());
+        d.apply(&cfg).await.unwrap();
+        let dev = fake.dump(INTERFACE).await.unwrap();
+        let keys: Vec<PublicKey> = dev.peers.iter().map(|p| p.public_key).collect();
+        assert_eq!(keys, vec![PublicKey([3; 32])]);
     }
 
     #[tokio::test]

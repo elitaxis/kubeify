@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET state = 'pending', holder_instance = NULL,\n                                     holder_session = NULL, started_at = NULL\n           WHERE id = $1 AND state = 'running' AND holder_session = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0f07085643a8266d558cd0f422fbdd939a9e8918ced43242e6c7672640c3da6"
+}

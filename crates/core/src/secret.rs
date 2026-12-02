@@ -191,6 +191,9 @@ pub const SECRET_KEY_MARKERS: &[&str] = &[
     "client_secret",
 ];
 
+/// Audit counters of revoked credentials, which are not secrets.
+const REVOKED_COUNT_KEYS: &[&str] = &["sessions_revoked", "tokens_revoked"];
+
 /// Whether a JSON object key names a secret (see [`SECRET_KEY_MARKERS`]).
 #[must_use]
 pub fn is_secret_key(key: &str) -> bool {
@@ -200,9 +203,10 @@ pub fn is_secret_key(key: &str) -> bool {
     if k == "id" || k.ends_with("_id") || k.ends_with("_ids") {
         return false;
     }
-    // Counts of revoked credentials (`sessions_revoked`, `tokens_revoked`)
-    // are what an audit reader needs to see.
-    if k.ends_with("_revoked") {
+    // Counts of revoked credentials are what an audit reader needs to see.
+    // An exact list: any other `*_revoked` key (`token_revoked`, ...) may
+    // still carry a secret.
+    if REVOKED_COUNT_KEYS.contains(&k.as_str()) {
         return false;
     }
     SECRET_KEY_MARKERS.iter().any(|m| k.contains(m))
@@ -268,6 +272,10 @@ mod tests {
             "tokens_revoked",
         ] {
             assert!(!is_secret_key(k), "{k}");
+        }
+        // Only those exact counters: anything else naming a token still is.
+        for k in ["token_revoked", "api_token_revoked", "secret_revoked"] {
+            assert!(is_secret_key(k), "{k}");
         }
     }
 }

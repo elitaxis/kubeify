@@ -1600,6 +1600,16 @@
               }
             }
           },
+          "409": {
+            "description": "Changed concurrently by someone else.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "No such org.",
             "content": {
@@ -2931,6 +2941,37 @@
         }
       }
     },
+    "/api/v1/me/reauth/passkey": {
+      "post": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Starts a passkey step-up: confirming a sensitive account change with a\npasskey instead of the password or an authenticator code. Send the\nassertion as `passkey: {challenge_token, credential}` with the change\n(single use, bound to this session, 10 minutes).",
+        "operationId": "reauthPasskeyOptions",
+        "responses": {
+          "200": {
+            "description": "Options for navigator.credentials.get().",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyOptions"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "No passkeys, or passkeys unavailable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me/recovery-codes": {
       "post": {
         "tags": [
@@ -3697,7 +3738,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects, for the last remaining org, and for the default org unless\n`new_default_org_id` names its successor (`409`, `reason: default_org`).",
+        "summary": "Deletes an organization and everything in it (`org:delete`, owners\nonly). Requires typing the org's slug. Refused while it still has live\nprojects (`409`, `reason: projects_remain`), for the last remaining org\n(`reason: only_org`), and for the default org unless\n`new_default_org_id` names its successor (`reason: default_org`).",
         "operationId": "deleteOrg",
         "parameters": [
           {
@@ -3736,7 +3777,7 @@
             }
           },
           "409": {
-            "description": "Projects remain, it is the only org, or it is the default org (`reason: default_org`).",
+            "description": "Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3746,7 +3787,7 @@
             }
           },
           "422": {
-            "description": "Confirmation does not match.",
+            "description": "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5514,7 +5555,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Rotates a server's WireGuard key now (`instance:servers`): the\n`agents` leader runs the staged rotation (new key generated on the\nnode, peers accept both keys, then switch) without dropping tunnels.",
+        "summary": "Rotates a server's WireGuard key now (`instance:servers`): the\n`agents` leader runs the staged rotation (new key generated on the\nnode, peers accept both keys, then switch) without dropping tunnels.\nWith Tailscale this re-keys the node instead: it may receive the auth\nkey once more (within an hour) and report a new tailnet address.",
         "operationId": "rotateServerMeshKey",
         "parameters": [
           {
@@ -5560,7 +5601,7 @@
             }
           },
           "409": {
-            "description": "Not a WireGuard mesh node.",
+            "description": "Not a mesh node.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5644,7 +5685,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Round trip to the server's agent through whichever control-plane\ninstance holds its connection (pool readers; not audited: changes\nnothing).",
+        "summary": "Round trip to the server's agent through whichever control-plane\ninstance holds its connection (pool readers; not audited: changes\nnothing). Rate limited per caller (30 per minute, burst 10).",
         "operationId": "pingServer",
         "parameters": [
           {
@@ -5671,6 +5712,16 @@
           },
           "404": {
             "description": "Unknown server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many pings from this caller.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6302,6 +6353,17 @@
             "format": "password",
             "description": "The new password."
           },
+          "passkey": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyProof",
+                "description": "A passkey assertion (accounts without a password; start with\n`POST /me/reauth/passkey`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "totp_code": {
             "type": [
               "string",
@@ -6640,6 +6702,17 @@
             "type": "string",
             "description": "Name (what it is for)."
           },
+          "passkey": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyProof",
+                "description": "Re-authentication: a passkey assertion (start with\n`POST /me/reauth/passkey`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "permissions": {
             "type": "array",
             "items": {
@@ -6773,7 +6846,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "Deleting the default org: the org that becomes the default instead\n(needs `instance:orgs`)."
+            "description": "Deleting the default org: the org that becomes the default instead\n(needs `instance:orgs`). Refused (`422`) for any other org."
           }
         },
         "additionalProperties": false
@@ -8289,7 +8362,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Org permissions the user holds in at least one org, project or\nenvironment (whatever the scope asked for): the most an API token\nthey create may carry."
+            "description": "Org permissions the user holds in at least one org, project or\nenvironment (whatever the scope asked for): the most an API token\nthey create may carry. Through an API token, only those within the\ntoken's scopes."
           },
           "instance_admin": {
             "type": "boolean",
@@ -8368,6 +8441,17 @@
               }
             ]
           },
+          "passkey": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyProof",
+                "description": "`link` only — re-authentication: a passkey assertion (start with\n`POST /me/reauth/passkey`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "return_to": {
             "type": [
               "string",
@@ -8422,7 +8506,7 @@
           },
           "is_default": {
             "type": "boolean",
-            "description": "Whether this is the default org created at setup."
+            "description": "Whether this is the instance's default org: the one sign-in group\n→ role mappings apply to. The org created at setup starts as the\ndefault; instance admins can move it (`PUT /instance/default-org`)."
           },
           "name": {
             "type": "string",
@@ -8520,6 +8604,25 @@
             "description": "Pass to `navigator.credentials.get()` / `.create()` (as\n`PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)`\nor equivalent)."
           }
         }
+      },
+      "PasskeyProof": {
+        "type": "object",
+        "description": "A passkey assertion confirming a sensitive account change.",
+        "required": [
+          "challenge_token",
+          "credential"
+        ],
+        "properties": {
+          "challenge_token": {
+            "type": "string",
+            "description": "From `POST /me/reauth/passkey` (single use, bound to this session)."
+          },
+          "credential": {
+            "type": "object",
+            "description": "The assertion (`navigator.credentials.get()` result,\n`PublicKeyCredential.toJSON()`)."
+          }
+        },
+        "additionalProperties": false
       },
       "PasskeyVerifyRequest": {
         "type": "object",
@@ -9127,6 +9230,17 @@
             ],
             "format": "password",
             "description": "The current password."
+          },
+          "passkey": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyProof",
+                "description": "A passkey assertion (start with `POST /me/reauth/passkey`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "totp_code": {
             "type": [

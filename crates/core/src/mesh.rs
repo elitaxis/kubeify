@@ -325,8 +325,11 @@ impl WgNode {
         }
     }
 
-    /// The best endpoint to reach the node directly: a public address
-    /// first, else any address it reported.
+    /// The best endpoint to reach the node directly: an advertised endpoint
+    /// on an address the control plane saw the node connect from, else the
+    /// observed address on the node's port, else a public advertised
+    /// address, else any address it reported (the control plane only keeps
+    /// advertised endpoints that are public or explicitly allowed).
     #[must_use]
     pub fn best_endpoint(&self) -> Option<String> {
         let parsed: Vec<SocketAddr> = self
@@ -334,6 +337,12 @@ impl WgNode {
             .iter()
             .filter_map(|e| e.parse().ok())
             .collect();
+        if let Some(a) = parsed.iter().find(|a| self.observed_ips.contains(&a.ip())) {
+            return Some(a.to_string());
+        }
+        if let Some(ip) = self.observed_ips.iter().find(|ip| is_public(**ip)) {
+            return Some(SocketAddr::new(*ip, self.listen_port).to_string());
+        }
         parsed
             .iter()
             .find(|a| is_public(a.ip()))
@@ -441,12 +450,49 @@ pub struct WgConfig {
     pub open_port: bool,
 }
 
+/// Server IDs of nodes that share a WireGuard key (current or prepared)
+/// with another node. Such nodes are left out of every peer list: one
+/// WireGuard interface holds one peer per key, so a duplicate would let one
+/// node take over the other's overlay route. The control plane refuses
+/// duplicates when keys are advertised; this is the backstop.
+#[must_use]
+pub fn duplicate_key_nodes(nodes: &[WgNode]) -> BTreeSet<String> {
+    let mut owner: std::collections::BTreeMap<PublicKey, &str> = std::collections::BTreeMap::new();
+    let mut dup = BTreeSet::new();
+    for n in nodes {
+        let mut keys: Vec<PublicKey> = n.public_key.into_iter().collect();
+        if let Some(k) = n.next_public_key
+            && Some(k) != n.public_key
+        {
+            keys.push(k);
+        }
+        for k in keys {
+            match owner.get(&k) {
+                Some(o) if *o != n.server_id => {
+                    dup.insert((*o).to_owned());
+                    dup.insert(n.server_id.clone());
+                }
+                Some(_) => {}
+                None => {
+                    owner.insert(k, &n.server_id);
+                }
+            }
+        }
+    }
+    dup
+}
+
 /// Peer entries for `me` from the full node list (see the module docs for
-/// the rotation stages). Nodes without a key yet are skipped.
+/// the rotation stages). Nodes without a key yet, and nodes sharing a key
+/// with another node ([`duplicate_key_nodes`]), are skipped.
 #[must_use]
 pub fn peers_for(me: &str, nodes: &[WgNode]) -> Vec<WgPeer> {
+    let dup = duplicate_key_nodes(nodes);
     let mut out = Vec::new();
-    for n in nodes.iter().filter(|n| n.server_id != me) {
+    for n in nodes
+        .iter()
+        .filter(|n| n.server_id != me && !dup.contains(&n.server_id))
+    {
         let Some(current) = n.public_key else {
             continue;
         };
@@ -754,6 +800,55 @@ mod tests {
         let p = peers_for("a", &[a, b]);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].public_key, key(9));
+    }
+
+    #[test]
+    fn duplicate_keys_are_dropped_from_peer_lists() {
+        // b advertises a's key: neither may be routed by key.
+        let nodes = vec![
+            node("a", 1, 1, &["93.184.216.34:51820"]),
+            node("b", 2, 1, &["93.184.216.35:51820"]),
+            node("c", 3, 3, &["93.184.216.36:51820"]),
+        ];
+        assert_eq!(
+            duplicate_key_nodes(&nodes),
+            ["a".to_owned(), "b".to_owned()].into()
+        );
+        let p = peers_for("c", &nodes);
+        assert!(p.is_empty(), "{p:?}");
+        assert!(peers_for("a", &nodes).iter().all(|p| p.server_id == "c"));
+
+        // A prepared key equal to another node's current key is a duplicate
+        // too (the next key would take over that node's route on commit).
+        let mut b = node("b", 2, 2, &[]);
+        b.next_public_key = Some(key(1));
+        b.rotation = Some(RotationStage::Prepared);
+        let nodes = vec![node("a", 1, 1, &[]), b, node("c", 3, 3, &[])];
+        assert_eq!(
+            duplicate_key_nodes(&nodes),
+            ["a".to_owned(), "b".to_owned()].into()
+        );
+        // A node's own current and next key being equal is not a duplicate.
+        let mut d = node("d", 4, 4, &[]);
+        d.next_public_key = Some(key(4));
+        assert!(duplicate_key_nodes(&[d]).is_empty());
+    }
+
+    #[test]
+    fn observed_addresses_win_over_advertised_ones() {
+        let mut b = node("b", 2, 2, &["93.184.216.34:51820", "93.184.216.40:51820"]);
+        b.observed_ips = vec![
+            "93.184.216.40"
+                .parse()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ];
+        assert_eq!(b.best_endpoint().as_deref(), Some("93.184.216.40:51820"));
+        // Observed public address not among the advertised ones (1:1 NAT):
+        // the observed address on the node's port.
+        b.endpoints = vec!["10.0.0.5:51820".into()];
+        assert_eq!(b.best_endpoint().as_deref(), Some("93.184.216.40:51820"));
+        b.observed_ips.clear();
+        assert_eq!(b.best_endpoint().as_deref(), Some("10.0.0.5:51820"));
     }
 
     #[test]

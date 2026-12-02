@@ -14,7 +14,7 @@ use super::common::{Fields, OrgView, check_confirm, conflict_on_unique, load_org
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditTarget, Mutation};
 use crate::auth::oauth::{
-    MappingState, ProviderKind, ProviderSettings, reconcile_managed_memberships,
+    MappingState, ProviderKind, reconcile_managed_memberships, stored_settings,
 };
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
 use crate::state::AppState;
@@ -83,7 +83,8 @@ pub struct DefaultOrgRequest {
 }
 
 /// Re-applies every provider's group mapping after the default org (the
-/// one mappings apply to) changed.
+/// one mappings apply to) changed. The providers must already be locked
+/// ([`auth_db::share_lock_all_providers`], before any org).
 async fn reconcile_all_providers(
     conn: &mut sqlx::PgConnection,
 ) -> Result<Vec<AuditEntry>, ApiError> {
@@ -92,8 +93,7 @@ async fn reconcile_all_providers(
         let Some(row) = auth_db::get_provider(&mut *conn, id).await? else {
             continue;
         };
-        let settings: ProviderSettings =
-            serde_json::from_value(row.settings.clone()).unwrap_or_default();
+        let settings = stored_settings(&row)?;
         let mapping = match ProviderKind::parse(&row.kind) {
             Some(kind) if row.enabled => MappingState::Active(kind, &settings),
             _ => MappingState::Gone,
@@ -106,35 +106,29 @@ async fn reconcile_all_providers(
     Ok(entries)
 }
 
-/// Makes an organization the default one (`instance:orgs`): the org that
-/// OIDC group → role mappings apply to. Memberships a mapping created in
-/// the previous default org are removed.
-#[utoipa::path(
-    put, path = "/api/v1/instance/default-org", tag = "instance", operation_id = "setDefaultOrg",
-    request_body = DefaultOrgRequest,
-    responses(
-        (status = 200, description = "The new default org.", body = OrgView),
-        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "No such org.", body = Problem, content_type = "application/problem+json"),
-    ),
-)]
-pub async fn set_default_org(
-    State(state): State<AppState>,
-    caller: Caller,
-    ApiJson(req): ApiJson<DefaultOrgRequest>,
-) -> Result<Json<OrgView>, ApiError> {
-    caller.authorize_instance(InstancePermission::Orgs)?;
-    let id = OrgId::from_uuid(req.org_id);
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
-    let before = auth_db::default_org(&mut *m.conn()).await?;
-    if !tenancy::set_default_org(m.conn(), id).await? {
-        return Err(ApiError::invalid_field(
-            "org_id",
-            "not_found",
-            "no such organization",
-        ));
+/// Moves the default org to `next` in the caller's transaction (the
+/// providers must already be share-locked); returns the audit entries: the
+/// change itself and the group-mapping reconciliation it causes.
+async fn change_default_org(
+    conn: &mut sqlx::PgConnection,
+    next: OrgId,
+) -> Result<Option<(tenancy::Org, Vec<AuditEntry>)>, ApiError> {
+    let before = auth_db::default_org(&mut *conn).await?;
+    let moved = tenancy::set_default_org(conn, next).await.map_err(|e| {
+        // A concurrent change committed first.
+        if e.unique_violation() == Some("orgs_default_key") {
+            ApiError::from(CoreError::Conflict(
+                "the default organization was changed at the same time; reload and try again"
+                    .to_owned(),
+            ))
+        } else {
+            e.into()
+        }
+    })?;
+    if !moved {
+        return Ok(None);
     }
-    let org = tenancy::get_org(&mut *m.conn(), id)
+    let org = tenancy::get_org(&mut *conn, next)
         .await?
         .ok_or_else(|| CoreError::internal(std::io::Error::other("org vanished")))?;
     let mut entries = vec![
@@ -148,8 +142,41 @@ pub async fn set_default_org(
         ),
     ];
     if before != Some(org.id) {
-        entries.extend(reconcile_all_providers(m.conn()).await?);
+        entries.extend(reconcile_all_providers(conn).await?);
     }
+    Ok(Some((org, entries)))
+}
+
+/// Makes an organization the default one (`instance:orgs`): the org that
+/// OIDC group → role mappings apply to. Memberships a mapping created in
+/// the previous default org are removed.
+#[utoipa::path(
+    put, path = "/api/v1/instance/default-org", tag = "instance", operation_id = "setDefaultOrg",
+    request_body = DefaultOrgRequest,
+    responses(
+        (status = 200, description = "The new default org.", body = OrgView),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Changed concurrently by someone else.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "No such org.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_default_org(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<DefaultOrgRequest>,
+) -> Result<Json<OrgView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Orgs)?;
+    let id = OrgId::from_uuid(req.org_id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Providers before orgs, like sign-in's group mapping.
+    auth_db::share_lock_all_providers(m.conn()).await?;
+    let Some((org, entries)) = change_default_org(m.conn(), id).await? else {
+        return Err(ApiError::invalid_field(
+            "org_id",
+            "not_found",
+            "no such organization",
+        ));
+    };
     m.commit_many(entries).await?;
     Ok(Json(org.into()))
 }
@@ -314,15 +341,16 @@ pub struct DeleteOrgRequest {
     /// Must equal the org's slug.
     pub confirm: String,
     /// Deleting the default org: the org that becomes the default instead
-    /// (needs `instance:orgs`).
+    /// (needs `instance:orgs`). Refused (`422`) for any other org.
     #[serde(default)]
     pub new_default_org_id: Option<Uuid>,
 }
 
 /// Deletes an organization and everything in it (`org:delete`, owners
 /// only). Requires typing the org's slug. Refused while it still has live
-/// projects, for the last remaining org, and for the default org unless
-/// `new_default_org_id` names its successor (`409`, `reason: default_org`).
+/// projects (`409`, `reason: projects_remain`), for the last remaining org
+/// (`reason: only_org`), and for the default org unless
+/// `new_default_org_id` names its successor (`reason: default_org`).
 #[utoipa::path(
     delete, path = "/api/v1/orgs/{org_id}", tag = "orgs", operation_id = "deleteOrg",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -330,8 +358,8 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain, it is the only org, or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn delete_org(
@@ -344,10 +372,11 @@ pub async fn delete_org(
     caller.authorize(Permission::OrgDelete, &Target::Org { org_id: org.id })?;
     check_confirm(&req.confirm, &org.slug)?;
     let successor = req.new_default_org_id.map(OrgId::from_uuid);
-    if successor.is_some() {
-        caller.authorize_instance(InstancePermission::Orgs)?;
-    }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if successor.is_some() {
+        // Providers before orgs (the default org may change below).
+        auth_db::share_lock_all_providers(m.conn()).await?;
+    }
     // One instance-wide lock: per-org row locks alone would let two
     // concurrent deletions of the last two orgs both see a count of 2.
     let lock = crate::auth::setup::ORG_COUNT_LOCK;
@@ -363,14 +392,26 @@ pub async fn delete_org(
             id: org.id.to_string(),
         })
     })?;
+    // A successor only applies to the default org (checked on the locked
+    // row: whether the org is the default decides what is required).
+    if !locked.is_default && successor.is_some() {
+        return Err(ApiError::invalid_field(
+            "new_default_org_id",
+            "not_default_org",
+            "only the default organization needs a successor",
+        ));
+    }
     if tenancy::count_orgs(&mut *m.conn()).await? <= 1 {
-        return Err(CoreError::Conflict(
-            "the only organization of this instance cannot be deleted".to_owned(),
-        )
-        .into());
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(
+                "the only organization of this instance cannot be deleted".to_owned(),
+            ),
+            "only_org",
+        ));
     }
     // Group mappings apply to the default org: deleting it silently would
     // switch them off. Another org must take its place in this transaction.
+    let mut entries = Vec::new();
     if locked.is_default {
         match successor {
             None => {
@@ -391,36 +432,41 @@ pub async fn delete_org(
                 ));
             }
             Some(next) => {
-                if !tenancy::set_default_org(m.conn(), next).await? {
+                // Choosing the default org is an instance decision.
+                caller.authorize_instance(InstancePermission::Orgs)?;
+                let Some((_, changed)) = change_default_org(m.conn(), next).await? else {
                     return Err(ApiError::invalid_field(
                         "new_default_org_id",
                         "not_found",
                         "no such organization",
                     ));
-                }
+                };
+                entries.extend(changed);
             }
         }
     }
     let live = tenancy::count_live_projects(&mut *m.conn(), org.id).await?;
     if live > 0 {
-        return Err(CoreError::Conflict(format!(
-            "the organization still has {live} project(s); delete them first"
-        ))
-        .into());
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "the organization still has {live} project(s); delete them first"
+            )),
+            "projects_remain",
+        ));
     }
     tenancy::delete_org(&mut *m.conn(), org.id).await?;
     let before = OrgView::from(org.clone());
     // Recorded in the instance log: the org's own log is no longer
     // reachable through the API once the org is gone (its rows stay in the
     // table until retention removes them).
-    m.commit(
+    entries.push(
         AuditEntry::new(
             "org.delete",
             AuditTarget::instance("org", Some(org.id.to_string()), &org.slug),
         )
         .diff::<_, ()>(Some(&before), None),
-    )
-    .await?;
+    );
+    m.commit_many(entries).await?;
     // Its data keys are gone from the database; drop them from memory too.
     state
         .keyring

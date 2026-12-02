@@ -633,6 +633,48 @@ pub async fn record_certificate(
     Ok(())
 }
 
+/// One issued node certificate (`server_certificates`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedCertificate {
+    /// Hex serial.
+    pub serial: String,
+    /// When it was issued.
+    pub issued_at: OffsetDateTime,
+}
+
+/// The certificate of `server` with SHA-256 `fingerprint`, if it was
+/// issued to that server.
+pub async fn certificate_by_fingerprint<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    fingerprint: &[u8],
+) -> Result<Option<IssuedCertificate>, DbError> {
+    Ok(sqlx::query_as!(
+        IssuedCertificate,
+        r#"SELECT serial, issued_at FROM server_certificates
+           WHERE server_id = $1 AND fingerprint_sha256 = $2"#,
+        server as ServerId,
+        fingerprint,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// The two most recently issued certificates of `server`, newest first.
+pub async fn latest_certificates<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Vec<IssuedCertificate>, DbError> {
+    Ok(sqlx::query_as!(
+        IssuedCertificate,
+        r#"SELECT serial, issued_at FROM server_certificates
+           WHERE server_id = $1 ORDER BY issued_at DESC, serial DESC LIMIT 2"#,
+        server as ServerId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Facts the agent reports when its stream opens.
 #[derive(Debug, Clone)]
 pub struct SessionOpen<'a> {
@@ -1289,18 +1331,27 @@ pub async fn get_command<'e>(
     .transpose()
 }
 
-/// Claims a pending command for delivery by `instance` (state `running`).
-/// None if another instance claimed it, it was cancelled, or it expired.
+/// Claims a pending command for delivery by `instance` over the agent
+/// stream `session` (state `running`). Only succeeds while that stream is
+/// the server's current one (`servers.session_instance` /
+/// `servers.session_id`), so an instance holding a stale stream cannot
+/// claim work it cannot deliver. None if another instance claimed it, it
+/// was cancelled, it expired, or the stream is not current.
 pub async fn claim_command<'e>(
     e: impl PgExecutor<'e>,
     id: AgentCommandId,
     instance: InstanceId,
+    session: Uuid,
 ) -> Result<Option<CommandRecord>, DbError> {
     sqlx::query_as!(
         CommandRow,
-        r#"UPDATE agent_commands SET state = 'running', holder_instance = $2, started_at = now()
+        r#"UPDATE agent_commands SET state = 'running', holder_instance = $2, holder_session = $3,
+                                     detached_at = NULL, started_at = now()
            WHERE id = $1 AND state = 'pending' AND cancel_requested_at IS NULL
              AND deliver_by > now()
+             AND EXISTS (SELECT 1 FROM servers s
+                         WHERE s.id = agent_commands.server_id AND s.removed_at IS NULL
+                           AND s.session_instance = $2 AND s.session_id = $3)
            RETURNING id AS "id: AgentCommandId", server_id AS "server_id: ServerId", kind, payload,
            idempotency_key, state, holder_instance AS "holder_instance: InstanceId", requested_by,
            created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,
@@ -1308,6 +1359,7 @@ pub async fn claim_command<'e>(
            log_bytes"#,
         id as AgentCommandId,
         instance as InstanceId,
+        session,
     )
     .fetch_optional(e)
     .await?
@@ -1331,18 +1383,23 @@ pub async fn pending_commands<'e>(
 }
 
 /// After a reconnect: commands the agent still runs (`in_flight`) are
-/// re-attached to `instance`; other `running` commands of the server were
-/// lost with the old stream and fail. Returns (re-attached, failed).
+/// re-attached to `instance` and the new stream `session` (also ones that
+/// were put back to `pending` because the old stream never acknowledged
+/// them); other `running` commands of the server were lost with the old
+/// stream and fail. Returns (re-attached, failed).
 pub async fn reattach_commands(
     conn: &mut PgConnection,
     server_id: ServerId,
     instance: InstanceId,
+    session: Uuid,
     in_flight: &[Uuid],
 ) -> Result<(Vec<CommandRecord>, Vec<AgentCommandId>), DbError> {
     let reattached = sqlx::query_as!(
         CommandRow,
-        r#"UPDATE agent_commands SET holder_instance = $2
-           WHERE server_id = $1 AND state = 'running' AND id = ANY($3)
+        r#"UPDATE agent_commands
+           SET state = 'running', holder_instance = $2, holder_session = $4, detached_at = NULL,
+               started_at = COALESCE(started_at, now())
+           WHERE server_id = $1 AND state IN ('running', 'pending') AND id = ANY($3)
            RETURNING id AS "id: AgentCommandId", server_id AS "server_id: ServerId", kind, payload,
            idempotency_key, state, holder_instance AS "holder_instance: InstanceId", requested_by,
            created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,
@@ -1351,6 +1408,7 @@ pub async fn reattach_commands(
         server_id as ServerId,
         instance as InstanceId,
         in_flight,
+        session,
     )
     .fetch_all(&mut *conn)
     .await?
@@ -1517,42 +1575,94 @@ pub async fn finish_command<'e>(
     Ok(n == 1)
 }
 
+/// Records the result of a command the agent finished while its stream was
+/// down (delivered from its outbox on a later stream, possibly to another
+/// instance). Applies to the server's own commands that have not finished,
+/// or that were failed only because the stream ended. Returns whether it
+/// did.
+pub async fn finish_orphan<'e>(
+    e: impl PgExecutor<'e>,
+    server_id: ServerId,
+    id: AgentCommandId,
+    o: &CommandOutcome<'_>,
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
+        r#"UPDATE agent_commands
+           SET state = $3, result = $4, error_code = $5, error_message = $6, finished_at = now()
+           WHERE id = $1 AND server_id = $2
+             AND (state IN ('pending', 'running')
+                  OR (state = 'failed'
+                      AND error_code IN ('agent_lost_command', 'agent_disconnected')))"#,
+        id as AgentCommandId,
+        server_id as ServerId,
+        o.state.as_str(),
+        o.result,
+        o.error_code,
+        o.error_message,
+    )
+    .execute(e)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
 /// Backstop run by the leader: fails pending commands nobody could deliver
-/// in time, times out running commands past `deadline + grace`, and fails
-/// running commands whose holder instance is gone. Returns the IDs touched.
+/// in time, times out running commands past `deadline + grace`, fails
+/// running commands whose holder instance is gone, and fails running
+/// commands whose agent stream ended (or was superseded) more than
+/// `detach_grace` ago without the agent re-attaching them on its current
+/// stream (`agent_disconnected`). Returns the IDs touched.
 pub async fn expire_commands<'e>(
     e: impl PgExecutor<'e>,
     grace: time::Duration,
+    detach_grace: time::Duration,
     live_since: OffsetDateTime,
 ) -> Result<Vec<AgentCommandId>, DbError> {
     let grace_secs = grace.as_seconds_f64();
+    let detach_secs = detach_grace.as_seconds_f64();
     Ok(sqlx::query_scalar!(
-        r#"UPDATE agent_commands
-           SET state = CASE
-                   WHEN state = 'pending' THEN 'failed'
-                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $1) < now()
-                       THEN 'timed_out'
-                   ELSE 'failed' END,
-               error_code = CASE
-                   WHEN state = 'pending' THEN 'agent_unavailable'
-                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $1) < now()
-                       THEN 'timed_out'
-                   ELSE 'control_plane_instance_lost' END,
-               error_message = CASE
-                   WHEN state = 'pending'
+        r#"WITH due AS (
+               SELECT c.id,
+                      CASE
+                          WHEN c.state = 'pending' THEN
+                              CASE WHEN c.deliver_by < now() THEN 'agent_unavailable' END
+                          WHEN c.deadline IS NOT NULL
+                               AND c.deadline + make_interval(secs => $1) < now()
+                              THEN 'timed_out'
+                          WHEN c.started_at < now() - make_interval(secs => $1)
+                               AND (c.holder_instance IS NULL OR c.holder_instance NOT IN
+                                    (SELECT id FROM control_plane_instances
+                                     WHERE heartbeat_at >= $3))
+                              THEN 'control_plane_instance_lost'
+                          WHEN c.holder_session IS NOT NULL
+                               AND c.holder_session IS DISTINCT FROM s.session_id
+                               AND COALESCE(c.detached_at, c.started_at)
+                                   < now() - make_interval(secs => $2)
+                              THEN 'agent_disconnected'
+                          WHEN c.detached_at IS NOT NULL
+                               AND c.detached_at < now() - make_interval(secs => $2)
+                              THEN 'agent_disconnected'
+                      END AS code
+               FROM agent_commands c
+               LEFT JOIN servers s ON s.id = c.server_id
+               WHERE c.state IN ('pending', 'running')
+           )
+           UPDATE agent_commands a
+           SET state = CASE WHEN due.code = 'timed_out' THEN 'timed_out' ELSE 'failed' END,
+               error_code = due.code,
+               error_message = CASE due.code
+                   WHEN 'agent_unavailable'
                        THEN 'the agent did not connect before the delivery deadline'
-                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $1) < now()
-                       THEN 'the command ran past its deadline'
-                   ELSE 'the control-plane instance relaying this command stopped' END,
+                   WHEN 'timed_out' THEN 'the command ran past its deadline'
+                   WHEN 'control_plane_instance_lost'
+                       THEN 'the control-plane instance relaying this command stopped'
+                   ELSE 'the agent''s connection ended and it did not resume this command' END,
                finished_at = now()
-           WHERE (state = 'pending' AND deliver_by < now())
-              OR (state = 'running' AND deadline IS NOT NULL
-                  AND deadline + make_interval(secs => $1) < now())
-              OR (state = 'running' AND started_at < now() - make_interval(secs => $1)
-                  AND (holder_instance IS NULL OR holder_instance NOT IN
-                       (SELECT id FROM control_plane_instances WHERE heartbeat_at >= $2)))
-           RETURNING id AS "id: AgentCommandId""#,
+           FROM due
+           WHERE a.id = due.id AND due.code IS NOT NULL AND a.state IN ('pending', 'running')
+           RETURNING a.id AS "id: AgentCommandId""#,
         grace_secs,
+        detach_secs,
         live_since,
     )
     .fetch_all(e)
@@ -1764,17 +1874,41 @@ pub async fn prune_events<'e>(
     )
 }
 
-/// Puts a claimed command that never reached the agent back to `pending`.
+/// Puts a claimed command that never reached the agent back to `pending`
+/// (the stream `session` that claimed it failed before the agent
+/// acknowledged it). The holder of the server's current stream delivers it
+/// again.
 pub async fn unclaim_command<'e>(
     e: impl PgExecutor<'e>,
     id: AgentCommandId,
-    instance: InstanceId,
+    session: Uuid,
 ) -> Result<bool, DbError> {
     let n = sqlx::query!(
-        r#"UPDATE agent_commands SET state = 'pending', holder_instance = NULL, started_at = NULL
-           WHERE id = $1 AND state = 'running' AND holder_instance = $2"#,
+        r#"UPDATE agent_commands SET state = 'pending', holder_instance = NULL,
+                                     holder_session = NULL, started_at = NULL
+           WHERE id = $1 AND state = 'running' AND holder_session = $2"#,
         id as AgentCommandId,
-        instance as InstanceId,
+        session,
+    )
+    .execute(e)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// The stream `session` that was relaying a running (acknowledged) command
+/// ended: remember when, so the agents leader can fail it if the agent does
+/// not re-attach it on a new stream in time.
+pub async fn detach_command<'e>(
+    e: impl PgExecutor<'e>,
+    id: AgentCommandId,
+    session: Uuid,
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
+        r#"UPDATE agent_commands SET detached_at = now()
+           WHERE id = $1 AND state = 'running' AND holder_session = $2 AND detached_at IS NULL"#,
+        id as AgentCommandId,
+        session,
     )
     .execute(e)
     .await?

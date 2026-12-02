@@ -306,15 +306,33 @@ kubeify-agent mesh status   # address, peers, handshake age, relay
 wg show kubeify0
 ```
 
+Peers dial each server at the address the control plane sees it connect
+from (if public), else at the endpoints the server advertises — but only
+endpoints that are public, equal that observed address (e.g. servers in one
+private network/VPC joining over their private addresses), or lie in the
+control plane's `agent.mesh.endpoint_networks` (environment
+`KUBEIFY_AGENT_MESH_ENDPOINT_NETWORKS` of `kubeify-server`, comma-separated
+CIDRs). Other advertised endpoints are ignored and shown as a
+`mesh_endpoint_rejected` event on the server page; such servers still
+connect (peers learn their address when they reach out, or use the relay).
 If the host has a public address it cannot see (1:1 NAT), set
 `mesh_endpoint = "203.0.113.7:51820"` in `/etc/kubeify-agent/agent.toml`.
 
 **Tailscale / Headscale.** Install Tailscale on every server first
 (<https://tailscale.com/download/linux>; Kubeify does not install it), then
 `kubeify install --mesh=tailscale --tailscale-auth-key-file key.txt
-[--headscale-url https://hs.example.com]`. Use a reusable, pre-authorized
-key tagged `tag:kubeify` (the default tag; change tags and the key under
-`PATCH /api/v1/mesh`). Each agent runs `tailscale up` with the key and
+[--headscale-url https://hs.example.com]`. Use a **tagged, pre-approved**
+key limited to `tag:kubeify` (the default tag; change tags and the key
+under `PATCH /api/v1/mesh`), with tailnet ACLs that let `tag:kubeify` reach
+only `tag:kubeify`. Prefer **ephemeral** keys, and **single-use** keys if
+you join servers one at a time (replace the key before each join). The
+key is sent to each server once, when it joins (audited); a server that
+could not use it (e.g. Tailscale was not installed yet) needs a re-key:
+`POST /api/v1/servers/{id}/mesh/rotate`, which also lets it report a new
+tailnet address (a changed address is refused otherwise). A compromised
+server can use a reusable key to add machines to your tailnet with the
+key's tags until you revoke the key in the Tailscale/Headscale admin —
+keep the tags' ACLs narrow. Each agent runs `tailscale up` with the key and
 reports its tailnet address; the control endpoint moves to the control
 plane's tailnet address. *Tailscale was tested with a fake `tailscale`
 binary only (no tailnet credentials available); treat it as preview.*
@@ -322,10 +340,11 @@ binary only (no tailnet credentials available); treat it as preview.*
 **Host firewall.** After the mesh step the installer shows the rule set the
 agent would apply and asks (`--yes` agrees, `--no-firewall` skips):
 
-- inbound is dropped except SSH (every port sshd listens on, including the
-  one you are connected to), Traefik's 80/443 and the dashboard/join ports,
-  everything on the mesh interface, WireGuard from known peers, ICMP and
-  DHCP;
+- inbound is dropped except SSH (every port sshd listens on — also a
+  socket-activated sshd (`ssh.socket`) — including the one you are
+  connected to), Traefik's 80/443 and the dashboard/join ports, everything
+  on the mesh interface, traffic from Docker's own bridge networks to the
+  host, WireGuard from known peers, ICMP and DHCP;
 - Docker-published ports are limited to those public ports too (Docker's
   own rules are not touched);
 - nftables gets one table, `inet kubeify`; with ufw or firewalld active,
@@ -333,7 +352,13 @@ agent would apply and asks (`--yes` agrees, `--no-firewall` skips):
 
 The change reverts itself after 3 minutes unless confirmed. Interactively
 the installer asks you to open a **new** SSH session first; if your current
-session dies, the timer restores the old rules. Inspect or undo it with
+session dies, the timer restores the old rules (the policy Kubeify applied
+before, or your own rules if there was none). Once confirmed, the SSH
+ports are stored in `/etc/kubeify-agent/agent.toml`
+(`[firewall] confirmed_ssh_ports`); the agent keeps them open in every
+later re-apply (peer changes, reboots) even if it cannot detect sshd then.
+If sshd no longer listens on one of them, remove it there and run
+`kubeify-agent firewall apply`. Inspect or undo it with
 `kubeify-agent firewall status` / `kubeify-agent firewall revert`;
 `kubeify uninstall` restores the original rules. `kubeify join` asks the
 same question (ports 80/443 and SSH).

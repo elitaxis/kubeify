@@ -8,10 +8,18 @@
 //! stream ends. Endpoints announced by the control plane are tried in
 //! order, the join address last.
 //!
-//! When the control plane says this server was removed (a `Decommission`
-//! frame, `PERMISSION_DENIED`, or a `certificate_revoked` TLS alert), the
-//! agent deletes its identity, records `decommissioned` and exits with
-//! [`crate::EXIT_DECOMMISSIONED`] (systemd does not restart it).
+//! When the control plane says this server was removed — a `Decommission`
+//! frame or `PERMISSION_DENIED`, both received over the channel whose
+//! server certificate was verified — the agent deletes its identity,
+//! records `decommissioned` and exits with [`crate::EXIT_DECOMMISSIONED`]
+//! (systemd does not restart it).
+//!
+//! A `certificate_revoked` TLS alert during the handshake is **not** such a
+//! signal: alerts before the handshake completes are unauthenticated, so
+//! anyone on the path could forge one. The agent then enters `suspended`
+//! (identity kept, retried with [`Timing::suspended_backoff`] and jitter,
+//! shown by `kubeify-agent status` / `self-check`) and reports what it saw
+//! in `Hello.warnings` on its next successful connection.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -52,6 +60,8 @@ pub struct Timing {
     pub connect_timeout: Duration,
     /// How often to check whether the certificate needs renewal.
     pub renew_check: Duration,
+    /// Retry delay after a `certificate_revoked` handshake alert.
+    pub suspended_backoff: Duration,
 }
 
 impl Default for Timing {
@@ -61,6 +71,7 @@ impl Default for Timing {
             max_backoff: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(15),
             renew_check: Duration::from_secs(600),
+            suspended_backoff: Duration::from_secs(900),
         }
     }
 }
@@ -139,6 +150,8 @@ pub async fn run(
     status.set(State::Connecting, "", "", None);
     let mut backoff = timing.initial_backoff;
     let mut attempt: usize = 0;
+    // Reported in the next Hello (then cleared).
+    let mut warnings: Vec<String> = Vec::new();
     loop {
         if stop.is_cancelled() {
             break;
@@ -156,6 +169,7 @@ pub async fn run(
             &timing,
             &stop,
             &mut status,
+            &mut warnings,
         )
         .await;
         match end {
@@ -174,14 +188,36 @@ pub async fn run(
             Err(e) => {
                 let msg = e.to_string();
                 if crate::tls::is_revoked(&msg) {
-                    return decommission(
-                        &paths,
-                        &executor,
-                        mesh.as_ref(),
-                        &mut status,
-                        "the control plane revoked this server's certificate".into(),
-                    )
-                    .await;
+                    // Unauthenticated: keep the identity, back off long.
+                    let now = time::OffsetDateTime::now_utc();
+                    tracing::error!(%endpoint, error = %msg,
+                        "the TLS handshake ended in a certificate_revoked alert; not trusting it \
+                         (it is unauthenticated): keeping the identity and retrying later");
+                    status.set(
+                        State::Suspended,
+                        &endpoint,
+                        "",
+                        Some(format!(
+                            "suspended: certificate_revoked alert during the TLS handshake with \
+                             {endpoint} at {now} (unauthenticated; identity kept, retrying)"
+                        )),
+                    );
+                    let note = format!(
+                        "a TLS handshake with {endpoint} ended in a certificate_revoked alert at \
+                         {now}; the agent ignored it (unauthenticated) and kept its identity"
+                    );
+                    if warnings.len() < 5 && !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let wait = Duration::from_millis(
+                        (timing.suspended_backoff.as_millis() as f64 * jitter()) as u64,
+                    );
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    continue;
                 }
                 tracing::warn!(%endpoint, error = %msg, retry_in = ?backoff, "cannot reach the control plane");
                 status.set(State::Connecting, &endpoint, "", Some(msg));
@@ -227,6 +263,7 @@ async fn session(
     timing: &Timing,
     stop: &CancellationToken,
     status: &mut StatusWriter,
+    warnings: &mut Vec<String>,
 ) -> Result<End, AgentError> {
     let mut identity = Identity::load(paths)?;
     let channel = crate::tls::connect(
@@ -257,6 +294,7 @@ async fn session(
             protocol_version: kubeify_proto::PROTOCOL_VERSION,
             capabilities: capabilities(mesh.as_ref()),
             in_flight_request_ids: executor.in_flight(),
+            warnings: warnings.clone(),
         }),
     );
     tx.send(hello)
@@ -322,6 +360,8 @@ async fn session(
         .and_then(|d| u64::try_from(d.seconds).ok())
         .map_or(Duration::from_secs(10), Duration::from_secs)
         .max(Duration::from_secs(1));
+    // The control plane recorded them with the session.
+    warnings.clear();
     tracing::info!(%endpoint, instance = %welcome.instance_id, "connected to the control plane");
     status.set(State::Connected, endpoint, &welcome.instance_id, None);
     executor.attach(tx.clone());

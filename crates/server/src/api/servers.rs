@@ -523,13 +523,14 @@ pub struct PingResult {
 
 /// Round trip to the server's agent through whichever control-plane
 /// instance holds its connection (pool readers; not audited: changes
-/// nothing).
+/// nothing). Rate limited per caller (30 per minute, burst 10).
 #[utoipa::path(
     post, path = "/api/v1/servers/{server_id}/ping", tag = "servers", operation_id = "pingServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
     responses(
         (status = 200, description = "The agent answered.", body = PingResult),
         (status = 404, description = "Unknown server.", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "Too many pings from this caller.", body = Problem, content_type = "application/problem+json"),
         (status = 503, description = "The agent did not answer (offline).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -540,6 +541,15 @@ pub async fn ping_server(
 ) -> Result<impl IntoResponse, ApiError> {
     pool_read(&caller)?;
     let hub = hub(&state)?;
+    let caller_key = caller
+        .user_id()
+        .map_or_else(|| "anonymous".to_owned(), |u| u.to_string());
+    if let Err(retry) = hub.check_ping(&caller_key) {
+        return Err(CoreError::RateLimited {
+            retry_after_secs: Some(retry),
+        }
+        .into());
+    }
     let s = load(&state, server_id).await?;
     if s.removed_at.is_some() {
         return Err(not_found(server_id));

@@ -549,6 +549,8 @@ pub struct RotationRequested {
 /// Rotates a server's WireGuard key now (`instance:servers`): the
 /// `agents` leader runs the staged rotation (new key generated on the
 /// node, peers accept both keys, then switch) without dropping tunnels.
+/// With Tailscale this re-keys the node instead: it may receive the auth
+/// key once more (within an hour) and report a new tailnet address.
 #[utoipa::path(
     post, path = "/api/v1/servers/{server_id}/mesh/rotate", tag = "servers", operation_id = "rotateServerMeshKey",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -556,7 +558,7 @@ pub struct RotationRequested {
         (status = 202, description = "Rotation requested.", body = RotationRequested),
         (status = 403, description = "Missing `instance:servers`.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Not a WireGuard mesh node.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Not a mesh node.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn rotate_server_mesh_key(
@@ -572,9 +574,7 @@ pub async fn rotate_server_mesh_key(
         .await
         .map_err(ApiError::internal)?;
     if !ok {
-        return Err(
-            CoreError::Conflict("this server is not part of a WireGuard mesh".into()).into(),
-        );
+        return Err(CoreError::Conflict("this server is not part of the mesh".into()).into());
     }
     m.commit(AuditEntry::new(
         "server.mesh_rotate",

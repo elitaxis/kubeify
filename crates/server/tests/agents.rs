@@ -73,6 +73,7 @@ fn timing() -> Timing {
         max_backoff: Duration::from_millis(500),
         connect_timeout: Duration::from_secs(5),
         renew_check: Duration::from_secs(3600),
+        suspended_backoff: Duration::from_millis(200),
     }
 }
 
@@ -373,10 +374,17 @@ async fn enroll_session_commands_renewal_and_revocation() {
 
     // Renewal over the existing mTLS identity (new key, new serial).
     let before = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
-    {
-        let id = kubeify_agent::identity::Identity::load(&p).unwrap();
+    // A copy of the identity as it is now (soon two generations old).
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = paths(old_dir.path());
+    copy_dir(&p.config_dir, &old.config_dir);
+    async fn renew_with(
+        control_ep: &str,
+        p: &Paths,
+    ) -> Result<kubeify_agent::identity::Identity, kubeify_agent::AgentError> {
+        let id = kubeify_agent::identity::Identity::load(p).unwrap();
         let channel = kubeify_agent::tls::connect(
-            &control_ep,
+            control_ep,
             kubeify_core::node::CONTROL_SERVER_NAME,
             kubeify_agent::tls::control_config(&id).unwrap(),
             Duration::from_secs(5),
@@ -385,8 +393,25 @@ async fn enroll_session_commands_renewal_and_revocation() {
         .unwrap();
         let mut client =
             kubeify_proto::agent::v1::agent_control_client::AgentControlClient::new(channel);
-        let renewed = control::renew(&mut client, &p, &id).await.unwrap();
+        control::renew(&mut client, p, &id).await
+    }
+    {
+        let id = kubeify_agent::identity::Identity::load(&p).unwrap();
+        let renewed = renew_with(&control_ep, &p).await.unwrap();
         assert_ne!(renewed.key_der, id.key_der, "a new key on every renewal");
+        // Renewing again with the current certificate works.
+        renew_with(&control_ep, &p).await.unwrap();
+        // The certificate two renewals back can no longer renew (it was
+        // superseded); the attempt is a security event and audited.
+        let err = renew_with(&control_ep, &old).await.unwrap_err();
+        assert!(err.to_string().contains("superseded"), "{err}");
+        assert!(
+            !matches!(err, kubeify_agent::AgentError::Decommissioned(_)),
+            "a refused renewal must not decommission the agent: {err}"
+        );
+        // Renewals are rate limited per server (burst 3 per hour).
+        let err = renew_with(&control_ep, &p).await.unwrap_err();
+        assert!(err.to_string().contains("too many"), "{err}");
     }
     let after = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
     assert_ne!(before.cert_serial, after.cert_serial);
@@ -401,7 +426,7 @@ async fn enroll_session_commands_renewal_and_revocation() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
-    for k in ["enrolled", "online", "cert_renewed"] {
+    for k in ["enrolled", "online", "cert_renewed", "cert_renew_refused"] {
         assert!(kinds.contains(&k), "{k} missing in {kinds:?}");
     }
 
@@ -433,6 +458,23 @@ async fn enroll_session_commands_renewal_and_revocation() {
         200,
     );
     assert!(!hist.as_array().unwrap().is_empty());
+
+    // Pings are rate limited per caller.
+    let mut limited = false;
+    for _ in 0..20 {
+        let (status, body) = api
+            .post(
+                &format!("/api/v1/servers/{}/ping", enrolled.server_id),
+                json!({}),
+            )
+            .await;
+        if status.as_u16() == 429 {
+            limited = true;
+            break;
+        }
+        assert_eq!(status.as_u16(), 200, "{body:?}");
+    }
+    assert!(limited, "ping was never rate limited");
 
     // Removal: confirm by name, the agent is decommissioned and its
     // certificate is rejected at the handshake from now on.
@@ -500,6 +542,7 @@ async fn enroll_session_commands_renewal_and_revocation() {
         "server.enroll_denied",
         "server.update",
         "server.certificate_renew",
+        "server.certificate_renew_denied",
         "server.remove",
     ] {
         assert!(
@@ -655,5 +698,322 @@ async fn agent_endpoints_are_disabled_without_a_master_key() {
     let api = Api::new(&s, Some(&owner));
     expect(&api.post("/api/v1/join-tokens", json!({})).await, 503);
     expect(&api.get("/api/v1/servers").await, 200);
+    s.shutdown().await;
+}
+
+/// A `certificate_revoked` alert during the TLS handshake is not
+/// authenticated: an on-path attacker could send one. The agent keeps its
+/// identity, shows `suspended`, and reports what it saw once it reaches
+/// the real control plane again (finding: forged alert → decommission).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_revocation_alert_does_not_decommission() {
+    use kubeify_agent::config::AgentConfig;
+    use kubeify_agent::status::{State, Status};
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "forged"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+
+    // Every connection is answered with a plaintext fatal
+    // certificate_revoked alert before any handshake.
+    let forger = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forged_ep = forger.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = forger.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0_u8; 2048];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x2c])
+                    .await;
+            });
+        }
+    });
+    let mut cfg = AgentConfig::load(&p).unwrap();
+    cfg.control_endpoints = vec![forged_ep.clone()];
+    cfg.join_address.clone_from(&forged_ep);
+    cfg.save(&p).unwrap();
+
+    let (stop, task) = spawn_agent(&p);
+    wait_for("suspended", Duration::from_secs(20), || async {
+        Status::load(&p).is_ok_and(|s| s.state == State::Suspended)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        kubeify_agent::identity::Identity::exists(&p),
+        "the identity is kept"
+    );
+    assert!(!task.is_finished(), "the agent keeps running");
+    let st = Status::load(&p).unwrap();
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("certificate_revoked")),
+        "{st:?}"
+    );
+    let checks = kubeify_agent::selfcheck::run(&p).await;
+    assert!(
+        checks.iter().any(|c| c.name == "agent state" && !c.ok),
+        "{checks:?}"
+    );
+
+    // The path is clean again: the agent connects and reports the alert.
+    let mut cfg = AgentConfig::load(&p).unwrap();
+    cfg.control_endpoints = vec![control_ep.clone()];
+    cfg.join_address.clone_from(&control_ep);
+    cfg.save(&p).unwrap();
+    wait_for("connected", Duration::from_secs(30), || async {
+        Status::load(&p).is_ok_and(|s| s.state == State::Connected)
+    })
+    .await;
+    wait_for("warning recorded", Duration::from_secs(10), || async {
+        let events = expect(
+            &api.get(&format!("/api/v1/servers/{}/events", enrolled.server_id))
+                .await,
+            200,
+        );
+        events.as_array().unwrap().iter().any(|e| {
+            e["kind"] == "agent_warning"
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("certificate_revoked"))
+        })
+    })
+    .await;
+    stop.cancel();
+    assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
+    assert!(kubeify_agent::identity::Identity::exists(&p));
+    s.shutdown().await;
+}
+
+/// Commands are only claimed through the server's current stream; a
+/// command whose stream ended is requeued (never acknowledged) or failed
+/// as `agent_disconnected` unless re-attached; late results still land
+/// (finding: commands claimed onto a dead stream stay running).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_claims_follow_the_current_stream() {
+    use kubeify_server::agents::commands::CommandError;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let key = common::master_key();
+    let (pa, pb) = (Ports::new(), Ports::new());
+    let endpoints = format!("127.0.0.1:{}", pa.control);
+    let a = server(&db, &key, &pa, &endpoints).await;
+    let b = server(&db, &key, &pb, &endpoints).await;
+    let api = Api::new(&a, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "stale"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for("connected to A", Duration::from_secs(30), || async {
+        hub(&a).is_connected_here(server_id)
+    })
+    .await;
+    let row = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
+    let stale = row.session_id.unwrap();
+    let ia = hub(&a).instance_id();
+    let ib = hub(&b).instance_id();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    wait_for("offline", Duration::from_secs(15), || async {
+        db::get_server(&db.pool, server_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+            .is_none()
+    })
+    .await;
+
+    // No timeout is refused for ordinary commands.
+    let err = hub(&b)
+        .dispatch(
+            server_id,
+            &AgentCommand::Ping,
+            &DispatchOptions {
+                timeout: None,
+                ..DispatchOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::NoTimeout("ping")), "{err}");
+
+    // The agent now streams to B (simulated: B holds the session).
+    let set_session = |sid: uuid::Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE servers SET status = 'online', session_instance = $2, session_id = $3, \
+                 last_seen_at = now() WHERE id = $1",
+            )
+            .bind(server_id.as_uuid())
+            .bind(ib.as_uuid())
+            .bind(sid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let current = uuid::Uuid::now_v7();
+    set_session(current).await;
+    let rec = hub(&b)
+        .dispatch(server_id, &AgentCommand::Ping, &DispatchOptions::default())
+        .await
+        .unwrap();
+    // A still holding the old stream cannot claim it.
+    assert!(
+        db::claim_command(&db.pool, rec.id, ia, stale)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let claimed = db::claim_command(&db.pool, rec.id, ib, current)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.state, CommandState::Running);
+    // Only the claiming stream may requeue it; never acknowledged → pending.
+    assert!(!db::unclaim_command(&db.pool, rec.id, stale).await.unwrap());
+    assert!(
+        db::unclaim_command(&db.pool, rec.id, current)
+            .await
+            .unwrap()
+    );
+    let r = db::get_command(&db.pool, rec.id).await.unwrap().unwrap();
+    assert_eq!((r.state, r.holder_instance), (CommandState::Pending, None));
+    db::claim_command(&db.pool, rec.id, ib, current)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Acknowledged, then the stream ends: detached, kept within the grace…
+    assert!(db::detach_command(&db.pool, rec.id, current).await.unwrap());
+    let live = time::OffsetDateTime::now_utc() - time::Duration::seconds(30);
+    let expired = db::expire_commands(
+        &db.pool,
+        time::Duration::seconds(30),
+        time::Duration::minutes(5),
+        live,
+    )
+    .await
+    .unwrap();
+    assert!(!expired.contains(&rec.id));
+    // …re-attached by the agent on its next stream: no longer detached.
+    let next = uuid::Uuid::now_v7();
+    set_session(next).await;
+    let mut conn = db.pool.acquire().await.unwrap();
+    let (reattached, failed) =
+        db::reattach_commands(&mut conn, server_id, ib, next, &[rec.id.as_uuid()])
+            .await
+            .unwrap();
+    drop(conn);
+    assert_eq!(reattached.len(), 1);
+    assert!(failed.is_empty());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let expired = db::expire_commands(
+        &db.pool,
+        time::Duration::seconds(30),
+        time::Duration::ZERO,
+        live,
+    )
+    .await
+    .unwrap();
+    assert!(!expired.contains(&rec.id), "held by the current stream");
+
+    // The agent moves on without re-attaching it: the leader fails it.
+    set_session(uuid::Uuid::now_v7()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let expired = db::expire_commands(
+        &db.pool,
+        time::Duration::seconds(30),
+        time::Duration::ZERO,
+        live,
+    )
+    .await
+    .unwrap();
+    assert!(expired.contains(&rec.id));
+    let r = db::get_command(&db.pool, rec.id).await.unwrap().unwrap();
+    assert_eq!(r.state, CommandState::Failed);
+    assert_eq!(r.error_code.as_deref(), Some("agent_disconnected"));
+
+    // Its result arrives later from the agent's outbox: recorded.
+    let done = db::finish_orphan(
+        &db.pool,
+        server_id,
+        rec.id,
+        &db::CommandOutcome {
+            state: CommandState::Succeeded,
+            result: None,
+            error_code: None,
+            error_message: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(done);
+    assert_eq!(
+        db::get_command(&db.pool, rec.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CommandState::Succeeded
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// An unknown token is refused before the CSR is looked at (the CA does no
+/// work for unauthenticated callers).
+#[tokio::test]
+async fn enrollment_checks_the_token_before_signing() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let fp = hub(&s).ca().root_fingerprint();
+    let token = kubeify_core::join_token::JoinToken::new(
+        fp,
+        kubeify_core::SecretBytes::new(vec![7; 32]),
+        &format!("127.0.0.1:{}", ports.enroll),
+    )
+    .unwrap();
+    let channel = kubeify_agent::tls::connect(
+        &format!("127.0.0.1:{}", ports.enroll),
+        kubeify_core::node::JOIN_SERVER_NAME,
+        kubeify_agent::tls::enroll_config(fp).unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut client = kubeify_proto::agent::v1::enrollment_client::EnrollmentClient::new(channel);
+    let err = client
+        .enroll(kubeify_proto::agent::v1::EnrollRequest {
+            join_token: token.encode().expose().to_owned(),
+            csr_der: vec![0xde, 0xad],
+            agent: None,
+            mesh: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
     s.shutdown().await;
 }

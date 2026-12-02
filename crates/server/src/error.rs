@@ -126,6 +126,9 @@ struct Repr {
     errors: Vec<FieldError>,
     retry_after: Option<u64>,
     extensions: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `Set-Cookie` values sent with the error (e.g. clearing a session
+    /// that turned out to be revoked).
+    set_cookies: Vec<HeaderValue>,
     /// Logged for 5xx; never sent.
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
@@ -151,6 +154,7 @@ impl ApiError {
             errors: Vec::new(),
             retry_after: None,
             extensions: None,
+            set_cookies: Vec::new(),
             source: None,
         }))
     }
@@ -172,6 +176,7 @@ impl ApiError {
             errors: Vec::new(),
             retry_after: None,
             extensions: None,
+            set_cookies: Vec::new(),
             source: None,
         }))
     }
@@ -202,6 +207,13 @@ impl ApiError {
             .extensions
             .get_or_insert_with(serde_json::Map::new)
             .insert(key.to_owned(), value);
+        self
+    }
+
+    /// Sends these `Set-Cookie` values with the error.
+    #[must_use]
+    pub fn with_cookies(mut self, cookies: impl IntoIterator<Item = HeaderValue>) -> Self {
+        self.0.set_cookies.extend(cookies);
         self
     }
 
@@ -313,6 +325,9 @@ fn problem_response(err: &ApiError) -> Response {
         && let Ok(v) = HeaderValue::from_str(&secs.to_string())
     {
         headers.insert(header::RETRY_AFTER, v);
+    }
+    for c in &err.0.set_cookies {
+        headers.append(header::SET_COOKIE, c.clone());
     }
     response
 }

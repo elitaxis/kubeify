@@ -57,7 +57,7 @@ use self::session::{Frame, SessionHandle};
 use self::tls::{ReloadableCert, TrustState};
 use crate::ca::{self, Authority, CaError};
 use crate::config::{AgentConfig, Config};
-use crate::http::rate_limit::RateLimiter;
+use crate::http::rate_limit::{KeyedLimiter, RateLimiter};
 use crate::metrics::Metrics;
 use crate::secrets::Keyring;
 
@@ -67,6 +67,30 @@ pub const ROLE: &str = "agents";
 pub const INSTANCE_HEARTBEAT: Duration = Duration::from_secs(5);
 /// An instance whose heartbeat is older than this is considered gone.
 pub const INSTANCE_STALE_AFTER: Duration = Duration::from_secs(30);
+const fn nz(n: u32) -> std::num::NonZeroU32 {
+    match std::num::NonZeroU32::new(n) {
+        Some(v) => v,
+        None => std::num::NonZeroU32::MIN,
+    }
+}
+
+/// Certificate renewals allowed per server and hour (agents renew at half
+/// of the certificate's lifetime; the rest is retries).
+pub const RENEW_PER_HOUR: std::num::NonZeroU32 = nz(6);
+/// Burst of [`RENEW_PER_HOUR`].
+pub const RENEW_BURST: std::num::NonZeroU32 = nz(3);
+/// Pings per caller and minute (`POST /servers/{id}/ping`).
+pub const PING_PER_MINUTE: std::num::NonZeroU32 = nz(30);
+/// Burst of [`PING_PER_MINUTE`].
+pub const PING_BURST: std::num::NonZeroU32 = nz(10);
+/// A renewal may still be made with the certificate a renewal just
+/// replaced for this long (the agent may not have stored the new one).
+pub const RENEW_PREVIOUS_GRACE: Duration = Duration::from_secs(1800);
+
+/// How long a running command may wait for its agent to re-attach it after
+/// the agent's stream ended (the agent reconnects with backoff of up to
+/// ~90 s) before the agents leader fails it as `agent_disconnected`.
+pub const COMMAND_DETACH_GRACE: Duration = Duration::from_secs(150);
 
 /// Start-up failures of the agent subsystem.
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +139,10 @@ pub struct Inner {
     mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64)>>,
     relay: Arc<mesh::relay::RelayHub>,
     enroll_limiter: RateLimiter,
+    /// `RenewCertificate` per server.
+    renew_limiter: KeyedLimiter<ServerId>,
+    /// `POST /servers/{id}/ping` per caller.
+    ping_limiter: KeyedLimiter<String>,
     stop: CancellationToken,
     enroll_addr: SocketAddr,
     control_addr: SocketAddr,
@@ -218,6 +246,8 @@ impl AgentHub {
             pool: pool.clone(),
             instance_id,
             enroll_limiter: RateLimiter::per_minute(per_minute, burst, Vec::new(), metrics),
+            renew_limiter: KeyedLimiter::per_hour(RENEW_PER_HOUR, RENEW_BURST),
+            ping_limiter: KeyedLimiter::per_minute(PING_PER_MINUTE, PING_BURST),
             config: cfg.clone(),
             public_base_url: config.server.public_base_url.clone(),
             ca,
@@ -251,6 +281,7 @@ impl AgentHub {
                 tls: enroll_tls,
                 proxy_from: cfg.proxy_protocol_from.clone(),
                 max_connections: 64,
+                hold_permits: true,
                 identify_client: false,
                 trust: None,
             },
@@ -264,6 +295,7 @@ impl AgentHub {
         tasks.push(tokio::spawn(async move {
             let r = tonic::transport::Server::builder()
                 .timeout(Duration::from_secs(30))
+                .max_connection_age(tls::ENROLL_MAX_CONNECTION_AGE)
                 .concurrency_limit_per_connection(4)
                 .http2_keepalive_interval(Some(Duration::from_secs(30)))
                 .http2_keepalive_timeout(Some(Duration::from_secs(10)))
@@ -285,6 +317,7 @@ impl AgentHub {
                     tls: relay_tls,
                     proxy_from: cfg.proxy_protocol_from.clone(),
                     max_connections: 256,
+                    hold_permits: false,
                     identify_client: true,
                     trust: Some(trust.clone()),
                 },
@@ -321,6 +354,7 @@ impl AgentHub {
                 tls: control_tls,
                 proxy_from: cfg.proxy_protocol_from.clone(),
                 max_connections: 256,
+                hold_permits: false,
                 identify_client: true,
                 trust: Some(trust),
             },
@@ -499,6 +533,12 @@ impl AgentHub {
         }
     }
 
+    /// Rate limit of `POST /servers/{id}/ping` for `caller`. `Err(seconds)`
+    /// = retry after.
+    pub fn check_ping(&self, caller: &str) -> Result<(), u64> {
+        self.ping_limiter.check(&caller.to_owned())
+    }
+
     /// Whether `server` is removed (rejected).
     #[must_use]
     pub fn is_revoked(&self, server: ServerId) -> bool {
@@ -649,14 +689,18 @@ impl AgentHub {
         let Some(handle) = self.session(record.server_id) else {
             return;
         };
-        let record = match db::claim_command(&self.pool, id, self.instance_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::warn!(command = %id, error = %e, "cannot claim agent command");
-                return;
-            }
-        };
+        // Only while this instance holds the server's *current* stream: a
+        // stale local stream (the agent moved to another instance and this
+        // one has not noticed yet) must not take work it cannot deliver.
+        let record =
+            match db::claim_command(&self.pool, id, self.instance_id, handle.session_id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!(command = %id, error = %e, "cannot claim agent command");
+                    return;
+                }
+            };
         let mut command = match pb::Command::decode(record.payload.as_slice()) {
             Ok(c) => c,
             Err(e) => {
@@ -681,15 +725,71 @@ impl AgentHub {
         let hub = self.clone();
         tokio::spawn(async move {
             match handle.start(id.to_string(), command).await {
-                Ok(rx) => hub.relay(handle, record, rx).await,
-                Err(_) => {
-                    // Never reached the agent: hand it back to the queue.
-                    if let Err(e) = db::unclaim_command(&hub.pool, id, hub.instance_id).await {
-                        tracing::warn!(command = %id, error = %e, "cannot requeue agent command");
-                    }
-                }
+                Ok(rx) => hub.relay(handle, record, rx, false).await,
+                Err(_) => hub.requeue(id, handle.session_id).await,
             }
         });
+    }
+
+    /// Hands a command that never reached the agent back to the queue (and
+    /// tells the holder of the server's current stream).
+    async fn requeue(&self, id: AgentCommandId, session: uuid::Uuid) {
+        match db::unclaim_command(&self.pool, id, session).await {
+            Ok(true) => {
+                tracing::debug!(command = %id, "requeued an unacknowledged agent command");
+                if let Err(e) = db::notify(
+                    &self.pool,
+                    db::CHANNEL_COMMANDS,
+                    &commands::route_payload(Route::Queued(id)),
+                )
+                .await
+                {
+                    tracing::debug!(error = %e, "cannot publish a requeued command");
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(command = %id, error = %e, "cannot requeue agent command"),
+        }
+    }
+
+    /// A result the agent delivered for a command this stream does not
+    /// relay (it finished while the agent was disconnected and arrived from
+    /// its outbox on this stream).
+    pub(crate) async fn finish_orphan(
+        &self,
+        server: ServerId,
+        request_id: &str,
+        result: &pb::CommandResult,
+    ) {
+        let Ok(id) = request_id.parse::<AgentCommandId>() else {
+            return;
+        };
+        let state = commands::state_of(result.status);
+        let bytes = result.encode_to_vec();
+        let code = (!result.error_code.is_empty()).then_some(result.error_code.as_str());
+        let message = (!result.error_message.is_empty()).then_some(result.error_message.as_str());
+        let done = db::finish_orphan(
+            &self.pool,
+            server,
+            id,
+            &db::CommandOutcome {
+                state,
+                result: Some(&bytes),
+                error_code: code,
+                error_message: message,
+            },
+        )
+        .await;
+        match done {
+            Ok(true) => {
+                tracing::info!(command = %id, "recorded a result delivered after a reconnect");
+                self.announce(id, NoticeKind::Finished).await;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(command = %id, error = %e, "cannot record a late command result")
+            }
+        }
     }
 
     async fn forward_cancel(&self, id: AgentCommandId) {
@@ -748,11 +848,14 @@ impl AgentHub {
     }
 
     /// Relays an agent's frames for a routed command into its row.
+    /// `acked`: the agent already knows the command (re-attached after a
+    /// reconnect); otherwise any frame from the agent acknowledges it.
     pub(crate) async fn relay(
         &self,
         handle: SessionHandle,
         record: CommandRecord,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        mut acked: bool,
     ) {
         let id = record.id;
         let request_id = id.to_string();
@@ -779,6 +882,12 @@ impl AgentHub {
                 }
                 f = rx.recv() => f,
             };
+            if matches!(
+                frame,
+                Some(Frame::Progress(_) | Frame::Log(_) | Frame::Result(_))
+            ) {
+                acked = true;
+            }
             match frame {
                 Some(Frame::Progress(p)) => {
                     // At most four progress writes per second.
@@ -821,9 +930,24 @@ impl AgentHub {
                     self.finish(id, state, Some(&bytes), code, message).await;
                     return;
                 }
-                // The stream closed: the agent keeps running the command and
-                // reports it in-flight on reconnect (possibly elsewhere).
-                Some(Frame::Disconnected) | None => return,
+                // The stream closed before the agent acknowledged the
+                // command: it may never have arrived, so it goes back to the
+                // queue (the agent ignores a request ID it already runs, and
+                // a re-attach on its next stream wins over the requeue).
+                Some(Frame::Disconnected) | None if !acked => {
+                    self.requeue(id, handle.session_id).await;
+                    return;
+                }
+                // Acknowledged: the agent keeps running it and reports it in
+                // flight on its next stream (possibly to another instance),
+                // which re-attaches it; otherwise the agents leader fails it
+                // as `agent_disconnected` after a grace period.
+                Some(Frame::Disconnected) | None => {
+                    if let Err(e) = db::detach_command(&self.pool, id, handle.session_id).await {
+                        tracing::warn!(command = %id, error = %e, "cannot record a detached command");
+                    }
+                    return;
+                }
             }
         }
     }

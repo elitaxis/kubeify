@@ -113,6 +113,53 @@ impl RateLimiter {
     }
 }
 
+/// A rate limiter keyed by something other than the client address (a
+/// server, a user): GCRA with a sustained rate and a burst.
+pub struct KeyedLimiter<K: std::hash::Hash + Eq + Clone> {
+    limiter: DefaultKeyedRateLimiter<K>,
+    clock: DefaultClock,
+    checks: AtomicU64,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> std::fmt::Debug for KeyedLimiter<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyedLimiter").finish_non_exhaustive()
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> KeyedLimiter<K> {
+    /// `per_minute` sustained, `burst` maximum, per key.
+    #[must_use]
+    pub fn per_minute(per_minute: NonZeroU32, burst: NonZeroU32) -> Self {
+        Self::with_quota(Quota::per_minute(per_minute).allow_burst(burst))
+    }
+
+    /// `per_hour` sustained, `burst` maximum, per key.
+    #[must_use]
+    pub fn per_hour(per_hour: NonZeroU32, burst: NonZeroU32) -> Self {
+        Self::with_quota(Quota::per_hour(per_hour).allow_burst(burst))
+    }
+
+    fn with_quota(quota: Quota) -> Self {
+        Self {
+            limiter: DefaultKeyedRateLimiter::keyed(quota),
+            clock: DefaultClock::default(),
+            checks: AtomicU64::new(0),
+        }
+    }
+
+    /// Checks one request for `key`. `Err(seconds)` = retry after.
+    pub fn check(&self, key: &K) -> Result<(), u64> {
+        if self.checks.fetch_add(1, Ordering::Relaxed) % RETAIN_EVERY == RETAIN_EVERY - 1 {
+            self.limiter.retain_recent();
+        }
+        self.limiter.check_key(key).map_err(|not_until| {
+            let wait = not_until.wait_time_from(self.clock.now());
+            (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+        })
+    }
+}
+
 /// The rate-limit bucket of a client address: IPv4 as is, IPv6 by /64.
 #[must_use]
 pub fn bucket(client: IpAddr) -> IpAddr {

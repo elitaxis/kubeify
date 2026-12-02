@@ -26,3 +26,22 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   by the installer; the CLI still prints its SHA-256 fingerprint to verify
   on first visit. The decision itself is unchanged: the bootstrap
   certificate moves to the internal CA in Phase 2.
+- **2026-12-02, D8 (after the Phase 2 review)**: the bootstrap port keeps
+  the installer's **self-signed** certificate for now; the CLI prints its
+  SHA-256 fingerprint (`kubeify install`, `kubeify status`) to compare with
+  the browser's warning on first visit. Why: Traefik must serve the
+  bootstrap port before `kubeify-server` (which creates and holds the
+  internal CA, encrypted in Postgres under the master key) is up, so an
+  internal-CA certificate would need the CA to exist before the control
+  plane runs; and browsers do not trust the internal CA either, so the
+  first-visit check (compare a fingerprint) is the same. Agent traffic
+  already uses the internal CA end to end. The decision is unchanged:
+  moving the bootstrap certificate to the internal CA stays open.
+- **2026-12-02, D10 / spec §1 HA (after the Phase 2 review)**: the mesh
+  relay forwards packets between nodes connected to the **same**
+  control-plane instance only. Two NAT'd nodes that cannot reach each other
+  directly and whose relay streams land on different instances get no
+  relayed path until they share an instance (agents reconnect with
+  jitter). Accepted trade-off while multi-instance control planes need an
+  external HA Postgres (D10) and are not the default; cross-instance
+  forwarding is listed under "Not yet built" in `docs/security.md`.

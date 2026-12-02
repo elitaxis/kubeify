@@ -42,6 +42,9 @@ use super::facts::HostFactsView;
 pub const LOG_CAP_BYTES: i64 = 1024 * 1024;
 /// Longest accepted `Sleep`.
 pub const MAX_SLEEP: Duration = Duration::from_secs(600);
+/// Longest overall deadline of a command that is not long-running
+/// ([`AgentCommand::long_running`]); longer timeouts are capped.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A command an agent can execute.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +84,14 @@ impl AgentCommand {
             Self::PrepareMeshKey => "prepare_mesh_key",
             Self::FirewallStatus => "firewall_status",
         }
+    }
+
+    /// Kinds that may run without an overall deadline (none yet; later
+    /// phases add e.g. long builds). Every other command needs a timeout,
+    /// so a command can never stay `running` forever.
+    #[must_use]
+    pub const fn long_running(&self) -> bool {
+        false
     }
 
     /// The protobuf command.
@@ -221,8 +232,9 @@ impl CommandOutcome {
 pub struct DispatchOptions {
     /// How long the command may wait for the agent to be reachable.
     pub deliver_within: Duration,
-    /// Overall deadline from dispatch (delivery + execution). `None` = no
-    /// deadline.
+    /// Overall deadline from dispatch (delivery + execution), capped at
+    /// [`MAX_COMMAND_TIMEOUT`]. `None` (no deadline) is only accepted for
+    /// [`AgentCommand::long_running`] kinds.
     pub timeout: Option<Duration>,
     /// Deduplicates repeated dispatches for the same server.
     pub idempotency_key: Option<String>,
@@ -260,6 +272,9 @@ pub enum CommandError {
     /// The agent replied with something unexpected.
     #[error("unexpected agent reply: {0}")]
     Protocol(String),
+    /// A command that is not long-running was dispatched without a timeout.
+    #[error("agent command '{0}' needs a timeout")]
+    NoTimeout(&'static str),
     /// Database error.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -391,16 +406,21 @@ pub async fn queue_in(
         .await?
         .filter(|s| s.removed_at.is_none())
         .ok_or(CommandError::UnknownServer(server_id))?;
+    let timeout = match opts.timeout {
+        Some(t) => Some(t.min(MAX_COMMAND_TIMEOUT)),
+        None if command.long_running() => None,
+        None => return Err(CommandError::NoTimeout(command.kind())),
+    };
     let now = OffsetDateTime::now_utc();
     let to_time = |d: Duration| time::Duration::try_from(d).unwrap_or(time::Duration::MAX);
-    let deadline = opts.timeout.map(|t| now + to_time(t));
+    let deadline = timeout.map(|t| now + to_time(t));
     let deliver_by = match deadline {
         Some(d) => (now + to_time(opts.deliver_within)).min(d),
         None => now + to_time(opts.deliver_within),
     };
     // The agent enforces the remaining time after delivery.
     let payload = command
-        .to_proto(opts.timeout, opts.idempotency_key.as_deref())
+        .to_proto(timeout, opts.idempotency_key.as_deref())
         .encode_to_vec();
     let id = AgentCommandId::generate();
     let (record, created) = db::insert_command(

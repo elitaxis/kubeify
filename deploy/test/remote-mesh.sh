@@ -21,6 +21,9 @@
 #   4. joins a second server (privileged systemd container with its own
 #      network namespace): a real WireGuard tunnel (handshake, ping both
 #      ways over the overlay), its agent on the mesh, its own firewall;
+#      the peer-set change re-applies the control-plane host's firewall
+#      (confirmed SSH ports kept, only Docker's bridges trusted) and SSH
+#      still works, also after the boot-time re-apply (`network up`);
 #   5. rotates the node's key through the API while pinging over the tunnel
 #      (no dropped tunnel);
 #   6. blocks the node's direct WireGuard UDP (a NAT'd node) and waits for
@@ -163,6 +166,13 @@ on "nft list table inet kubeify" | tee "$WORK/cp-nft.txt"
 on "kubeify-agent firewall status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("managed", d["managed"], "backend", d["backend"], "drift", d["drift"]); sys.exit(0 if d["managed"] and not d["drift"] else 1)' \
   || fail "firewall not managed or drifted"
 
+fw_applied_at() { on "kubeify-agent firewall status --json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["applied_at"])'; }
+CP_FW_BEFORE=$(fw_applied_at)
+on "sed -n '/^\[firewall\]/,\$p' /etc/kubeify-agent/agent.toml" | tee "$WORK/cp-agent-toml.txt"
+grep -q '^confirmed_ssh_ports = \[.*22' "$WORK/cp-agent-toml.txt" || fail "the confirmed SSH ports were not stored"
+grep -q 'iifname "br-\*"' "$WORK/cp-nft.txt" && fail "the firewall trusts every br-* interface"
+grep -q 'iifname {.*"docker0".*} accept comment "kubeify: containers to host"' "$WORK/cp-nft.txt" || fail "Docker's bridges are not listed by name"
+
 say "a Docker-published port outside the policy is not reachable from outside"
 on "docker run -d --name $PROBE -p 18080:80 $PROBE_IMAGE >/dev/null && echo $PROBE_IMAGE >> $R/images-created"
 wait_for "the probe container locally" 30 on "curl -fsS -o /dev/null http://127.0.0.1:18080/"
@@ -215,6 +225,20 @@ echo "now $(on date +%s); latest handshakes:"; on "wg show kubeify0 latest-hands
 node "nft list table inet kubeify" | sed -n '1,30p'
 api GET "/servers/$NODE_ID/mesh" | py "print('API:', d['provider'], d['overlay_ip'], 'in_sync', d['in_sync'], 'relay', d['relay_in_use'], [(p['name'], p['handshake_age_secs'], p['endpoint']) for p in d['peers']])"
 api GET "/servers/$NODE_ID/firewall" | py "print('API firewall:', d['report'] and (d['report']['backend'], d['report']['drift']))"
+
+say "the peer-set change re-applied the control-plane firewall; SSH still works"
+fw_reapplied() { [ "$(fw_applied_at)" != "$CP_FW_BEFORE" ]; }
+wait_for "the control-plane firewall to be re-applied" 60 fw_reapplied
+on "nft list table inet kubeify" | tee "$WORK/cp-nft-after-join.txt" | sed -n '/chain input/,/}/p'
+# nft prints a one-port set as `tcp dport 22`.
+ssh_rule='tcp dport (22|\{[^}]*\<22\>[^}]*\}) accept comment "kubeify: ssh"'
+grep -Eq "$ssh_rule" "$WORK/cp-nft-after-join.txt" || fail "SSH is not allowed after the peer change"
+on "kubeify-agent firewall status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["managed"] and not d["drift"] else 1)' || fail "firewall drifted after the peer change"
+echo "a new SSH session after the peer change: $(on hostname)"
+on "kubeify-agent network up"
+on "nft list table inet kubeify" | grep -Eq "$ssh_rule" || fail "SSH is not allowed after the boot-time re-apply"
+echo "a new SSH session after the boot-time re-apply: $(on hostname)"
+node "ping -c 2 -W 2 10.213.128.1" || fail "tunnel broken after the boot-time re-apply"
 
 say "key rotation of node-2 while pinging over the tunnel"
 on "nohup ping -i 0.2 -w 150 $NODE_IP > $R/ping-rotation.txt 2>&1 < /dev/null &"

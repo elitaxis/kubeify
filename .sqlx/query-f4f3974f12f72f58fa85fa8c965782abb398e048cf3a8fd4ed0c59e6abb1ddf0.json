@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET detached_at = now()\n           WHERE id = $1 AND state = 'running' AND holder_session = $2 AND detached_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f4f3974f12f72f58fa85fa8c965782abb398e048cf3a8fd4ed0c59e6abb1ddf0"
+}

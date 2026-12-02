@@ -16,6 +16,12 @@ pub enum State {
     Connecting,
     /// The control stream is open.
     Connected,
+    /// A TLS handshake with the control plane ended in a
+    /// `certificate_revoked` alert. Such an alert is not authenticated (it
+    /// can be forged on the path), so the agent keeps its identity and
+    /// retries with a long backoff; only a `Decommission` frame or
+    /// `PERMISSION_DENIED` over the authenticated channel removes it.
+    Suspended,
     /// The server was removed from Kubeify; the agent stopped.
     Decommissioned,
     /// The agent stopped (shutdown).

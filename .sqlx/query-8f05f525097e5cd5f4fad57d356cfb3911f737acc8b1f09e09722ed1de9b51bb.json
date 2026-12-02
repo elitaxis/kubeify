@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands\n           SET state = $3, result = $4, error_code = $5, error_message = $6, finished_at = now()\n           WHERE id = $1 AND server_id = $2\n             AND (state IN ('pending', 'running')\n                  OR (state = 'failed'\n                      AND error_code IN ('agent_lost_command', 'agent_disconnected')))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8f05f525097e5cd5f4fad57d356cfb3911f737acc8b1f09e09722ed1de9b51bb"
+}

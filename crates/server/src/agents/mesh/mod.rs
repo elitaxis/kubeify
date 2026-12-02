@@ -48,13 +48,38 @@ use crate::secrets::{Keyring, SecretContext};
 
 /// Mesh allocator failures.
 #[derive(Debug, thiserror::Error)]
-#[error("mesh: {0}")]
-pub struct MeshError(pub String);
-
-impl From<kubeify_db::DbError> for MeshError {
-    fn from(e: kubeify_db::DbError) -> Self {
-        Self(e.to_string())
-    }
+#[non_exhaustive]
+pub enum MeshError {
+    /// Database error.
+    #[error("mesh: {0}")]
+    Db(#[from] kubeify_db::DbError),
+    /// A stored node or assignment could not be (de)serialized.
+    #[error("mesh: unreadable node state: {0}")]
+    State(#[from] serde_json::Error),
+    /// Stored or configured settings are invalid or inconsistent.
+    #[error("mesh: {0}")]
+    Settings(String),
+    /// The overlay network has no address left.
+    #[error("mesh: the overlay network {0} has no free address left; remove unused servers")]
+    Exhausted(ipnet::Ipv4Net),
+    /// WireGuard mesh, but the agent offered no key.
+    #[error(
+        "mesh: this installation uses the WireGuard mesh, but the agent offered no WireGuard \
+         key; update kubeify-agent on the new server"
+    )]
+    MissingKey,
+    /// The advertised WireGuard key is already used by another server.
+    #[error("mesh: this WireGuard key is already used by server {owner}")]
+    DuplicateKey {
+        /// The server holding the key.
+        owner: ServerId,
+    },
+    /// The Tailscale auth key could not be encrypted or decrypted.
+    #[error("mesh: Tailscale auth key: {0}")]
+    AuthKey(#[from] crate::secrets::CryptoError),
+    /// A rotation step failed on the node.
+    #[error("mesh: {0}")]
+    Node(String),
 }
 
 /// An assignment and the mesh revision it was built at.
@@ -130,6 +155,11 @@ pub trait MeshAllocator: Send + Sync + fmt::Debug {
     fn wireguard(&self) -> Option<&wireguard::WireguardMesh> {
         None
     }
+
+    /// The Tailscale allocator, for re-keying.
+    fn tailscale(&self) -> Option<&tailscale::TailscaleMesh> {
+        None
+    }
 }
 
 /// No mesh: agents keep using the address they joined through.
@@ -180,17 +210,14 @@ pub async fn from_config(
     relay_endpoint: Option<String>,
 ) -> Result<Arc<dyn MeshAllocator>, MeshError> {
     let m = &config.agent.mesh;
-    let mut tx = pool.begin().await.map_err(|e| MeshError(e.to_string()))?;
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
     let stored = match db::lock_settings(&mut tx).await? {
         Some(s) => s,
         None => {
             let auth_key = match &m.tailscale_auth_key {
-                Some(k) if m.provider == Provider::Tailscale => Some(
-                    keyring
-                        .encrypt_str(&tailscale_key_context(), k)
-                        .await
-                        .map_err(|e| MeshError(format!("cannot encrypt the auth key: {e}")))?,
-                ),
+                Some(k) if m.provider == Provider::Tailscale => {
+                    Some(keyring.encrypt_str(&tailscale_key_context(), k).await?)
+                }
                 _ => None,
             };
             let cidr = (m.provider == Provider::Wireguard).then_some(m.cidr.as_str());
@@ -211,15 +238,15 @@ pub async fn from_config(
             s
         }
     };
-    tx.commit().await.map_err(|e| MeshError(e.to_string()))?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
     let provider = Provider::parse(&stored.provider).ok_or_else(|| {
-        MeshError(format!(
+        MeshError::Settings(format!(
             "unknown stored mesh provider '{}'",
             stored.provider
         ))
     })?;
     if provider != m.provider {
-        return Err(MeshError(format!(
+        return Err(MeshError::Settings(format!(
             "this installation uses the {} mesh, but agent.mesh.provider is {}; changing the \
              mesh provider after installation is not supported (set it back to {})",
             provider, m.provider, provider
@@ -228,12 +255,16 @@ pub async fn from_config(
     let alloc: Arc<dyn MeshAllocator> = match provider {
         Provider::None => Arc::new(NoMesh),
         Provider::Wireguard => {
-            let w = wireguard::WireguardMesh::new(&stored, relay_endpoint)?;
+            let w = wireguard::WireguardMesh::new(
+                &stored,
+                relay_endpoint,
+                m.endpoint_networks.clone(),
+            )?;
             w.refresh(pool).await?;
             Arc::new(w)
         }
         Provider::Tailscale => {
-            let t = tailscale::TailscaleMesh::new(keyring.clone());
+            let t = tailscale::TailscaleMesh::new(keyring.clone(), m.tailscale_prefixes.clone());
             t.refresh(pool).await?;
             Arc::new(t)
         }

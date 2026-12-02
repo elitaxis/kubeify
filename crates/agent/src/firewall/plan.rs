@@ -6,9 +6,12 @@
 //!   ICMP/ICMPv6, DHCP replies, SSH (every detected port — never lock the
 //!   admin out), the public TCP/UDP ports (Traefik 80/443, the bootstrap
 //!   and join ports, ports the user explicitly publishes), anything on the
-//!   mesh interface, traffic from Docker bridges to the host, and the
-//!   WireGuard UDP port **only from known peer addresses** (or, when some
-//!   peer has no known address, open with a rate limit);
+//!   mesh interface, traffic from **Docker's own bridges** to the host (the
+//!   interfaces of Docker's bridge networks, enumerated through the Docker
+//!   API — not every `br-*` interface, which could be a host bridge that
+//!   carries outside traffic), and the WireGuard UDP port **only from known
+//!   peer addresses** (or, when some peer has no known address, open with a
+//!   rate limit);
 //! - **Docker coexistence**: Docker-published container ports are DNATed in
 //!   `prerouting` and never traverse `input`, so a `forward` chain (priority
 //!   before Docker's own chains; a drop in any base chain is final) drops
@@ -96,6 +99,33 @@ pub struct Policy {
     pub public_udp: BTreeSet<u16>,
     /// Mesh.
     pub mesh: MeshInputs,
+    /// Interfaces of Docker's bridge networks (`docker0`, `br-<12 hex>` or
+    /// a network's `com.docker.network.bridge.name`). Never empty after
+    /// [`Policy::normalized`] (`docker0`).
+    #[serde(default)]
+    pub bridges: BTreeSet<String>,
+}
+
+/// Bridge name of the default Docker network.
+pub const DOCKER0: &str = "docker0";
+/// Docker network option naming its bridge interface.
+pub const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
+
+/// The bridge interface of a Docker bridge network: its
+/// `com.docker.network.bridge.name` option if set, else `br-` and the
+/// first 12 hex digits of the network ID (Docker's naming). `None` if
+/// neither yields a safe interface name.
+#[must_use]
+pub fn docker_bridge_name(
+    id: &str,
+    options: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if let Some(n) = options.get(BRIDGE_NAME_OPTION) {
+        return safe_ifname(n).then(|| n.clone());
+    }
+    let short: String = id.chars().take(12).collect();
+    (short.len() == 12 && short.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("br-{}", short.to_ascii_lowercase()))
 }
 
 fn ports(p: &BTreeSet<u16>) -> String {
@@ -145,7 +175,17 @@ impl Policy {
         self.mesh.wg_port = self.mesh.wg_port.filter(|p| *p != 0);
         self.mesh.wg_sources.sort();
         self.mesh.wg_sources.dedup();
+        self.bridges.retain(|b| safe_ifname(b));
+        if self.bridges.is_empty() {
+            self.bridges.insert(DOCKER0.to_owned());
+        }
         self
+    }
+
+    /// `{ "docker0", "br-..." }` for nft.
+    fn bridge_set(&self) -> String {
+        let names: Vec<String> = self.bridges.iter().map(|b| format!("\"{b}\"")).collect();
+        format!("{{ {} }}", names.join(", "))
     }
 
     /// TCP ports allowed for Docker-published (DNATed) connections.
@@ -166,11 +206,8 @@ impl Policy {
         }
         let _ = writeln!(
             out,
-            "\t\tiifname \"docker0\" accept comment \"kubeify: from containers\""
-        );
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"br-*\" accept comment \"kubeify: from containers\""
+            "\t\tiifname {} accept comment \"kubeify: from containers\"",
+            self.bridge_set()
         );
         let tcp = self.forward_tcp();
         if !tcp.is_empty() {
@@ -241,11 +278,8 @@ impl Policy {
         }
         let _ = writeln!(
             o,
-            "\t\tiifname \"docker0\" accept comment \"kubeify: containers to host\""
-        );
-        let _ = writeln!(
-            o,
-            "\t\tiifname \"br-*\" accept comment \"kubeify: containers to host\""
+            "\t\tiifname {} accept comment \"kubeify: containers to host\"",
+            self.bridge_set()
         );
         if !self.public_tcp.is_empty() {
             let _ = writeln!(
@@ -492,6 +526,47 @@ pub fn ssh_ports_from_ss(text: &str) -> BTreeSet<u16> {
         .collect()
 }
 
+/// A port from a systemd socket listen address: `22`, `0.0.0.0:2222`,
+/// `[::]:2222` (paths, `vsock:` and other families yield nothing).
+fn socket_listen_port(addr: &str) -> Option<u16> {
+    let a = addr.trim();
+    if a.starts_with('/') || a.starts_with('@') || a.contains("vsock:") {
+        return None;
+    }
+    let port = match a.rsplit_once(':') {
+        Some((_, p)) => p,
+        None => a,
+    };
+    port.trim().parse().ok().filter(|p| *p != 0)
+}
+
+/// `systemctl show -p Listen --value ssh.socket`: lines like
+/// `[::]:2222 (Stream)`.
+#[must_use]
+pub fn ssh_ports_from_socket_listen(text: &str) -> BTreeSet<u16> {
+    text.lines()
+        .filter(|l| l.contains("(Stream)"))
+        .filter_map(|l| socket_listen_port(l.split(" (").next().unwrap_or("")))
+        .collect()
+}
+
+/// A systemd `.socket` unit or drop-in: every `ListenStream=` port
+/// (resets with an empty value are ignored — keeping a port open too many
+/// is the safe direction).
+#[must_use]
+pub fn ssh_ports_from_socket_unit(text: &str) -> BTreeSet<u16> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let v = l
+                .strip_prefix("ListenStream")?
+                .trim_start()
+                .strip_prefix('=')?;
+            socket_listen_port(v)
+        })
+        .collect()
+}
+
 /// The server port of `SSH_CONNECTION` (`client cport server sport`).
 #[must_use]
 pub fn ssh_port_from_connection(v: &str) -> Option<u16> {
@@ -517,6 +592,7 @@ mod tests {
                 ],
                 wg_open: false,
             },
+            bridges: ["docker0".to_owned(), "br-0123456789ab".to_owned()].into(),
         }
         .normalized()
     }
@@ -548,6 +624,35 @@ mod tests {
         assert!(script.starts_with("table inet kubeify\ndelete table inet kubeify\n"));
         // Docker's own tables are never referenced.
         assert!(!t.contains("DOCKER") && !t.contains("table ip "));
+        // Only Docker's bridges are trusted, by exact name.
+        assert!(t.contains(
+            "iifname { \"br-0123456789ab\", \"docker0\" } accept comment \"kubeify: containers to host\""
+        ));
+        assert!(!t.contains("br-*"), "no wildcard bridge match");
+    }
+
+    #[test]
+    fn docker_bridge_names() {
+        let none = std::collections::HashMap::new();
+        assert_eq!(
+            docker_bridge_name("0123456789AB0123456789ab", &none).as_deref(),
+            Some("br-0123456789ab")
+        );
+        assert_eq!(docker_bridge_name("short", &none), None);
+        assert_eq!(docker_bridge_name("zzzzzzzzzzzzzz", &none), None);
+        let named: std::collections::HashMap<String, String> =
+            [(BRIDGE_NAME_OPTION.to_owned(), "docker0".to_owned())].into();
+        assert_eq!(docker_bridge_name("x", &named).as_deref(), Some("docker0"));
+        let bad: std::collections::HashMap<String, String> =
+            [(BRIDGE_NAME_OPTION.to_owned(), "br\"; drop".to_owned())].into();
+        assert_eq!(docker_bridge_name("0123456789ab", &bad), None);
+        // Unsafe names are dropped; docker0 is the fallback.
+        let p = Policy {
+            bridges: ["br-lan\"".to_owned()].into(),
+            ..Policy::default()
+        }
+        .normalized();
+        assert_eq!(p.bridges, ["docker0".to_owned()].into());
     }
 
     #[test]
@@ -639,5 +744,19 @@ mod tests {
             Some(2222)
         );
         assert_eq!(ssh_port_from_connection("garbage"), None);
+        // Socket-activated sshd (ssh.socket / sshd.socket).
+        assert_eq!(
+            ssh_ports_from_socket_listen(
+                "[::]:2200 (Stream)\n0.0.0.0:22 (Stream)\n/run/x (Datagram)\n"
+            ),
+            [22, 2200].into()
+        );
+        assert_eq!(
+            ssh_ports_from_socket_unit(
+                "[Socket]\nListenStream=\nListenStream=2201\nListenStream = 0.0.0.0:2202\n\
+                 ListenStream=[::]:2203\nListenStream=/run/ssh.sock\nAccept=no\n"
+            ),
+            [2201, 2202, 2203].into()
+        );
     }
 }

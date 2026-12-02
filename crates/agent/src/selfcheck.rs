@@ -61,6 +61,18 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             None
         }
     };
+    if let Ok(st) = crate::status::Status::load(paths) {
+        let suspended = st.state == crate::status::State::Suspended;
+        out.push(check(
+            "agent state",
+            !suspended,
+            if suspended {
+                st.last_error.unwrap_or_else(|| "suspended".to_owned())
+            } else {
+                format!("{:?}", st.state).to_ascii_lowercase()
+            },
+        ));
+    }
     out.push(private(&paths.config_dir, 0o700));
     out.push(private(&paths.config_file(), 0o600));
     out.push(private(&paths.identity_dir(), 0o700));

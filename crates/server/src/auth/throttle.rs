@@ -49,6 +49,7 @@ use kubeify_core::{Error as CoreError, UserId};
 use kubeify_db::auth as db;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 
 use crate::actor::RequestMeta;
@@ -465,41 +466,72 @@ pub fn send_network_key(ip: IpAddr) -> String {
     format!("send:{}", network_key(ip))
 }
 
+/// A mail request that passed the send limits ([`reserve_send`]). Its
+/// counters stay locked in the caller's transaction until
+/// [`SendSlot::count`] records it.
+#[derive(Debug)]
+#[must_use = "count the request with SendSlot::count before committing"]
+pub struct SendSlot {
+    /// (key, count after this request, starts a new window)
+    account: (String, i32, bool),
+    network: Option<(String, i32, bool)>,
+}
+
 /// Whether another `kind` mail to `email`, requested from `ip`, may be
-/// sent now; counts it when it may. Call it for every request, whether
-/// the account exists or not, and answer the same either way.
-pub async fn allow_send(
-    state: &AppState,
+/// sent now (`None`: over a limit, send nothing). Locks the counters in
+/// the caller's transaction; record the request with [`SendSlot::count`]
+/// in the same transaction once the mail is queued. Call it for every
+/// request, whether the account exists or not, and answer the same either
+/// way.
+pub async fn reserve_send(
+    conn: &mut PgConnection,
     kind: SendKind,
     email: &str,
     ip: Option<IpAddr>,
-) -> Result<bool, ApiError> {
-    let now = OffsetDateTime::now_utc();
-    let mut keys = vec![(send_account_key(kind, email), SEND_PER_ACCOUNT)];
-    if let Some(ip) = ip {
-        keys.push((send_network_key(ip), SEND_PER_NETWORK));
-    }
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    let mut next = Vec::with_capacity(keys.len());
-    for (key, limit) in keys {
-        let row = db::lock_throttle(&mut tx, &key).await?;
-        let restart = row.failures <= 0 || row.last_failure_at + SEND_WINDOW < now;
-        let sent = if restart { 0 } else { row.failures };
-        if sent >= limit {
-            tx.rollback().await.map_err(kubeify_db::DbError::from)?;
-            return Ok(false);
+) -> Result<Option<SendSlot>, ApiError> {
+    let Some(account) = check_send(conn, send_account_key(kind, email), SEND_PER_ACCOUNT).await?
+    else {
+        return Ok(None);
+    };
+    let network = match ip {
+        Some(ip) => match check_send(conn, send_network_key(ip), SEND_PER_NETWORK).await? {
+            Some(n) => Some(n),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    Ok(Some(SendSlot { account, network }))
+}
+
+/// Locks one send counter; the counter after this request, if allowed.
+async fn check_send(
+    conn: &mut PgConnection,
+    key: String,
+    limit: i32,
+) -> Result<Option<(String, i32, bool)>, ApiError> {
+    let row = db::lock_throttle(conn, &key).await?;
+    let restart =
+        row.failures <= 0 || row.last_failure_at + SEND_WINDOW < OffsetDateTime::now_utc();
+    let sent = if restart { 0 } else { row.failures };
+    Ok((sent < limit).then(|| (key, sent.saturating_add(1), restart)))
+}
+
+impl SendSlot {
+    /// Records the request: against the client network always (anonymous
+    /// traffic, whether the address exists or not), and against the
+    /// address only when a mail was actually queued (`mailed`), so a
+    /// request that sent nothing (unknown address, mail not configured, a
+    /// failed transaction) never uses up the address's quota.
+    pub async fn count(self, conn: &mut PgConnection, mailed: bool) -> Result<(), ApiError> {
+        if mailed {
+            let (key, count, restart) = &self.account;
+            db::set_throttle(&mut *conn, key, *count, *restart, None).await?;
         }
-        next.push((key, sent.saturating_add(1), restart));
+        if let Some((key, count, restart)) = &self.network {
+            db::set_throttle(&mut *conn, key, *count, *restart, None).await?;
+        }
+        Ok(())
     }
-    for (key, count, restart) in next {
-        db::set_throttle(&mut tx, &key, count, restart, None).await?;
-    }
-    tx.commit().await.map_err(kubeify_db::DbError::from)?;
-    Ok(true)
 }
 
 #[cfg(test)]

@@ -192,7 +192,8 @@ All under `/api/v1`; the OpenAPI document has the schemas. Notes:
   (`201`); the list never contains secrets. Removing a server takes
   `{"confirm": "<server name>"}` and revokes its certificate immediately.
   `POST /servers/{id}/ping` is a round trip through the command framework
-  (`503` when the agent does not answer; not audited). Join-token routes
+  (`503` when the agent does not answer; `429` past 30 per minute per
+  caller, burst 10; not audited). Join-token routes
   answer `503` when the agent subsystem is disabled (no master key).
 
 ## Frontend integration
@@ -286,12 +287,14 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
      and link from account settings),
      `account_disabled`, `registration_closed`.
 3. Linking from account settings: same start call with `mode: "link"` (needs
-   the session and re-authentication: add `current_password` or
-   `totp_code`, or `{}` within 10 minutes of signing in; `403 reason:
+   the session and re-authentication: add `current_password`,
+   `totp_code` or `passkey`, or `{}` within 10 minutes of signing in; `403 reason:
    reauthentication_required` → prompt and retry) and `return_to:
    "/account/security"`; only the same session can complete it. The
    callback returns to `return_to?linked=<slug>` (the session was rotated:
-   new cookies) or `return_to?error=identity_in_use|oauth_invalid_state|...`.
+   new cookies) or `return_to?error=identity_in_use|identity_belongs_to_other_account|oauth_invalid_state|...`
+   (`identity_belongs_to_other_account`: the provider's verified email is
+   another Kubeify account's; sign in to that account to link it).
 
 **Sign out**: `POST /auth/logout` → `204`, cookies cleared.
 
@@ -339,8 +342,15 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   {challenge_token, name, credential: credential.toJSON()}` → `201
   {passkey, csrf_token}` (a security notice is mailed). `GET /me/passkeys`, `PATCH /me/passkeys/{id}
   {name}`, `DELETE /me/passkeys/{id} {current_password | totp_code | {}}`.
+- Passkey step-up (re-authentication with a passkey, e.g. for accounts
+  without a password): `POST /me/reauth/passkey` → `{challenge_token,
+  options}` → `navigator.credentials.get()` → send `passkey:
+  {challenge_token, credential: credential.toJSON()}` instead of
+  `current_password` / `totp_code` (single use, this session only, 10
+  minutes). Accounts with no password, TOTP or passkey (provider sign-in
+  only) prove it by signing in again (a fresh session needs no proof).
 - Re-authentication errors: `403 reason: reauthentication_required` (ask
-  for the password or a code) / `reauthentication_failed`. Removal
+  for the password, a code or a passkey) / `reauthentication_failed`. Removal
   refusals: `409 reason: last_sign_in_method` / `two_factor_required`.
 - Linked identities: `GET /me/identities`, `DELETE /me/identities/{id}`.
 - Sessions: `GET /me/sessions` (`current` marks this browser),
@@ -408,7 +418,10 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 - Server page: `GET /servers/{id}`, history `GET /servers/{id}/metrics`
   (oldest first, default last 24 h), timeline `GET /servers/{id}/events`
   (newest first: `enrolled`, `online`, `offline`, `cert_renewed`,
-  `cert_expiring`, `removed`), "Test connection" `POST /servers/{id}/ping`
+  `cert_expiring`, `removed`, `decommissioned`, and security/mesh events
+  `cert_renew_refused`, `agent_warning`, `mesh_key_rotated`,
+  `mesh_key_rejected`, `mesh_endpoint_rejected`, `mesh_address_rejected`,
+  `mesh_auth_key_sent`), "Test connection" `POST /servers/{id}/ping`
   (`round_trip_ms`, `relayed_by`), rename/labels `PATCH /servers/{id}
   {name?, labels?}`, remove `DELETE /servers/{id} {"confirm": name}`
   (explain: the agent stops, workloads are not touched, run `kubeify
@@ -444,8 +457,10 @@ write-only field).
 `token_invalid`, `registration_closed`, `mail_not_configured`,
 `password_sign_in_disabled`, `passkeys_disabled`, `passkeys_unavailable`,
 `setup_completed`, `setup_token_missing`, `would_lock_out`,
-`totp_already_enabled`, `passkey_exists`, plus the OAuth redirect reasons
-above. Branch on `code` first, then `reason`.
+`totp_already_enabled`, `passkey_exists`, `session_revoked` (`401`: the
+session was signed out while the request ran), `default_org` /
+`only_org` / `projects_remain` (`409` on org deletion), plus the OAuth
+redirect reasons above. Branch on `code` first, then `reason`.
 
 ## Request IDs
 

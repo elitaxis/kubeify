@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: ServerId\" FROM servers\n           WHERE removed_at IS NULL AND mesh->>'provider' = 'tailscale'\n             AND mesh->>'address' = $1 AND id <> $2\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6a1df3875df030c5d83bcb27fcdf4d92b88844b101a3b566a25f2b2a5a566a81"
+}

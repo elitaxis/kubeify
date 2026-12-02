@@ -286,6 +286,18 @@ pub fn passkeys_unavailable_error(state: &AppState) -> impl FnOnce() -> ApiError
     }
 }
 
+/// A passkey assertion confirming a sensitive account change.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyProof {
+    /// From `POST /me/reauth/passkey` (single use, bound to this session).
+    pub challenge_token: String,
+    /// The assertion (`navigator.credentials.get()` result,
+    /// `PublicKeyCredential.toJSON()`).
+    #[schema(value_type = Object)]
+    pub credential: PublicKeyCredential,
+}
+
 /// Proof of identity for sensitive account changes.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -297,10 +309,80 @@ pub struct Reauth {
     /// A current TOTP code.
     #[serde(default)]
     pub totp_code: Option<String>,
+    /// A passkey assertion (start with `POST /me/reauth/passkey`).
+    #[serde(default)]
+    pub passkey: Option<PasskeyProof>,
 }
 
-/// Requires the current password or a TOTP code, unless the session
-/// signed in within the last 10 minutes.
+/// Challenge kind of a passkey step-up.
+const REAUTH_PASSKEY: &str = "reauth_passkey";
+
+/// Starts a passkey step-up for `session`: the browser options and the
+/// single-use handle to send back as [`PasskeyProof::challenge_token`].
+pub async fn start_reauth_passkey(
+    state: &AppState,
+    user: &User,
+    session: &SessionContext,
+) -> Result<(serde_json::Value, SecretString, OffsetDateTime), ApiError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let (options, pending) = start_passkey_assertion(state, &mut conn, user.id).await?;
+    let (token, hash) = tokens::generate(tokens::CHALLENGE)?;
+    let expires_at = OffsetDateTime::now_utc() + super::CHALLENGE_TTL;
+    db::create_challenge(
+        &mut *conn,
+        &NewChallenge {
+            kind: REAUTH_PASSKEY,
+            token_hash: &hash,
+            user_id: Some(user.id),
+            session_id: Some(session.id),
+            state: &pending,
+            expires_at,
+        },
+    )
+    .await?;
+    Ok((options, token, expires_at))
+}
+
+/// Verifies a passkey step-up: the challenge must be this session's and
+/// unused (it is used up either way), and the passkey the user's.
+async fn check_reauth_passkey(
+    state: &AppState,
+    user: &User,
+    session: &SessionContext,
+    proof: &PasskeyProof,
+) -> Result<bool, ApiError> {
+    if !tokens::has_shape(&proof.challenge_token, tokens::CHALLENGE) {
+        return Ok(false);
+    }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let Some(ch) = db::lock_challenge(
+        &mut tx,
+        REAUTH_PASSKEY,
+        &tokens::hash(&proof.challenge_token),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    db::consume_challenge(&mut *tx, ch.id).await?;
+    let ok = ch.user_id == Some(user.id)
+        && ch.session_id == Some(session.id)
+        && check_passkey(state, &mut tx, user.id, &ch.state, &proof.credential).await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(ok)
+}
+
+/// Requires the current password, a TOTP code or a passkey, unless the
+/// session signed in within the last 10 minutes. Accounts with none of
+/// them (signed in through a provider only) sign in again instead.
 pub async fn reauthenticate(
     state: &AppState,
     user: &User,
@@ -312,7 +394,7 @@ pub async fn reauthenticate(
         super::with_reason(
             ApiError::new(
                 ErrorCode::PermissionDenied,
-                "Confirm with your current password or an authenticator code.",
+                "Confirm with your current password, an authenticator code or a passkey.",
             ),
             "reauthentication_failed",
         )
@@ -355,13 +437,28 @@ pub async fn reauthenticate(
             .await?;
         return Err(failed());
     }
+    if let Some(passkey) = &proof.passkey {
+        let attempt = state
+            .auth
+            .throttle
+            .reserve(state, Some(&user.email), Some(user.id), meta.ip)
+            .await?;
+        if check_reauth_passkey(state, user, session, passkey).await? {
+            attempt.release(state).await?;
+            return Ok(());
+        }
+        attempt
+            .failed(state, Some(&user.email), "reauth_passkey", meta)
+            .await?;
+        return Err(failed());
+    }
     if session.is_fresh() {
         return Ok(());
     }
     Err(super::with_reason(
         ApiError::new(
             ErrorCode::PermissionDenied,
-            "Confirm with your current password or an authenticator code (or sign in again).",
+            "Confirm with your current password, an authenticator code or a passkey (or sign in again).",
         ),
         "reauthentication_required",
     ))
