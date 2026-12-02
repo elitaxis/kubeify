@@ -772,3 +772,181 @@ async fn stage(h: &AgentHub, id: ServerId) -> Option<String> {
             .map(str::to_owned)
     })
 }
+
+async fn renew_with(control_ep: &str, p: &Paths) {
+    let id = kubeify_agent::identity::Identity::load(p).unwrap();
+    let channel = kubeify_agent::tls::connect(
+        control_ep,
+        kubeify_core::node::CONTROL_SERVER_NAME,
+        kubeify_agent::tls::control_config(&id).unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut client =
+        kubeify_proto::agent::v1::agent_control_client::AgentControlClient::new(channel);
+    control::renew(&mut client, p, &id).await.unwrap();
+}
+
+fn stored_endpoints(n: &Node) -> Vec<String> {
+    kubeify_agent::config::AgentConfig::load(&n.paths)
+        .unwrap()
+        .control_endpoints
+}
+
+/// The control endpoints reach agents with every mesh push (not only on
+/// reconnect), including after the control-plane host's mesh address
+/// changed; a control-plane host cannot be removed; a superseded
+/// certificate opens no relay stream; the configured WireGuard port is the
+/// one every node uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_endpoints_follow_the_control_plane_and_relay_needs_the_current_certificate() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    let relay = format!("127.0.0.1:{}", ports.relay);
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+            ("KUBEIFY_AGENT_RELAY_LISTEN", relay.as_str()),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+            ("KUBEIFY_AGENT_MESH_PROVIDER", "wireguard"),
+            ("KUBEIFY_AGENT_MESH_LISTEN_PORT", "51999"),
+            ("KUBEIFY_AGENT_MESH_ENDPOINT_NETWORKS", "203.0.113.0/25"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let a = join(&api, &s, &ports, "cp-1", "203.0.113.20").await;
+    let b = join(&api, &s, &ports, "worker-1", "203.0.113.21").await;
+
+    // The configured (non-default) port is what every node is told, even
+    // though the agents offered 51820.
+    wait_for(
+        "b dials a on the configured port",
+        Duration::from_secs(15),
+        || async {
+            b.fake
+                .dump(INTERFACE)
+                .await
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.endpoint.as_deref() == Some("203.0.113.20:51999"))
+        },
+    )
+    .await;
+    assert_eq!(a.fake.dump(INTERFACE).await.unwrap().listen_port, 51999);
+    assert_eq!(
+        kubeify_agent::config::AgentConfig::load(&b.paths)
+            .unwrap()
+            .mesh_listen_port,
+        Some(51999)
+    );
+
+    // a becomes the control-plane host: its mesh address is the preferred
+    // control endpoint, and the pushed assignment carries it.
+    sqlx::query("UPDATE servers SET is_control_plane = true WHERE id = $1")
+        .bind(a.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    {
+        let mut conn = db.pool.acquire().await.unwrap();
+        mesh_db::bump_revision(&mut conn).await.unwrap();
+    }
+    wait_for(
+        "b stores the control-plane endpoint",
+        Duration::from_secs(20),
+        || async { stored_endpoints(&b).first().map(String::as_str) == Some("10.213.128.1:8445") },
+    )
+    .await;
+    assert!(stored_endpoints(&b).contains(&control));
+
+    // It cannot be removed: every agent reaches the control plane there.
+    let (status, body) = api
+        .delete(
+            &format!("/api/v1/servers/{}", a.id),
+            Some(json!({"confirm": "cp-1"})),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 409, "{body:?}");
+    assert_eq!(body["reason"], "control_plane_server", "{body:?}");
+
+    // The control-plane host's mesh address changes (e.g. it was
+    // re-enrolled): the agents follow with the next push.
+    {
+        let mut conn = db.pool.acquire().await.unwrap();
+        let mut m = mesh_db::lock_member(&mut conn, a.id)
+            .await
+            .unwrap()
+            .unwrap();
+        m["overlay_ip"] = json!("10.213.128.200");
+        mesh_db::set_member(&mut *conn, a.id, &m).await.unwrap();
+        mesh_db::bump_revision(&mut conn).await.unwrap();
+    }
+    wait_for(
+        "b follows the new control endpoint",
+        Duration::from_secs(20),
+        || async {
+            stored_endpoints(&b).first().map(String::as_str) == Some("10.213.128.200:8445")
+        },
+    )
+    .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], false, "{st}");
+
+    // A copy of b's identity, superseded by two renewals (the second one
+    // proves b holds the first): no relay stream for it.
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = paths(old_dir.path());
+    std::fs::create_dir_all(&old.config_dir).unwrap();
+    std::fs::copy(
+        b.paths.config_dir.join("agent.toml"),
+        old.config_dir.join("agent.toml"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(old.config_dir.join("identity")).unwrap();
+    for f in ["node.key", "node.crt", "ca.pem"] {
+        std::fs::copy(
+            b.paths.config_dir.join("identity").join(f),
+            old.config_dir.join("identity").join(f),
+        )
+        .unwrap();
+    }
+    renew_with(&control, &b.paths).await;
+    renew_with(&control, &b.paths).await;
+    let id = kubeify_agent::identity::Identity::load(&old).unwrap();
+    let channel = kubeify_agent::tls::connect(
+        &relay,
+        kubeify_core::mesh::RELAY_SERVER_NAME,
+        kubeify_agent::tls::control_config(&id).unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel::<kubeify_proto::agent::v1::RelayPacket>(1);
+    let err = kubeify_proto::agent::v1::mesh_relay_client::MeshRelayClient::new(channel)
+        .tunnel(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("superseded"), "{err:?}");
+
+    for n in [&a, &b] {
+        n.stop.cancel();
+    }
+    s.shutdown().await;
+}

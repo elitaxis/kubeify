@@ -25,6 +25,9 @@ pub struct Enrolled {
     pub not_after: time::OffsetDateTime,
     /// Pinned CA fingerprint.
     pub ca_fingerprint: String,
+    /// The mesh assignment could not be applied yet (it is stored; the
+    /// service retries it): what went wrong.
+    pub mesh_error: Option<String>,
 }
 
 /// Enrolls this host. `server` overrides the join address embedded in the
@@ -127,10 +130,16 @@ pub async fn enroll(
         firewall: crate::firewall::Settings::default(),
     };
     cfg.save(paths)?;
-    if let Some(m) = resp.mesh {
-        mesh.apply(&m)
-            .await
-            .map_err(|e| AgentError::Config(e.to_string()))?;
+    // The token is spent and the identity stored: a mesh that cannot come
+    // up yet (missing WireGuard module, tailscale not installed) must not
+    // strand the server. The assignment is kept and the service retries it;
+    // `kubeify join` reports the problem and resumes with this identity.
+    let mut mesh_error = None;
+    if let Some(m) = resp.mesh
+        && let Err(e) = mesh.apply(&m).await
+    {
+        tracing::warn!(error = %e, "enrolled, but the mesh assignment cannot be applied yet");
+        mesh_error = Some(e.to_string());
     }
     tracing::info!(server_id = %resp.server_id, name = %resp.server_name, "enrolled");
     Ok(Enrolled {
@@ -138,5 +147,6 @@ pub async fn enroll(
         server_name: resp.server_name,
         not_after: id.not_after,
         ca_fingerprint: token.ca_fingerprint_text(),
+        mesh_error,
     })
 }

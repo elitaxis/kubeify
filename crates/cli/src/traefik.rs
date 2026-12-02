@@ -27,6 +27,11 @@
 //! `control.kubeify.internal` route disappears. The join route stays
 //! public, and the WireGuard mesh adds `relay.kubeify.internal` (mTLS,
 //! relay fallback for NAT'd nodes, D7).
+//!
+//! Every public passthrough router — join, the bootstrap-time control
+//! route and the relay — limits concurrent connections per client address
+//! (`inFlightConn`), so one address cannot exhaust the server's listeners
+//! (the TLS handshake and mTLS happen behind Traefik).
 
 /// Port of the bootstrap HTTPS entrypoint inside the container.
 pub const BOOTSTRAP_PORT: u16 = 8443;
@@ -170,12 +175,28 @@ pub fn agent_routes(server_host: &str, routing: AgentRouting) -> String {
         AgentRouting::Public => ("websecure, bootstrap", "public until the mesh is up"),
         AgentRouting::Mesh { .. } => ("mesh", "only on this host's mesh address"),
     };
+    // The public (bootstrap-time) control route gets the same per-address
+    // connection cap as the join route.
+    let control_middlewares = match routing {
+        AgentRouting::Public => "\n      middlewares: [kubeify-agent-conns]",
+        AgentRouting::Mesh { .. } => "",
+    };
     let relay = matches!(routing, AgentRouting::Mesh { relay: true });
+    let agent_conns = if routing == AgentRouting::Public || relay {
+        "    # Concurrent agent stream connections per client address.
+    kubeify-agent-conns:
+      inFlightConn:
+        amount: 20
+"
+    } else {
+        ""
+    };
     let relay_router = if relay {
         format!(
             "    kubeify-mesh-relay:
       entryPoints: [websecure, bootstrap]
       rule: \"HostSNI(`{relay_name}`)\"
+      middlewares: [kubeify-agent-conns]
       service: kubeify-mesh-relay
       tls:
         passthrough: true
@@ -210,7 +231,7 @@ tcp:
         passthrough: true
     kubeify-agent-control:
       entryPoints: [{control_entry}]
-      rule: \"HostSNI(`{control}`)\"
+      rule: \"HostSNI(`{control}`)\"{control_middlewares}
       service: kubeify-agent-control
       tls:
         passthrough: true
@@ -219,7 +240,7 @@ tcp:
     kubeify-join-conns:
       inFlightConn:
         amount: 20
-  services:
+{agent_conns}  services:
     kubeify-enroll:
       loadBalancer:
         serversTransport: kubeify-proxy-v2
@@ -269,6 +290,17 @@ mod tests {
         assert!(y.contains("version: 2"));
         assert!(!y.contains("HostSNI(`*`)"));
         assert!(!y.contains("relay"));
+        // The public control route is capped per address like the join one.
+        let control = y.split("kubeify-agent-control:").nth(1).unwrap();
+        assert!(
+            control
+                .split("service:")
+                .next()
+                .unwrap()
+                .contains("middlewares: [kubeify-agent-conns]"),
+            "{y}"
+        );
+        assert!(y.contains("kubeify-agent-conns:\n      inFlightConn:\n        amount: 20"));
     }
 
     #[test]
@@ -288,6 +320,24 @@ mod tests {
         );
         assert!(y.contains("HostSNI(`relay.kubeify.internal`)"));
         assert!(y.contains("address: \"server:8446\""));
+        // The relay is public: capped per address; the mesh-only control
+        // route needs no cap.
+        let relay = y.split("kubeify-mesh-relay:").nth(1).unwrap();
+        assert!(
+            relay
+                .split("service:")
+                .next()
+                .unwrap()
+                .contains("kubeify-agent-conns")
+        );
+        let control = y.split("kubeify-agent-control:").nth(1).unwrap();
+        assert!(
+            !control
+                .split("service:")
+                .next()
+                .unwrap()
+                .contains("middlewares")
+        );
         assert_eq!(y.matches("passthrough: true").count(), 3);
         let t = agent_routes("server", AgentRouting::Mesh { relay: false });
         assert!(!t.contains("relay"));

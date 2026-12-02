@@ -22,6 +22,7 @@
 pub mod commands;
 pub mod config;
 pub mod control;
+pub mod docker;
 pub mod enroll;
 pub mod facts;
 pub mod firewall;

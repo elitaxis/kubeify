@@ -136,14 +136,20 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           ) : null}
         </form>
       </Section>
-      {editable ? (
+      {editable && server.is_control_plane ? (
+        <Section id="remove-server" title="Remove server" description="Not possible for the control-plane server." layout="aside">
+          <p className={shared.muted}>
+            Kubeify itself runs here, and every agent reaches the control plane through it. Removing it would revoke its own agent and cut the other servers off. To retire this machine, move the control plane first, or run kubeify uninstall on it.
+          </p>
+        </Section>
+      ) : editable ? (
         <Section id="remove-server" title="Remove server" description="Takes it out of the pool. Its apps stay where they are." layout="aside">
           <div>
             <DestructiveConfirm
               resourceName={server.name}
               resourceKind="server"
               actionLabel="Remove server"
-              description="This can’t be undone; to bring the machine back, join it again with a new command. Here’s what happens:"
+              description="To bring the machine back later, run kubeify uninstall on it, then join it again with a new command from Add server. Here’s what happens:"
               consequences={[
                 "Its certificate is revoked right away, so it can no longer reach the control plane.",
                 "The agent decommissions itself and stops; containers and data on the machine are not touched.",
@@ -174,6 +180,7 @@ function OverviewTab({ server, canManage, now }: { server: Server; canManage: bo
   const events = useApi<ServerEvent[]>(eventsKey)
   const mesh = useApi<ServerMesh>(meshKey)
   const firewall = useApi<ServerFirewall>(firewallKey)
+  // Panels below the fold say how fresh they are (and when a refresh failed).
   usePolling(metricsKey, 60_000)
   usePolling(eventsKey, 30_000)
   usePolling(meshKey, 30_000)

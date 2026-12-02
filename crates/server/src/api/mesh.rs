@@ -74,6 +74,11 @@ pub struct MeshSettingsView {
     pub revision: i64,
     /// Control endpoints agents use (mesh addresses of control-plane nodes).
     pub control_endpoints: Vec<String>,
+    /// The control endpoint is still public: agents reach it through the
+    /// join address on 443 because no control-plane host has a mesh
+    /// address yet (or there is no mesh). A bootstrap fallback until the
+    /// mesh is up (`docs/decisions.md`, D7 note).
+    pub control_endpoint_public: bool,
     /// Relay endpoint for nodes that cannot reach each other directly.
     pub relay_endpoint: Option<String>,
     /// Tailscale settings (Tailscale provider only).
@@ -82,6 +87,11 @@ pub struct MeshSettingsView {
     #[serde(with = "time::serde::rfc3339")]
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: OffsetDateTime,
+}
+
+/// Whether agents still reach the control plane over the public route.
+fn control_endpoint_public(hub: &AgentHub) -> bool {
+    hub.mesh().control_endpoints().is_empty()
 }
 
 async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsView, ApiError> {
@@ -100,6 +110,7 @@ async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsV
         rotation_interval_secs: s.rotation_interval_secs,
         revision: s.revision,
         control_endpoints: hub.mesh().control_endpoints(),
+        control_endpoint_public: control_endpoint_public(hub),
         relay_endpoint: (provider == Provider::Wireguard)
             .then(|| hub.default_join_address())
             .flatten(),
@@ -413,6 +424,9 @@ pub struct ServerMeshView {
     pub reported_at: Option<OffsetDateTime>,
     /// The node's report (interface, key, endpoints, error).
     pub report: Option<MeshReport>,
+    /// Agents still reach the control plane over the public route (see
+    /// `MeshSettings.control_endpoint_public`).
+    pub control_endpoint_public: bool,
     /// Peers with handshake age.
     pub peers: Vec<MeshPeerView>,
 }
@@ -487,6 +501,7 @@ pub async fn get_server_mesh(
             .is_some_and(|r| r.peers.iter().any(|p| p.relayed)),
         reported_at,
         report: report.clone(),
+        control_endpoint_public: state.agents.as_ref().is_none_or(control_endpoint_public),
         peers: Vec::new(),
     };
     match provider.as_str() {
@@ -546,11 +561,13 @@ pub struct RotationRequested {
     pub requested: bool,
 }
 
-/// Rotates a server's WireGuard key now (`instance:servers`): the
+/// Rotates a server's mesh key now (`instance:servers`). WireGuard: the
 /// `agents` leader runs the staged rotation (new key generated on the
 /// node, peers accept both keys, then switch) without dropping tunnels.
-/// With Tailscale this re-keys the node instead: it may receive the auth
-/// key once more (within an hour) and report a new tailnet address.
+/// Tailscale: no key is rotated (Tailscale manages node keys itself);
+/// instead the node's recorded tailnet address is released so it may
+/// report a new one, and for an hour the control plane may hand it the
+/// stored auth key again (to re-join after a logout).
 #[utoipa::path(
     post, path = "/api/v1/servers/{server_id}/mesh/rotate", tag = "servers", operation_id = "rotateServerMeshKey",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -596,10 +613,16 @@ pub struct ServerFirewallView {
     pub reported_at: Option<OffsetDateTime>,
     /// The report (`null` until the agent reported once).
     pub report: Option<FirewallReport>,
+    /// Why the agent's last firewall apply failed (it keeps the previous
+    /// rules and retries every 30 s); `null` when the last apply worked.
+    pub last_error: Option<String>,
+    /// Agents still reach the control plane over the public route (see
+    /// `MeshSettings.control_endpoint_public`).
+    pub control_endpoint_public: bool,
 }
 
 /// A server's firewall status (`instance:servers`): applied rule set,
-/// when, and whether the live rules drifted.
+/// when, whether the live rules drifted, and why the last apply failed.
 #[utoipa::path(
     get, path = "/api/v1/servers/{server_id}/firewall", tag = "servers", operation_id = "getServerFirewall",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -617,10 +640,17 @@ pub async fn get_server_firewall(
     caller.authorize_instance(InstancePermission::Servers)?;
     let server = live_server(&state, server_id).await?;
     let status = db::network_status(&state.pool, server.id).await?;
+    let report: Option<FirewallReport> = status
+        .as_ref()
+        .and_then(|s| s.firewall_status.clone())
+        .and_then(|v| serde_json::from_value(v).ok());
     Ok(Json(ServerFirewallView {
         reported_at: status.as_ref().and_then(|s| s.firewall_reported_at),
-        report: status
-            .and_then(|s| s.firewall_status)
-            .and_then(|v| serde_json::from_value(v).ok()),
+        last_error: report
+            .as_ref()
+            .map(|r| r.error.clone())
+            .filter(|e| !e.is_empty()),
+        report,
+        control_endpoint_public: state.agents.as_ref().is_none_or(control_endpoint_public),
     }))
 }

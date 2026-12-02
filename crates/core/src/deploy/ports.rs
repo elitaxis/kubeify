@@ -1,0 +1,109 @@
+//! Host port allocation (spec §6 "Port allocation").
+//!
+//! Every host port in use per server is tracked by the control plane
+//! (`port_allocations`, unique per server/protocol/port, so two resources
+//! can never hold the same port). Ports asked for explicitly must be free
+//! and not reserved; otherwise the lowest free port of the server's range
+//! is assigned.
+
+use std::collections::BTreeSet;
+
+/// Host ports Kubeify itself (or the system) uses; never assigned to
+/// workloads: SSH, DNS, HTTP/HTTPS (edge router), the Docker API, Postgres,
+/// the Kubernetes API, the bootstrap/enrollment/control/relay ports, the
+/// kubelet, WireGuard and Swarm.
+pub const RESERVED_HOST_PORTS: &[u16] = &[
+    22, 53, 80, 443, 2375, 2376, 2377, 5432, 6443, 7946, 8443, 8444, 8445, 8446, 10250, 51820,
+];
+
+/// Default per-server range for assigned host ports.
+pub const DEFAULT_RANGE: (u16, u16) = (20000, 29999);
+
+/// Why a port cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PortAllocError {
+    /// Reserved for Kubeify or the system.
+    #[error("host port {0} is reserved for Kubeify")]
+    Reserved(u16),
+    /// Below 1024.
+    #[error("host port {0} is below 1024")]
+    Privileged(u16),
+    /// Already allocated.
+    #[error("host port {0} is already in use on this server")]
+    Taken(u16),
+    /// The range is full.
+    #[error("no free host port left in {0}-{1}")]
+    Exhausted(u16, u16),
+    /// The range is invalid.
+    #[error("invalid port range {0}-{1}")]
+    InvalidRange(u16, u16),
+}
+
+/// Validates a server port range (`1024 ≤ start ≤ end`, at most 50 000
+/// ports, not overlapping reserved ports is fine: they are skipped).
+pub fn check_range(start: u16, end: u16) -> Result<(), PortAllocError> {
+    if start < 1024 || start > end || u32::from(end) - u32::from(start) >= 50_000 {
+        return Err(PortAllocError::InvalidRange(start, end));
+    }
+    Ok(())
+}
+
+/// Checks an explicitly requested port.
+pub fn check_explicit(port: u16, taken: &BTreeSet<u16>) -> Result<(), PortAllocError> {
+    if port < 1024 {
+        return Err(PortAllocError::Privileged(port));
+    }
+    if RESERVED_HOST_PORTS.contains(&port) {
+        return Err(PortAllocError::Reserved(port));
+    }
+    if taken.contains(&port) {
+        return Err(PortAllocError::Taken(port));
+    }
+    Ok(())
+}
+
+/// The lowest free, non-reserved port of `start..=end`.
+pub fn pick(start: u16, end: u16, taken: &BTreeSet<u16>) -> Result<u16, PortAllocError> {
+    check_range(start, end)?;
+    (start..=end)
+        .find(|p| !taken.contains(p) && !RESERVED_HOST_PORTS.contains(p))
+        .ok_or(PortAllocError::Exhausted(start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocation() {
+        let mut taken = BTreeSet::new();
+        assert_eq!(pick(20000, 20002, &taken), Ok(20000));
+        taken.insert(20000);
+        assert_eq!(pick(20000, 20002, &taken), Ok(20001));
+        taken.extend([20001, 20002]);
+        assert_eq!(
+            pick(20000, 20002, &taken),
+            Err(PortAllocError::Exhausted(20000, 20002))
+        );
+        // Reserved ports inside a range are skipped.
+        assert_eq!(pick(8443, 8447, &BTreeSet::new()), Ok(8447));
+        assert_eq!(
+            check_explicit(20000, &taken),
+            Err(PortAllocError::Taken(20000))
+        );
+        assert_eq!(
+            check_explicit(8443, &taken),
+            Err(PortAllocError::Reserved(8443))
+        );
+        assert_eq!(
+            check_explicit(80, &taken),
+            Err(PortAllocError::Privileged(80))
+        );
+        assert_eq!(check_explicit(30000, &taken), Ok(()));
+        assert!(check_range(100, 200).is_err());
+        assert!(check_range(3000, 2000).is_err());
+        assert!(check_range(10000, 65535).is_err());
+        assert!(check_range(20000, 29999).is_ok());
+    }
+}

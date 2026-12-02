@@ -155,6 +155,7 @@ function history(now: number, latest: ServerMetrics): ServerMetrics[] {
 
 function events(now: number): ServerEvent[] {
   return [
+    { id: 44, kind: "cert_superseded", message: "Refused an attempt from 192.0.2.66 to open a stream with a superseded certificate.", at: iso(now, 86_400_000 * 2) },
     { id: 41, kind: "online", message: "Connected to the control plane.", at: iso(now, 86_400_000 * 6) },
     { id: 40, kind: "offline", message: "No heartbeat for 90 seconds.", at: iso(now, 86_400_000 * 6 + 14 * MIN) },
     { id: 33, kind: "cert_renewed", message: "Certificate renewed, valid for 90 days.", at: iso(now, 86_400_000 * 9) },
@@ -178,6 +179,7 @@ const mesh = (now: number): ServerMesh => ({
   relay_in_use: true,
   reported_at: iso(now, 40_000),
   report: null,
+  control_endpoint_public: false,
   peers: [
     { server_id: "0193b3f2-0001-7000-8000-000000000001", name: "ams-1", public_key: "a", endpoint: "203.0.113.11:51820", last_handshake: iso(now, 42_000), handshake_age_secs: 42, relayed: false, allowed_ips: ["10.210.0.1/32"], rx_bytes: 1, tx_bytes: 1 },
     { server_id: "0193b3f2-0002-7000-8000-000000000002", name: "ams-2", public_key: "b", endpoint: "203.0.113.12:51820", last_handshake: iso(now, 97_000), handshake_age_secs: 97, relayed: false, allowed_ips: ["10.210.0.2/32"], rx_bytes: 1, tx_bytes: 1 },
@@ -199,6 +201,8 @@ const ruleset = `table inet kubeify {
 
 const firewall = (now: number): ServerFirewall => ({
   reported_at: iso(now, 40_000),
+  last_error: null,
+  control_endpoint_public: false,
   report: {
     managed: true,
     backend: "nftables",

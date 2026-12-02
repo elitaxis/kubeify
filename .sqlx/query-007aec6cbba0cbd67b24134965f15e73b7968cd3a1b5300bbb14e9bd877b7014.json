@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET state = $2, stages = $3, error_code = $4, error_message = $5,\n                  kept_previous = $6, result = $7, finished_at = now(),\n                  started_at = COALESCE(started_at, now())\n           WHERE id = $1 AND state IN ('queued', 'building', 'pushing', 'deploying')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Bool",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "007aec6cbba0cbd67b24134965f15e73b7968cd3a1b5300bbb14e9bd877b7014"
+}

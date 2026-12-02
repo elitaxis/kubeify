@@ -8,6 +8,9 @@
 //!   API layer maps to RFC 9457 `application/problem+json` responses.
 //! - [`authz`]: permissions, built-in and custom roles, scopes, the
 //!   [`authz::Actor`] and the central policy function [`authz::authorize`].
+//! - [`deploy`]: Docker-mode deployments (resource spec and validation,
+//!   environment variable references, `.env`, the deployment state machine,
+//!   runtime policies, port allocation, placement).
 //! - [`registration`]: who may create an account.
 //! - [`secret`]: secret value types that never print or serialize.
 //! - [`join_token`]: the server join token format (CA fingerprint pin,
@@ -21,6 +24,7 @@
 //!   (domains, ports, cron, env var names, image references, names/slugs).
 
 pub mod authz;
+pub mod deploy;
 pub mod error;
 pub mod id;
 pub mod join_token;
@@ -35,5 +39,6 @@ pub use id::{
     AgentCommandId, ApiTokenId, AuditEventId, AuthProviderId, CaCertificateId, DataKeyId,
     DeploymentId, EnvironmentId, IdentityId, InstanceId, InviteId, JobId, JoinTokenId,
     MembershipId, OrgId, PasskeyId, ProjectId, ResourceId, RoleId, ServerId, SessionId, UserId,
+    VariableGroupId, VariableId,
 };
 pub use secret::{SecretBytes, SecretString};

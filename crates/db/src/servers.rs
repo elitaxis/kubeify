@@ -1262,6 +1262,8 @@ pub struct NewCommand<'a> {
     pub deliver_by: OffsetDateTime,
     /// Overall deadline.
     pub deadline: Option<OffsetDateTime>,
+    /// The payload is encrypted (instance data key).
+    pub sealed: bool,
 }
 
 /// Queues a command, or returns the existing one with the same
@@ -1273,8 +1275,8 @@ pub async fn insert_command(
     let inserted = sqlx::query_as!(
         CommandRow,
         r#"INSERT INTO agent_commands (id, server_id, kind, payload, idempotency_key,
-                                       requested_by, deliver_by, deadline)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                       requested_by, deliver_by, deadline, payload_sealed)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            ON CONFLICT (server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
            RETURNING id AS "id: AgentCommandId", server_id AS "server_id: ServerId", kind, payload,
            idempotency_key, state, holder_instance AS "holder_instance: InstanceId", requested_by,
@@ -1289,6 +1291,7 @@ pub async fn insert_command(
         c.requested_by,
         c.deliver_by,
         c.deadline,
+        c.sealed,
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -1309,6 +1312,21 @@ pub async fn insert_command(
     .fetch_one(conn)
     .await?;
     Ok((existing.try_into()?, false))
+}
+
+/// Whether a command's payload is sealed (encrypted with the instance data
+/// key).
+pub async fn command_sealed<'e>(
+    e: impl PgExecutor<'e>,
+    id: AgentCommandId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT payload_sealed FROM agent_commands WHERE id = $1",
+        id as AgentCommandId,
+    )
+    .fetch_optional(e)
+    .await?
+    .unwrap_or(false))
 }
 
 /// A command by ID.
@@ -1914,4 +1932,74 @@ pub async fn detach_command<'e>(
     .await?
     .rows_affected();
     Ok(n == 1)
+}
+
+// ------------------------------------------- certificate possession (acks)
+
+/// Which certificates of a server may open streams or renew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertState {
+    /// Serial of the current certificate.
+    pub current_serial: Option<String>,
+    /// Serial of the newest certificate the agent proved it holds.
+    pub acked_serial: Option<String>,
+    /// The server was removed.
+    pub removed: bool,
+}
+
+/// The certificate state of a server (`None`: unknown server).
+pub async fn cert_state<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Option<CertState>, DbError> {
+    let row = sqlx::query!(
+        r#"SELECT cert_serial, cert_acked_serial, removed_at IS NOT NULL AS "removed!"
+           FROM servers WHERE id = $1"#,
+        server as ServerId,
+    )
+    .fetch_optional(e)
+    .await?;
+    Ok(row.map(|r| CertState {
+        current_serial: r.cert_serial,
+        acked_serial: r.cert_acked_serial,
+        removed: r.removed,
+    }))
+}
+
+/// Records that the agent holds the certificate `serial` — only if it is
+/// still the server's current one. Returns whether it was.
+pub async fn ack_certificate<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    serial: &str,
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
+        r#"UPDATE servers SET cert_acked_serial = $2
+           WHERE id = $1 AND cert_serial = $2 AND removed_at IS NULL"#,
+        server as ServerId,
+        serial,
+    )
+    .execute(e)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// Servers that enrolled before `before` and never connected (status
+/// `pending`), oldest first, at most `limit`.
+pub async fn stale_pending_servers<'e>(
+    e: impl PgExecutor<'e>,
+    before: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<(ServerId, String)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT id AS "id: ServerId", name FROM servers
+           WHERE status = 'pending' AND removed_at IS NULL AND enrolled_at < $1
+           ORDER BY enrolled_at LIMIT $2"#,
+        before,
+        limit,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }

@@ -46,9 +46,11 @@ host :443 (--join-port)  ──▶      │
   names are routed by TCP **passthrough** — `join.kubeify.internal` to the
   server's enrollment listener (only `Enrollment.Enroll`, only join
   tokens, rate limited, at most 20 concurrent connections per client
-  address in Traefik) and `control.kubeify.internal` to the agent control
-  listener (mTLS: a client without a valid, unrevoked node certificate
-  cannot complete the TLS handshake). Traefik never terminates this TLS,
+  address in Traefik) and, until the mesh is up, `control.kubeify.internal`
+  to the agent control listener (mTLS: a client without a valid node
+  certificate cannot complete the TLS handshake; the same 20-connection
+  per-address cap). The join listener also accepts an *optional* node
+  certificate for `Enrollment.LocateControl` (below). Traefik never terminates this TLS,
   so the agent verifies the internal CA end to end and Traefik sees no
   tokens, CSRs or commands. A PROXY protocol v2 header (accepted only from
   the internal network, `agent.proxy_protocol_from`) carries the client
@@ -61,9 +63,26 @@ host :443 (--join-port)  ──▶      │
   publishes Traefik's `mesh` entrypoint **only on that address**
   (`<overlay-ip>:8445`), routes `control.kubeify.internal` only there and
   removes the public control route; the server announces the mesh endpoint
-  (`MeshAllocator::control_endpoints`, `Welcome.control_endpoints`). A
-  client sending SNI `control.kubeify.internal` to port 443 now gets the
-  bootstrap certificate and no route.
+  (`MeshAllocator::control_endpoints`, in `Welcome`, with every `ApplyMesh`
+  push and in renewals; agents persist them each time). A client sending
+  SNI `control.kubeify.internal` to 443 or the bootstrap port then
+  matches no TCP route: Traefik terminates TLS itself with the bootstrap
+  (self-signed) certificate and serves only its HTTP routes (the dashboard
+  on the bootstrap port, nothing on 443); it never reaches the control
+  listener (verified on a real host). Until the mesh is up the public route is a
+  documented **bootstrap fallback** (`decisions.md`, D7 note of
+  2026-12-02): the installer warns, `kubeify status` prints "control
+  endpoint public (mesh not up)" and `GET /mesh`, `/servers/{id}/mesh` and
+  `/servers/{id}/firewall` report `control_endpoint_public: true`.
+- **The way back to the control plane**: the join endpoint is public and
+  stable, so an agent whose stored control endpoints all fail (e.g. the
+  control-plane host's mesh address changed while the agent was offline)
+  asks it where control is: `Enrollment.LocateControl`, authenticated with
+  its node certificate (current, or the last one it confirmed while a
+  renewal is pending; at most every 2 minutes per agent, 60 per hour per
+  server). It returns only the control endpoints. A control-plane host
+  cannot be removed from the pool (`409`, `reason: control_plane_server`),
+  so agents are never left without one.
 - **`kubeify-internal`** is a Docker `internal` network: no route to or from
   the outside, no published ports. The web app and Postgres are only
   attached to it. Its subnet is fixed (`--internal-subnet`) and is the only
@@ -89,7 +108,7 @@ Exposure before and after the mesh (control-plane host, defaults):
 
 | | Before (Phase 2a / mesh not up yet) | After (Phase 2b, mesh up) |
 |---|---|---|
-| 443/tcp | Traefik: `join.` + `control.` passthrough | Traefik: `join.` + `relay.` passthrough (mTLS for relay) |
+| 443/tcp | Traefik: `join.` + `control.` passthrough (20 connections per address each) | Traefik: `join.` + `relay.` passthrough (mTLS for relay; 20 connections per address each) |
 | 8443/tcp | dashboard/API + the same passthrough | dashboard/API + `join.`/`relay.` |
 | 8445/tcp | — | Traefik `mesh` entrypoint, bound to the overlay address only |
 | 51820/udp | — | WireGuard (kernel), firewall: known peer addresses only |
@@ -205,7 +224,7 @@ Tailscale/Headscale admin when a server is compromised.
 ## Host firewall (Phase 2b)
 
 The agent (root, D5) manages it after the admin agreed in `kubeify
-install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
+install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
 
 - inbound **drop** by default, except: loopback, established/related,
   ICMP/ICMPv6, DHCP replies, **SSH** (every port from `sshd -T`,
@@ -232,8 +251,19 @@ install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
   removed later (pre-existing identical rules are left alone); firewalld
   when running — ports, rich rules for WireGuard peers and the mesh
   interface in the `trusted` zone via `firewall-cmd --permanent`. ufw and
-  firewalld still get the `forward` table for Docker. (ufw and firewalld
-  are unit-tested but were not exercised on a real host yet.)
+  firewalld only *add allow rules*, so the policy holds only if they
+  deny by default: ufw's default incoming policy must be `deny`/`reject`
+  (if it is `allow`, the installer asks to set it — `firewall apply
+  --ufw-default-deny`, restored on revert — and otherwise refuses), and
+  firewalld's default zone must not be `trusted` or have target `ACCEPT`
+  (refused). Docker-published ports bypass ufw and firewalld entirely, so
+  both need `nft` for the `forward` table: without it the apply is refused
+  (install nftables) instead of leaving those ports silently open. (ufw and
+  firewalld are unit-tested; real-host tests are still pending.)
+- **A failed apply is not "applied"**: the agent records the policy only
+  after every rule went in; otherwise it keeps the previous policy as the
+  reference, stores the error (`GET /servers/{id}/firewall` →
+  `last_error`) and retries every 30 s.
 - **Never locking the admin out**: interactive applies arm a revert timer
   first (`systemd-run` transient timer, or a detached process) that
   restores the previous state after 180 s unless confirmed — the policy
@@ -241,15 +271,23 @@ install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
   Kubeify managed none. `kubeify
   install` / `join` confirm only after the agent reconnected through the
   new rules and — interactively — the admin confirmed a *new* SSH session
-  works. If the installer's SSH session dies, the timer reverts.
+  works. With `--yes` nobody answers that, so they confirm only with proof
+  that the admin's SSH port stays allowed: the port of the current SSH
+  session (`SSH_CONNECTION`), or — without one — `sshd -T` and sshd's
+  listening sockets agreeing. Otherwise the change stays armed to revert
+  and the command prints how to confirm (`kubeify-agent firewall
+  confirm`). If the installer's SSH session dies, the timer reverts.
+  `--firewall=skip` leaves the firewall entirely to the operator.
 - **Persistence and drift**: `kubeify-network.service` re-applies the
   mesh and firewall at boot before Docker; the agent re-applies when the
   peer set changes and reports drift (live rules differ from what it
   applied) in `GET /servers/{id}/firewall`.
 - **Revert**: `kubeify uninstall` (and `kubeify-agent network down`)
-  removes the mesh interface and restores the firewall exactly
-  (nftables: delete `inet kubeify`; ufw/firewalld: delete the recorded
-  rules). Decommissioning (server removed) tears down the mesh but keeps
+  removes the mesh interface, leaves the tailnet if Kubeify joined it
+  (`tailscale logout`; a tailnet the admin joined outside Kubeify is left
+  alone) and restores the firewall exactly (nftables: delete `inet
+  kubeify`; ufw/firewalld: delete the recorded rules, restore ufw's
+  default incoming policy if Kubeify changed it). Decommissioning (server removed) tears down the mesh but keeps
   the firewall, so a removed host does not suddenly open up.
 
 ## TLS
@@ -324,17 +362,27 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   in the enrollment transaction), short-lived (default 15 minutes,
   1 minute–24 hours), revocable (`server.join_token_revoke`). Invalid,
   expired, revoked, replayed and unknown tokens get the same answer;
-  failures are audited (`server.enroll_denied`) and rate limited (10/min per
-  client address, burst 5; `agent.enroll_rate_limit.*`). The token is
+  failures are audited (`server.enroll_denied`: the first denial of an
+  address in a 10-minute window, then one summary row with the count of
+  the repeats, so probing cannot grow the audit log by a row per attempt)
+  and rate limited (10/min per client address, burst 5;
+  `agent.enroll_rate_limit.*`). These limits — like the renewal and ping
+  limits below — are kept **per control-plane instance** (in memory): with
+  N instances behind a load balancer a client gets up to N times the
+  budget. The Traefik connection caps are per Traefik. The token is
   checked before the CSR is signed (in the same transaction), so
   unauthenticated callers cannot make the CA do work; the enrollment
   listener holds at most 64 connections at a time (handshaking or
   established) and closes each after 60 s.
-- The one-line command puts the token on the new server's command line
-  (visible in its process list while `kubeify join` runs); it is single
-  use and expires within minutes. `kubeify join` passes it to the agent
-  through the environment, and `KUBEIFY_JOIN_TOKEN` avoids the command line
-  entirely.
+- The one-line join command passes the token in the environment
+  (`curl … | KUBEIFY_JOIN_TOKEN='kbj1_…' sh -s -- join --server …`), so
+  it is never an argument of any process (`ps` shows no token); `kubeify
+  join` hands it to the agent the same way. It still lands in the shell
+  history of whoever pastes it (prefix the line with a space where
+  `HISTCONTROL=ignorespace`); it is single use and expires within
+  minutes. Servers that enrolled but never connected are removed after
+  `agent.pending_expiry` (24 h; address released, certificate revoked,
+  `pending_expired` event).
 
 ### Rotation and revocation
 
@@ -343,16 +391,28 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   lifetime has passed, generating a new key each time. A renewal writes the
   new key and certificate next to the old ones and renames them into place,
   so an interrupted renewal never leaves a mismatched pair.
-- **Only the current certificate renews.** The control plane looks up the
-  presented certificate (by fingerprint) and allows a renewal only with the
-  server's current certificate (`servers.cert_serial`) — or, for 30 minutes
-  after a renewal, with the certificate that renewal replaced (the agent
-  may not have stored the answer). Any older certificate is refused
-  (`FAILED_PRECONDITION`, never `PERMISSION_DENIED`), recorded as a
-  `cert_renew_refused` server event and audited
-  (`server.certificate_renew_denied`): a copy of a superseded certificate
-  cannot mint fresh ones. Renewals are rate limited per server (6 per hour,
-  burst 3).
+- **Only the current certificate opens streams.** At every control
+  stream (`Session`) and relay stream (`MeshRelay.Tunnel`) the control
+  plane compares the presented certificate (by fingerprint) with the
+  server's current one (`servers.cert_serial`); anything else is refused
+  (`FAILED_PRECONDITION`, never `PERMISSION_DENIED`, so it cannot
+  decommission the real agent), recorded as a `cert_superseded` server
+  event (at most every 10 minutes per server) and audited
+  (`server.certificate_superseded`).
+- **Possession is acknowledged, not timed.** The control plane remembers
+  the newest certificate the agent proved it holds
+  (`servers.cert_acked_serial`): opening a stream with it, renewing with
+  it, or — after a renewal on an open stream — an explicit
+  `CertificateAck` frame naming the new certificate. A renewal is allowed
+  with the current certificate, or with that acknowledged one while the
+  certificate that replaced it is not acknowledged yet (the agent may have
+  lost the response: its next stream is answered "renewal pending", it
+  renews with what it has and reconnects). Once the new certificate is
+  acknowledged, the previous one is refused for everything — a copy of the
+  identity taken before a renewal is dead as soon as the real agent
+  reconnects or acknowledges. Refused renewals are `cert_renew_refused`
+  events, audited `server.certificate_renew_denied`. Renewals are rate
+  limited per server (6 per hour, burst 3; per instance).
 - The agents leader records `cert_expiring` events for certificates that
   expire within `agent.cert_expiry_warning` (3 days) — renewal should have
   happened at half-life, so this means the agent is down or cut off.
@@ -362,8 +422,10 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   sends the connected agent `Decommission`. From then on every RPC with any
   of its certificates fails with `PERMISSION_DENIED`; the agent deletes its
   identity, tears down its mesh and stops (exit 78). A superseded
-  certificate still authenticates the control stream until it expires (at
-  most 14 days by default) but can no longer renew.
+  certificate opens no new stream and cannot renew; a stream it opened
+  before it was superseded lives until it ends (every stream is re-checked
+  when it is re-opened), and each server has at most one relay stream (a
+  new one closes the previous one).
 - **The agent only acts on authenticated signals.** A `certificate_revoked`
   TLS alert during the handshake is unauthenticated (anyone on the path can
   send one before the handshake completes), so the agent never deletes its
@@ -767,18 +829,26 @@ decides. Everything below produces that identity.
   `member.sync_role_change` with a `reason`), when the provider is
   disabled or deleted (all removed), when its group rules change (removed,
   or downgraded to what the stored groups still justify; never upgraded:
-  that waits for the next sign-in), and when another org becomes the
-  default (those in the old default org are removed). Other provider
-  changes (name, client, issuer) reconcile nothing. Groups recorded before
-  they were tracked are **unknown** (`groups_synced_at` is null): a rule
-  change never removes or downgrades such a membership (the next sign-in
-  re-evaluates it), while disabling or deleting the provider still removes
-  it; the database also cascades a provider's deletion to its managed
-  memberships. Sign-in applies the provider's rules as re-read, under a
-  share lock, in its own transaction, so a rule removed while the user is
-  at the provider is never applied, and a concurrent change waits for it
-  and reconciles its result (lock order: provider, orgs by ID,
-  memberships). There is no
+  that waits for the next sign-in; clearing every rule turns the mapping
+  off and removes them all), when another org becomes the default (those
+  in the old default org are removed), and when the user unlinks their
+  identity at that provider (that user's are removed, reason
+  `identity_unlinked`). Other provider changes (name, client, issuer)
+  reconcile nothing. Groups recorded before they were tracked are
+  **unknown** (`groups_synced_at` is null): a change to a rule set that
+  stays non-empty never removes or downgrades such a membership (the next
+  sign-in re-evaluates it), while clearing every rule, disabling or
+  deleting the provider, or unlinking still removes it; the database also
+  cascades a provider's deletion to its managed memberships. In every
+  case the last owner of an org is kept. Sign-in re-reads the provider
+  under a share lock in the transaction that issues the session: a
+  provider disabled or deleted while the user is at it issues no session
+  or link (`provider_unavailable`), a rule removed meanwhile is never
+  applied, and a concurrent change waits for it and reconciles its result
+  (lock order: provider, identity, orgs by ID, memberships). Default-org
+  changes (`PUT /instance/default-org`, deleting the default org with a
+  successor) are serialized by a transaction-scoped advisory lock taken
+  after the providers and before any org row. There is no
   periodic sync: a user removed from a group at the identity provider
   keeps the role until their next sign-in or one of these changes.
 - **Linking** (one user, many identities; one identity per provider per
@@ -973,6 +1043,74 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 - Leadership: Postgres ends a vanished leader's session within
   `3 × check_interval + op_timeout` (default 20 s), releasing its lock.
 
+## Deployments (Phase 3): secrets, workloads, runtime policies
+
+**Secrets at rest.** Secret variable values, secret file-mount contents
+and registry credentials are encrypted with the org's data key
+(XChaCha20-Poly1305, bound to purpose and object: `variable.value` +
+variable ID, `resource.file` + resource and path, `resource.registry_auth`
++ resource). A deployment's resolved runtime environment and file contents
+are sealed as one bundle (`deployment.secrets`, bound to the resource) so
+redeploys and rollbacks reuse exactly what ran; the plaintext `config`
+snapshot and `config_hash` never contain secret values (secret variables
+are fingerprinted by the revision IDs of the definitions they resolve
+from, secret files by a hash of their ciphertext). Agent commands that
+carry secrets (`DockerRollout`, `DockerPullImage` with credentials) are
+stored **sealed** in `agent_commands` (instance data key) and decrypted
+only by the instance that sends them over the agent's mTLS stream.
+
+**Secrets in the API.** Lists, exports and resolved views always mask
+secret values (and values derived from secrets through references).
+Reveals (`POST /variables/{id}/reveal`, `POST
+/resources/{id}/files/reveal`, `GET …/variables/export?reveal=true`) need
+`env:read_secret` and record a `secret.read` audit event before returning
+anything. Variable history and audit entries never contain secret values;
+when a variable becomes secret its earlier history values are scrubbed.
+(Audit entries written while it was not secret keep the value: the audit
+log is append-only.) Registry passwords are write-only.
+
+**Secrets on the server.** Environment variables are visible to whoever
+can run `docker inspect` (root). For values that must not be, set
+`secret_env: file`: secret variables are then delivered as
+`/run/secrets/<NAME>` (mode 0400) plus `<NAME>_FILE`, and are absent from
+the container's environment and `docker inspect`. Secret file mounts are
+always files: written under the agent's state directory
+(`/var/lib/kubeify-agent/files/<container>/`, directory 0700, files with
+the configured mode and owner, default 0400) and bind-mounted read-only;
+`docker inspect` shows only the source path. They survive reboots (the
+containers' restart policy needs them); they are removed with the
+container. The agent masks secret values (environment, secret files,
+registry password) in the hook and rollout output it reports.
+
+**Workload isolation.** Each environment gets its own Docker bridge
+network; Docker isolates bridge networks from each other, so projects and
+environments cannot reach each other's containers. The per-server helpers
+`kubeify-edge` (Traefik; no capabilities, `no-new-privileges`, its API
+bound to its own loopback) and `kubeify-probe` (busybox, read-only root
+filesystem, no capabilities, nobody user, 32 MiB) are attached to every
+environment network that needs them; they do not forward between networks.
+Replicas never publish host ports; only the edge does, and only ports a
+user explicitly published. Where Kubeify manages the host firewall, those
+ports are added to the policy (the `forward` chain otherwise drops
+Docker-published ports).
+
+**Runtime policies.** Every workload passes one pre-start check
+(`kubeify_core::deploy::policy::check`) — early at the deploy API (`403
+policy_violation`, naming the rule) and authoritatively in the deploy job
+right before the agent starts anything (the deployment fails with
+`policy_violation:<rule>`). The built-in policy blocks `block_privileged`,
+`block_host_network`, `block_host_path_mounts` and
+`block_docker_socket_mounts` (any mount of a runtime socket or a directory
+containing one, after path normalization, even when host paths are
+allowed); `block_root_user` and `require_pinned_digest` exist but are off.
+Phase 4 makes each rule a per-org/project toggle through
+`deploy::policy::effective`.
+
+**Images.** Deploys always run an image pinned by digest (the tag is
+resolved when the deployment starts and recorded in its snapshot);
+rollbacks reuse the digest. Old images are removed only outside the
+rollback window and only if unused.
+
 ## Not yet built
 
 | Area | Status | Planned |
@@ -980,7 +1118,8 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 | Authentication, sessions, API tokens | built (above); job routes stay **dev-only** (`server.dev_endpoints`) until jobs are scoped to orgs | Phase 10: full review of the auth flows |
 | Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
 | Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
-| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only) | explicitly published app ports (Phase 3/5) |
+| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only; real-host tests pending) | explicitly published app ports (Phase 3/5) |
+| Rate limits | per control-plane instance (enrollment, renewal, ping, control lookup) | a shared limiter only if multi-instance deployments need one |
 | Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint | Phase 7: CA in self-backups |
 | Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
 | Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |

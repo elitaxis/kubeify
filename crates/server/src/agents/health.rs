@@ -8,6 +8,9 @@
 //!   (recording a server event), fail/expire commands nobody can finish
 //!   (including ones whose agent stream ended and that the agent did not
 //!   re-attach within [`super::COMMAND_DETACH_GRACE`]);
+//! - every minute: remove servers that enrolled but never connected within
+//!   `agent.pending_expiry` (address released, certificate revoked,
+//!   `pending_expired` event);
 //! - every 10 min: apply retention to health samples, server events,
 //!   finished commands and old join tokens;
 //! - every hour (and on taking the role): record `cert_expiring` events for
@@ -22,6 +25,7 @@ use time::OffsetDateTime;
 
 use super::AgentHub;
 use super::commands::NoticeKind;
+use crate::audit::{AuditEntry, AuditTarget};
 
 fn ago(d: Duration) -> OffsetDateTime {
     OffsetDateTime::now_utc() - time::Duration::try_from(d).unwrap_or(time::Duration::ZERO)
@@ -40,6 +44,9 @@ pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
         }
         sweep(&hub).await;
         super::mesh::rotation::tick(&hub).await;
+        if n.is_multiple_of(4) {
+            expire_pending(&hub).await;
+        }
         if n.is_multiple_of(40) {
             retention(&hub).await;
         }
@@ -97,6 +104,82 @@ pub async fn sweep(hub: &AgentHub) {
         }
         Err(e) => tracing::warn!(error = %e, "cannot expire agent commands"),
     }
+}
+
+/// Removes servers that enrolled more than `agent.pending_expiry` ago and
+/// never connected: their mesh address is released and their certificate
+/// revoked, like a removal by an admin. Returns how many.
+pub async fn expire_pending(hub: &AgentHub) -> usize {
+    let pool = hub.pool();
+    let before = ago(hub.config().pending_expiry);
+    let stale = match db::stale_pending_servers(pool, before, 100).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot list pending servers");
+            return 0;
+        }
+    };
+    let mut n = 0;
+    for (id, name) in stale {
+        let r = async {
+            let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
+            // Still pending (it may have connected meanwhile)?
+            let Some(s) = db::lock_server(&mut tx, id).await? else {
+                return Ok(false);
+            };
+            if s.status != db::ServerStatus::Pending || s.removed_at.is_some() {
+                return Ok(false);
+            }
+            db::mark_removed(&mut tx, id, None).await?;
+            if let Err(e) = hub.mesh().on_remove(&mut tx, id).await {
+                return Err(kubeify_db::DbError::Decode(e.to_string()));
+            }
+            let hours = hub.config().pending_expiry.as_secs() / 3600;
+            db::insert_event(
+                &mut *tx,
+                id,
+                "pending_expired",
+                &format!(
+                    "removed: it enrolled but its agent never connected within {} (its mesh \
+                     address is released and its certificate revoked); create a new join \
+                     token to add it again",
+                    if hours >= 1 {
+                        format!("{hours} h")
+                    } else {
+                        format!("{} min", hub.config().pending_expiry.as_secs() / 60)
+                    }
+                ),
+                Some(hub.instance_id()),
+            )
+            .await?;
+            db::notify(&mut *tx, db::CHANNEL_SERVERS, &id.to_string()).await?;
+            crate::audit::record_system(
+                &mut tx,
+                AuditEntry::new(
+                    "server.pending_expired",
+                    AuditTarget::instance("server", Some(id.to_string()), name.clone()),
+                )
+                .metadata(serde_json::json!({
+                    "enrolled_at": s.enrolled_at.unix_timestamp(),
+                    "certificate_serial": s.cert_serial,
+                })),
+            )
+            .await?;
+            tx.commit().await.map_err(kubeify_db::DbError::from)?;
+            Ok::<bool, kubeify_db::DbError>(true)
+        }
+        .await;
+        match r {
+            Ok(true) => {
+                tracing::info!(server = %id, %name, "removed a server that never connected");
+                hub.revoke(id);
+                n += 1;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(server = %id, error = %e, "cannot expire a pending server"),
+        }
+    }
+    n
 }
 
 async fn retention(hub: &AgentHub) {

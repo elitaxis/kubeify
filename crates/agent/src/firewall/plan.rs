@@ -20,10 +20,12 @@
 //!
 //! Backends: `nftables` (one dedicated `inet kubeify` table, replaced
 //! atomically; other tables untouched), `ufw` (when it is the active
-//! manager: `ufw allow ... comment 'kubeify: ...'`, plus the `forward`
-//! table for Docker), `firewalld` (when running: ports and rich rules via
-//! `firewall-cmd --permanent`, the mesh interface in the `trusted` zone,
-//! plus the `forward` table).
+//! manager: `ufw allow ... comment 'kubeify: ...'`, its default incoming
+//! policy `deny`, plus the `forward` table for Docker), `firewalld` (when
+//! running: ports and rich rules via `firewall-cmd --permanent` in a
+//! default zone that does not accept everything, the mesh interface in the
+//! `trusted` zone, plus the `forward` table). ufw and firewalld need `nft`
+//! for the `forward` table (see `firewall` module docs).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -567,6 +569,20 @@ pub fn ssh_ports_from_socket_unit(text: &str) -> BTreeSet<u16> {
         .collect()
 }
 
+/// ufw's default incoming policy from `ufw status verbose` (`Default: deny
+/// (incoming), allow (outgoing), ...`).
+#[must_use]
+pub fn ufw_default_incoming(status_verbose: &str) -> Option<String> {
+    let line = status_verbose
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Default:"))?;
+    line.split(',').find_map(|part| {
+        let part = part.trim();
+        part.strip_suffix("(incoming)")
+            .map(|p| p.trim().to_ascii_lowercase())
+    })
+}
+
 /// The server port of `SSH_CONNECTION` (`client cport server sport`).
 #[must_use]
 pub fn ssh_port_from_connection(v: &str) -> Option<u16> {
@@ -721,6 +737,15 @@ mod tests {
             p.describe(Backend::Firewalld)
                 .contains("firewall-cmd --reload")
         );
+    }
+
+    #[test]
+    fn ufw_default_policy_parsing() {
+        let v = "Status: active\nLogging: on (low)\nDefault: allow (incoming), allow (outgoing), disabled (routed)\nNew profiles: skip\n";
+        assert_eq!(ufw_default_incoming(v).as_deref(), Some("allow"));
+        let v = "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n";
+        assert_eq!(ufw_default_incoming(v).as_deref(), Some("deny"));
+        assert_eq!(ufw_default_incoming("Status: inactive\n"), None);
     }
 
     #[test]

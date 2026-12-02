@@ -139,6 +139,9 @@ pub struct InstallState {
     /// `--headscale-url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_login_server: Option<String>,
+    /// `--mesh-port` (WireGuard UDP port; `None`: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_port: Option<u16>,
     /// Whether the admin let Kubeify manage the host firewall (`None`: not
     /// asked yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +227,7 @@ mod tests {
             mesh_cidr: None,
             mesh_address: None,
             tailscale_login_server: None,
+            mesh_port: None,
             firewall: None,
             prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,

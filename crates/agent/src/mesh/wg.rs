@@ -336,6 +336,8 @@ pub struct FakeWg {
 
 #[derive(Debug, Default)]
 struct FakeState {
+    /// `ensure_link` fails with this (e.g. a missing kernel module).
+    fail_link: Option<String>,
     link: Option<u16>,
     addresses: Vec<String>,
     device: DeviceState,
@@ -345,6 +347,13 @@ struct FakeState {
 }
 
 impl FakeWg {
+    /// Makes `ensure_link` fail with `error` (`None`: works again).
+    pub fn fail_link(&self, error: Option<&str>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.fail_link = error.map(str::to_owned);
+        }
+    }
+
     /// A fake host with these interface addresses.
     #[must_use]
     pub fn with_host_addresses(host: Vec<IpAddr>) -> Self {
@@ -381,6 +390,9 @@ impl FakeWg {
 #[async_trait]
 impl WgBackend for FakeWg {
     async fn ensure_link(&self, name: &str, mtu: u16) -> Result<(), MeshError> {
+        if let Some(e) = self.with(|s| s.fail_link.clone())? {
+            return Err(MeshError(e));
+        }
         self.with(|s| {
             s.link = Some(mtu);
             s.log.push(format!("link {name} mtu {mtu}"));

@@ -37,6 +37,7 @@ use prost::Message;
 use time::OffsetDateTime;
 
 use super::facts::HostFactsView;
+use crate::secrets::{Keyring, SecretContext};
 
 /// Most output stored per command.
 pub const LOG_CAP_BYTES: i64 = 1024 * 1024;
@@ -60,14 +61,28 @@ pub enum AgentCommand {
     },
     /// Diagnostic: hold for the duration (progress every second).
     Sleep(Duration),
-    /// Apply a mesh assignment.
-    ApplyMesh(Box<pb::MeshAssignment>),
+    /// Apply a mesh assignment (with the current control endpoints).
+    ApplyMesh(Box<pb::ApplyMesh>),
     /// Report the mesh interface state.
     MeshStatus,
     /// Key rotation stage 1: generate a new mesh key on the node.
     PrepareMeshKey,
     /// Report the host firewall state.
     FirewallStatus,
+    /// Docker: pull an image and report its pinned reference (carries
+    /// registry credentials).
+    DockerPullImage(Box<pb::DockerPullImage>),
+    /// Docker: health-gated rollout of a resource (carries its environment,
+    /// secret files and registry credentials).
+    DockerRollout(Box<pb::DockerRollout>),
+    /// Docker: stop a resource's replicas.
+    DockerStopResource(Box<pb::DockerStopResource>),
+    /// Docker: remove a resource from the server.
+    DockerRemoveResource(Box<pb::DockerRemoveResource>),
+    /// Docker: container status of resources.
+    DockerResourceStatus(Box<pb::DockerResourceStatus>),
+    /// Docker: remove unused images.
+    DockerRemoveImages(Box<pb::DockerRemoveImages>),
 }
 
 impl AgentCommand {
@@ -83,6 +98,23 @@ impl AgentCommand {
             Self::MeshStatus => "mesh_status",
             Self::PrepareMeshKey => "prepare_mesh_key",
             Self::FirewallStatus => "firewall_status",
+            Self::DockerPullImage(_) => "docker_pull_image",
+            Self::DockerRollout(_) => "docker_rollout",
+            Self::DockerStopResource(_) => "docker_stop_resource",
+            Self::DockerRemoveResource(_) => "docker_remove_resource",
+            Self::DockerResourceStatus(_) => "docker_resource_status",
+            Self::DockerRemoveImages(_) => "docker_remove_images",
+        }
+    }
+
+    /// Commands whose payload contains secrets: stored sealed (encrypted
+    /// with the instance data key) in `agent_commands`.
+    #[must_use]
+    pub fn carries_secrets(&self) -> bool {
+        match self {
+            Self::DockerRollout(_) => true,
+            Self::DockerPullImage(p) => p.auth.is_some(),
+            _ => false,
         }
     }
 
@@ -113,12 +145,16 @@ impl AgentCommand {
             Self::Sleep(d) => pb::command::Kind::Sleep(pb::Sleep {
                 duration: Some(proto_duration((*d).min(MAX_SLEEP))),
             }),
-            Self::ApplyMesh(a) => pb::command::Kind::ApplyMesh(pb::ApplyMesh {
-                assignment: Some((**a).clone()),
-            }),
+            Self::ApplyMesh(a) => pb::command::Kind::ApplyMesh((**a).clone()),
             Self::MeshStatus => pb::command::Kind::GetMeshStatus(pb::GetMeshStatus {}),
             Self::PrepareMeshKey => pb::command::Kind::PrepareMeshKey(pb::PrepareMeshKey {}),
             Self::FirewallStatus => pb::command::Kind::GetFirewallStatus(pb::GetFirewallStatus {}),
+            Self::DockerPullImage(c) => pb::command::Kind::DockerPullImage((**c).clone()),
+            Self::DockerRollout(c) => pb::command::Kind::DockerRollout((**c).clone()),
+            Self::DockerStopResource(c) => pb::command::Kind::DockerStopResource((**c).clone()),
+            Self::DockerRemoveResource(c) => pb::command::Kind::DockerRemoveResource((**c).clone()),
+            Self::DockerResourceStatus(c) => pb::command::Kind::DockerResourceStatus((**c).clone()),
+            Self::DockerRemoveImages(c) => pb::command::Kind::DockerRemoveImages((**c).clone()),
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -161,6 +197,14 @@ pub enum CommandOutput {
     MeshStatus(Box<pb::MeshStatus>),
     /// `firewall_status`.
     FirewallStatus(Box<pb::FirewallStatus>),
+    /// `docker_pull_image`.
+    DockerPulledImage(Box<pb::DockerPulledImage>),
+    /// `docker_rollout` (also on failure: the partial result).
+    DockerRollout(Box<pb::DockerRolloutResult>),
+    /// `docker_resource_status`.
+    DockerResourceStatus(Box<pb::DockerResourceStatusReport>),
+    /// `docker_stop_resource`, `docker_remove_resource`, `docker_remove_images`.
+    DockerRemoved(Box<pb::DockerRemoved>),
     /// No output.
     None,
 }
@@ -182,6 +226,16 @@ impl CommandOutput {
             Some(pb::command_result::Output::FirewallStatus(f)) => {
                 Self::FirewallStatus(Box::new(f.clone()))
             }
+            Some(pb::command_result::Output::DockerPulledImage(p)) => {
+                Self::DockerPulledImage(Box::new(p.clone()))
+            }
+            Some(pb::command_result::Output::DockerRollout(r)) => {
+                Self::DockerRollout(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::DockerResourceStatus(r)) => {
+                Self::DockerResourceStatus(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::DockerRemoved(r)) => Self::DockerRemoved(Box::new(*r)),
             None => Self::None,
         }
     }
@@ -275,6 +329,12 @@ pub enum CommandError {
     /// A command that is not long-running was dispatched without a timeout.
     #[error("agent command '{0}' needs a timeout")]
     NoTimeout(&'static str),
+    /// A command carrying secrets was queued without a keyring.
+    #[error("agent command '{0}' carries secrets and must be sealed")]
+    NeedsKeyring(&'static str),
+    /// Sealing the payload failed.
+    #[error("cannot seal the command payload: {0}")]
+    Seal(String),
     /// Database error.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -395,9 +455,30 @@ pub fn state_of(status: i32) -> CommandState {
 
 /// Inserts a command row and its routing notification inside `conn` (the
 /// caller's transaction, so a job can queue agent work atomically with its
-/// own writes). Returns the row and whether it was newly created.
+/// own writes). Returns the row and whether it was newly created. Commands
+/// that carry secrets ([`AgentCommand::carries_secrets`]) need
+/// [`queue_sealed_in`].
 pub async fn queue_in(
     conn: &mut sqlx::PgConnection,
+    server_id: ServerId,
+    command: &AgentCommand,
+    opts: &DispatchOptions,
+) -> Result<(CommandRecord, bool), CommandError> {
+    queue_sealed_in(conn, None, server_id, command, opts).await
+}
+
+/// Encryption context of a sealed command payload (instance data key,
+/// bound to the command ID).
+#[must_use]
+pub fn sealed_context(id: AgentCommandId) -> SecretContext {
+    SecretContext::instance("agent_command.payload").for_object(id)
+}
+
+/// [`queue_in`] that stores the payload of a secret-carrying command
+/// encrypted with the instance data key (`keyring` required for those).
+pub async fn queue_sealed_in(
+    conn: &mut sqlx::PgConnection,
+    keyring: Option<&Keyring>,
     server_id: ServerId,
     command: &AgentCommand,
     opts: &DispatchOptions,
@@ -419,10 +500,22 @@ pub async fn queue_in(
         None => now + to_time(opts.deliver_within),
     };
     // The agent enforces the remaining time after delivery.
-    let payload = command
-        .to_proto(timeout, opts.idempotency_key.as_deref())
-        .encode_to_vec();
     let id = AgentCommandId::generate();
+    let plain = zeroize::Zeroizing::new(
+        command
+            .to_proto(timeout, opts.idempotency_key.as_deref())
+            .encode_to_vec(),
+    );
+    let sealed = command.carries_secrets();
+    let payload = if sealed {
+        let keyring = keyring.ok_or(CommandError::NeedsKeyring(command.kind()))?;
+        keyring
+            .encrypt(&sealed_context(id), &plain)
+            .await
+            .map_err(|e| CommandError::Seal(e.to_string()))?
+    } else {
+        plain.to_vec()
+    };
     let (record, created) = db::insert_command(
         conn,
         &db::NewCommand {
@@ -434,6 +527,7 @@ pub async fn queue_in(
             requested_by: &opts.requested_by,
             deliver_by,
             deadline,
+            sealed,
         },
     )
     .await?;

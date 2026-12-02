@@ -139,6 +139,10 @@ enum FirewallCommand {
     Apply {
         #[command(flatten)]
         ports: PortArgs,
+        /// ufw only: set its default incoming policy to deny if it allows
+        /// (required for the policy to hold; restored on revert).
+        #[arg(long)]
+        ufw_default_deny: bool,
         /// Revert automatically unless `firewall confirm` runs within this
         /// many seconds (never lock yourself out). 0 = no timer.
         #[arg(long, default_value_t = 120)]
@@ -220,6 +224,7 @@ fn main() -> ExitCode {
                             "server_name": e.server_name,
                             "certificate_not_after": e.not_after.unix_timestamp(),
                             "ca_fingerprint": e.ca_fingerprint,
+                            "mesh_error": e.mesh_error,
                         })
                     );
                     ExitCode::SUCCESS
@@ -229,6 +234,9 @@ fn main() -> ExitCode {
                         "Enrolled as {} ({}); certificate valid until {}",
                         e.server_name, e.server_id, e.not_after
                     );
+                    if let Some(m) = &e.mesh_error {
+                        println!("The mesh is not up yet (the service keeps retrying): {m}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -252,6 +260,13 @@ fn main() -> ExitCode {
                         s.cert_not_after.map(|t| t.to_string()).unwrap_or_default(),
                         s.last_error.unwrap_or_else(|| "-".into())
                     );
+                    // A mesh that cannot come up (the service keeps retrying).
+                    if let Some((e, _)) = MeshManager::last_error(&paths) {
+                        println!("mesh: not up: {e}");
+                        if let Some(h) = kubeify_agent::mesh::hint(&e) {
+                            println!("hint: {h}");
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -310,6 +325,7 @@ fn mesh_json(s: &kubeify_proto::agent::v1::MeshStatus) -> serde_json::Value {
         "applied_revision": s.applied_revision,
         "relay_connected": s.relay_connected,
         "error": s.error,
+        "hint": kubeify_agent::mesh::hint(&s.error),
         "peers": s.peers.iter().map(|p| serde_json::json!({
             "server_id": p.server_id,
             "public_key": b64(&p.public_key),
@@ -336,6 +352,9 @@ fn print_mesh(s: &kubeify_proto::agent::v1::MeshStatus) {
     );
     if !s.error.is_empty() {
         println!("error: {}", s.error);
+        if let Some(h) = kubeify_agent::mesh::hint(&s.error) {
+            println!("hint: {h}");
+        }
     }
     for p in &s.peers {
         let hs = p.last_handshake.as_ref().map_or_else(
@@ -388,12 +407,22 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
         }
         NetworkCommand::Down => {
             let mut ok = true;
-            if let Err(e) = mesh.down().await {
-                eprintln!("kubeify-agent network down: {e}");
-                ok = false;
+            match mesh.down().await {
+                Ok(done) => {
+                    for d in done {
+                        println!("{d}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("kubeify-agent network down: {e}");
+                    ok = false;
+                }
             }
             match fw.revert(firewall::RevertMode::All).await {
-                Ok(_) => println!("mesh interface removed; firewall restored"),
+                Ok(firewall::Reverted::Removed) => {
+                    println!("firewall restored to its state before Kubeify");
+                }
+                Ok(_) => println!("firewall: nothing to restore"),
                 Err(e) => {
                     eprintln!("kubeify-agent network down: {e}");
                     ok = false;
@@ -437,6 +466,7 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
             fw.set_settings(merged_settings(paths, &ports)).await;
             match fw.plan(&current_inputs(paths)).await {
                 Ok(p) if json => {
+                    let evidence = fw.ssh_evidence().await;
                     println!(
                         "{}",
                         serde_json::json!({
@@ -446,6 +476,9 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                             "public_udp": p.policy.public_udp,
                             "ruleset": p.ruleset,
                             "notes": p.notes,
+                            "ufw_default_incoming": p.ufw_default_incoming,
+                            "ssh_evidence": evidence,
+                            "ssh_proven": evidence.proves(&p.policy.ssh_ports),
                         })
                     );
                     ExitCode::SUCCESS
@@ -466,10 +499,12 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
         }
         FirewallCommand::Apply {
             ports,
+            ufw_default_deny,
             confirm_within,
         } => {
             let mut settings = merged_settings(paths, &ports);
             settings.managed = true;
+            settings.ufw_default_deny |= ufw_default_deny;
             fw.set_settings(settings.clone()).await;
             let plan = match fw.plan(&current_inputs(paths)).await {
                 Ok(p) => p,
@@ -505,7 +540,8 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                     print!("{}", plan.ruleset);
                     if let Some(t) = token {
                         println!(
-                            "# applied; reverts automatically in {confirm_within} s unless confirmed                              (kubeify-agent firewall confirm) [token {t}]"
+                            "# applied; reverts automatically in {confirm_within} s unless confirmed \
+                             (kubeify-agent firewall confirm) [token {t}]"
                         );
                     } else {
                         println!("# applied");
@@ -576,11 +612,12 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                         "drift": s.drift,
                         "drift_detail": s.drift_detail,
                         "ruleset": s.ruleset,
+                        "error": s.error,
                     })
                 );
             } else {
                 println!(
-                    "managed: {}\nbackend: {}\ndrift: {}{}\n{}",
+                    "managed: {}\nbackend: {}\ndrift: {}{}{}\n{}",
                     s.managed,
                     s.backend,
                     s.drift,
@@ -588,6 +625,11 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                         format!(" ({})", s.drift_detail)
                     } else {
                         String::new()
+                    },
+                    if s.error.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nlast error: {}", s.error)
                     },
                     s.ruleset
                 );

@@ -22,6 +22,10 @@
 //! and TCP-over-TCP can stall under loss; throughput is bounded by the
 //! control-plane host's bandwidth. Relay pairs must be connected to the
 //! same control-plane instance (agents all use the first join address).
+//!
+//! Only the server's **current** node certificate opens a relay stream (a
+//! copy of an older identity is refused and recorded), and each server has
+//! at most one active stream: a new one closes the previous one.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -33,6 +37,7 @@ use kubeify_core::ServerId;
 use kubeify_proto::agent::v1 as pb;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::super::AgentHub;
@@ -48,25 +53,30 @@ type Tx = mpsc::Sender<Result<pb::RelayPacket, Status>>;
 /// Connected relay streams of this instance.
 #[derive(Debug, Default)]
 pub struct RelayHub {
-    conns: Mutex<HashMap<ServerId, (u64, Tx)>>,
+    conns: Mutex<HashMap<ServerId, (u64, Tx, CancellationToken)>>,
     next: AtomicU64,
     relayed: AtomicU64,
     dropped: AtomicU64,
 }
 
 impl RelayHub {
-    /// Registers a node's stream (replacing an older one).
-    fn register(&self, server: ServerId, tx: Tx) -> u64 {
+    /// Registers a node's stream, closing an older one of the same node
+    /// (one active stream per server). Returns its ID and a token that is
+    /// cancelled when it is replaced or the server is disconnected.
+    fn register(&self, server: ServerId, tx: Tx) -> (u64, CancellationToken) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut c) = self.conns.lock() {
-            c.insert(server, (id, tx));
+        let token = CancellationToken::new();
+        if let Ok(mut c) = self.conns.lock()
+            && let Some((_, _, old)) = c.insert(server, (id, tx, token.clone()))
+        {
+            old.cancel();
         }
-        id
+        (id, token)
     }
 
     fn unregister(&self, server: ServerId, id: u64) {
         if let Ok(mut c) = self.conns.lock()
-            && c.get(&server).is_some_and(|(i, _)| *i == id)
+            && c.get(&server).is_some_and(|(i, _, _)| *i == id)
         {
             c.remove(&server);
         }
@@ -74,8 +84,10 @@ impl RelayHub {
 
     /// Drops a removed server's stream.
     pub fn disconnect(&self, server: ServerId) {
-        if let Ok(mut c) = self.conns.lock() {
-            c.remove(&server);
+        if let Ok(mut c) = self.conns.lock()
+            && let Some((_, _, t)) = c.remove(&server)
+        {
+            t.cancel();
         }
     }
 
@@ -86,7 +98,7 @@ impl RelayHub {
             .conns
             .lock()
             .ok()
-            .and_then(|c| c.get(&to).map(|(_, tx)| tx.clone()));
+            .and_then(|c| c.get(&to).map(|(_, tx, _)| tx.clone()));
         let ok = tx.is_some_and(|tx| {
             tx.try_send(Ok(pb::RelayPacket {
                 peer: from.to_string(),
@@ -156,10 +168,18 @@ impl pb::mesh_relay_server::MeshRelay for RelayService {
         if self.hub.is_revoked(server) {
             return Err(Status::permission_denied("this server was removed"));
         }
+        // Only the server's current certificate opens relay streams.
+        super::super::session::check_cert(
+            &self.hub,
+            &info,
+            server,
+            super::super::session::CertUse::Stream,
+        )
+        .await?;
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(QUEUE);
         let relay = self.hub.mesh_relay().clone();
-        let id = relay.register(server, tx);
+        let (id, replaced) = relay.register(server, tx);
         tracing::info!(server = %server, peer = %info.remote, "relay stream opened");
         // Remember the node's public (NAT) address for peers' firewalls.
         let hub = self.hub.clone();
@@ -185,6 +205,7 @@ impl pb::mesh_relay_server::MeshRelay for RelayService {
             loop {
                 let msg = tokio::select! {
                     () = hub.stopping() => break,
+                    () = replaced.cancelled() => break,
                     m = inbound.message() => m,
                 };
                 match msg {
@@ -220,7 +241,7 @@ mod tests {
         let a = ServerId::generate();
         let b = ServerId::generate();
         let (tx_b, mut rx_b) = mpsc::channel(4);
-        let id = hub.register(b, tx_b);
+        let (id, first) = hub.register(b, tx_b);
         assert!(hub.forward(a, b, vec![1, 2, 3]));
         let got = rx_b.recv().await.unwrap().unwrap();
         assert_eq!(got.peer, a.to_string());
@@ -229,12 +250,20 @@ mod tests {
         assert!(!hub.forward(b, a, vec![9]));
         // A newer stream replaces the old one; the old one cannot unregister it.
         let (tx_b2, mut rx_b2) = mpsc::channel(4);
-        let id2 = hub.register(b, tx_b2);
+        let (id2, second) = hub.register(b, tx_b2);
+        // One active stream per server: the older one is told to stop.
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
         hub.unregister(b, id);
         assert!(hub.forward(a, b, vec![4]));
         assert_eq!(rx_b2.recv().await.unwrap().unwrap().data, vec![4]);
         hub.unregister(b, id2);
         assert!(!hub.forward(a, b, vec![5]));
+        // Disconnecting a removed server stops its stream.
+        let (tx, _rx) = mpsc::channel(1);
+        let (_, t) = hub.register(a, tx);
+        hub.disconnect(a);
+        assert!(t.is_cancelled());
         assert_eq!(hub.counters(), (2, 2));
     }
 

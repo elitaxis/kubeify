@@ -10,11 +10,12 @@ export interface ServerAccess {
 
 export const MANAGE_REASON = "Only instance admins can change servers."
 
+// The effective permission from /me/permissions, never the session's admin flag: what the API
+// allows is what the page offers. Nothing is offered until the permissions have loaded.
 export function useServerAccess(): ServerAccess {
-  const { permissions, instanceAdmin } = useWorkspace()
-  const instance = permissions.data?.instance_permissions
+  const { permissions } = useWorkspace()
   return {
-    canManage: instance ? instance.includes("instance:servers") : instanceAdmin,
+    canManage: permissions.data?.instance_permissions.includes("instance:servers") ?? false,
     loading: permissions.loading,
   }
 }

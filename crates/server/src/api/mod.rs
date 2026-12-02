@@ -11,6 +11,7 @@ pub mod audit;
 pub mod auth;
 pub mod auth_admin;
 pub mod common;
+pub mod deployments;
 pub mod instance;
 pub mod jobs;
 pub mod me;
@@ -18,8 +19,10 @@ pub mod members;
 pub mod mesh;
 pub mod orgs;
 pub mod projects;
+pub mod resources;
 pub mod servers;
 pub mod system;
+pub mod variables;
 
 use std::sync::OnceLock;
 
@@ -45,7 +48,7 @@ use crate::state::AppState;
             (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, \
             sign-in, sign-up, recovery).\n\n\
             Endpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, \
-            `instance` and `servers` require an authenticated caller (`401 unauthenticated` otherwise); every \
+            `instance`, `servers`, `resources`, `deployments` and `variables` require an authenticated caller (`401 unauthenticated` otherwise); every \
             permission check goes through one policy function and fails with \
             `403 permission_denied` naming the missing permission, or `404` when the caller \
             may not know the object exists. Every mutation is recorded in the audit log.\n\n\
@@ -64,6 +67,9 @@ use crate::state::AppState;
         (name = "audit", description = "The append-only audit log: filtered listing and export."),
         (name = "instance", description = "Instance administration (instance admins): settings, mail, encryption keys."),
         (name = "servers", description = "The server pool: servers enrolled with join tokens, their health (facts, metrics, events), join tokens. Reads need `instance:servers` or an org-level `server:read`; changes need `instance:servers`."),
+        (name = "resources", description = "Apps, services and volumes in an environment (databases and cron jobs arrive later): configuration, placement on one server, published host ports, registry credentials, file mounts, container status. Soft delete with a recovery window."),
+        (name = "deployments", description = "Deploy, redeploy, roll back, restart, stop, start and scale; deployment history with stages, timing, config diffs and logs; cancellation; live events over WebSocket."),
+        (name = "variables", description = "Environment variables of environments, resources and shared groups: references, build/runtime flags, secrets (encrypted, masked, audited reveals), `.env` import/export, change history."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -211,6 +217,75 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(mesh::get_server_mesh))
         .routes(routes!(mesh::rotate_server_mesh_key))
         .routes(routes!(mesh::get_server_firewall))
+        .routes(routes!(resources::server_ports))
+        .routes(routes!(resources::set_port_range))
+        .routes(routes!(
+            resources::list_resources,
+            resources::create_resource
+        ))
+        .routes(routes!(
+            resources::get_resource,
+            resources::update_resource,
+            resources::delete_resource
+        ))
+        .routes(routes!(resources::restore_resource))
+        .routes(routes!(
+            resources::set_registry_credentials,
+            resources::delete_registry_credentials
+        ))
+        .routes(routes!(resources::reveal_file))
+        .routes(routes!(resources::list_containers))
+        .routes(routes!(deployments::deploy_resource))
+        .routes(routes!(deployments::redeploy_resource))
+        .routes(routes!(deployments::rollback_resource))
+        .routes(routes!(deployments::restart_resource))
+        .routes(routes!(deployments::stop_resource))
+        .routes(routes!(deployments::start_resource))
+        .routes(routes!(deployments::scale_resource))
+        .routes(routes!(deployments::preview_deploy))
+        .routes(routes!(deployments::list_deployments))
+        .routes(routes!(deployments::get_deployment))
+        .routes(routes!(deployments::diff_deployment))
+        .routes(routes!(deployments::deployment_logs))
+        .routes(routes!(deployments::cancel_deployment))
+        .routes(routes!(deployments::deployment_events))
+        .routes(routes!(
+            variables::list_environment_variables,
+            variables::create_environment_variable
+        ))
+        .routes(routes!(variables::import_environment_variables))
+        .routes(routes!(variables::export_environment_variables))
+        .routes(routes!(variables::environment_variable_history))
+        .routes(routes!(
+            variables::list_resource_variables,
+            variables::create_resource_variable
+        ))
+        .routes(routes!(variables::import_resource_variables))
+        .routes(routes!(variables::export_resource_variables))
+        .routes(routes!(variables::resource_variable_history))
+        .routes(routes!(variables::resolved_variables))
+        .routes(routes!(
+            variables::list_group_variables,
+            variables::create_group_variable
+        ))
+        .routes(routes!(variables::import_group_variables))
+        .routes(routes!(variables::export_group_variables))
+        .routes(routes!(variables::group_variable_history))
+        .routes(routes!(
+            variables::update_variable,
+            variables::delete_variable
+        ))
+        .routes(routes!(variables::reveal_variable))
+        .routes(routes!(variables::list_groups, variables::create_group))
+        .routes(routes!(
+            variables::get_group,
+            variables::update_group,
+            variables::delete_group
+        ))
+        .routes(routes!(
+            variables::attached_groups,
+            variables::set_attached_groups
+        ))
 }
 
 fn dev_routes() -> OpenApiRouter<AppState> {
@@ -385,6 +460,40 @@ mod tests {
             "/api/v1/servers/{server_id}/ping",
             "/api/v1/join-tokens",
             "/api/v1/join-tokens/{token_id}",
+            "/api/v1/servers/{server_id}/ports",
+            "/api/v1/servers/{server_id}/port-range",
+            "/api/v1/environments/{environment_id}/resources",
+            "/api/v1/resources/{resource_id}",
+            "/api/v1/resources/{resource_id}/restore",
+            "/api/v1/resources/{resource_id}/registry-credentials",
+            "/api/v1/resources/{resource_id}/files/reveal",
+            "/api/v1/resources/{resource_id}/containers",
+            "/api/v1/resources/{resource_id}/deploy",
+            "/api/v1/resources/{resource_id}/redeploy",
+            "/api/v1/resources/{resource_id}/rollback",
+            "/api/v1/resources/{resource_id}/restart",
+            "/api/v1/resources/{resource_id}/stop",
+            "/api/v1/resources/{resource_id}/start",
+            "/api/v1/resources/{resource_id}/scale",
+            "/api/v1/resources/{resource_id}/deploy/preview",
+            "/api/v1/resources/{resource_id}/deployments",
+            "/api/v1/deployments/{deployment_id}",
+            "/api/v1/deployments/{deployment_id}/diff",
+            "/api/v1/deployments/{deployment_id}/logs",
+            "/api/v1/deployments/{deployment_id}/cancel",
+            "/api/v1/deployments/{deployment_id}/events",
+            "/api/v1/environments/{environment_id}/variables",
+            "/api/v1/environments/{environment_id}/variables/import",
+            "/api/v1/environments/{environment_id}/variables/export",
+            "/api/v1/environments/{environment_id}/variables/history",
+            "/api/v1/resources/{resource_id}/variables",
+            "/api/v1/resources/{resource_id}/variables/resolved",
+            "/api/v1/variable-groups/{group_id}/variables",
+            "/api/v1/variables/{variable_id}",
+            "/api/v1/variables/{variable_id}/reveal",
+            "/api/v1/orgs/{org_id}/variable-groups",
+            "/api/v1/variable-groups/{group_id}",
+            "/api/v1/resources/{resource_id}/variable-groups",
         ] {
             assert!(spec["paths"].get(p).is_some(), "missing {p}");
         }

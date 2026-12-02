@@ -30,6 +30,13 @@ use crate::state::AppState;
 /// cannot both pass the "not the last org" check.
 pub const ORG_COUNT_LOCK: LockKey = LockKey::named("kubeify.org_count");
 
+/// Advisory lock serializing default-org changes (`PUT
+/// /instance/default-org` and deleting the default org with a successor).
+/// Taken after the providers and before any org row: each change locks
+/// two org rows (the new default and the old one) in an order the request
+/// decides, so two unserialized changes could deadlock.
+pub const DEFAULT_ORG_LOCK: LockKey = LockKey::named("kubeify.default_org");
+
 /// Advisory lock serializing setup attempts.
 pub const LOCK: LockKey = LockKey::named("kubeify.setup");
 

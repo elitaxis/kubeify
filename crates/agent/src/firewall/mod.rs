@@ -6,7 +6,19 @@
 //!   firewall.json`) so [`Manager::revert`] restores the host exactly
 //!   (nftables: delete Kubeify's own table; ufw/firewalld: delete only the
 //!   rules Kubeify added), reports drift, and re-applies when the mesh
-//!   peer set changes.
+//!   peer set changes. A failed apply is **not** recorded as applied: the
+//!   previous policy stays the reference, the error is kept (`last_error`,
+//!   reported to the control plane) and the next refresh retries.
+//!
+//! **Default deny.** The nftables backend drops everything not allowed. ufw
+//! and firewalld only add allow rules, so the policy holds only if their
+//! default rejects: ufw's default incoming policy must be `deny`/`reject`
+//! (the installer asks to set it — `firewall apply --ufw-default-deny`;
+//! otherwise the apply is refused), and firewalld's default zone must not
+//! accept everything (`trusted` or target `ACCEPT` is refused). Docker-
+//! published ports bypass both (they are DNATed before ufw/firewalld see
+//! them), so the `forward` table needs `nft`: without it the apply is
+//! refused instead of silently leaving those ports open.
 //!
 //! **Never locking the admin out.** Interactive applies (`kubeify install`,
 //! `kubeify join`, `kubeify-agent firewall apply --confirm-within`) arm a
@@ -54,6 +66,28 @@ pub enum FirewallError {
          install nftables)"
     )]
     NoBackend,
+    /// ufw/firewalld is active but `nft` is missing: Docker-published
+    /// ports could not be governed.
+    #[error(
+        "firewall: {0} is active, but nft is not installed: Docker-published ports bypass {0} \
+         and are only governed by Kubeify's nftables forward rules. Install nftables (apt-get \
+         install nftables / dnf install nftables) and apply again"
+    )]
+    NftRequired(&'static str),
+    /// ufw's default incoming policy lets everything in.
+    #[error(
+        "firewall: ufw's default incoming policy is '{0}', so everything not explicitly blocked \
+         stays reachable; let Kubeify set it to deny (kubeify-agent firewall apply \
+         --ufw-default-deny, or answer yes in the installer) or run `ufw default deny incoming`"
+    )]
+    UfwDefaultAllows(String),
+    /// firewalld's default zone accepts everything.
+    #[error(
+        "firewall: firewalld's default zone '{0}' accepts all traffic, so the policy would not \
+         block anything; choose a restrictive default zone (firewall-cmd \
+         --set-default-zone=public) and apply again"
+    )]
+    FirewalldZoneAccepts(String),
     /// The revert timer could not be armed (nothing was applied).
     #[error("firewall: cannot arm the revert timer: {0}")]
     RevertTimer(String),
@@ -226,6 +260,10 @@ pub struct Settings {
     /// Force a backend (`nftables`, `ufw`, `firewalld`); default: detect.
     #[serde(default)]
     pub backend: Option<String>,
+    /// The admin agreed that Kubeify sets ufw's default incoming policy to
+    /// `deny` (restored on revert).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ufw_default_deny: bool,
 }
 
 /// What was applied (`firewall.json`).
@@ -247,6 +285,40 @@ struct Applied {
     /// revert timer); `None` = Kubeify managed nothing before.
     #[serde(default)]
     previous: Option<Box<Applied>>,
+    /// Why the last apply failed (cleared by the next successful one).
+    #[serde(default)]
+    last_error: Option<String>,
+    /// When it failed (unix seconds).
+    #[serde(default)]
+    last_error_at: Option<i64>,
+    /// ufw's default incoming policy before Kubeify set it to `deny`
+    /// (restored on revert).
+    #[serde(default)]
+    ufw_default_before: Option<String>,
+}
+
+/// What SSH detection found, by source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshEvidence {
+    /// The server port of the current SSH session (`SSH_CONNECTION`).
+    pub session: Option<u16>,
+    /// Ports from `sshd -T`.
+    pub sshd_t: BTreeSet<u16>,
+    /// Ports sshd listens on (`ss -ltnp`).
+    pub listening: BTreeSet<u16>,
+}
+
+impl SshEvidence {
+    /// Whether an apply allowing `allowed` provably keeps SSH reachable:
+    /// the current session's port is allowed, or (no session) `sshd -T`
+    /// and the listening sockets agree and are all allowed.
+    #[must_use]
+    pub fn proves(&self, allowed: &BTreeSet<u16>) -> bool {
+        if let Some(p) = self.session {
+            return allowed.contains(&p);
+        }
+        !self.sshd_t.is_empty() && self.sshd_t == self.listening && self.sshd_t.is_subset(allowed)
+    }
 }
 
 /// A plan ready to apply.
@@ -260,6 +332,9 @@ pub struct Plan {
     pub ruleset: String,
     /// Notes for the admin (fallbacks, missing tools).
     pub notes: Vec<String>,
+    /// ufw only: its current default incoming policy (`deny`, `allow`,
+    /// `reject`), when it could be read.
+    pub ufw_default_incoming: Option<String>,
 }
 
 /// The firewall manager.
@@ -458,6 +533,28 @@ impl Manager {
         out
     }
 
+    /// How sure the SSH detection is (for `kubeify install|join --yes`,
+    /// which confirms an apply on its own only with proof that the admin's
+    /// SSH port stays open).
+    pub async fn ssh_evidence(&self) -> SshEvidence {
+        let sshd_t = match self.exec.run(&s(&["sshd", "-T"]), None).await {
+            Ok(t) => plan::ssh_ports_from_sshd_t(&t),
+            Err(_) => BTreeSet::new(),
+        };
+        let listening = match self.exec.run(&s(&["ss", "-Hltnp"]), None).await {
+            Ok(t) => plan::ssh_ports_from_ss(&t),
+            Err(_) => BTreeSet::new(),
+        };
+        SshEvidence {
+            session: self
+                .exec
+                .env("SSH_CONNECTION")
+                .and_then(|v| plan::ssh_port_from_connection(&v)),
+            sshd_t,
+            listening,
+        }
+    }
+
     /// Ports of a socket-activated sshd: what systemd listens on for
     /// `ssh.socket` / `sshd.socket`, and the units' `ListenStream=` (unit
     /// files, drop-ins and the sshd socket generator's output).
@@ -514,21 +611,53 @@ impl Manager {
     pub async fn plan(&self, mesh: &MeshInputs) -> Result<Plan, FirewallError> {
         let backend = self.detect_backend().await?;
         let settings = self.settings().await;
+        // Ports workloads publish through the edge router (Phase 3) are
+        // public by the user's explicit choice (spec §1).
+        let mut public_tcp: BTreeSet<u16> = settings.public_tcp.iter().copied().collect();
+        let mut public_udp: BTreeSet<u16> = settings.public_udp.iter().copied().collect();
+        let edge = crate::docker::edge::all_routes(&self.paths.state_dir.join("edge"));
+        for (port, proto) in crate::docker::edge::published(&edge.into_values().collect::<Vec<_>>())
+        {
+            if proto == "udp" {
+                public_udp.insert(port);
+            } else {
+                public_tcp.insert(port);
+            }
+        }
         let policy = Policy {
             ssh_ports: self.ssh_ports().await,
-            public_tcp: settings.public_tcp.iter().copied().collect(),
-            public_udp: settings.public_udp.iter().copied().collect(),
+            public_tcp,
+            public_udp,
             mesh: mesh.clone(),
             bridges: self.bridges().await,
         }
         .normalized();
         let mut notes = Vec::new();
         if backend != Backend::Nftables && !self.exec.which("nft") {
-            notes.push(
-                "nft is not installed: Docker-published ports are not governed by the policy \
-                 (install nftables)"
-                    .to_owned(),
-            );
+            return Err(FirewallError::NftRequired(backend.as_str()));
+        }
+        let mut ufw_default_incoming = None;
+        match backend {
+            Backend::Ufw => {
+                let d = self.ufw_default_incoming().await;
+                if let Some(d) = d.as_deref().filter(|d| !ufw_denies(d)) {
+                    notes.push(if settings.ufw_default_deny {
+                        format!("ufw's default incoming policy is '{d}'; Kubeify sets it to deny")
+                    } else {
+                        format!(
+                            "ufw's default incoming policy is '{d}': it must be deny for this \
+                             policy to hold (Kubeify can set it)"
+                        )
+                    });
+                }
+                ufw_default_incoming = d;
+            }
+            Backend::Firewalld => {
+                if let Some(zone) = self.firewalld_accepting_zone().await {
+                    return Err(FirewallError::FirewalldZoneAccepts(zone));
+                }
+            }
+            Backend::Nftables => {}
         }
         if policy.mesh.wg_open {
             notes.push(format!(
@@ -542,7 +671,48 @@ impl Manager {
             ruleset: policy.describe(backend),
             policy,
             notes,
+            ufw_default_incoming,
         })
+    }
+
+    /// ufw's default incoming policy (`ufw status verbose`: `Default: deny
+    /// (incoming), ...`).
+    async fn ufw_default_incoming(&self) -> Option<String> {
+        let out = self
+            .exec
+            .run(&s(&["ufw", "status", "verbose"]), None)
+            .await
+            .ok()?;
+        plan::ufw_default_incoming(&out)
+    }
+
+    /// The default firewalld zone if it accepts everything (`trusted`, or
+    /// target `ACCEPT`).
+    async fn firewalld_accepting_zone(&self) -> Option<String> {
+        let zone = self
+            .exec
+            .run(&s(&["firewall-cmd", "--get-default-zone"]), None)
+            .await
+            .ok()?
+            .trim()
+            .to_owned();
+        if zone == "trusted" {
+            return Some(zone);
+        }
+        let target = self
+            .exec
+            .run(
+                &s(&[
+                    "firewall-cmd",
+                    "--permanent",
+                    &format!("--zone={zone}"),
+                    "--get-target",
+                ]),
+                None,
+            )
+            .await
+            .ok()?;
+        (target.trim() == "ACCEPT").then_some(zone)
     }
 
     async fn nft_apply(&self, table: &str) -> Result<String, FirewallError> {
@@ -595,17 +765,69 @@ impl Manager {
             }
             None => None,
         };
-        let r = self.apply_rules(plan, &mut st).await;
-        st.backend = Some(plan.backend);
-        st.policy = Some(plan.policy.clone());
-        st.ruleset.clone_from(&plan.ruleset);
-        st.applied_at = Some(now_unix());
-        self.save(&st)?;
-        r?;
-        if token.is_none() && st.pending.is_none() {
-            self.persist_confirmed_ssh(&plan.policy.ssh_ports)?;
+        let r = self.ensure_default_deny(plan, &mut st).await;
+        let mut next = st.clone();
+        let r = match r {
+            Ok(()) => self.apply_rules(plan, &mut next).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => {
+                next.backend = Some(plan.backend);
+                next.policy = Some(plan.policy.clone());
+                next.ruleset.clone_from(&plan.ruleset);
+                next.applied_at = Some(now_unix());
+                next.last_error = None;
+                next.last_error_at = None;
+                self.save(&next)?;
+                if token.is_none() && next.pending.is_none() {
+                    self.persist_confirmed_ssh(&plan.policy.ssh_ports)?;
+                }
+                Ok(token)
+            }
+            Err(e) => {
+                // Not applied: the previous policy stays the reference (the
+                // next refresh retries). Keep track of what did reach the
+                // host so a revert still removes it.
+                st.added = next.added;
+                st.table |= next.table;
+                st.last_error = Some(e.to_string());
+                st.last_error_at = Some(now_unix());
+                self.save(&st)?;
+                tracing::warn!(error = %e, backend = plan.backend.as_str(), "the firewall apply failed; keeping the previous policy");
+                Err(e)
+            }
         }
-        Ok(token)
+    }
+
+    /// ufw: the default incoming policy must reject (set it when the admin
+    /// agreed, else refuse before changing anything).
+    async fn ensure_default_deny(
+        &self,
+        plan: &Plan,
+        st: &mut Applied,
+    ) -> Result<(), FirewallError> {
+        if plan.backend != Backend::Ufw {
+            return Ok(());
+        }
+        let Some(current) = self.ufw_default_incoming().await else {
+            return Ok(());
+        };
+        if ufw_denies(&current) {
+            return Ok(());
+        }
+        if !self.settings().await.ufw_default_deny {
+            return Err(FirewallError::UfwDefaultAllows(current));
+        }
+        self.exec
+            .run(&s(&["ufw", "default", "deny", "incoming"]), None)
+            .await
+            .map_err(FirewallError::Command)?;
+        if st.ufw_default_before.is_none() {
+            st.ufw_default_before = Some(current);
+        }
+        tracing::info!("set ufw's default incoming policy to deny");
+        Ok(())
     }
 
     async fn apply_rules(&self, plan: &Plan, st: &mut Applied) -> Result<(), FirewallError> {
@@ -868,15 +1090,23 @@ impl Manager {
             ruleset: policy.describe(backend),
             policy,
             notes: Vec::new(),
+            ufw_default_incoming: None,
         };
         let r = self.apply_rules(&plan, &mut st).await;
+        st.pending = None;
+        if let Err(e) = r {
+            st.last_error = Some(e.to_string());
+            st.last_error_at = Some(now_unix());
+            self.save(&st)?;
+            return Err(e);
+        }
         st.backend = Some(plan.backend);
         st.policy = Some(plan.policy.clone());
         st.ruleset.clone_from(&plan.ruleset);
         st.applied_at = Some(now_unix());
-        st.pending = None;
+        st.last_error = None;
+        st.last_error_at = None;
         self.save(&st)?;
-        r?;
         tracing::info!(
             backend = backend.as_str(),
             "restored the previous firewall policy"
@@ -885,6 +1115,15 @@ impl Manager {
     }
 
     async fn undo(&self, st: &mut Applied) -> Result<(), FirewallError> {
+        if let Some(before) = st.ufw_default_before.take() {
+            let r = self
+                .exec
+                .run(&s(&["ufw", "default", &before, "incoming"]), None)
+                .await;
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "cannot restore ufw's default incoming policy");
+            }
+        }
         match st.backend {
             Some(Backend::Ufw) => {
                 for r in std::mem::take(&mut st.added) {
@@ -923,9 +1162,21 @@ impl Manager {
         if !self.settings().await.managed {
             return Ok(false);
         }
-        let plan = self.plan(mesh).await?;
+        let plan = match self.plan(mesh).await {
+            Ok(p) => p,
+            Err(e) => {
+                let mut st = self.load();
+                st.last_error = Some(e.to_string());
+                st.last_error_at = Some(now_unix());
+                let _ = self.save(&st);
+                return Err(e);
+            }
+        };
         let st = self.load();
-        if st.backend == Some(plan.backend) && st.policy.as_ref() == Some(&plan.policy) {
+        if st.last_error.is_none()
+            && st.backend == Some(plan.backend)
+            && st.policy.as_ref() == Some(&plan.policy)
+        {
             return Ok(false);
         }
         self.apply(&plan, None).await?;
@@ -965,6 +1216,14 @@ impl Manager {
                 seconds: t,
                 nanos: 0,
             }),
+            error: st
+                .last_error
+                .as_ref()
+                .map(|e| match st.last_error_at {
+                    Some(at) => format!("{e} (last attempt at {at} unix time; retried every 30 s)"),
+                    None => e.clone(),
+                })
+                .unwrap_or_default(),
             ..pb::FirewallStatus::default()
         };
         let Some(backend) = st.backend else {
@@ -996,6 +1255,11 @@ impl Manager {
         }
         out
     }
+}
+
+/// Whether a ufw default policy rejects unsolicited traffic.
+fn ufw_denies(policy: &str) -> bool {
+    matches!(policy, "deny" | "reject")
 }
 
 fn diff_summary(expected: &str, live: &str) -> String {
@@ -1035,6 +1299,12 @@ pub struct FakeExec {
     pub socket_listen: std::collections::HashMap<String, String>,
     /// Docker's bridge interfaces (`None`: Docker unreachable).
     pub bridges: Option<BTreeSet<String>>,
+    /// ufw's default incoming policy (`None`: `deny`).
+    pub ufw_default: std::sync::Mutex<Option<String>>,
+    /// firewalld's default zone and its target (`None`: `public`/`default`).
+    pub firewalld_zone: Option<(String, String)>,
+    /// Commands (prefixes) that fail.
+    pub fail: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -1043,6 +1313,13 @@ impl Exec for FakeExec {
         let line = argv.join(" ");
         if let Ok(mut l) = self.log.lock() {
             l.push(line.clone());
+        }
+        if self
+            .fail
+            .lock()
+            .is_ok_and(|f| f.iter().any(|p| line.starts_with(p.as_str())))
+        {
+            return Err(format!("`{line}` failed: simulated failure"));
         }
         match argv
             .iter()
@@ -1055,6 +1332,35 @@ impl Exec for FakeExec {
             } else {
                 "Status: inactive\n".into()
             }),
+            ["ufw", "status", "verbose"] => {
+                let d = self
+                    .ufw_default
+                    .lock()
+                    .ok()
+                    .and_then(|d| d.clone())
+                    .unwrap_or_else(|| "deny".into());
+                Ok(format!(
+                    "Status: active\nLogging: on (low)\nDefault: {d} (incoming), allow (outgoing), deny (routed)\n"
+                ))
+            }
+            ["ufw", "default", policy, "incoming"] => {
+                if let Ok(mut d) = self.ufw_default.lock() {
+                    *d = Some((*policy).to_owned());
+                }
+                Ok(String::new())
+            }
+            ["firewall-cmd", "--get-default-zone"] => Ok(self
+                .firewalld_zone
+                .as_ref()
+                .map_or_else(|| "public".to_owned(), |z| z.0.clone())),
+            ["firewall-cmd", "--permanent", zone, "--get-target"]
+                if zone.starts_with("--zone=") =>
+            {
+                Ok(self
+                    .firewalld_zone
+                    .as_ref()
+                    .map_or_else(|| "default".to_owned(), |z| z.1.clone()))
+            }
             ["sshd", "-T"] => self.sshd_t.clone().ok_or_else(|| "no sshd".into()),
             ["nft", "-f", "-"] => {
                 let script = String::from_utf8_lossy(stdin.unwrap_or_default()).into_owned();
@@ -1486,6 +1792,163 @@ mod tests {
         let m2 = Manager::new(&p, boot, settings());
         let plan = m2.plan(&mesh()).await.unwrap();
         assert!(plan.policy.bridges.contains("br-0123456789ab"));
+    }
+
+    /// A failed apply is not recorded as applied: the error is reported
+    /// and the next refresh retries.
+    #[tokio::test]
+    async fn a_failed_apply_keeps_the_previous_state_and_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        agent_toml(&p);
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        exec.fail.lock().unwrap().push("nft -f -".into());
+        let m = Manager::new(&p, exec.clone(), Settings::default());
+        assert!(m.update_mesh(&mesh()).await.is_err());
+        let st = m.status().await;
+        assert_eq!(st.backend, "", "nothing counts as applied: {st:?}");
+        assert!(st.applied_at.is_none());
+        assert!(st.error.contains("simulated failure"), "{st:?}");
+        // The host recovers: the periodic refresh applies and clears it.
+        exec.fail.lock().unwrap().clear();
+        assert!(m.refresh().await.unwrap() || m.update_mesh(&mesh()).await.unwrap());
+        let st = m.status().await;
+        assert_eq!(st.backend, "nftables");
+        assert!(st.error.is_empty(), "{st:?}");
+        // A later failure keeps the applied policy as the reference.
+        let applied = st.ruleset.clone();
+        exec.fail.lock().unwrap().push("nft -f -".into());
+        let mut more = mesh();
+        more.wg_sources.push("203.0.113.77".parse().unwrap());
+        assert!(m.update_mesh(&more).await.is_err());
+        let st = m.status().await;
+        assert_eq!(st.ruleset, applied);
+        assert!(!st.error.is_empty());
+        exec.fail.lock().unwrap().clear();
+        assert!(m.update_mesh(&more).await.unwrap());
+        assert!(m.status().await.ruleset.contains("203.0.113.77"));
+    }
+
+    /// ufw must deny by default; Kubeify sets it only when asked, and
+    /// restores it on revert.
+    #[tokio::test]
+    async fn ufw_default_allow_is_refused_unless_kubeify_may_change_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["ufw".into(), "nft".into()],
+            ufw_active: true,
+            ufw_default: std::sync::Mutex::new(Some("allow".into())),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        assert_eq!(plan.ufw_default_incoming.as_deref(), Some("allow"));
+        let err = m.apply(&plan, None).await.unwrap_err();
+        assert!(
+            matches!(err, FirewallError::UfwDefaultAllows(ref d) if d == "allow"),
+            "{err}"
+        );
+        let log = exec.log.lock().unwrap().join("\n");
+        assert!(!log.contains("ufw allow"), "nothing changed: {log}");
+        assert_eq!(m.status().await.backend, "");
+
+        m.set_settings(Settings {
+            ufw_default_deny: true,
+            ..settings()
+        })
+        .await;
+        let plan = m.plan(&mesh()).await.unwrap();
+        m.apply(&plan, None).await.unwrap();
+        assert_eq!(exec.ufw_default.lock().unwrap().as_deref(), Some("deny"));
+        assert_eq!(m.status().await.backend, "ufw");
+        m.revert(RevertMode::All).await.unwrap();
+        assert_eq!(exec.ufw_default.lock().unwrap().as_deref(), Some("allow"));
+    }
+
+    /// Docker-published ports bypass ufw/firewalld: without nft the apply
+    /// is refused; a firewalld default zone that accepts everything too.
+    #[tokio::test]
+    async fn ufw_without_nft_and_accepting_firewalld_zones_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw_only = Arc::new(FakeExec {
+            programs: vec!["ufw".into()],
+            ufw_active: true,
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), ufw_only, settings());
+        let err = m.plan(&mesh()).await.unwrap_err();
+        assert!(matches!(err, FirewallError::NftRequired("ufw")), "{err}");
+        assert!(err.to_string().contains("install nftables"));
+
+        let trusted = Arc::new(FakeExec {
+            programs: vec!["firewall-cmd".into(), "nft".into()],
+            firewalld_zone: Some(("trusted".into(), "ACCEPT".into())),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(
+            &paths(dir.path()),
+            trusted,
+            Settings {
+                backend: Some("firewalld".into()),
+                ..settings()
+            },
+        );
+        let err = m.plan(&mesh()).await.unwrap_err();
+        assert!(
+            matches!(err, FirewallError::FirewalldZoneAccepts(ref z) if z == "trusted"),
+            "{err}"
+        );
+        let accept = Arc::new(FakeExec {
+            programs: vec!["firewall-cmd".into(), "nft".into()],
+            firewalld_zone: Some(("public".into(), "ACCEPT".into())),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(
+            &paths(dir.path()),
+            accept,
+            Settings {
+                backend: Some("firewalld".into()),
+                ..settings()
+            },
+        );
+        assert!(matches!(
+            m.plan(&mesh()).await.unwrap_err(),
+            FirewallError::FirewalldZoneAccepts(_)
+        ));
+        let fine = Arc::new(FakeExec {
+            programs: vec!["firewall-cmd".into(), "nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(
+            &paths(dir.path()),
+            fine,
+            Settings {
+                backend: Some("firewalld".into()),
+                ..settings()
+            },
+        );
+        assert_eq!(m.plan(&mesh()).await.unwrap().backend, Backend::Firewalld);
+    }
+
+    #[test]
+    fn ssh_proof_needs_the_session_port_or_agreeing_detection() {
+        let allowed: BTreeSet<u16> = [22, 2222].into();
+        let e = |session: Option<u16>, t: &[u16], l: &[u16]| SshEvidence {
+            session,
+            sshd_t: t.iter().copied().collect(),
+            listening: l.iter().copied().collect(),
+        };
+        assert!(e(Some(2222), &[], &[]).proves(&allowed));
+        // The session's port is the one that matters.
+        assert!(!e(Some(2200), &[22], &[22]).proves(&allowed));
+        // No session: sshd -T and the sockets must agree.
+        assert!(e(None, &[22], &[22]).proves(&allowed));
+        assert!(!e(None, &[22], &[]).proves(&allowed));
+        assert!(!e(None, &[22, 2200], &[22, 2200]).proves(&allowed));
+        assert!(!e(None, &[], &[]).proves(&allowed));
     }
 
     #[test]

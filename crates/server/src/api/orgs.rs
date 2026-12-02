@@ -106,8 +106,23 @@ async fn reconcile_all_providers(
     Ok(entries)
 }
 
+/// Takes the transaction-scoped lock serializing default-org changes
+/// ([`crate::auth::setup::DEFAULT_ORG_LOCK`]). Lock order: providers, this
+/// lock, then org rows.
+async fn lock_default_org_changes(conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
+    let lock = crate::auth::setup::DEFAULT_ORG_LOCK;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(lock.namespace)
+        .bind(lock.id)
+        .execute(&mut *conn)
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    Ok(())
+}
+
 /// Moves the default org to `next` in the caller's transaction (the
-/// providers must already be share-locked); returns the audit entries: the
+/// providers must already be share-locked, and
+/// [`lock_default_org_changes`] taken); returns the audit entries: the
 /// change itself and the group-mapping reconciliation it causes.
 async fn change_default_org(
     conn: &mut sqlx::PgConnection,
@@ -170,6 +185,7 @@ pub async fn set_default_org(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     // Providers before orgs, like sign-in's group mapping.
     auth_db::share_lock_all_providers(m.conn()).await?;
+    lock_default_org_changes(m.conn()).await?;
     let Some((org, entries)) = change_default_org(m.conn(), id).await? else {
         return Err(ApiError::invalid_field(
             "org_id",
@@ -374,8 +390,10 @@ pub async fn delete_org(
     let successor = req.new_default_org_id.map(OrgId::from_uuid);
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if successor.is_some() {
-        // Providers before orgs (the default org may change below).
+        // Providers before orgs (the default org may change below), then
+        // the default-org change lock, before any org row.
         auth_db::share_lock_all_providers(m.conn()).await?;
+        lock_default_org_changes(m.conn()).await?;
     }
     // One instance-wide lock: per-org row locks alone would let two
     // concurrent deletions of the last two orgs both see a count of 2.

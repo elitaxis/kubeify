@@ -33,7 +33,7 @@ use semver::Version;
 use time::OffsetDateTime;
 
 use crate::agent::{self, AgentLayout};
-use crate::cli::{Cli, InstallArgs, TargetArgs};
+use crate::cli::{Cli, FirewallMode, InstallArgs, TargetArgs};
 use crate::docker::DockerApi;
 use crate::error::{Error, Result};
 use crate::extdb;
@@ -479,6 +479,24 @@ fn resolve_mesh(
             "--mesh-cidr applies only to --mesh=wireguard".into(),
         ));
     }
+    if args.mesh_port.is_some() && target.mesh != Mesh::Wireguard {
+        return Err(Error::Invalid(
+            "--mesh-port applies only to --mesh=wireguard".into(),
+        ));
+    }
+    let listen_port = args
+        .mesh_port
+        .or_else(|| previous.and_then(|p| p.mesh_port))
+        .filter(|_| target.mesh == Mesh::Wireguard);
+    if let (Some(new), Some(old)) = (args.mesh_port, previous.and_then(|p| p.mesh_port))
+        && new != old
+        && previous.is_some_and(|p| p.mesh_address.is_some())
+    {
+        return Err(Error::Conflict(format!(
+            "the mesh already uses UDP port {old}; the WireGuard port cannot change once servers \
+             have mesh addresses"
+        )));
+    }
     if (args.headscale_url.is_some() || args.tailscale_auth_key_file.is_some())
         && target.mesh != Mesh::Tailscale
     {
@@ -503,6 +521,7 @@ fn resolve_mesh(
     Ok(stack::StackMesh {
         provider: target.mesh,
         cidr,
+        listen_port,
         address: previous.and_then(|p| p.mesh_address.clone()),
         tailscale_login_server: login,
         tailscale_auth_key: args.tailscale_auth_key_file.is_some(),
@@ -1156,7 +1175,7 @@ async fn install(
                 || issue_token
                 || !installed_now.is_empty()
                 || local_agent_pending(root)
-                || network_pending(previous.as_ref(), root, args.no_firewall),
+                || network_pending(previous.as_ref(), root, skip_firewall(args)),
             now,
         },
     );
@@ -1239,6 +1258,7 @@ async fn install(
         mesh_cidr: (!settings.mesh.cidr.is_empty()).then(|| settings.mesh.cidr.clone()),
         mesh_address: settings.mesh.address.clone(),
         tailscale_login_server: settings.mesh.tailscale_login_server.clone(),
+        mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
@@ -1270,7 +1290,7 @@ async fn install(
             prefix: &prefix,
             root,
             tailscale_auth_key: tailscale_key.as_deref(),
-            no_firewall: args.no_firewall,
+            no_firewall: skip_firewall(args),
             answer,
         },
         &mut st,
@@ -1370,6 +1390,11 @@ struct HostChange<'a> {
     no_firewall: bool,
     /// `--yes`.
     answer: Answer,
+}
+
+/// `--firewall=skip` (or the older `--no-firewall`).
+fn skip_firewall(args: &InstallArgs) -> bool {
+    args.no_firewall || args.firewall == FirewallMode::Skip
 }
 
 /// Where Traefik routes the agent control endpoint.
@@ -1619,12 +1644,16 @@ async fn mesh_and_firewall(
             }
         }
         Err(e) => ui::warn(&format!(
-            "{e}; agents keep using the public control route until the mesh is up (re-run \
-             `kubeify install` to retry)"
+            "{e}.\n\
+             SECURITY: until this host's mesh is up, the agent control endpoint stays PUBLIC: \
+             control.kubeify.internal is passed through on the join port. It still requires a \
+             node certificate (mTLS) and is limited to 20 connections per address, but decision \
+             D7 wants it reachable only over the mesh. Fix the mesh (see the error above) and \
+             re-run `kubeify install`; `kubeify status` shows this warning until then."
         )),
     }
     if c.no_firewall {
-        ui::detail("host firewall: not managed (--no-firewall)");
+        ui::detail("host firewall: not managed (--firewall=skip); you manage it");
         if st.firewall.is_none() {
             st.firewall = Some(false);
         }
@@ -1794,6 +1823,13 @@ fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
         Some(p) => format!("{}:{p}", st.host),
         None => format!("{}:443", st.host),
     };
+    if st.mesh_address.is_none() {
+        tail.push_str(&format!(
+            "\n  WARNING:      the agent control endpoint is public on {join} until this host's\n\
+             \x20               mesh is up (mTLS, 20 connections per address). Fix the mesh and\n\
+             \x20               re-run `kubeify install`.\n"
+        ));
+    }
     tail.push_str(&format!(
         "  Add servers:  Servers → Add server in the dashboard; new servers join through\n\
          \x20               {join} (TLS passthrough; only join tokens and agent mTLS)\n"
@@ -1804,9 +1840,18 @@ fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
             st.prerequisites_installed.join(", ")
         ));
     }
+    let udp = if st.mesh == Mesh::Wireguard {
+        format!(
+            " and UDP port {} (the mesh, between servers)",
+            st.mesh_port
+                .unwrap_or(kubeify_core::mesh::DEFAULT_LISTEN_PORT)
+        )
+    } else {
+        String::new()
+    };
     ui::out(&format!(
         "{tail}\n\
-         \x20 If the page does not load, allow TCP port {port} in your firewall or\n\
+         \x20 If the page does not load, allow TCP port {port}{udp} in your firewall or\n\
          \x20 cloud security group.\n\n\
          \x20 Status:      kubeify status\n\
          \x20 Uninstall:   kubeify uninstall\n\
@@ -1836,6 +1881,8 @@ mod tests {
             headscale_url: None,
             tailscale_auth_key_file: None,
             no_firewall: false,
+            firewall: FirewallMode::Ask,
+            mesh_port: None,
             join_port: None,
             registry: None,
             download_url: None,
@@ -1857,6 +1904,16 @@ mod tests {
         a.mesh_cidr = Some("10.99.0.0/20".into());
         let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.mesh.cidr, "10.99.0.0/20");
+        // A non-default WireGuard port is passed on (and remembered).
+        assert_eq!(s.mesh.listen_port, None);
+        a.mesh_port = Some(51999);
+        let s = resolve(&a, None, None, None).unwrap();
+        assert_eq!(s.mesh.listen_port, Some(51999));
+        a.mesh_port = None;
+        assert!(!skip_firewall(&a));
+        a.firewall = FirewallMode::Skip;
+        assert!(skip_firewall(&a));
+        a.firewall = FirewallMode::Ask;
         // Tailscale-only flags are refused for WireGuard.
         a.headscale_url = Some("https://hs.example".into());
         assert!(resolve(&a, None, None, None).is_err());
@@ -1913,6 +1970,7 @@ mod tests {
             mesh_cidr: None,
             mesh_address: None,
             tailscale_login_server: None,
+            mesh_port: None,
             firewall: None,
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),

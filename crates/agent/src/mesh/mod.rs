@@ -6,9 +6,13 @@
 //! the control plane returns or pushes (overlay address, peers, rotation
 //! stages). [`MeshManager`] is the agent's implementation: it routes the
 //! assignment to the provider driver ([`wireguard`], [`tailscale`]),
-//! persists it so `kubeify-agent mesh up` (systemd, before Docker) restores
-//! the interface after a reboot, and lets the host firewall follow the
-//! peer set. [`NoMesh`] does nothing.
+//! persists it **before** applying it — so a failed first apply (missing
+//! WireGuard module, `tailscale` not installed) is retried by the service
+//! with backoff ([`restore_or_retry`]) and at boot (`kubeify-agent network
+//! up`, systemd, before Docker) instead of stranding the server — records
+//! the last failure (`mesh-error.json`, shown by `mesh status` and
+//! self-check, reported to the control plane), and lets the host firewall
+//! follow the peer set. [`NoMesh`] does nothing.
 
 pub mod keys;
 pub mod relay;
@@ -20,6 +24,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kubeify_core::SecretString;
@@ -27,6 +32,7 @@ use kubeify_core::mesh::{INTERFACE, TAILSCALE_INTERFACE, TsConfig, WgConfig, key
 use kubeify_proto::agent::v1 as pb;
 use kubeify_proto::agent::v1::{MeshAdvertisement, MeshAssignment};
 use prost::Message;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{Paths, write_private};
 use crate::firewall::{self, MeshInputs};
@@ -67,6 +73,47 @@ pub trait MeshAgent: Send + Sync + fmt::Debug {
     async fn restore(&self) -> Result<bool, MeshError> {
         Ok(false)
     }
+
+    /// Persists the control endpoints the control plane pushed with an
+    /// assignment (`ApplyMesh`).
+    async fn store_control_endpoints(&self, _endpoints: &[String]) {}
+}
+
+/// Restores the persisted assignment; when that fails, keeps retrying in
+/// the background (5 s doubling to 5 min, until it works or `stop`).
+/// Returns the first failure, if any.
+pub async fn restore_or_retry(mesh: Arc<dyn MeshAgent>, stop: CancellationToken) -> Option<String> {
+    match mesh.restore().await {
+        Ok(true) => {
+            tracing::info!("restored the mesh from the last assignment");
+            None
+        }
+        Ok(false) => None,
+        Err(e) => {
+            let first = e.to_string();
+            tracing::warn!(error = %first, "cannot bring the mesh up; retrying in the background");
+            tokio::spawn(async move {
+                let mut wait = Duration::from_secs(5);
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    match mesh.restore().await {
+                        Ok(_) => {
+                            tracing::info!("the mesh is up");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, retry_in = ?wait, "the mesh is still down");
+                        }
+                    }
+                    wait = (wait * 2).min(Duration::from_secs(300));
+                }
+            });
+            Some(first)
+        }
+    }
 }
 
 /// No mesh.
@@ -89,6 +136,29 @@ impl MeshAgent for NoMesh {
 
     async fn teardown(&self) -> Result<(), MeshError> {
         Ok(())
+    }
+}
+
+/// What to do about a mesh error, when it is a known host problem.
+#[must_use]
+pub fn hint(error: &str) -> Option<&'static str> {
+    let e = error.to_ascii_lowercase();
+    if e.contains("cannot run wg") || e.contains("`wg`") && e.contains("no such file") {
+        Some(
+            "install wireguard-tools (apt-get install wireguard-tools / dnf install wireguard-tools)",
+        )
+    } else if e.contains("unknown device type")
+        || e.contains("operation not supported")
+        || e.contains("wireguard module")
+        || e.contains("protocol not supported")
+    {
+        Some(
+            "the WireGuard kernel module is missing: run `modprobe wireguard` (install the kernel's wireguard module or a newer kernel)",
+        )
+    } else if e.contains("tailscale is not installed") {
+        Some("install Tailscale (https://tailscale.com/download/linux)")
+    } else {
+        None
     }
 }
 
@@ -203,7 +273,81 @@ impl MeshManager {
         Self::persisted(&self.paths).map(|a| a.provider)
     }
 
+    /// Where the last apply failure is kept (cleared on success).
+    #[must_use]
+    pub fn error_file(paths: &Paths) -> PathBuf {
+        paths.state_dir.join("mesh-error.json")
+    }
+
+    /// The last apply failure (`(message, unix time)`), while the mesh is
+    /// not up because of it.
+    #[must_use]
+    pub fn last_error(paths: &Paths) -> Option<(String, i64)> {
+        let b = std::fs::read(Self::error_file(paths)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+        Some((v.get("error")?.as_str()?.to_owned(), v.get("at")?.as_i64()?))
+    }
+
+    fn record_error(&self, e: Option<&MeshError>) {
+        let file = Self::error_file(&self.paths);
+        match e {
+            None => {
+                let _ = std::fs::remove_file(file);
+            }
+            Some(e) => {
+                let v = serde_json::json!({
+                    "error": e.0,
+                    "at": time::OffsetDateTime::now_utc().unix_timestamp(),
+                });
+                let r = crate::config::ensure_private_dir(&self.paths.state_dir)
+                    .and_then(|()| write_private(&file, v.to_string().as_bytes()));
+                if let Err(e) = r {
+                    tracing::debug!(error = %e, "cannot record the mesh error");
+                }
+            }
+        }
+    }
+
+    /// Keeps `agent.toml`'s WireGuard port equal to the assigned one (the
+    /// control plane's port is authoritative), so later advertisements and
+    /// status reports use it.
+    fn remember_port(&self, a: &MeshAssignment) {
+        let Some(port) = (a.provider == "wireguard")
+            .then(|| wg_config(a).ok())
+            .flatten()
+            .map(|c| c.listen_port)
+        else {
+            return;
+        };
+        if let Ok(mut c) = crate::config::AgentConfig::load(&self.paths)
+            && c.mesh_listen_port != Some(port)
+        {
+            c.mesh_listen_port = Some(port);
+            if let Err(e) = c.save(&self.paths) {
+                tracing::warn!(error = %e, "cannot store the WireGuard port");
+            }
+        }
+    }
+
     async fn apply_inner(&self, a: &MeshAssignment, persist: bool) -> Result<(), MeshError> {
+        // Persist first: an assignment that cannot be applied yet (missing
+        // kernel module, tailscale not installed) is retried from it.
+        if persist {
+            self.persist(a)?;
+            self.remember_port(a);
+        }
+        let r = self.apply_provider(a).await;
+        self.record_error(r.as_ref().err());
+        r?;
+        if let Some(fw) = &self.firewall
+            && let Err(e) = fw.update_mesh(&firewall_inputs(a)).await
+        {
+            tracing::warn!(error = %e, "cannot update the firewall for the mesh");
+        }
+        Ok(())
+    }
+
+    async fn apply_provider(&self, a: &MeshAssignment) -> Result<(), MeshError> {
         match a.provider.as_str() {
             "wireguard" => self.wg.apply(&wg_config(a)?).await?,
             "tailscale" => {
@@ -214,23 +358,39 @@ impl MeshManager {
                     .map(SecretString::new);
                 self.ts.apply(&ts_config(a)?, key.as_ref()).await?;
             }
-            "" | "none" => return Ok(()),
+            "" | "none" => {}
             other => return Err(MeshError(format!("unknown mesh provider '{other}'"))),
-        }
-        if persist {
-            self.persist(a)?;
-        }
-        if let Some(fw) = &self.firewall
-            && let Err(e) = fw.update_mesh(&firewall_inputs(a)).await
-        {
-            tracing::warn!(error = %e, "cannot update the firewall for the mesh");
         }
         Ok(())
     }
 
-    /// Removes the interface but keeps keys and the assignment (`mesh down`).
-    pub async fn down(&self) -> Result<(), MeshError> {
-        self.wg.down().await
+    /// Takes the mesh down (`network down`, uninstall): removes the
+    /// WireGuard interface (keys and assignment stay) and leaves the
+    /// tailnet if Kubeify joined it. Returns what it did.
+    pub async fn down(&self) -> Result<Vec<String>, MeshError> {
+        let mut done = Vec::new();
+        self.wg.down().await?;
+        done.push(format!("removed the {INTERFACE} interface"));
+        if self.ts.down().await? {
+            done.push("left the tailnet (tailscale logout)".to_owned());
+        }
+        Ok(done)
+    }
+
+    async fn status_inner(&self) -> Option<pb::MeshStatus> {
+        let persisted = Self::persisted(&self.paths);
+        if let Some(a) = &persisted
+            && a.provider == "wireguard"
+            && self.wg.current().await.is_none()
+            && let Ok(cfg) = wg_config(a)
+        {
+            self.wg.remember(cfg).await;
+        }
+        match persisted.map(|a| a.provider).as_deref() {
+            Some("wireguard") => Some(self.wg.status().await),
+            Some("tailscale") => Some(self.ts.status().await),
+            _ => None,
+        }
     }
 }
 
@@ -265,23 +425,33 @@ impl MeshAgent for MeshManager {
         let wg = self.wg.teardown().await;
         let ts = self.ts.teardown().await;
         let _ = std::fs::remove_file(Self::assignment_file(&self.paths));
+        self.record_error(None);
         wg.and(ts)
     }
 
-    async fn status(&self) -> Option<pb::MeshStatus> {
-        let persisted = Self::persisted(&self.paths);
-        if let Some(a) = &persisted
-            && a.provider == "wireguard"
-            && self.wg.current().await.is_none()
-            && let Ok(cfg) = wg_config(a)
+    async fn store_control_endpoints(&self, endpoints: &[String]) {
+        if endpoints.is_empty() {
+            return;
+        }
+        if let Ok(mut c) = crate::config::AgentConfig::load(&self.paths)
+            && c.control_endpoints != endpoints
         {
-            self.wg.remember(cfg).await;
+            endpoints.clone_into(&mut c.control_endpoints);
+            match c.save(&self.paths) {
+                Ok(()) => tracing::info!(?endpoints, "stored the pushed control endpoints"),
+                Err(e) => tracing::warn!(error = %e, "cannot store the control endpoints"),
+            }
         }
-        match persisted.map(|a| a.provider).as_deref() {
-            Some("wireguard") => Some(self.wg.status().await),
-            Some("tailscale") => Some(self.ts.status().await),
-            _ => None,
+    }
+
+    async fn status(&self) -> Option<pb::MeshStatus> {
+        let mut s = self.status_inner().await?;
+        if s.error.is_empty()
+            && let Some((e, _)) = Self::last_error(&self.paths)
+        {
+            s.error = e;
         }
+        Some(s)
     }
 
     async fn prepare_key(&self) -> Result<pb::MeshStatus, MeshError> {
@@ -459,5 +629,109 @@ mod tests {
         assert_eq!(fake.dump(INTERFACE).await.unwrap().peers.len(), 1);
         m2.teardown().await.unwrap();
         assert!(MeshManager::persisted(&paths).is_none());
+    }
+
+    /// The first apply fails (no WireGuard kernel module): the assignment
+    /// is kept, the failure recorded, and a later restore brings it up.
+    #[tokio::test]
+    async fn a_failed_first_apply_is_kept_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        crate::config::AgentConfig {
+            server_id: "me".into(),
+            server_name: "me".into(),
+            join_address: "cp:443".into(),
+            control_endpoints: vec![],
+            control_server_name: "control.kubeify.internal".into(),
+            ca_fingerprint: String::new(),
+            docker_socket: "/var/run/docker.sock".into(),
+            mesh_endpoint: None,
+            mesh_listen_port: None,
+            firewall: firewall::Settings::default(),
+        }
+        .save(&paths)
+        .unwrap();
+        let fake = Arc::new(wg::FakeWg::default());
+        fake.fail_link(Some(
+            "Cannot find device \"kubeify0\": the wireguard module is not loaded",
+        ));
+        let wgd = Arc::new(wireguard::WireguardDriver::new(
+            &paths,
+            fake.clone(),
+            None,
+            None,
+            51820,
+        ));
+        let ts = Arc::new(tailscale::TailscaleDriver::new(
+            &paths,
+            Arc::new(tailscale::FakeTailscale::default()),
+        ));
+        let m: Arc<dyn MeshAgent> = Arc::new(MeshManager::new(&paths, wgd, ts, None));
+        let me = PublicKey::from_slice(
+            &m.advertisement().await.unwrap().unwrap().provider_data[pkeys::WG_PUBLIC_KEY],
+        )
+        .unwrap();
+        let cfg = WgConfig {
+            revision: 1,
+            server_id: "me".into(),
+            self_public_key: me,
+            address: "10.213.128.5/17".into(),
+            listen_port: 51999,
+            mtu: 1420,
+            peers: vec![],
+            relay: None,
+            allowed_sources: vec![],
+            open_port: false,
+        };
+        let a = MeshAssignment {
+            provider: "wireguard".into(),
+            overlay_address: cfg.address.clone(),
+            provider_data: [(
+                pkeys::WG_CONFIG.to_owned(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )]
+            .into(),
+        };
+        assert!(m.apply(&a).await.is_err());
+        // Kept for the retry, the port remembered, the failure visible.
+        assert!(MeshManager::persisted(&paths).is_some());
+        assert_eq!(
+            crate::config::AgentConfig::load(&paths)
+                .unwrap()
+                .mesh_listen_port,
+            Some(51999)
+        );
+        let (err, _) = MeshManager::last_error(&paths).unwrap();
+        assert!(err.contains("wireguard module"), "{err}");
+        assert!(m.status().await.unwrap().error.contains("wireguard module"));
+
+        // The service retries in the background until it works.
+        let stop = CancellationToken::new();
+        let first = restore_or_retry(m.clone(), stop.clone()).await;
+        assert!(first.is_some());
+        fake.fail_link(None);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !fake.link_exists(INTERFACE).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the retry brought the mesh up");
+        stop.cancel();
+        assert!(MeshManager::last_error(&paths).is_none());
+        assert_eq!(fake.dump(INTERFACE).await.unwrap().listen_port, 51999);
+
+        // Pushed control endpoints are persisted.
+        m.store_control_endpoints(&["10.213.128.1:8445".to_owned()])
+            .await;
+        assert_eq!(
+            crate::config::AgentConfig::load(&paths)
+                .unwrap()
+                .control_endpoints,
+            vec!["10.213.128.1:8445"]
+        );
     }
 }

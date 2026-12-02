@@ -182,7 +182,10 @@ impl Server {
         );
 
         let worker = if config.jobs.enabled {
-            let registry = crate::jobs::registry(&metrics, &mail).map_err(ServerError::Worker)?;
+            let mut registry =
+                crate::jobs::registry(&metrics, &mail).map_err(ServerError::Worker)?;
+            crate::deploy::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.shutdown_grace = config.jobs.shutdown_grace;
@@ -209,11 +212,17 @@ impl Server {
             metrics: metrics.clone(),
             interval: config.jobs.maintenance_interval,
             retention: config.jobs.retention,
+            state: state.clone(),
         };
         tasks.push(tokio::spawn(kubeify_db::leader::run_singleton(
             leader.clone(),
             background.clone(),
             move |leadership| job.clone().run(leadership),
+        )));
+
+        tasks.push(tokio::spawn(crate::deploy::status::run(
+            state.clone(),
+            background.clone(),
         )));
 
         let app = crate::http::router(state.clone());

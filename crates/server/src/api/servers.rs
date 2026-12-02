@@ -335,7 +335,19 @@ pub async fn update_server(
     }
     let labels = req.labels.unwrap_or_else(|| labels_of(&current.labels));
     let labels_json = serde_json::to_value(&labels).map_err(ApiError::internal)?;
-    db::update_server_meta(m.conn(), current.id, &new_name, &labels_json).await?;
+    // A concurrent rename to the same name loses the race at the unique
+    // index: that is a conflict, not an internal error.
+    match db::update_server_meta(m.conn(), current.id, &new_name, &labels_json).await {
+        Ok(()) => {}
+        Err(e) if e.unique_violation().is_some() => {
+            return Err(CoreError::AlreadyExists {
+                kind: "server",
+                key: new_name,
+            }
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    }
     let before = ServerSnapshot {
         name: &current.name,
         labels: labels_of(&current.labels),
@@ -360,7 +372,9 @@ pub async fn update_server(
 /// revoked immediately (rejected at the next TLS handshake on every
 /// control-plane instance), a connected agent is told to delete its
 /// identity and stop. Type the server's name to confirm. Workloads on the
-/// server are not touched.
+/// server are not touched. A control-plane host cannot be removed (409,
+/// `reason: control_plane_server`): every agent reaches the control plane
+/// through it; uninstall the control plane there instead.
 #[utoipa::path(
     delete, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "removeServer",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -368,6 +382,7 @@ pub async fn update_server(
     responses(
         (status = 204, description = "Removed."),
         (status = 404, description = "Unknown or already removed.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A control-plane host (`reason: control_plane_server`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match the name.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -384,6 +399,9 @@ pub async fn remove_server(
         .await?
         .filter(|s| s.removed_at.is_none())
         .ok_or_else(|| not_found(server_id))?;
+    if s.is_control_plane {
+        return Err(control_plane_refusal());
+    }
     check_confirm(&req.confirm, &s.name)?;
     db::mark_removed(m.conn(), id, caller.user_id()).await?;
     if let Some(hub) = &state.agents {
@@ -417,6 +435,20 @@ pub async fn remove_server(
         hub.revoke(id);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Why a control-plane host cannot be removed.
+fn control_plane_refusal() -> ApiError {
+    ApiError::new(
+        kubeify_core::ErrorCode::Conflict,
+        "this server runs the control plane: every agent reaches Kubeify through it, and \
+         removing it would revoke its own agent and strand the others. To retire it, move the \
+         control plane first (or run `kubeify uninstall` on it).",
+    )
+    .with_extension(
+        "reason",
+        serde_json::Value::String("control_plane_server".into()),
+    )
 }
 
 /// Health history query.
@@ -463,7 +495,9 @@ pub struct ServerEventView {
     /// Sequence ID.
     pub id: i64,
     /// `enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,
-    /// `removed`, `decommissioned`.
+    /// `cert_renew_refused`, `cert_superseded`, `agent_warning`,
+    /// `mesh_key_rejected`, `mesh_endpoint_rejected`,
+    /// `mesh_address_rejected`, `pending_expired`, `removed`.
     pub kind: String,
     /// Plain-language detail.
     pub message: String,
@@ -740,11 +774,13 @@ pub fn install_script_url(hub: &AgentHub) -> String {
     })
 }
 
-/// The one-line join command.
+/// The one-line join command. The token travels in the environment
+/// (`KUBEIFY_JOIN_TOKEN`), never on a command line, so other users cannot
+/// read it from the process list.
 #[must_use]
 pub fn join_command(install_url: &str, version: &str, token: &str, address: &str) -> String {
     format!(
-        "curl -fsSL '{install_url}' | sh -s -- --version {version} join --token '{token}' --server '{address}'"
+        "curl -fsSL '{install_url}' | KUBEIFY_JOIN_TOKEN='{token}' sh -s -- --version {version} join --server '{address}'"
     )
 }
 
@@ -990,8 +1026,11 @@ mod tests {
         );
         assert_eq!(
             c,
-            "curl -fsSL 'https://example/install.sh' | sh -s -- --version 1.2.3 join --token 'kbj1_abc' --server '203.0.113.7:443'"
+            "curl -fsSL 'https://example/install.sh' | KUBEIFY_JOIN_TOKEN='kbj1_abc' sh -s -- --version 1.2.3 join --server '203.0.113.7:443'"
         );
+        // The token is never an argument of any process.
+        let argv_part = c.split(" sh -s -- ").nth(1).unwrap();
+        assert!(!argv_part.contains("kbj1_"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! The server join token (spec §1 "Joining a server", decision D7).
 //!
-//! A join token is what an admin copies from the dashboard into
-//! `kubeify join --token <token>`. It carries everything the new server
+//! A join token is what an admin copies from the dashboard into `kubeify
+//! join` (passed as `KUBEIFY_JOIN_TOKEN`, so it never appears in a process
+//! list; `--token` also works). It carries everything the new server
 //! needs to enroll safely over an untrusted network:
 //!
 //! ```text

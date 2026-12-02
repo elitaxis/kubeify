@@ -1,9 +1,12 @@
 //! Bootstrap TLS certificate for the dashboard port (decision D8).
 //!
-//! Phase 0 generates a self-signed ECDSA P-256 certificate covering the
-//! server's address(es). The CLI prints its SHA-256 fingerprint so the admin
-//! can confirm it in the browser. Phase 2 replaces this with a certificate
-//! issued by the internal Kubeify CA.
+//! The installer generates a self-signed ECDSA P-256 certificate covering
+//! the server's address(es); the CLI prints its SHA-256 fingerprint
+//! (`kubeify install`, `kubeify status`) so the admin can confirm it in the
+//! browser. It stays self-signed after Phase 2: Traefik serves the bootstrap
+//! port before `kubeify-server` (which holds the internal CA) runs — see
+//! the dated D8 notes in `docs/decisions.md`. Agent traffic uses the
+//! internal CA end to end.
 
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,

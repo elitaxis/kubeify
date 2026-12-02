@@ -13,6 +13,10 @@
 //!   key equal to any other node's current or prepared key is refused under
 //!   the `mesh_settings` lock; `mesh_keys` enforces it in the database and
 //!   peer lists drop (and flag) duplicates as a last resort.
+//! - **The UDP port** is the control plane's (`mesh_settings.listen_port`,
+//!   from `agent.mesh.listen_port` at install): every node is told to
+//!   listen on it, peers dial it, and firewall allow-lists follow it; what
+//!   a node advertises or reports never changes it.
 //! - **Endpoints** a node advertises are kept only if they are public, on
 //!   an address the control plane saw the node connect from, or inside
 //!   `agent.mesh.endpoint_networks`; others are dropped and recorded as a
@@ -109,7 +113,11 @@ fn now_unix() -> i64 {
 pub fn sanitize_endpoints<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in items {
-        if let Ok(a) = e.trim().parse::<SocketAddr>()
+        // IPv4-mapped IPv6 is stored as the IPv4 address it carries.
+        if let Ok(a) = e
+            .trim()
+            .parse::<SocketAddr>()
+            .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
             && a.port() != 0
             && !a.ip().is_unspecified()
             && !a.ip().is_loopback()
@@ -263,7 +271,12 @@ impl WireguardMesh {
         let members = db::members(&mut *conn, "wireguard").await?;
         let nodes = nodes_of(&members);
         self.set_endpoints(&nodes);
-        let plain: Vec<WgNode> = nodes.iter().map(|(_, n)| n.clone()).collect();
+        // The configured port is authoritative for every node.
+        let port = u16::try_from(settings.listen_port).unwrap_or(self.listen_port);
+        let plain: Vec<WgNode> = nodes
+            .iter()
+            .map(|(_, n)| core_mesh::with_listen_port(n.clone(), port))
+            .collect();
         self.flag_duplicates(conn, &plain).await;
         let me = server.to_string();
         let revision = u64::try_from(settings.revision).unwrap_or(0);
@@ -412,15 +425,20 @@ impl MeshAllocator for WireguardMesh {
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| sanitize_endpoints(s.split(',')))
             .unwrap_or_default();
-        let listen_port = advertisement
+        // The node listens where the control plane says (the assignment
+        // carries the port); endpoints it derived from its own default
+        // port move to the configured one.
+        let advertised_port = advertisement
             .and_then(|a| a.provider_data.get(keys::WG_LISTEN_PORT))
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(|s| s.trim().parse::<u16>().ok())
-            .filter(|p| *p != 0)
-            .unwrap_or(self.listen_port);
+            .filter(|p| *p != 0);
+        let listen_port = u16::try_from(settings.listen_port).unwrap_or(self.listen_port);
+        let advertised = core_mesh::move_endpoint_port(advertised, advertised_port, listen_port);
         let observed_ips: Vec<IpAddr> = db::enrolled_from(&mut *conn, server)
             .await?
             .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
             .filter(|ip| core_mesh::is_public(*ip))
             .into_iter()
             .collect();
@@ -491,8 +509,11 @@ impl MeshAllocator for WireguardMesh {
         if status.provider != "wireguard" {
             return Ok(false);
         }
-        let advertised = sanitize_endpoints(status.endpoints.iter().map(String::as_str));
-        let port = u16::try_from(status.listen_port).unwrap_or(0);
+        let reported = sanitize_endpoints(status.endpoints.iter().map(String::as_str));
+        let reported_port = u16::try_from(status.listen_port).ok().filter(|p| *p != 0);
+        // The port is the control plane's; a node still on another one
+        // (before it applied its assignment) reports endpoints with it.
+        let advertised = core_mesh::move_endpoint_port(reported, reported_port, self.listen_port);
         let Some(v) = db::lock_member(&mut *conn, server).await? else {
             return Ok(false);
         };
@@ -509,8 +530,8 @@ impl MeshAllocator for WireguardMesh {
             n.endpoints.clone_from(&endpoints);
             changed = true;
         }
-        if port != 0 && n.listen_port != port {
-            n.listen_port = port;
+        if n.listen_port != self.listen_port {
+            n.listen_port = self.listen_port;
             changed = true;
         }
         if !(changed || flagged) {
@@ -530,6 +551,8 @@ impl MeshAllocator for WireguardMesh {
         server: ServerId,
         ip: IpAddr,
     ) -> Result<bool, MeshError> {
+        // A dual-stack listener reports IPv4 clients as `::ffff:a.b.c.d`.
+        let ip = ip.to_canonical();
         if !core_mesh::is_public(ip) {
             return Ok(false);
         }
@@ -574,6 +597,18 @@ mod tests {
             "10.0.0.1:0",
         ]);
         assert_eq!(e, vec!["203.0.113.5:51820", "[2001:db8::1]:51820"]);
+        // IPv4-mapped IPv6: canonical form; mapped loopback dropped.
+        assert_eq!(
+            sanitize_endpoints(["[::ffff:203.0.113.5]:51820", "[::ffff:127.0.0.1]:51820"]),
+            vec!["203.0.113.5:51820"]
+        );
+        // Screening judges the carried IPv4 address.
+        let (ok, refused) = screen_endpoints(
+            vec!["10.0.0.1:51820".into()],
+            &["::ffff:10.0.0.1".parse::<IpAddr>().unwrap().to_canonical()],
+            &[],
+        );
+        assert_eq!((ok.len(), refused.len()), (1, 0));
         let many: Vec<String> = (1..20).map(|i| format!("10.0.0.{i}:51820")).collect();
         assert_eq!(
             sanitize_endpoints(many.iter().map(String::as_str)).len(),

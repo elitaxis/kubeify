@@ -43,6 +43,15 @@ pub struct Report {
     pub components: Vec<Row>,
     /// Everything OK.
     pub healthy: bool,
+    /// The agent control endpoint is still public (this host's mesh is not
+    /// up, so the installer kept `control.kubeify.internal` on the join
+    /// port).
+    pub control_endpoint_public: bool,
+}
+
+/// Whether the install still serves the agent control endpoint publicly.
+fn control_public(s: &InstallState) -> bool {
+    s.mesh_address.is_none() && s.join_port != Some(0)
 }
 
 fn row(component: &str, name: &str, c: Option<&ContainerInfo>) -> Row {
@@ -115,6 +124,7 @@ pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Re
             .as_ref()
             .is_none_or(|s| s.status == Status::Installed);
     Ok(Report {
+        control_endpoint_public: install.as_ref().is_some_and(control_public),
         install,
         components,
         healthy,
@@ -173,6 +183,17 @@ fn print_report(r: &Report, note: Option<&str>) {
                 out.push_str(&format!(
                     "  Join port:   {join_port}/tcp (agent endpoints)\n"
                 ));
+            }
+            match &s.mesh_address {
+                Some(a) => out.push_str(&format!(
+                    "  Agent control: mesh only ({a}:{})\n",
+                    kubeify_core::mesh::MESH_CONTROL_PORT
+                )),
+                None if control_public(s) => out.push_str(&format!(
+                    "  Agent control: WARNING control endpoint public (mesh not up) on \
+                     {join_port}/tcp; fix the mesh and re-run `kubeify install`\n"
+                )),
+                None => {}
             }
         }
         None => out.push_str(note.unwrap_or("Kubeify install state not found")),

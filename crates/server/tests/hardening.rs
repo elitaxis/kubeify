@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::auth::{Browser, CSRF_COOKIE, MockIdp, SESSION_COOKIE, SoftPasskey};
+use common::auth::{Browser, CSRF_COOKIE, MockIdp, SESSION_COOKIE, SoftPasskey, totp_code};
 use common::smtp::MockSmtp;
 use kubeify_core::UserId;
 use kubeify_core::authz::{BuiltinRole, Scope};
@@ -1610,5 +1610,341 @@ async fn passkey_only_accounts_reauthenticate_with_a_passkey() {
         .await
         .unwrap();
     assert_eq!(names, ["with-passkey"]);
+    env.server.shutdown().await;
+}
+
+// ------------------------------------------- Phase 1 council round 3
+
+/// Unlinking an identity removes (audited) the memberships that
+/// provider's group mapping gave the user, in the same transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlinking_an_identity_removes_its_managed_memberships() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    create_provider(
+        &owner,
+        &idp,
+        json!([{"group": "devs", "role": "maintainer"}]),
+    )
+    .await;
+    let ada = env.browser();
+    let back = oauth_round(
+        &ada,
+        &idp,
+        json!({}),
+        claims("s-ada", "ada@example.com", &["devs"]),
+    )
+    .await;
+    assert_eq!(back, "/");
+    let (role, managed) = membership_of(&db, "ada@example.com").await.unwrap();
+    assert_eq!(role, "maintainer");
+    assert!(managed.is_some());
+    // Another way to sign in, so the identity is not the last one (the
+    // reset signs out every session: sign in with it).
+    set_password(&env, &db, "ada@example.com", "ada passphrase 123456").await;
+    login(&ada, "ada@example.com", "ada passphrase 123456").await;
+    let identities = ada.get("/api/v1/me/identities").await.expect(200);
+    let id = identities[0]["id"].as_str().unwrap().to_owned();
+    ada.delete(&format!("/api/v1/me/identities/{id}"), None)
+        .await
+        .expect(204);
+    assert!(membership_of(&db, "ada@example.com").await.is_none());
+    let removed = audit_rows(&db, "member.sync_remove").await;
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["reason"], "identity_unlinked");
+    assert_eq!(removed[0]["provider"], "sso");
+    let unlinked = audit_rows(&db, "auth.identity_unlink").await;
+    assert_eq!(unlinked[0]["memberships_removed"], 1, "{unlinked:?}");
+    env.server.shutdown().await;
+}
+
+/// A provider disabled while the user is at it issues no session: the
+/// callback re-checks it in the transaction that would issue one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_disabled_during_sign_in_issues_no_session() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    let provider = create_provider(&owner, &idp, json!([])).await;
+
+    let b = env.browser();
+    let start = b
+        .post("/api/v1/auth/oauth/sso/start", json!({}))
+        .await
+        .expect(200);
+    let (code, state) = idp.authorize(
+        start["authorize_url"].as_str().unwrap(),
+        claims("s-ada", "ada@example.com", &[]),
+    );
+    // The callback checks the provider, then waits at the token endpoint.
+    let gate = idp.token_gate.write().await;
+    let callback = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.get(&format!(
+                "/api/v1/auth/oauth/sso/callback?code={code}&state={state}"
+            ))
+            .await
+        }
+    });
+    wait_for_token_requests(&idp, 1).await;
+    owner
+        .patch(
+            &format!("/api/v1/instance/auth/providers/{provider}"),
+            json!({"enabled": false}),
+        )
+        .await
+        .expect(200);
+    drop(gate);
+    let r = callback.await.unwrap();
+    assert_eq!(r.location(), "/login?error=provider_unavailable");
+    assert!(
+        !r.set_cookies()
+            .iter()
+            .any(|c| c.starts_with(&format!("{SESSION_COOKIE}=")) && !c.contains("Max-Age=0")),
+        "{:?}",
+        r.set_cookies()
+    );
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = $1")
+        .bind("ada@example.com")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        users, 0,
+        "no account is created through a disabled provider"
+    );
+    let session = b.get("/api/v1/auth/session").await.expect(200);
+    assert_ne!(session["status"], "signed_in", "{session}");
+    env.server.shutdown().await;
+}
+
+/// The same when the provider sign-in still needs a second factor: a
+/// provider disabled before the code is entered issues no session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_disabled_before_the_second_factor_issues_no_session() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    let provider = create_provider(&owner, &idp, json!([])).await;
+    let ada = env.browser();
+    let ada_claims = || claims("s-ada", "ada@example.com", &[]);
+    assert_eq!(oauth_round(&ada, &idp, json!({}), ada_claims()).await, "/");
+    let secret = ada.post("/api/v1/me/totp", json!({})).await.expect(200)["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ada.post(
+        "/api/v1/me/totp/confirm",
+        json!({"code": totp_code(&secret, 0)}),
+    )
+    .await
+    .expect(200);
+
+    let b = env.browser();
+    let back = oauth_round(&b, &idp, json!({}), ada_claims()).await;
+    let token = back
+        .strip_prefix("/login/mfa#mfa_token=")
+        .and_then(|rest| rest.split('&').next())
+        .unwrap_or_else(|| panic!("no second-factor step: {back}"))
+        .to_owned();
+    owner
+        .patch(
+            &format!("/api/v1/instance/auth/providers/{provider}"),
+            json!({"enabled": false}),
+        )
+        .await
+        .expect(200);
+    let r = b
+        .post(
+            "/api/v1/auth/login/mfa",
+            json!({"mfa_token": token, "method": "totp", "code": totp_code(&secret, 1)}),
+        )
+        .await;
+    assert_eq!(r.expect(401)["reason"], "provider_unavailable");
+    let session = b.get("/api/v1/auth/session").await.expect(200);
+    assert_ne!(session["status"], "signed_in", "{session}");
+    env.server.shutdown().await;
+}
+
+/// A provider whose stored settings cannot be read is listed (flagged,
+/// without secrets) instead of breaking the list, and can be deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn providers_with_unreadable_settings_are_listed_and_deletable() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    let broken = create_provider(&owner, &idp, json!([])).await;
+    owner
+        .post(
+            "/api/v1/instance/auth/providers",
+            json!({
+                "kind": "github", "slug": "gh", "client_id": "gh-client",
+                "client_secret": "gh-secret", "settings": {},
+            }),
+        )
+        .await
+        .expect(201);
+    sqlx::query(
+        "UPDATE auth_providers SET settings = '{\"written_by_a_newer_release\": true}' WHERE id = $1",
+    )
+    .bind(broken.parse::<uuid::Uuid>().unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let list = owner
+        .get("/api/v1/instance/auth/providers")
+        .await
+        .expect(200);
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{list}");
+    let by_slug = |slug: &str| items.iter().find(|p| p["slug"] == slug).unwrap().clone();
+    assert_eq!(by_slug("sso")["settings_unreadable"], true);
+    assert_eq!(by_slug("gh")["settings_unreadable"], false);
+    let text = list.to_string();
+    assert!(!text.contains("s3cret-value") && !text.contains("written_by_a_newer_release"));
+    let path = format!("/api/v1/instance/auth/providers/{broken}");
+    assert_eq!(
+        owner.get(&path).await.expect(200)["settings_unreadable"],
+        true
+    );
+    // Acting on the settings still fails closed.
+    assert!(
+        owner
+            .patch(&path, json!({"name": "Renamed"}))
+            .await
+            .status
+            .is_server_error()
+    );
+    owner
+        .delete(&path, Some(json!({"confirm": "sso"})))
+        .await
+        .expect(204);
+    let list = owner
+        .get("/api/v1/instance/auth/providers")
+        .await
+        .expect(200);
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    env.server.shutdown().await;
+}
+
+async fn new_org(owner: &Browser, name: &str) -> (String, String) {
+    let org = owner
+        .post("/api/v1/orgs", json!({"name": name}))
+        .await
+        .expect(201);
+    (
+        org["id"].as_str().unwrap().to_owned(),
+        org["slug"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn wait_for_waiters(db: &TestDatabase, locktype: Option<&str>) -> bool {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND ($1::text IS NULL OR locktype = $1)",
+        )
+        .bind(locktype)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    false
+}
+
+async fn default_orgs(db: &TestDatabase) -> Vec<uuid::Uuid> {
+    sqlx::query_scalar("SELECT id FROM orgs WHERE is_default")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// Deleting the default org with a successor and promoting another org
+/// at the same time: serialized by the default-org lock (taken before any
+/// org row), so neither can hold one org row while waiting for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_org_deletion_and_promotion_are_serialized() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, default) = setup_owner(&env).await;
+    let (second, _) = new_org(&owner, "Second").await;
+
+    // Hold the successor's row so the deletion stops after taking the
+    // default-org lock and the deleted org's row.
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM orgs WHERE id = $1 FOR UPDATE")
+        .bind(second.parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let delete = tokio::spawn({
+        let owner = owner.clone();
+        let (default, second) = (default.clone(), second.clone());
+        async move {
+            owner
+                .delete(
+                    &format!("/api/v1/orgs/{default}"),
+                    Some(json!({"confirm": "acme-inc", "new_default_org_id": second})),
+                )
+                .await
+        }
+    });
+    assert!(wait_for_waiters(&db, None).await);
+    let promote = tokio::spawn({
+        let owner = owner.clone();
+        let second = second.clone();
+        async move {
+            owner
+                .put("/api/v1/instance/default-org", json!({"org_id": second}))
+                .await
+        }
+    });
+    // The promotion queues on the default-org lock, not on an org row.
+    assert!(
+        wait_for_waiters(&db, Some("advisory")).await,
+        "the promotion did not wait for the default-org lock"
+    );
+    blocker.commit().await.unwrap();
+    delete.await.unwrap().expect(204);
+    promote.await.unwrap().expect(200);
+    assert_eq!(
+        default_orgs(&db).await,
+        [second.parse::<uuid::Uuid>().unwrap()]
+    );
+
+    // Unsynchronized races of the same two changes: never a deadlock
+    // (which would surface as a server error).
+    for round in 0..5 {
+        let (old, old_slug) = new_org(&owner, &format!("Old {round}")).await;
+        let (next, _) = new_org(&owner, &format!("Next {round}")).await;
+        owner
+            .put("/api/v1/instance/default-org", json!({"org_id": old}))
+            .await
+            .expect(200);
+        let delete_path = format!("/api/v1/orgs/{old}");
+        let (a, b) = tokio::join!(
+            owner.delete(
+                &delete_path,
+                Some(json!({"confirm": old_slug, "new_default_org_id": next})),
+            ),
+            owner.put("/api/v1/instance/default-org", json!({"org_id": next})),
+        );
+        assert!(!a.status.is_server_error(), "delete: {}", a.body);
+        assert!(!b.status.is_server_error(), "promote: {}", b.body);
+        assert_eq!(default_orgs(&db).await.len(), 1);
+    }
     env.server.shutdown().await;
 }

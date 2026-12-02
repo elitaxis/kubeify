@@ -1172,6 +1172,16 @@ pub async fn callback(
         .begin()
         .await
         .map_err(kubeify_db::DbError::from)?;
+    // The provider may have been disabled or deleted while the user was
+    // at it: re-checked under a share lock held until this transaction
+    // ends (a concurrent change waits for it), so no session or link is
+    // issued through a provider that is no longer enabled. Locked first:
+    // providers come before everything else.
+    let current = db::share_lock_provider(&mut tx, p.row.id).await?;
+    if !current.is_some_and(|c| c.enabled) {
+        tx.rollback().await.map_err(kubeify_db::DbError::from)?;
+        return Ok((back, mode, Callback::Error(reasons::PROVIDER_UNAVAILABLE)));
+    }
     let outcome = resolve(state, &mut tx, &p, &flow, &ext, link_session, meta).await?;
     match &outcome {
         Callback::Error(_) => tx.rollback().await.map_err(kubeify_db::DbError::from)?,
@@ -1612,14 +1622,54 @@ pub async fn reconcile_managed_memberships(
     mapping: MappingState<'_>,
     reason: &str,
 ) -> Result<Vec<AuditEntry>, ApiError> {
-    let orgs = db::managed_membership_orgs(&mut *conn, provider_id).await?;
+    reconcile(conn, provider_id, provider_slug, mapping, reason, None).await
+}
+
+/// Removes the memberships of `user` managed by `provider` after the
+/// user's identity there was unlinked (reason `identity_unlinked`): with
+/// no identity, the provider's groups justify nothing. The last owner of
+/// an org is kept. Lock the provider row first and delete the identity
+/// before calling (the lock order of [`sync_groups`]: provider, identity,
+/// orgs by ID, memberships). Returns the audit entries.
+pub async fn remove_unlinked_memberships(
+    conn: &mut PgConnection,
+    provider_id: AuthProviderId,
+    provider_slug: &str,
+    user: UserId,
+) -> Result<Vec<AuditEntry>, ApiError> {
+    reconcile(
+        conn,
+        provider_id,
+        provider_slug,
+        MappingState::Gone,
+        "identity_unlinked",
+        Some(user),
+    )
+    .await
+}
+
+async fn reconcile(
+    conn: &mut PgConnection,
+    provider_id: AuthProviderId,
+    provider_slug: &str,
+    mapping: MappingState<'_>,
+    reason: &str,
+    user: Option<UserId>,
+) -> Result<Vec<AuditEntry>, ApiError> {
+    let orgs = match user {
+        Some(user) => db::user_managed_membership_orgs(&mut *conn, provider_id, user).await?,
+        None => db::managed_membership_orgs(&mut *conn, provider_id).await?,
+    };
     if orgs.is_empty() {
         return Ok(Vec::new());
     }
     for org in &orgs {
         tenancy::lock_org(&mut *conn, *org).await?;
     }
-    let members = db::lock_managed_memberships(&mut *conn, provider_id).await?;
+    let members = match user {
+        Some(user) => db::lock_user_managed_memberships(&mut *conn, provider_id, user).await?,
+        None => db::lock_managed_memberships(&mut *conn, provider_id).await?,
+    };
     let default_org = db::default_org(&mut *conn).await?;
     let mut entries = Vec::new();
     for m in members {

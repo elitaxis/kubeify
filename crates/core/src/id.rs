@@ -209,6 +209,17 @@ define_id!(
     "identity"
 );
 
+define_id!(
+    /// An environment variable (of an environment, resource or group).
+    VariableId,
+    "variable"
+);
+define_id!(
+    /// A shared variable group (org- or project-level).
+    VariableGroupId,
+    "variable group"
+);
+
 /// Returns `true` if `uuid` is a version-7 (time-ordered) UUID.
 #[must_use]
 pub fn is_v7(uuid: &Uuid) -> bool {

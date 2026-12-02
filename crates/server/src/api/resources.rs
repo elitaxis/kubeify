@@ -1,0 +1,1273 @@
+//! Resources (apps, services, volumes; databases and cron jobs reserved):
+//! configuration, placement, host ports, registry credentials, file mounts
+//! and live container status. Deploying them lives in `deployments`.
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::State;
+use http::StatusCode;
+use kubeify_core::authz::{self, InstancePermission, Permission, Target, authorize_pool_read};
+use kubeify_core::deploy::spec::{
+    MAX_FILE_BYTES, Placement, RESERVED_RESOURCE_SLUGS, ResourceKind, ResourceSpec,
+};
+use kubeify_core::deploy::{DeploymentState, ports as core_ports};
+use kubeify_core::validate::ImageRef;
+use kubeify_core::{EnvironmentId, Error as CoreError, ResourceId, ServerId};
+use kubeify_db::deploy::{self as db, Resource, StoredFile};
+use kubeify_db::tenancy;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::common::{
+    ConfirmRequest, Fields, check_confirm, check_description, conflict_on_unique, load_environment,
+    name_and_slug,
+};
+use crate::actor::Caller;
+use crate::audit::{self, AuditEntry, Mutation};
+use crate::deploy::ops::resource_audit;
+use crate::deploy::{placement, snapshot};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
+use crate::state::AppState;
+
+fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
+    CoreError::NotFound {
+        kind,
+        id: id.to_string(),
+    }
+    .into()
+}
+
+fn internal(e: impl std::error::Error + Send + Sync + 'static) -> ApiError {
+    CoreError::internal(e).into()
+}
+
+/// A resource's authorization target.
+#[must_use]
+pub fn resource_target(r: &Resource) -> Target {
+    Target::Resource {
+        org_id: r.org_id,
+        project_id: r.project_id,
+        environment_id: r.environment_id,
+        resource_id: r.id,
+    }
+}
+
+/// Loads a resource the caller may see (a grant on it or above it).
+/// Resources of deleted environments/projects are 404; deleted resources
+/// only with `deleted`.
+pub async fn load_resource(
+    state: &AppState,
+    caller: &Caller,
+    id: ResourceId,
+    deleted: bool,
+) -> Result<Resource, ApiError> {
+    let r = db::get_resource(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("resource", id))?;
+    if !authz::visible(&caller.actor, &resource_target(&r)) {
+        return Err(not_found("resource", id));
+    }
+    if r.deleted_at.is_some() != deleted {
+        return Err(not_found("resource", id));
+    }
+    let env = tenancy::get_environment(&state.pool, r.environment_id).await?;
+    let project = tenancy::get_project(&state.pool, r.project_id).await?;
+    if env.is_none_or(|e| e.deleted_at.is_some()) || project.is_none_or(|p| p.deleted_at.is_some())
+    {
+        return Err(not_found("resource", id));
+    }
+    Ok(r)
+}
+
+/// Loads a resource and checks `permission` on it.
+pub async fn load_authorized(
+    state: &AppState,
+    caller: &Caller,
+    id: ResourceId,
+    permission: Permission,
+) -> Result<Resource, ApiError> {
+    let r = load_resource(state, caller, id, false).await?;
+    caller.authorize(permission, &resource_target(&r))?;
+    Ok(r)
+}
+
+/// A published port.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PortView {
+    /// `tcp` or `udp`.
+    pub protocol: String,
+    /// Host port on the resource's server.
+    pub host_port: i32,
+    /// Container port it reaches.
+    pub container_port: i32,
+}
+
+/// Registry credentials as shown (never the password).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RegistryView {
+    /// Registry host.
+    pub server: String,
+    /// User name.
+    pub username: String,
+}
+
+/// A file mount.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FileView {
+    /// Path in the container.
+    pub path: String,
+    /// Secret (content masked; reveal with `POST /resources/{id}/files/reveal`).
+    pub secret: bool,
+    /// Content (non-secret files only).
+    pub content: Option<String>,
+    /// Size in bytes (secret files: of the ciphertext's plaintext is not
+    /// disclosed; `null`).
+    pub size: Option<usize>,
+}
+
+/// One container of a resource.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ContainerView {
+    /// Container name.
+    pub name: String,
+    /// Short container ID.
+    pub id: String,
+    /// Release it runs.
+    pub deployment_id: String,
+    /// Replica index.
+    pub replica: u32,
+    /// `running`, `exited`, `restarting`, ...
+    pub state: String,
+    /// `healthy`, `unhealthy`, `starting`, `none`.
+    pub health: String,
+    /// Restarts since creation.
+    pub restart_count: u32,
+    /// Start time.
+    pub started_at: Option<String>,
+    /// CPU usage (percent of one core × cores).
+    pub cpu_percent: f64,
+    /// Memory in use.
+    pub memory_bytes: u64,
+    /// Memory limit.
+    pub memory_limit_bytes: u64,
+    /// Image.
+    pub image: String,
+    /// Last exit code.
+    pub exit_code: i64,
+}
+
+/// Reported status of a resource.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResourceStatusView {
+    /// `running`, `degraded`, `failed`, `stopped`.
+    pub state: String,
+    /// Replicas wanted.
+    pub desired: u32,
+    /// Replicas running.
+    pub running: u32,
+    /// Replicas running and not unhealthy.
+    pub healthy: u32,
+    /// Plain-language summary ("Running, 2 of 2 healthy").
+    pub summary: String,
+    /// Containers.
+    pub containers: Vec<ContainerView>,
+}
+
+/// A resource.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Resource)]
+pub struct ResourceView {
+    /// ID.
+    pub id: Uuid,
+    /// Org.
+    pub org_id: Uuid,
+    /// Project.
+    pub project_id: Uuid,
+    /// Environment.
+    pub environment_id: Uuid,
+    /// Kind.
+    pub kind: ResourceKind,
+    /// Slug (also its hostname inside the environment).
+    pub slug: String,
+    /// Display name.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// Server it runs on (D11: exactly one).
+    pub server_id: Option<Uuid>,
+    /// Requested placement.
+    pub placement: Placement,
+    /// Configuration.
+    pub spec: ResourceSpec,
+    /// Published host ports.
+    pub ports: Vec<PortView>,
+    /// Private registry credentials (password never returned).
+    pub registry: Option<RegistryView>,
+    /// File mounts.
+    pub files: Vec<FileView>,
+    /// `running` or `stopped`.
+    pub desired_state: String,
+    /// Current release.
+    pub current_deployment_id: Option<Uuid>,
+    /// Last reported status.
+    pub status: Option<ResourceStatusView>,
+    /// When the status was reported.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub status_at: Option<OffsetDateTime>,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Updated.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Soft-deleted at.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub deleted_at: Option<OffsetDateTime>,
+    /// Purged after.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub purge_after: Option<OffsetDateTime>,
+}
+
+/// Audit snapshot (no file contents, no credentials).
+#[derive(Debug, Serialize)]
+struct AuditView<'a> {
+    slug: &'a str,
+    name: &'a str,
+    description: &'a str,
+    server_id: Option<ServerId>,
+    placement: &'a serde_json::Value,
+    spec: &'a serde_json::Value,
+}
+
+fn audit_view(r: &Resource) -> AuditView<'_> {
+    AuditView {
+        slug: &r.slug,
+        name: &r.name,
+        description: &r.description,
+        server_id: r.server_id,
+        placement: &r.placement,
+        spec: &r.spec,
+    }
+}
+
+/// Builds the API view of a resource.
+pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiError> {
+    let ports = db::resource_ports(&state.pool, r.id)
+        .await?
+        .into_iter()
+        .map(|p| PortView {
+            protocol: p.protocol,
+            host_port: p.host_port,
+            container_port: p.container_port,
+        })
+        .collect();
+    let files = db::list_files(&state.pool, r.id)
+        .await?
+        .into_iter()
+        .map(|f| FileView {
+            content: (!f.secret).then(|| String::from_utf8_lossy(&f.content).into_owned()),
+            size: (!f.secret).then_some(f.content.len()),
+            path: f.path,
+            secret: f.secret,
+        })
+        .collect();
+    let kind = r.kind()?;
+    let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).map_err(internal)?;
+    Ok(ResourceView {
+        id: r.id.as_uuid(),
+        org_id: r.org_id.as_uuid(),
+        project_id: r.project_id.as_uuid(),
+        environment_id: r.environment_id.as_uuid(),
+        kind,
+        slug: r.slug,
+        name: r.name,
+        description: r.description,
+        server_id: r.server_id.map(|s| s.as_uuid()),
+        placement: serde_json::from_value(r.placement).unwrap_or_default(),
+        spec,
+        ports,
+        registry: r.registry_username.map(|u| RegistryView {
+            server: r.registry_server.unwrap_or_default(),
+            username: u,
+        }),
+        files,
+        desired_state: r.desired_state,
+        current_deployment_id: r.current_deployment_id.map(|d| d.as_uuid()),
+        status: r.status.and_then(|s| serde_json::from_value(s).ok()),
+        status_at: r.status_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        deleted_at: r.deleted_at,
+        purge_after: r.purge_after,
+    })
+}
+
+/// File content supplied with a create/update.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileContent {
+    /// Path (must be listed in `spec.files`).
+    pub path: String,
+    /// UTF-8 content (at most 512 KiB).
+    pub content: String,
+}
+
+/// Credentials for a private registry.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryCredentials {
+    /// Registry host (default: the image's registry).
+    #[serde(default)]
+    pub server: Option<String>,
+    /// User name.
+    pub username: String,
+    /// Password or access token (stored encrypted, never returned).
+    pub password: String,
+}
+
+/// A list of resources.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ResourceList {
+    /// Resources visible to the caller.
+    pub items: Vec<ResourceView>,
+}
+
+/// `?deleted=true` lists soft-deleted resources.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ResourceListQuery {
+    /// List soft-deleted resources instead.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// Lists an environment's resources the caller can see (`resource:read`;
+/// deleted ones need `resource:delete`).
+#[utoipa::path(
+    get, path = "/api/v1/environments/{environment_id}/resources", tag = "resources", operation_id = "listResources",
+    params(("environment_id" = Uuid, Path, description = "Environment ID"), ResourceListQuery),
+    responses(
+        (status = 200, description = "Resources.", body = ResourceList),
+        (status = 404, description = "No such environment (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_resources(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<ResourceListQuery>,
+) -> Result<Json<ResourceList>, ApiError> {
+    let env = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    let perm = if q.deleted {
+        Permission::ResourceDelete
+    } else {
+        Permission::ResourceRead
+    };
+    let mut items = Vec::new();
+    for r in db::list_resources(&state.pool, env.id, q.deleted).await? {
+        if authz::authorize(&caller.actor, perm, &resource_target(&r)).is_ok() {
+            items.push(view(&state, r).await?);
+        }
+    }
+    Ok(Json(ResourceList { items }))
+}
+
+/// Create a resource.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateResourceRequest {
+    /// Display name.
+    pub name: String,
+    /// Slug (unique in the environment; its hostname for other resources).
+    /// Derived from the name when omitted.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Kind (`app`, `service`, `volume`; `database` and `cron` arrive later).
+    pub kind: ResourceKind,
+    /// Description.
+    #[serde(default)]
+    pub description: String,
+    /// Placement (default: automatic).
+    #[serde(default)]
+    pub placement: Placement,
+    /// Configuration.
+    #[serde(default)]
+    pub spec: ResourceSpec,
+    /// Private registry credentials.
+    #[serde(default)]
+    pub registry: Option<RegistryCredentials>,
+    /// Contents of the files listed in `spec.files`.
+    #[serde(default)]
+    pub files: Vec<FileContent>,
+}
+
+fn check_slug(fields: &mut Fields, slug: Option<&kubeify_core::validate::Slug>) {
+    if let Some(s) = slug
+        && RESERVED_RESOURCE_SLUGS.contains(&s.as_str())
+    {
+        fields.push(
+            "slug",
+            "name_reserved",
+            format!("'{s}' is reserved for variable references"),
+        );
+    }
+}
+
+fn check_placement(fields: &mut Fields, p: &Placement) {
+    if let Err(e) = kubeify_core::node::validate_labels(&p.labels) {
+        fields.push("placement/labels", "label_invalid", e.to_string());
+    }
+}
+
+/// Validates file contents against the spec's file list. `required`: every
+/// listed non-existing path needs content.
+fn check_files(
+    fields: &mut Fields,
+    spec: &ResourceSpec,
+    files: &[FileContent],
+    existing: &[StoredFile],
+) {
+    for (i, f) in files.iter().enumerate() {
+        if !spec.files.iter().any(|m| m.path == f.path) {
+            fields.push(
+                &format!("files/{i}/path"),
+                "file_not_in_spec",
+                "list the file in spec.files",
+            );
+        }
+        if f.content.len() > MAX_FILE_BYTES {
+            fields.push(
+                &format!("files/{i}/content"),
+                "file_too_large",
+                "at most 512 KiB",
+            );
+        }
+    }
+    for (i, m) in spec.files.iter().enumerate() {
+        let given = files.iter().any(|f| f.path == m.path);
+        let stored = existing.iter().any(|s| s.path == m.path);
+        if !given && !stored {
+            fields.push(
+                &format!("spec/files/{i}/path"),
+                "file_content_required",
+                "provide the file's content in `files`",
+            );
+        }
+    }
+}
+
+/// Stores file contents (secret ones encrypted) and drops removed paths.
+async fn store_files(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    r: &Resource,
+    spec: &ResourceSpec,
+    files: Vec<FileContent>,
+    existing: &[StoredFile],
+) -> Result<(), ApiError> {
+    for f in files {
+        let secret = spec.files.iter().any(|m| m.path == f.path && m.secret);
+        let content = if secret {
+            state
+                .keyring
+                .encrypt(
+                    &snapshot::file_context(r.org_id, r.id, &f.path),
+                    f.content.as_bytes(),
+                )
+                .await
+                .map_err(|e| ApiError::from(CoreError::from(e)))?
+        } else {
+            f.content.into_bytes()
+        };
+        db::put_file(
+            conn,
+            r.id,
+            &StoredFile {
+                path: f.path,
+                secret,
+                content,
+            },
+        )
+        .await?;
+    }
+    // A file whose secret flag changed without new content is re-sealed.
+    for m in &spec.files {
+        if let Some(old) = existing.iter().find(|s| s.path == m.path)
+            && old.secret != m.secret
+        {
+            let plain = if old.secret {
+                state
+                    .keyring
+                    .decrypt(
+                        &snapshot::file_context(r.org_id, r.id, &old.path),
+                        &old.content,
+                    )
+                    .await
+                    .map_err(|e| ApiError::from(CoreError::from(e)))?
+                    .expose()
+                    .to_vec()
+            } else {
+                old.content.clone()
+            };
+            let content = if m.secret {
+                state
+                    .keyring
+                    .encrypt(&snapshot::file_context(r.org_id, r.id, &m.path), &plain)
+                    .await
+                    .map_err(|e| ApiError::from(CoreError::from(e)))?
+            } else {
+                plain
+            };
+            db::put_file(
+                conn,
+                r.id,
+                &StoredFile {
+                    path: m.path.clone(),
+                    secret: m.secret,
+                    content,
+                },
+            )
+            .await?;
+        }
+    }
+    let keep: Vec<String> = spec.files.iter().map(|f| f.path.clone()).collect();
+    db::retain_files(conn, r.id, &keep).await?;
+    Ok(())
+}
+
+async fn seal_registry(
+    state: &AppState,
+    r: &Resource,
+    spec: &ResourceSpec,
+    creds: RegistryCredentials,
+    fields: &mut Fields,
+) -> Result<Option<(Vec<u8>, String, String)>, ApiError> {
+    let server = match creds.server.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_owned(),
+        _ => spec
+            .image()
+            .and_then(|i| ImageRef::parse(i).ok())
+            .map_or_else(|| "docker.io".to_owned(), |i| i.registry().to_owned()),
+    };
+    if creds.username.trim().is_empty() || creds.username.len() > 256 {
+        fields.push("registry/username", "required", "1–256 characters");
+    }
+    if creds.password.is_empty() || creds.password.len() > 4096 {
+        fields.push("registry/password", "required", "1–4096 characters");
+    }
+    if server.len() > 255 || server.contains('/') || server.chars().any(char::is_whitespace) {
+        fields.push(
+            "registry/server",
+            "registry_invalid",
+            "a registry host[:port]",
+        );
+    }
+    let auth = snapshot::RegistryAuth {
+        server: server.clone(),
+        username: creds.username.trim().to_owned(),
+        password: creds.password,
+    };
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(&auth).map_err(internal)?);
+    let ct = state
+        .keyring
+        .encrypt(&snapshot::registry_context(r.org_id, r.id), &plain)
+        .await
+        .map_err(|e| ApiError::from(CoreError::from(e)))?;
+    Ok(Some((ct, auth.username.clone(), server)))
+}
+
+/// Creates a resource (`resource:create` on the environment). Placement
+/// is resolved now (automatic: an online server with Docker running and the
+/// most free memory); published ports get host ports from the server's
+/// range. Nothing runs until it is deployed.
+#[utoipa::path(
+    post, path = "/api/v1/environments/{environment_id}/resources", tag = "resources", operation_id = "createResource",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    request_body = CreateResourceRequest,
+    responses(
+        (status = 201, description = "Created.", body = ResourceView),
+        (status = 403, description = "Missing resource:create.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken, no server available, or a host port conflict.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_resource(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateResourceRequest>,
+) -> Result<(StatusCode, Json<ResourceView>), ApiError> {
+    let env = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    caller.authorize(
+        Permission::ResourceCreate,
+        &super::common::environment_target(&env),
+    )?;
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(&mut fields, &req.name, req.slug.as_deref());
+    check_slug(&mut fields, slug.as_ref());
+    let description = check_description(&mut fields, "description", &req.description);
+    if !req.kind.is_available() {
+        fields.push(
+            "kind",
+            "kind_not_supported",
+            format!(
+                "'{}' resources arrive in a later release",
+                req.kind.as_str()
+            ),
+        );
+    }
+    let spec = req.spec;
+    for e in spec.validate(req.kind, "spec") {
+        fields.push(&e.field, &e.code, e.message);
+    }
+    check_placement(&mut fields, &req.placement);
+    check_files(&mut fields, &spec, &req.files, &[]);
+    if req.kind == ResourceKind::Volume && req.registry.is_some() {
+        fields.push("registry", "not_allowed", "volumes have no image");
+    }
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(internal(std::io::Error::other("validated input missing")));
+    };
+    let spec_json = serde_json::to_value(&spec).map_err(internal)?;
+    let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;
+    let id = ResourceId::generate();
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let server = placement::pick(m.conn(), &req.placement, &spec).await?;
+    let r = db::insert_resource(
+        m.conn(),
+        &db::NewResource {
+            id,
+            org_id: env.org_id,
+            project_id: env.project_id,
+            environment_id: env.id,
+            kind: req.kind,
+            slug: slug.as_str(),
+            name: name.as_str(),
+            description: &description,
+            server_id: Some(server),
+            placement: &placement_json,
+            spec: &spec_json,
+            created_by: caller.user_id(),
+        },
+    )
+    .await
+    .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?;
+    placement::sync_ports(m.conn(), r.id, Some(server), &spec).await?;
+    store_files(&state, m.conn(), &r, &spec, req.files, &[]).await?;
+    if let Some(creds) = req.registry {
+        let mut f = Fields::default();
+        let sealed = seal_registry(&state, &r, &spec, creds, &mut f).await?;
+        f.finish()?;
+        if let Some((ct, user, server)) = sealed {
+            db::set_registry_auth(m.conn(), r.id, Some((&ct, &user, &server))).await?;
+        }
+    }
+    m.commit(
+        AuditEntry::new("resource.create", resource_audit(&r))
+            .diff::<(), _>(None, Some(&audit_view(&r))),
+    )
+    .await?;
+    let r = db::get_resource(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("resource", id))?;
+    Ok((StatusCode::CREATED, Json(view(&state, r).await?)))
+}
+
+/// Fetches a resource (`resource:read`).
+#[utoipa::path(
+    get, path = "/api/v1/resources/{resource_id}", tag = "resources", operation_id = "getResource",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 200, description = "The resource.", body = ResourceView),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_resource(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceRead,
+    )
+    .await?;
+    Ok(Json(view(&state, r).await?))
+}
+
+/// Change a resource (omitted fields unchanged; `spec` is replaced as a
+/// whole). Changes take effect with the next deploy.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateResourceRequest {
+    /// Display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Slug.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Placement (moving to another server requires the resource to be
+    /// stopped; volume data is not moved).
+    #[serde(default)]
+    pub placement: Option<Placement>,
+    /// Configuration (replaced as a whole).
+    #[serde(default)]
+    pub spec: Option<ResourceSpec>,
+    /// New contents for files listed in the spec.
+    #[serde(default)]
+    pub files: Vec<FileContent>,
+}
+
+/// Updates a resource (`resource:update`).
+#[utoipa::path(
+    patch, path = "/api/v1/resources/{resource_id}", tag = "resources", operation_id = "updateResource",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = UpdateResourceRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ResourceView),
+        (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken, port conflict, or moving a running resource.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_resource(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateResourceRequest>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceUpdate,
+    )
+    .await?;
+    let kind = r.kind()?;
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(
+        &mut fields,
+        req.name.as_deref().unwrap_or(&r.name),
+        Some(req.slug.as_deref().unwrap_or(&r.slug)),
+    );
+    check_slug(&mut fields, slug.as_ref());
+    let description = check_description(
+        &mut fields,
+        "description",
+        req.description.as_deref().unwrap_or(&r.description),
+    );
+    let spec = match req.spec {
+        Some(s) => s,
+        None => serde_json::from_value(r.spec.clone()).map_err(internal)?,
+    };
+    for e in spec.validate(kind, "spec") {
+        fields.push(&e.field, &e.code, e.message);
+    }
+    let placement = match req.placement {
+        Some(p) => p,
+        None => serde_json::from_value(r.placement.clone()).unwrap_or_default(),
+    };
+    check_placement(&mut fields, &placement);
+    let existing = db::list_files(&state.pool, r.id).await?;
+    check_files(&mut fields, &spec, &req.files, &existing);
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(internal(std::io::Error::other("validated input missing")));
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let locked = db::lock_resource(m.conn(), r.id)
+        .await?
+        .filter(|x| x.deleted_at.is_none())
+        .ok_or_else(|| not_found("resource", r.id))?;
+    let requested_server = placement.server_id.map(ServerId::from_uuid);
+    let server = match (requested_server, locked.server_id) {
+        (Some(s), Some(cur)) if s == cur => Some(cur),
+        (None, Some(cur)) => Some(cur),
+        _ => Some(placement::pick(m.conn(), &placement, &spec).await?),
+    };
+    if server != locked.server_id
+        && locked.current_deployment_id.is_some()
+        && locked.desired_state == "running"
+    {
+        return Err(CoreError::Conflict(
+            "stop the resource before moving it to another server (volume data is not moved)"
+                .into(),
+        )
+        .into());
+    }
+    let spec_json = serde_json::to_value(&spec).map_err(internal)?;
+    let placement_json = serde_json::to_value(&placement).map_err(internal)?;
+    let updated = db::update_resource(
+        m.conn(),
+        r.id,
+        &db::ResourceUpdate {
+            slug: slug.as_str(),
+            name: name.as_str(),
+            description: &description,
+            server_id: server,
+            placement: &placement_json,
+            spec: &spec_json,
+        },
+    )
+    .await
+    .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?
+    .ok_or_else(|| not_found("resource", r.id))?;
+    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
+    let files_changed: Vec<String> = req.files.iter().map(|f| f.path.clone()).collect();
+    store_files(&state, m.conn(), &updated, &spec, req.files, &existing).await?;
+    if server != locked.server_id {
+        crate::deploy::queue_teardown(&state, m.conn(), &locked, false).await?;
+    }
+    m.commit(
+        AuditEntry::new("resource.update", resource_audit(&updated))
+            .diff(Some(&audit_view(&locked)), Some(&audit_view(&updated)))
+            .metadata(serde_json::json!({"files_written": files_changed})),
+    )
+    .await?;
+    let fresh = db::get_resource(&state.pool, r.id)
+        .await?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    Ok(Json(view(&state, fresh).await?))
+}
+
+/// Soft-deletes a resource (`resource:delete`; type its slug). Its
+/// containers are removed from the server; its volumes and host ports are
+/// kept until the recovery window ends.
+#[utoipa::path(
+    delete, path = "/api/v1/resources/{resource_id}", tag = "resources", operation_id = "deleteResource",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = ConfirmRequest,
+    responses(
+        (status = 200, description = "Deleted (restorable until purge_after).", body = ResourceView),
+        (status = 403, description = "Missing resource:delete.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A deployment is in progress.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_resource(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceDelete,
+    )
+    .await?;
+    check_confirm(&req.confirm, &r.slug)?;
+    if let Some(active) = db::active_deployment(&state.pool, r.id).await? {
+        return Err(CoreError::Conflict(format!(
+            "deployment #{} is in progress; cancel it first",
+            active.number
+        ))
+        .into());
+    }
+    let days = tenancy::get_instance_settings(&state.pool)
+        .await?
+        .soft_delete_retention_days;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let deleted = db::soft_delete_resource(m.conn(), r.id, caller.user_id(), days)
+        .await?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    crate::deploy::queue_teardown(&state, m.conn(), &deleted, false).await?;
+    m.commit(
+        AuditEntry::new("resource.delete", resource_audit(&deleted)).metadata(
+            serde_json::json!({"purge_after": deleted.purge_after.map(|t| t.unix_timestamp())}),
+        ),
+    )
+    .await?;
+    Ok(Json(view(&state, deleted).await?))
+}
+
+/// Restores a soft-deleted resource (`resource:delete`). It comes back
+/// stopped; start or deploy it.
+#[utoipa::path(
+    post, path = "/api/v1/resources/{resource_id}/restore", tag = "resources", operation_id = "restoreResource",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 200, description = "Restored (stopped).", body = ResourceView),
+        (status = 404, description = "No such deleted resource.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Its slug was reused meanwhile.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn restore_resource(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_resource(&state, &caller, ResourceId::from_uuid(resource_id), true).await?;
+    caller.authorize(Permission::ResourceDelete, &resource_target(&r))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let restored = db::restore_resource(m.conn(), r.id)
+        .await
+        .map_err(|e| conflict_on_unique(e, "resource", &r.slug))?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    m.commit(AuditEntry::new(
+        "resource.restore",
+        resource_audit(&restored),
+    ))
+    .await?;
+    Ok(Json(view(&state, restored).await?))
+}
+
+/// Sets private registry credentials (`resource:update`; stored encrypted
+/// with the org key, never returned).
+#[utoipa::path(
+    put, path = "/api/v1/resources/{resource_id}/registry-credentials", tag = "resources", operation_id = "setRegistryCredentials",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = RegistryCredentials,
+    responses(
+        (status = 200, description = "Stored.", body = ResourceView),
+        (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_registry_credentials(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RegistryCredentials>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceUpdate,
+    )
+    .await?;
+    let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).map_err(internal)?;
+    let mut fields = Fields::default();
+    let sealed = seal_registry(&state, &r, &spec, req, &mut fields).await?;
+    fields.finish()?;
+    let Some((ct, user, server)) = sealed else {
+        return Err(internal(std::io::Error::other("no credentials")));
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_registry_auth(m.conn(), r.id, Some((&ct, &user, &server))).await?;
+    m.commit(
+        AuditEntry::new("resource.registry_credentials.set", resource_audit(&r))
+            .metadata(serde_json::json!({"server": server, "username": user})),
+    )
+    .await?;
+    let fresh = db::get_resource(&state.pool, r.id)
+        .await?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    Ok(Json(view(&state, fresh).await?))
+}
+
+/// Removes the registry credentials (`resource:update`).
+#[utoipa::path(
+    delete, path = "/api/v1/resources/{resource_id}/registry-credentials", tag = "resources", operation_id = "deleteRegistryCredentials",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 200, description = "Removed.", body = ResourceView),
+        (status = 403, description = "Missing resource:update.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_registry_credentials(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<Json<ResourceView>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceUpdate,
+    )
+    .await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_registry_auth(m.conn(), r.id, None).await?;
+    m.commit(AuditEntry::new(
+        "resource.registry_credentials.delete",
+        resource_audit(&r),
+    ))
+    .await?;
+    let fresh = db::get_resource(&state.pool, r.id)
+        .await?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    Ok(Json(view(&state, fresh).await?))
+}
+
+/// Which file to reveal.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevealFileRequest {
+    /// Path of a secret file mount.
+    pub path: String,
+}
+
+/// A revealed file.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RevealedFile {
+    /// Path.
+    pub path: String,
+    /// Content.
+    pub content: String,
+}
+
+/// Reveals a secret file's content (`env:read_secret`; audited).
+#[utoipa::path(
+    post, path = "/api/v1/resources/{resource_id}/files/reveal", tag = "resources", operation_id = "revealResourceFile",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = RevealFileRequest,
+    responses(
+        (status = 200, description = "The content.", body = RevealedFile),
+        (status = 403, description = "Missing env:read_secret.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such file.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn reveal_file(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RevealFileRequest>,
+) -> Result<Json<RevealedFile>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::EnvReadSecret,
+    )
+    .await?;
+    let f = db::list_files(&state.pool, r.id)
+        .await?
+        .into_iter()
+        .find(|f| f.path == req.path)
+        .ok_or_else(|| not_found("file", &req.path))?;
+    let content = if f.secret {
+        let plain = state
+            .keyring
+            .decrypt(&snapshot::file_context(r.org_id, r.id, &f.path), &f.content)
+            .await
+            .map_err(|e| ApiError::from(CoreError::from(e)))?;
+        audit::record_secret_read(
+            &state.pool,
+            &caller,
+            resource_audit(&r),
+            &format!("file:{}", f.path),
+        )
+        .await?;
+        String::from_utf8_lossy(plain.expose()).into_owned()
+    } else {
+        String::from_utf8_lossy(&f.content).into_owned()
+    };
+    Ok(Json(RevealedFile {
+        path: f.path,
+        content,
+    }))
+}
+
+/// Live container status of a resource.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ContainerList {
+    /// Status (refreshed from the server when it is reachable).
+    pub status: Option<ResourceStatusView>,
+    /// When it was reported.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub reported_at: Option<OffsetDateTime>,
+}
+
+/// Containers of a resource with state, health, restarts and CPU/memory
+/// (`resource:read`; asks the server now, falls back to the last report).
+#[utoipa::path(
+    get, path = "/api/v1/resources/{resource_id}/containers", tag = "resources", operation_id = "listResourceContainers",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 200, description = "Containers.", body = ContainerList),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_containers(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<Json<ContainerList>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceRead,
+    )
+    .await?;
+    crate::deploy::status::refresh(&state, r.id).await;
+    let fresh = db::get_resource(&state.pool, r.id)
+        .await?
+        .ok_or_else(|| not_found("resource", r.id))?;
+    Ok(Json(ContainerList {
+        status: fresh.status.and_then(|s| serde_json::from_value(s).ok()),
+        reported_at: fresh.status_at,
+    }))
+}
+
+/// A host port on a server and what owns it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ServerPortView {
+    /// `tcp` or `udp`.
+    pub protocol: String,
+    /// Host port.
+    pub host_port: i32,
+    /// Container port.
+    pub container_port: i32,
+    /// Owning resource (when the caller can see it).
+    pub resource_id: Option<Uuid>,
+    /// Its slug (when visible).
+    pub resource_slug: Option<String>,
+    /// Its environment (when visible).
+    pub environment_id: Option<Uuid>,
+    /// Whether the owner is deleted (port held until the purge).
+    pub owner_deleted: bool,
+    /// Since.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Host ports of a server.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ServerPorts {
+    /// Range for assigned ports (inclusive).
+    pub range_start: i32,
+    /// Range end.
+    pub range_end: i32,
+    /// Ports Kubeify never assigns.
+    pub reserved: Vec<u16>,
+    /// Allocations.
+    pub items: Vec<ServerPortView>,
+}
+
+/// Every host port Kubeify assigned on a server and what owns it (pool
+/// read: `instance:servers` or org-level `server:read`; owners are named
+/// only when the caller can see them).
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}/ports", tag = "servers", operation_id = "listServerPorts",
+    params(("server_id" = Uuid, Path, description = "Server ID")),
+    responses(
+        (status = 200, description = "Allocations.", body = ServerPorts),
+        (status = 403, description = "No access to the server pool.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn server_ports(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(server_id): ApiPath<Uuid>,
+) -> Result<Json<ServerPorts>, ApiError> {
+    authorize_pool_read(&caller.actor).map_err(|d| ApiError::from(CoreError::from(d)))?;
+    let id = ServerId::from_uuid(server_id);
+    let (start, end) = db::port_range(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("server", id))?;
+    let mut owners: BTreeMap<ResourceId, Option<Resource>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for a in db::server_ports(&state.pool, id).await? {
+        if let std::collections::btree_map::Entry::Vacant(e) = owners.entry(a.resource_id) {
+            e.insert(db::get_resource(&state.pool, a.resource_id).await?);
+        }
+        let owner = owners.get(&a.resource_id).cloned().flatten();
+        let visible = owner.as_ref().filter(|r| {
+            authz::authorize(&caller.actor, Permission::ResourceRead, &resource_target(r)).is_ok()
+        });
+        items.push(ServerPortView {
+            protocol: a.protocol,
+            host_port: a.host_port,
+            container_port: a.container_port,
+            resource_id: visible.map(|r| r.id.as_uuid()),
+            resource_slug: visible.map(|r| r.slug.clone()),
+            environment_id: visible.map(|r| r.environment_id.as_uuid()),
+            owner_deleted: owner.as_ref().is_some_and(|r| r.deleted_at.is_some()),
+            created_at: a.created_at,
+        });
+    }
+    Ok(Json(ServerPorts {
+        range_start: start,
+        range_end: end,
+        reserved: core_ports::RESERVED_HOST_PORTS.to_vec(),
+        items,
+    }))
+}
+
+/// A server's host port range.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PortRangeRequest {
+    /// First port (≥ 1024).
+    pub start: u16,
+    /// Last port (inclusive; at most 50 000 ports).
+    pub end: u16,
+}
+
+/// Sets the range assigned host ports come from (`instance:servers`).
+/// Existing allocations outside it are kept.
+#[utoipa::path(
+    put, path = "/api/v1/servers/{server_id}/port-range", tag = "servers", operation_id = "setServerPortRange",
+    params(("server_id" = Uuid, Path, description = "Server ID")),
+    request_body = PortRangeRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ServerPorts),
+        (status = 403, description = "Missing instance:servers.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid range.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_port_range(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(server_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PortRangeRequest>,
+) -> Result<Json<ServerPorts>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let id = ServerId::from_uuid(server_id);
+    let before = db::port_range(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("server", id))?;
+    core_ports::check_range(req.start, req.end).map_err(|e| {
+        ApiError::invalid_field(
+            "start",
+            "port_range_invalid",
+            format!("{e}: start ≥ 1024, start ≤ end, at most 50000 ports"),
+        )
+    })?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_port_range(m.conn(), id, i32::from(req.start), i32::from(req.end)).await?;
+    m.commit(
+        AuditEntry::new(
+            "server.port_range",
+            crate::audit::AuditTarget::instance("server", Some(id.to_string()), id.to_string()),
+        )
+        .diff(
+            Some(&serde_json::json!({"start": before.0, "end": before.1})),
+            Some(&serde_json::json!({"start": req.start, "end": req.end})),
+        ),
+    )
+    .await?;
+    server_ports(State(state), caller, ApiPath(server_id)).await
+}
+
+/// Whether a deployment state is in flight (for views).
+#[must_use]
+pub fn in_flight(s: DeploymentState) -> bool {
+    !s.is_terminal()
+}

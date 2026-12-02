@@ -1183,6 +1183,22 @@ pub async fn unlink_identity<'e>(
     .await?)
 }
 
+/// The provider an identity of `user` is linked through.
+pub async fn identity_provider<'e>(
+    e: impl PgExecutor<'e>,
+    id: IdentityId,
+    user: UserId,
+) -> Result<Option<AuthProviderId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT provider_id AS "provider_id: AuthProviderId" FROM user_identities
+           WHERE id = $1 AND user_id = $2"#,
+        id as IdentityId,
+        user as UserId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 // ------------------------------------------------------ managed membership
 
 /// The default org's ID.
@@ -1342,6 +1358,22 @@ pub async fn managed_membership_orgs<'e>(
     .await?)
 }
 
+/// Orgs (in ID order) where `provider` manages a membership of `user`.
+pub async fn user_managed_membership_orgs<'e>(
+    e: impl PgExecutor<'e>,
+    provider: AuthProviderId,
+    user: UserId,
+) -> Result<Vec<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM memberships
+           WHERE managed_by_provider = $1 AND user_id = $2 ORDER BY 1"#,
+        provider as AuthProviderId,
+        user as UserId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Turns the memberships still managed by `provider` into manual ones
 /// (only the last owner of an org, which reconciliation keeps); returns
 /// their IDs.
@@ -1400,6 +1432,35 @@ pub async fn lock_managed_memberships(
            ORDER BY m.created_at, m.id
            FOR UPDATE OF m"#,
         provider as AuthProviderId,
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The memberships of `user` managed by `provider`, locked for update
+/// (like [`lock_managed_memberships`], for one user). Lock their orgs
+/// ([`user_managed_membership_orgs`]) first.
+pub async fn lock_user_managed_memberships(
+    conn: &mut PgConnection,
+    provider: AuthProviderId,
+    user: UserId,
+) -> Result<Vec<ManagedMembership>, DbError> {
+    Ok(sqlx::query_as!(
+        ManagedMembership,
+        r#"SELECT m.id AS "id: MembershipId", m.user_id AS "user_id: UserId", u.email,
+                  m.org_id AS "org_id: OrgId", m.role_id AS "role_id: RoleId",
+                  m.managed_by_provider AS "provider_id!: AuthProviderId",
+                  CASE WHEN i.id IS NULL THEN '{}'::text[]
+                       WHEN i.groups_synced_at IS NULL THEN NULL
+                       ELSE i.groups END AS "groups?: Vec<String>"
+           FROM memberships m
+           JOIN users u ON u.id = m.user_id
+           LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider
+           WHERE m.managed_by_provider = $1 AND m.user_id = $2
+           ORDER BY m.created_at, m.id
+           FOR UPDATE OF m"#,
+        provider as AuthProviderId,
+        user as UserId,
     )
     .fetch_all(&mut *conn)
     .await?)

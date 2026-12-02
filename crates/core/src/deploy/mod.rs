@@ -1,0 +1,29 @@
+//! Docker-mode deployments: the pure parts (no I/O).
+//!
+//! - [`spec`]: resource kinds, sources (`image` now; `dockerfile`,
+//!   `compose`, `git` reserved for the build service), the workload spec and
+//!   its validation.
+//! - [`vars`]: environment variables — reference syntax
+//!   (`${{ NAME }}`, `${{ environment.NAME }}`, `${{ shared.GROUP.NAME }}`,
+//!   `${{ RESOURCE.NAME }}`), layering, resolution with cycle detection and
+//!   secret propagation.
+//! - [`dotenv`]: `.env` import/export.
+//! - [`state`]: the deployment state machine, triggers and stages.
+//! - [`policy`]: the runtime policy check run before any workload starts.
+//! - [`ports`]: host port allocation rules.
+//! - [`placement`]: automatic server selection (D11).
+//! - [`naming`]: Docker object names and labels shared by the control plane
+//!   and the agent.
+
+pub mod dotenv;
+pub mod naming;
+pub mod placement;
+pub mod policy;
+pub mod ports;
+pub mod spec;
+pub mod state;
+pub mod vars;
+
+pub use policy::{RuntimePolicy, Violation};
+pub use spec::{ResourceKind, ResourceSpec, Source};
+pub use state::{DeploymentState, Stage, StageState, Trigger};

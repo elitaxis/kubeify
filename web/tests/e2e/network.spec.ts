@@ -1,4 +1,6 @@
+import AxeBuilder from "@axe-core/playwright"
 import { expect, test } from "@playwright/test"
+import { useSavedTheme } from "./helpers"
 import { Api, defaultOrg, ownerStatePath, unique } from "./support/backend"
 import { phaseTwoShots, review, settledPage } from "./support/ui"
 
@@ -109,6 +111,77 @@ test("a Tailscale mesh shows its login server, tags and a write-only auth key", 
   await expect(page.getByLabel("Auth key", { exact: true })).toHaveValue("")
 })
 
+test("the stored Tailscale auth key can be removed, after a confirmation", async ({ page }) => {
+  const settings = {
+    provider: "tailscale",
+    cidr_locked: false,
+    control_endpoints: ["100.64.0.1:8445"],
+    control_endpoint_public: false,
+    listen_port: 51820,
+    overlay_cidr: null,
+    relay_endpoint: null,
+    revision: 7,
+    rotation_interval_secs: 30 * DAY,
+    tailscale: { auth_key_set: true, login_server: null, tags: ["tag:kubeify"] },
+    updated_at: new Date(Date.now() - DAY * 1000).toISOString(),
+  }
+  const sent: unknown[] = []
+  await page.route("**/api/v1/mesh", async (route) => {
+    if (route.request().method() === "PATCH") {
+      sent.push(route.request().postDataJSON())
+      return route.fulfill({ json: { ...settings, tailscale: { ...settings.tailscale, auth_key_set: false }, revision: 8 } })
+    }
+    return route.fulfill({ json: settings })
+  })
+  await page.goto("/settings/instance/network")
+  await settledPage(page)
+  await page.getByRole("button", { name: "Remove auth key" }).click()
+  const confirm = page.getByRole("alertdialog", { name: "Remove the stored auth key?" })
+  await expect(confirm).toContainText("New servers can’t join the tailnet")
+  // Cancelling sends nothing.
+  await confirm.getByRole("button", { name: "Cancel" }).click()
+  await expect(confirm).toBeHidden()
+  expect(sent).toEqual([])
+  await page.getByRole("button", { name: "Remove auth key" }).click()
+  await review(page, "instance-network-remove-key", phaseTwoShots)
+  await confirm.getByRole("button", { name: "Remove key" }).click()
+  await expect(page.getByText("Removed the Tailscale auth key")).toBeVisible()
+  expect(sent).toEqual([{ tailscale_auth_key: "" }])
+  // No key stored now: the field to set one is shown instead of "Set".
+  await expect(page.getByLabel("Auth key", { exact: true })).toBeVisible()
+})
+
+for (const theme of ["light", "dark"] as const) {
+  test(`the key removal confirmation has no axe violations (${theme})`, async ({ page }) => {
+    await page.route("**/api/v1/mesh", (route) =>
+      route.fulfill({
+        json: {
+          provider: "tailscale",
+          cidr_locked: false,
+          control_endpoints: [],
+          control_endpoint_public: true,
+          listen_port: 51820,
+          overlay_cidr: null,
+          relay_endpoint: null,
+          revision: 3,
+          rotation_interval_secs: 0,
+          tailscale: { auth_key_set: true, login_server: null, tags: ["tag:kubeify"] },
+          updated_at: new Date().toISOString(),
+        },
+      }),
+    )
+    await useSavedTheme(page, theme, "/settings/instance/network")
+    await settledPage(page)
+    // The bootstrap fallback is called out.
+    await expect(page.getByText("The control endpoint is still public")).toBeVisible()
+    await page.getByRole("button", { name: "Remove auth key" }).click()
+    await expect(page.getByRole("alertdialog")).toBeVisible()
+    await page.waitForTimeout(300)
+    const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]).analyze()
+    expect(results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([])
+  })
+}
+
 test("people who aren't instance admins don't get the page", async ({ browser }, testInfo) => {
   const owner = await Api.as(ownerStatePath, baseURL)
   const org = await defaultOrg(owner)
@@ -133,9 +206,39 @@ test("people who aren't instance admins don't get the page", async ({ browser },
   await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Private network" })).toHaveCount(0)
   await page.goto("/settings/instance/network")
   await settledPage(page)
-  await expect(page.getByText("Only instance admins can see this.")).toBeVisible()
+  // The gate follows the effective instance:servers permission and says why in one line.
+  await expect(page.getByText("You can’t change the private network.")).toBeVisible()
+  await expect(page.getByText("It needs the instance:servers permission, which instance admins have.")).toBeVisible()
   await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0)
   const response = await page.request.get("/api/v1/mesh")
   expect(response.status()).toBe(403)
+
+  // Whatever the session flag says, the page follows what /me/permissions grants.
+  await page.route("**/api/v1/me/permissions**", async (route) => {
+    const real = await route.fetch()
+    const body = (await real.json()) as { instance_permissions: string[] }
+    await route.fulfill({ response: real, json: { ...body, instance_permissions: [...body.instance_permissions, "instance:servers"] } })
+  })
+  await page.route("**/api/v1/mesh", (route) =>
+    route.fulfill({
+      json: {
+        provider: "wireguard",
+        cidr_locked: true,
+        control_endpoints: ["10.213.128.1:8445"],
+        control_endpoint_public: false,
+        listen_port: 51820,
+        overlay_cidr: "10.213.128.0/17",
+        relay_endpoint: null,
+        revision: 2,
+        rotation_interval_secs: 30 * DAY,
+        tailscale: null,
+        updated_at: new Date().toISOString(),
+      },
+    }),
+  )
+  await page.reload()
+  await settledPage(page)
+  await expect(page.getByText("You can’t change the private network.")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Save" })).toBeVisible()
   await context.close()
 })

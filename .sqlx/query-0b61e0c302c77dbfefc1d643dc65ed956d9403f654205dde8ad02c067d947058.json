@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET cert_acked_serial = $2\n           WHERE id = $1 AND cert_serial = $2 AND removed_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b61e0c302c77dbfefc1d643dc65ed956d9403f654205dde8ad02c067d947058"
+}

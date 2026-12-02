@@ -83,9 +83,6 @@ pub const RENEW_BURST: std::num::NonZeroU32 = nz(3);
 pub const PING_PER_MINUTE: std::num::NonZeroU32 = nz(30);
 /// Burst of [`PING_PER_MINUTE`].
 pub const PING_BURST: std::num::NonZeroU32 = nz(10);
-/// A renewal may still be made with the certificate a renewal just
-/// replaced for this long (the agent may not have stored the new one).
-pub const RENEW_PREVIOUS_GRACE: Duration = Duration::from_secs(1800);
 
 /// How long a running command may wait for its agent to re-attach it after
 /// the agent's stream ended (the agent reconnects with backoff of up to
@@ -126,6 +123,8 @@ pub struct AgentHub(Arc<Inner>);
 /// Shared state of the hub.
 pub struct Inner {
     pool: PgPool,
+    /// Seals command payloads that carry secrets.
+    keyring: Keyring,
     instance_id: InstanceId,
     config: AgentConfig,
     public_base_url: Option<String>,
@@ -135,8 +134,9 @@ pub struct Inner {
     sessions: Mutex<HashMap<ServerId, SessionHandle>>,
     notices: broadcast::Sender<CommandNotice>,
     mesh: Arc<dyn MeshAllocator>,
-    /// Mesh revision last pushed to each agent stream held here.
-    mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64)>>,
+    /// Mesh revision (and control endpoints, hashed) last pushed to each
+    /// agent stream held here.
+    mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64, u64)>>,
     relay: Arc<mesh::relay::RelayHub>,
     enroll_limiter: RateLimiter,
     /// `RenewCertificate` per server.
@@ -188,7 +188,7 @@ impl AgentHub {
         stop: CancellationToken,
     ) -> Result<(Self, HubTasks), HubError> {
         let cfg = config.agent.clone();
-        let (ca, report) = Authority::load_or_init(pool.clone(), keyring).await?;
+        let (ca, report) = Authority::load_or_init(pool.clone(), keyring.clone()).await?;
         tracing::info!(
             root = %kubeify_core::join_token::format_fingerprint(&ca.root_fingerprint()),
             trust_domain = %ca.trust_domain(),
@@ -244,6 +244,7 @@ impl AgentHub {
         let (notices, _) = broadcast::channel(1024);
         let hub = Self(Arc::new(Inner {
             pool: pool.clone(),
+            keyring,
             instance_id,
             enroll_limiter: RateLimiter::per_minute(per_minute, burst, Vec::new(), metrics),
             renew_limiter: KeyedLimiter::per_hour(RENEW_PER_HOUR, RENEW_BURST),
@@ -272,8 +273,9 @@ impl AgentHub {
         .await?;
 
         let mut tasks = Vec::new();
-        // Enrollment endpoint: only the Enrollment service.
-        let enroll_tls = Arc::new(tls::enroll_config(listener_cert.clone())?);
+        // Enrollment endpoint: only the Enrollment service (client
+        // certificates optional, for `LocateControl`).
+        let enroll_tls = Arc::new(tls::enroll_config(listener_cert.clone(), trust.clone())?);
         let incoming = tls::accept_loop(
             enroll_listener,
             tls::ListenerSpec {
@@ -283,7 +285,7 @@ impl AgentHub {
                 max_connections: 64,
                 hold_permits: true,
                 identify_client: false,
-                trust: None,
+                trust: Some(trust.clone()),
             },
             stop.clone(),
         );
@@ -582,7 +584,8 @@ impl AgentHub {
         opts: &DispatchOptions,
     ) -> Result<CommandRecord, CommandError> {
         let mut tx = self.pool.begin().await.map_err(DbError::from)?;
-        let (record, created) = commands::queue_in(&mut tx, server, command, opts).await?;
+        let (record, created) =
+            commands::queue_sealed_in(&mut tx, Some(&self.keyring), server, command, opts).await?;
         tx.commit().await.map_err(DbError::from)?;
         if created {
             self.try_deliver(record.id).await;
@@ -701,7 +704,31 @@ impl AgentHub {
                     return;
                 }
             };
-        let mut command = match pb::Command::decode(record.payload.as_slice()) {
+        let payload = match db::command_sealed(&self.pool, id).await {
+            Ok(false) => Ok(zeroize::Zeroizing::new(record.payload.clone())),
+            Ok(true) => self
+                .keyring
+                .decrypt(&commands::sealed_context(id), &record.payload)
+                .await
+                .map(|b| zeroize::Zeroizing::new(b.expose().to_vec()))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let payload = match payload {
+            Ok(p) => p,
+            Err(e) => {
+                self.finish(
+                    id,
+                    CommandState::Failed,
+                    None,
+                    Some("invalid_command"),
+                    Some(&format!("stored command cannot be opened: {e}")),
+                )
+                .await;
+                return;
+            }
+        };
+        let mut command = match pb::Command::decode(payload.as_slice()) {
             Ok(c) => c,
             Err(e) => {
                 self.finish(

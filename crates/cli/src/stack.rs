@@ -181,6 +181,8 @@ pub struct StackMesh {
     pub provider: crate::preflight::Mesh,
     /// Overlay CIDR (WireGuard; `--mesh-cidr`).
     pub cidr: String,
+    /// WireGuard UDP port (`--mesh-port`; `None`: the default).
+    pub listen_port: Option<u16>,
     /// This host's mesh address once its agent joined the mesh: Traefik
     /// publishes the agent control endpoint there (and only there).
     pub address: Option<String>,
@@ -381,6 +383,9 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         crate::preflight::Mesh::Wireguard => {
             if !cfg.mesh.cidr.is_empty() {
                 env.push(format!("KUBEIFY_AGENT_MESH_CIDR={}", cfg.mesh.cidr));
+            }
+            if let Some(p) = cfg.mesh.listen_port {
+                env.push(format!("KUBEIFY_AGENT_MESH_LISTEN_PORT={p}"));
             }
             // Relay for NAT'd nodes, reached through Traefik by SNI.
             env.push(format!(
@@ -671,6 +676,23 @@ pub(crate) mod tests {
             srv.env
                 .contains(&"KUBEIFY_AGENT_RELAY_LISTEN=0.0.0.0:8446".to_owned())
         );
+        assert!(
+            !srv.env
+                .iter()
+                .any(|e| e.starts_with("KUBEIFY_AGENT_MESH_LISTEN_PORT="))
+        );
+        cfg.mesh.listen_port = Some(51999);
+        let with_port = build(&cfg, &images());
+        let srv = with_port
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        assert!(
+            srv.env
+                .contains(&"KUBEIFY_AGENT_MESH_LISTEN_PORT=51999".to_owned())
+        );
+        cfg.mesh.listen_port = None;
         cfg.mesh.address = Some("10.213.128.1".into());
         let s = build(&cfg, &images());
         let t = s

@@ -107,7 +107,9 @@ async fn create_token(api: &Api, body: Value) -> String {
     let created = expect(&api.post("/api/v1/join-tokens", body).await, 201);
     let cmd = created["command"].as_str().unwrap();
     assert!(cmd.starts_with("curl -fsSL '"), "{cmd}");
-    assert!(cmd.contains("join --token 'kbj1_"), "{cmd}");
+    // The token travels in the environment, never as an argument.
+    assert!(cmd.contains("KUBEIFY_JOIN_TOKEN='kbj1_"), "{cmd}");
+    assert!(!cmd.contains("--token"), "{cmd}");
     assert_eq!(created["state"], "active");
     created["secret"].as_str().unwrap().to_owned()
 }
@@ -1015,5 +1017,246 @@ async fn enrollment_checks_the_token_before_signing() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    s.shutdown().await;
+}
+
+async fn control_client(
+    endpoint: &str,
+    p: &Paths,
+) -> kubeify_proto::agent::v1::agent_control_client::AgentControlClient<tonic::transport::Channel> {
+    let id = kubeify_agent::identity::Identity::load(p).unwrap();
+    let channel = kubeify_agent::tls::connect(
+        endpoint,
+        kubeify_core::node::CONTROL_SERVER_NAME,
+        kubeify_agent::tls::control_config(&id).unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    kubeify_proto::agent::v1::agent_control_client::AgentControlClient::new(channel)
+}
+
+/// Opens a raw `Session` with the identity in `p` (Hello only).
+async fn open_session(endpoint: &str, p: &Paths) -> Result<(), tonic::Status> {
+    use kubeify_proto::agent::v1 as pb;
+    let mut client = control_client(endpoint, p).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(kubeify_agent::commands::envelope(
+        "",
+        pb::envelope::Payload::Hello(pb::Hello {
+            agent: Some(kubeify_agent::agent_info()),
+            protocol_version: 1,
+            ..pb::Hello::default()
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut inbound = client
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await?
+        .into_inner();
+    // The first frame is the welcome (or the refusal).
+    inbound.message().await?;
+    drop(tx);
+    Ok(())
+}
+
+/// Certificates: only the current one opens streams; a renewal whose
+/// response was lost is retried with the certificate the agent still
+/// has; a copy of an identity taken before a renewal is refused for
+/// everything once the agent confirmed the new certificate. Also: the join
+/// endpoint tells an agent whose control endpoints all fail where control
+/// is, pending servers expire, and concurrent renames conflict cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_certificates_lost_renewals_and_control_lookup() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+
+    let token = create_token(&api, json!({"server_name": "worker"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    assert!(enrolled.mesh_error.is_none());
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+
+    // The stored control endpoints all fail: after a round the agent asks
+    // the join endpoint (LocateControl, node certificate) and connects.
+    let mut cfg = kubeify_agent::config::AgentConfig::load(&p).unwrap();
+    cfg.control_endpoints = vec!["127.0.0.1:1".into()];
+    cfg.save(&p).unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for(
+        "online through the looked-up endpoint",
+        Duration::from_secs(30),
+        || async { server_json(&api, &enrolled.server_id).await["status"] == "online" },
+    )
+    .await;
+    assert_eq!(
+        kubeify_agent::config::AgentConfig::load(&p)
+            .unwrap()
+            .control_endpoints,
+        vec![control_ep.clone()]
+    );
+    // Without a node certificate the lookup is refused.
+    {
+        let channel = kubeify_agent::tls::connect(
+            &format!("127.0.0.1:{}", ports.enroll),
+            kubeify_core::node::JOIN_SERVER_NAME,
+            kubeify_agent::tls::enroll_config(hub(&s).ca().root_fingerprint()).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let err = kubeify_proto::agent::v1::enrollment_client::EnrollmentClient::new(channel)
+            .locate_control(kubeify_proto::agent::v1::LocateControlRequest {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err:?}");
+    }
+    let row = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
+    let state = db::cert_state(&db.pool, server_id).await.unwrap().unwrap();
+    assert_eq!(
+        state.acked_serial, row.cert_serial,
+        "the session acknowledged it"
+    );
+
+    // A copy of the identity as it is now.
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = paths(old_dir.path());
+    copy_dir(&p.config_dir, &old.config_dir);
+
+    // A renewal whose response never arrives (the agent keeps its
+    // certificate; the control plane already has a newer one).
+    {
+        let mut client = control_client(&control_ep, &p).await;
+        let (_key, csr) = kubeify_agent::identity::new_key_and_csr("worker").unwrap();
+        client
+            .renew_certificate(kubeify_proto::agent::v1::RenewCertificateRequest { csr_der: csr })
+            .await
+            .unwrap();
+    }
+    let lost = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
+    assert_ne!(lost.cert_serial, row.cert_serial);
+    // The old certificate opens no new stream: "renewal pending".
+    let err = open_session(&control_ep, &p).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().starts_with("renewal pending"), "{err:?}");
+
+    // The agent reconnects: it renews with the certificate it has, stores
+    // the result and opens the stream with it.
+    stop.cancel();
+    assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
+    let (stop, task) = spawn_agent(&p);
+    wait_for(
+        "reconnected with a renewed certificate",
+        Duration::from_secs(30),
+        || async {
+            let s = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
+            let c = db::cert_state(&db.pool, server_id).await.unwrap().unwrap();
+            s.status == db::ServerStatus::Online
+                && s.cert_serial != lost.cert_serial
+                && c.acked_serial == s.cert_serial
+        },
+    )
+    .await;
+    let current = kubeify_agent::identity::Identity::load(&p).unwrap();
+    assert_ne!(
+        current.fingerprint(),
+        kubeify_agent::identity::Identity::load(&old)
+            .unwrap()
+            .fingerprint()
+    );
+
+    // The copy taken before the renewal: no session, no renewal.
+    let err = open_session(&control_ep, &old).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("superseded"), "{err:?}");
+    let mut client = control_client(&control_ep, &old).await;
+    let err = control::renew(
+        &mut client,
+        &old,
+        &kubeify_agent::identity::Identity::load(&old).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("superseded"), "{err}");
+    let events = expect(
+        &api.get(&format!("/api/v1/servers/{}/events", enrolled.server_id))
+            .await,
+        200,
+    );
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "cert_superseded"),
+        "{events}"
+    );
+    // The real agent is unaffected.
+    assert!(hub(&s).is_connected_here(server_id));
+
+    // Concurrent renames to the same name: one wins, the other is a 409
+    // conflict (never a 500).
+    let token2 = create_token(&api, json!({"server_name": "other"})).await;
+    let dir2 = tempfile::tempdir().unwrap();
+    let other = kubeify_agent::enroll::enroll(&paths(dir2.path()), &token2, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let path_a = format!("/api/v1/servers/{}", enrolled.server_id);
+    let path_b = format!("/api/v1/servers/{}", other.server_id);
+    for i in 0..10 {
+        let name = format!("same-{i}");
+        let a = api.patch(&path_a, json!({"name": name}));
+        let b = api.patch(&path_b, json!({"name": name}));
+        let ((sa, _), (sb, _)) = tokio::join!(a, b);
+        let mut codes = [sa.as_u16(), sb.as_u16()];
+        codes.sort_unstable();
+        assert_eq!(codes, [200, 409], "round {i}");
+    }
+
+    // A server that enrolled but never connected expires (default 24 h).
+    let other_id: ServerId = other.server_id.parse().unwrap();
+    assert_eq!(
+        kubeify_server::agents::health::expire_pending(hub(&s)).await,
+        0,
+        "too young"
+    );
+    sqlx::query("UPDATE servers SET enrolled_at = now() - interval '2 days' WHERE id = $1")
+        .bind(other_id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kubeify_server::agents::health::expire_pending(hub(&s)).await,
+        1
+    );
+    let gone = db::get_server(&db.pool, other_id).await.unwrap().unwrap();
+    assert!(gone.removed_at.is_some());
+    assert!(hub(&s).is_revoked(other_id));
+    let events = expect(
+        &api.get(&format!("/api/v1/servers/{}/events", other.server_id))
+            .await,
+        200,
+    );
+    assert_eq!(events[0]["kind"], "pending_expired", "{events}");
+    // The connected server is not touched.
+    assert!(
+        db::get_server(&db.pool, server_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .removed_at
+            .is_none()
+    );
+
+    stop.cancel();
+    assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
     s.shutdown().await;
 }

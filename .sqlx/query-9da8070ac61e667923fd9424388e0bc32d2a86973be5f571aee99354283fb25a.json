@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.resource_id AS \"id: ResourceId\" FROM resource_variable_groups a\n           JOIN resources r ON r.id = a.resource_id\n           WHERE a.group_id = $1 AND r.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resource_variable_groups",
+            "name": "resource_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9da8070ac61e667923fd9424388e0bc32d2a86973be5f571aee99354283fb25a"
+}

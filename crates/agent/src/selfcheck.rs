@@ -116,6 +116,32 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
             },
         ));
     }
+    if let Some(a) = crate::mesh::MeshManager::persisted(paths) {
+        let (mesh, _) = crate::mesh::host_network(paths);
+        use crate::mesh::MeshAgent as _;
+        let st = mesh.status().await.unwrap_or_default();
+        let ok = st.error.is_empty() && !st.overlay_address.is_empty();
+        out.push(check(
+            "mesh",
+            ok,
+            if ok {
+                format!(
+                    "{} {} (revision {})",
+                    a.provider, st.overlay_address, st.applied_revision
+                )
+            } else {
+                let e = if st.error.is_empty() {
+                    "not up yet".to_owned()
+                } else {
+                    st.error.clone()
+                };
+                match crate::mesh::hint(&e) {
+                    Some(h) => format!("{e} ({h})"),
+                    None => e,
+                }
+            },
+        ));
+    }
     if let (Some(c), Some(i)) = (&cfg, &identity) {
         for endpoint in c.endpoints() {
             let r = async {

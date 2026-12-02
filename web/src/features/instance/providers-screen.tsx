@@ -40,14 +40,52 @@ const mappableRoles = [
   { value: "viewer", label: "Viewer" },
 ]
 
+const UNREADABLE = "Settings unreadable — delete and recreate"
+
+function providerStatus(row: ProviderView) {
+  if (row.settings_unreadable) return <Status tone="danger" label={UNREADABLE} />
+  return row.enabled ? <Status tone="success" label="Enabled" /> : <Status tone="idle" label="Disabled" />
+}
+
+// Removing a provider whose stored settings can't be read: the only thing it still allows.
+function DeleteProvider({ view, onDeleted, triggerSize }: { view: ProviderView; onDeleted: () => void | Promise<void>; triggerSize?: "sm" }) {
+  return (
+    <DestructiveConfirm
+      resourceName={view.slug}
+      resourceKind="provider"
+      actionLabel="Delete provider"
+      triggerLabel={triggerSize ? "Delete" : undefined}
+      triggerSize={triggerSize}
+      consequences={[`“Continue with ${view.name}” disappears from the sign-in page.`, "Linked identities from it are removed."]}
+      onConfirm={async () => {
+        await api.delete(`/instance/auth/providers/${view.id}`, { confirm: view.slug })
+        notify.success(`Deleted ${view.name}`)
+        await invalidate("/instance/auth/providers", "/auth/providers")
+        await onDeleted()
+      }}
+    />
+  )
+}
+
 export function ProvidersScreen() {
   const providers = useApi<ProviderView[]>("/instance/auth/providers")
+  const list = providers.data ?? []
+  const unreadable = list.some((row) => row.settings_unreadable)
   const columns: Column<ProviderView>[] = [
     { key: "name", header: "Provider", cell: (row) => <StackedCell primary={row.name} secondary={row.slug} mono />, sortValue: (row) => row.name },
     { key: "kind", header: "Type", cell: (row) => providerKindLabels[row.kind], muted: true, hideOnNarrow: true },
-    { key: "status", header: "Status", cell: (row) => (row.enabled ? <Status tone="success" label="Enabled" /> : <Status tone="idle" label="Disabled" />) },
+    { key: "status", header: "Status", cell: providerStatus },
+    ...(unreadable
+      ? [
+          {
+            key: "actions",
+            header: "",
+            align: "end" as const,
+            cell: (row: ProviderView) => (row.settings_unreadable ? <DeleteProvider view={row} triggerSize="sm" onDeleted={() => undefined} /> : null),
+          },
+        ]
+      : []),
   ]
-  const list = providers.data ?? []
   return (
     <>
       <PageHeader
@@ -75,7 +113,7 @@ export function ProvidersScreen() {
               rows={list}
               rowKey={(row) => row.id}
               loading={!providers.data}
-              rowHref={(row) => `/settings/instance/providers/${row.id}` as Route}
+              rowHref={(row) => (row.settings_unreadable ? undefined : (`/settings/instance/providers/${row.id}` as Route))}
             />
           )}
         </RequireInstanceAdmin>
@@ -168,7 +206,7 @@ export function ProviderScreen({ providerId }: { providerId: string | null }) {
           provider.data ? (
             <>
               <span>{providerKindLabels[provider.data.kind]}</span>
-              <span>{provider.data.enabled ? <Status tone="success" label="Enabled" /> : <Status tone="idle" label="Disabled" />}</span>
+              <span>{providerStatus(provider.data)}</span>
             </>
           ) : undefined
         }
@@ -181,6 +219,8 @@ export function ProviderScreen({ providerId }: { providerId: string | null }) {
             ) : (
               <LoadError error={provider.error} onRetry={() => provider.reload()} what="this provider" />
             )
+          ) : provider.data?.settings_unreadable ? (
+            <UnreadableProvider view={provider.data} />
           ) : creating || provider.data ? (
             <ProviderForm key={provider.data?.updated_at ?? "new"} view={provider.data ?? null} />
           ) : (
@@ -188,6 +228,24 @@ export function ProviderScreen({ providerId }: { providerId: string | null }) {
           )}
         </RequireInstanceAdmin>
       </SettingsBody>
+    </>
+  )
+}
+
+// Its stored settings can't be read (another version wrote them, or they were damaged): it can't be used or
+// edited, only deleted and configured again.
+function UnreadableProvider({ view }: { view: ProviderView }) {
+  const router = useRouter()
+  return (
+    <>
+      <Notice tone="danger" title={UNREADABLE}>
+        Kubeify can’t read this provider’s stored settings, so it can’t be used or edited. Delete it and add it again.
+      </Notice>
+      <Section id="delete-provider" title="Delete provider" description="People who signed in with it keep their accounts but must sign in another way." layout="aside">
+        <div>
+          <DeleteProvider view={view} onDeleted={() => router.replace("/settings/instance/providers" as Route)} />
+        </div>
+      </Section>
     </>
   )
 }
@@ -413,18 +471,7 @@ function ProviderForm({ view }: { view: ProviderView | null }) {
       {view ? (
         <Section id="delete-provider" title="Delete provider" description="People who signed in with it keep their accounts but must sign in another way." layout="aside">
           <div>
-            <DestructiveConfirm
-              resourceName={view.slug}
-              resourceKind="provider"
-              actionLabel="Delete provider"
-              consequences={[`“Continue with ${view.name}” disappears from the sign-in page.`, "Linked identities from it are removed."]}
-              onConfirm={async () => {
-                await api.delete(`/instance/auth/providers/${view.id}`, { confirm: view.slug })
-                notify.success(`Deleted ${view.name}`)
-                await invalidate("/instance/auth/providers", "/auth/providers")
-                router.replace("/settings/instance/providers" as Route)
-              }}
-            />
+            <DeleteProvider view={view} onDeleted={() => router.replace("/settings/instance/providers" as Route)} />
           </div>
         </Section>
       ) : null}

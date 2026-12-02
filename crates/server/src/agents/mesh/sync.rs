@@ -3,9 +3,10 @@
 //!
 //! - **Push**: when `mesh_settings.revision` changes (`NOTIFY
 //!   kubeify_mesh`, plus a once-a-minute safety net), every control-plane
-//!   instance sends `ApplyMesh` with the new assignment to each agent whose
-//!   stream it holds and that has not received that revision yet. The
-//!   result (`MeshStatus`) is recorded right away.
+//!   instance sends `ApplyMesh` with the new assignment and the current
+//!   control endpoints to each agent whose stream it holds and that has not
+//!   received that revision (and those endpoints) yet; the agent persists
+//!   both. The result (`MeshStatus`) is recorded right away.
 //! - **Reconnect**: `Welcome` carries the full assignment, so an agent that
 //!   was offline during changes converges at once.
 //! - **Status**: while connected, the session collector asks for
@@ -29,6 +30,13 @@ use super::super::session::SessionHandle;
 
 /// How long an `ApplyMesh` may take on the agent.
 pub const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn endpoints_hash(endpoints: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    endpoints.hash(&mut h);
+    h.finish()
+}
 
 /// A WireGuard peer as reported by a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -160,6 +168,8 @@ impl From<&pb::FirewallStatus> for FirewallReport {
 
 impl AgentHub {
     /// Records a node's mesh status (and lets the allocator learn from it).
+    /// A new mesh error (the node cannot bring its interface up) becomes a
+    /// `mesh_error` server event.
     pub async fn record_mesh_status(&self, server: ServerId, status: &pb::MeshStatus) {
         let r = async {
             let mut tx = self
@@ -169,6 +179,22 @@ impl AgentHub {
                 .map_err(kubeify_db::DbError::from)?;
             if let Err(e) = self.mesh().observe(&mut tx, server, status).await {
                 tracing::warn!(server = %server, error = %e, "cannot update the mesh node");
+            }
+            let previous = db::network_status(&mut *tx, server)
+                .await?
+                .and_then(|s| s.mesh_status)
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            let error: String = status.error.chars().take(500).collect();
+            if !error.is_empty() && !previous.starts_with(&error) {
+                kubeify_db::servers::insert_event(
+                    &mut *tx,
+                    server,
+                    "mesh_error",
+                    &format!("the mesh is not working on this server: {error}"),
+                    Some(self.instance_id()),
+                )
+                .await?;
             }
             let json = serde_json::to_value(MeshReport::from(status))
                 .map_err(kubeify_db::DbError::from)?;
@@ -218,14 +244,24 @@ impl AgentHub {
         }
     }
 
-    pub(crate) fn mesh_mark_pushed(&self, handle: &SessionHandle, revision: i64) -> bool {
+    /// Records that `handle` got `revision` with `endpoints`; false when it
+    /// already has both.
+    pub(crate) fn mesh_mark_pushed(
+        &self,
+        handle: &SessionHandle,
+        revision: i64,
+        endpoints: &[String],
+    ) -> bool {
+        let eps = endpoints_hash(endpoints);
         let Ok(mut m) = self.mesh_pushed.lock() else {
             return false;
         };
         match m.get(&handle.server_id) {
-            Some((sid, rev)) if *sid == handle.session_id && *rev >= revision => false,
+            Some((sid, rev, h)) if *sid == handle.session_id && *rev >= revision && *h == eps => {
+                false
+            }
             _ => {
-                m.insert(handle.server_id, (handle.session_id, revision));
+                m.insert(handle.server_id, (handle.session_id, revision, eps));
                 true
             }
         }
@@ -234,26 +270,29 @@ impl AgentHub {
     fn mesh_unmark(&self, handle: &SessionHandle) {
         if let Ok(mut m) = self.mesh_pushed.lock()
             && m.get(&handle.server_id)
-                .is_some_and(|(s, _)| *s == handle.session_id)
+                .is_some_and(|(s, _, _)| *s == handle.session_id)
         {
             m.remove(&handle.server_id);
         }
     }
 
-    /// Sends the current assignment to one agent held here, unless it
-    /// already has that revision.
+    /// Sends the current assignment and control endpoints to one agent held
+    /// here, unless it already has that revision and those endpoints (a
+    /// control-plane node whose mesh address changed changes the endpoints).
     pub async fn push_mesh(&self, handle: &SessionHandle) {
         let Some(a) = self.mesh_assignment(handle.server_id).await else {
             return;
         };
-        if !self.mesh_mark_pushed(handle, a.revision) {
+        let endpoints = self.control_endpoints();
+        if !self.mesh_mark_pushed(handle, a.revision, &endpoints) {
             return;
         }
         tracing::debug!(server = %handle.server_id, revision = a.revision, "pushing the mesh assignment");
-        match handle
-            .request(&AgentCommand::ApplyMesh(Box::new(a.proto)), APPLY_TIMEOUT)
-            .await
-        {
+        let cmd = AgentCommand::ApplyMesh(Box::new(pb::ApplyMesh {
+            assignment: Some(a.proto),
+            control_endpoints: endpoints,
+        }));
+        match handle.request(&cmd, APPLY_TIMEOUT).await {
             Ok(r) => {
                 if let Some(pb::command_result::Output::MeshStatus(s)) = &r.output {
                     self.record_mesh_status(handle.server_id, s).await;
