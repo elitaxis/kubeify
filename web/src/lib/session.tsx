@@ -15,7 +15,7 @@ export type SessionState =
 interface SessionContextValue {
   state: SessionState
   refresh: () => Promise<SessionState>
-  signOut: () => Promise<void>
+  signOut: (returnTo?: string) => Promise<void>
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null)
@@ -73,15 +73,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const signOut = useCallback(async () => {
-    try {
-      await api.post("/auth/logout")
-    } finally {
-      clearCache()
-      setState({ status: "signed-out" })
-      router.replace("/login" as Route)
-    }
-  }, [router])
+  // `returnTo` brings the person back after signing in again (only in-app paths are kept).
+  const signOut = useCallback(
+    async (returnTo?: string) => {
+      try {
+        await api.post("/auth/logout")
+      } finally {
+        clearCache()
+        setState({ status: "signed-out" })
+        router.replace(returnTo ? loginRoute(safeReturnTo(returnTo)) : ("/login" as Route))
+      }
+    },
+    [router],
+  )
 
   const value = useMemo(() => ({ state, refresh, signOut }), [state, refresh, signOut])
   return <SessionContext value={value}>{children}</SessionContext>

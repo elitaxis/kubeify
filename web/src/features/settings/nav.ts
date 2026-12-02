@@ -18,7 +18,8 @@ export const orgSettings: SubnavGroup = {
   items: [
     { href: "/settings/org" as Route, label: "General", keywords: ["organization", "name", "slug", "delete"] },
     // Project- and environment-scoped roles are managed on each project's page.
-    { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users"], permission: "member:read" },
+    // Every member sees Members: without member:read it shows only their own roles, which is where they leave.
+    { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users", "leave"] },
     { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
     { href: "/settings/audit" as Route, label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
   ],

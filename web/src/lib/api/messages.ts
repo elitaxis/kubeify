@@ -14,7 +14,8 @@ const reasonMessages: Record<string, string> = {
   two_factor_setup_required: "Add a second factor to keep using Kubeify.",
   two_factor_required: "Two-factor authentication is required here, so you can’t remove your last second factor.",
   reauthentication_required: "Confirm it’s you to continue.",
-  reauthentication_failed: "That password or code is incorrect.",
+  reauthentication_failed: "That password, code or passkey wasn’t accepted.",
+  session_revoked: "This session was signed out. Sign in again.",
   last_sign_in_method: "This is your last way to sign in. Add another before removing it.",
   email_not_verified: "Verify your email address before signing in.",
   token_invalid: "This link has expired or was already used.",
@@ -29,6 +30,8 @@ const reasonMessages: Record<string, string> = {
   totp_already_enabled: "An authenticator app is already set up.",
   passkey_exists: "This passkey is already registered.",
   identity_in_use: "That account is already linked to another Kubeify user.",
+  identity_belongs_to_other_account:
+    "That provider account’s email belongs to another Kubeify user, so it wasn’t linked here. Sign in to that account to link it.",
   oauth_denied: "Sign-in was cancelled at the provider.",
   oauth_invalid_state: "That sign-in link expired. Try again.",
   oauth_failed: "The provider didn’t complete the sign-in. Try again.",
@@ -39,6 +42,7 @@ const reasonMessages: Record<string, string> = {
     "An account with this email already exists. Sign in to it another way, then link this provider from your account’s security settings.",
   default_org:
     "This is the default organization. Choose another default organization before deleting it.",
+  only_org: "This is the only organization. An instance needs at least one.",
   account_disabled: "This account is disabled.",
 }
 

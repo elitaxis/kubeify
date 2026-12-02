@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { createHmac } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -119,4 +120,37 @@ export async function defaultOrg(api: Api): Promise<Org> {
 
 export function unique(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}${Math.floor(Math.random() * 1000).toString(36)}`
+}
+
+// Runs one SQL statement in the suite's throwaway Postgres (for states the API can't reach on purpose,
+// like an account without a password or an aged session). Returns the unaligned, tuples-only output.
+export function sql(statement: string): string {
+  const container = process.env.E2E_PG_CONTAINER ?? "kubeify-web-e2e-pg"
+  return execFileSync("docker", ["exec", container, "psql", "-U", "kubeify", "-d", "kubeify", "-v", "ON_ERROR_STOP=1", "-tAc", statement], { encoding: "utf8" }).trim()
+}
+
+export interface Member {
+  email: string
+  password: string
+  statePath: string
+}
+
+// The owner invites someone with `roleId` at org scope; they sign up with the invite and sign in.
+// Their signed-in browser state is saved at `statePath`.
+export async function inviteMember(owner: Api, orgId: string, roleId: string, prefix: string, statePath: string, baseURL: string): Promise<Member> {
+  const email = `${unique(prefix)}@larchwood.example`
+  const password = "amber orchard signal ferry"
+  const invite = await owner.send<{ token: string }>("POST", `/orgs/${orgId}/invites`, { email, role_id: roleId, send_email: false })
+  const member = await Api.as(undefined, baseURL)
+  await member.send("POST", "/auth/signup", { email, password, display_name: "Mo Member", invite_token: invite.token }, 202)
+  const login = await member.send<{ status: string }>("POST", "/auth/login", { email, password })
+  expect(login.status).toBe("signed_in")
+  await member.context.storageState({ path: statePath })
+  await member.dispose()
+  return { email, password, statePath }
+}
+
+export async function roleId(api: Api, orgId: string, key: string): Promise<string> {
+  const { items } = await api.get<{ items: { id: string; key: string }[] }>(`/orgs/${orgId}/roles`)
+  return items.find((role) => role.key === key)!.id
 }
