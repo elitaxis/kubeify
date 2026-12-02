@@ -1,20 +1,23 @@
 "use client"
 
-import { useState, type ReactNode } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DetailList, type DetailItem } from "@/components/ui/detail-list"
+import { DiffView } from "@/components/ui/diff-view"
+import { ConfirmDialog } from "@/components/ui/dialog"
+import { Tag } from "@/components/ui/environment-band"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { Sparkline } from "@/components/ui/sparkline"
 import { Status } from "@/components/ui/status"
 import { errorMessage } from "@/lib/api/messages"
-import type { PingResult, Server, ServerEvent, ServerMetrics } from "@/lib/api/types"
+import type { FirewallReport, MeshPeer, PingResult, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
 import { formatDate, formatDateTime, formatRelative, formatTimestamp } from "@/lib/format"
 import { bytes, DISK_WARN, diskRatio, duration, MEMORY_WARN, memoryRatio, uptime, warnings } from "./model"
-import type { FirewallReport, MeshPeer, ServerFirewall, ServerMesh } from "./network"
+import { MANAGE_REASON } from "./access"
 import { ago } from "./parts"
 import styles from "./servers.module.css"
 
@@ -35,6 +38,8 @@ export interface ServerOverviewProps {
   mesh?: Loaded<ServerMesh>
   firewall?: Loaded<ServerFirewall>
   onPing?: () => Promise<PingResult>
+  // Absent when the person can't rotate mesh keys.
+  onRotateKey?: () => Promise<void>
 }
 
 const gb = (value: number) => bytes(value)
@@ -279,19 +284,71 @@ function Events({ events }: { events: Loaded<ServerEvent[]> }) {
 
 const providers: Record<string, string> = { wireguard: "WireGuard", tailscale: "Tailscale", none: "None" }
 
+// A healthy WireGuard peer re-handshakes every two minutes; older than three means the tunnel is idle or broken.
+const STALE_HANDSHAKE_SECS = 180
+
+const capitalize = (text: string) => text.replace(/^./, (c) => c.toUpperCase())
+
 function handshake(peer: MeshPeer): ReactNode {
   if (peer.handshake_age_secs === null || peer.handshake_age_secs === undefined) return <span className={styles.muted}>Never</span>
-  const text = ago(peer.handshake_age_secs * 1000)
-  return peer.handshake_age_secs > 180 ? <Status tone="warning" label={text.replace(/^./, (c) => c.toUpperCase())} /> : text.replace(/^./, (c) => c.toUpperCase())
+  const text = capitalize(ago(peer.handshake_age_secs * 1000))
+  return peer.handshake_age_secs > STALE_HANDSHAKE_SECS ? <Status tone="warning" label={text} /> : text
 }
 
 const peerColumns: Column<MeshPeer>[] = [
-  { key: "peer", header: "Peer", cell: (row) => <span translate="no">{row.name ?? row.server_id.slice(0, 8)}</span>, sortValue: (row) => row.name ?? row.server_id },
+  {
+    key: "peer",
+    header: "Peer",
+    cell: (row) => (
+      <span className={styles.peer}>
+        <span translate="no">{row.name ?? row.server_id.slice(0, 8)}</span>
+        {row.relayed ? <Tag>relay</Tag> : null}
+        {row.allowed_ips.length === 0 ? <Tag>new key</Tag> : null}
+      </span>
+    ),
+    sortValue: (row) => row.name ?? row.server_id,
+  },
   { key: "endpoint", header: "Endpoint", cell: (row) => (row.relayed ? <span className={styles.muted}>Through the relay</span> : <span className="mono">{row.endpoint || "—"}</span>), hideOnNarrow: true },
   { key: "handshake", header: "Last handshake", cell: handshake, sortValue: (row) => row.handshake_age_secs ?? Number.MAX_SAFE_INTEGER, align: "end" },
 ]
 
-function Mesh({ mesh }: { mesh: Loaded<ServerMesh> }) {
+function rotation(data: ServerMesh): ReactNode {
+  if (data.rotation_stage === "prepared") return <Status tone="progress" label="New key prepared" detail="peers accept both keys" />
+  if (data.rotation_stage === "committed") return <Status tone="progress" label="Switched to the new key" detail="dropping the old one" />
+  if (data.rotation_stage) return <Status tone="progress" label="In progress" detail={data.rotation_stage} />
+  if (data.rotation_requested) return <Status tone="progress" label="Requested" detail="starts within seconds" />
+  return <span className={styles.muted}>Not rotating</span>
+}
+
+function RotateKey({ onRotate, blocked }: { onRotate?: () => Promise<void>; blocked?: string }) {
+  const [open, setOpen] = useState(false)
+  const reasonId = useId()
+  const reason = onRotate ? blocked : MANAGE_REASON
+  return (
+    <span className={styles.ping}>
+      {reason ? (
+        <span id={reasonId} className={styles.muted}>
+          {reason}
+        </span>
+      ) : null}
+      <Button size="sm" disabled={Boolean(reason)} focusableWhenDisabled={Boolean(reason)} aria-describedby={reason ? reasonId : undefined} onClick={() => setOpen(true)}>
+        Rotate key
+      </Button>
+      {onRotate ? (
+        <ConfirmDialog
+          open={open}
+          onOpenChange={setOpen}
+          title="Rotate this server’s mesh key?"
+          description="The server makes a new WireGuard key and its peers accept both. Then it switches over and the old key is deleted everywhere. Tunnels stay up throughout; it starts within about 15 seconds."
+          confirmLabel="Rotate key"
+          onConfirm={onRotate}
+        />
+      ) : null}
+    </span>
+  )
+}
+
+function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: () => Promise<void> }) {
   if (mesh.error && !mesh.data) {
     return (
       <Section id="mesh" title="Private network">
@@ -308,6 +365,8 @@ function Mesh({ mesh }: { mesh: Loaded<ServerMesh> }) {
       </Section>
     )
   }
+  const wireguard = data.provider === "wireguard"
+  const rotating = Boolean(data.rotation_stage || data.rotation_requested)
   const reportError = data.report?.error
   const items: DetailItem[] = [
     { term: "Provider", value: providers[data.provider] ?? data.provider },
@@ -317,18 +376,31 @@ function Mesh({ mesh }: { mesh: Loaded<ServerMesh> }) {
       value: reportError ? (
         <Status tone="danger" label="Failing" detail={reportError} />
       ) : data.in_sync ? (
-        `Up to date (revision ${data.revision})`
+        `In sync (revision ${data.revision})`
       ) : (
         <Status tone="progress" label={`Applying revision ${data.revision}`} detail={`has ${data.applied_revision}`} />
       ),
     },
     { term: "Relay", value: data.relay_in_use ? "In use for some peers" : <span className={styles.muted}>Not needed</span> },
-    { term: "Reported", value: data.reported_at ? formatRelative(data.reported_at) : <span className={styles.muted}>Not yet</span> },
   ]
-  if (data.rotation_stage || data.rotation_requested) items.push({ term: "Key rotation", value: <Status tone="progress" label="In progress" detail={data.rotation_stage ?? "requested"} /> })
-  else if (data.last_rotated_at) items.push({ term: "Key rotated", value: formatRelative(data.last_rotated_at) })
+  if (wireguard) {
+    items.push(
+      { term: "Key rotation", value: rotation(data) },
+      {
+        term: "Last rotated",
+        value: data.last_rotated_at ? (
+          <time dateTime={data.last_rotated_at} title={formatTimestamp(data.last_rotated_at)}>
+            {formatRelative(data.last_rotated_at)}
+          </time>
+        ) : (
+          <span className={styles.muted}>Never</span>
+        ),
+      },
+    )
+  }
+  items.push({ term: "Reported", value: data.reported_at ? formatRelative(data.reported_at) : <span className={styles.muted}>Not yet</span> })
   return (
-    <Section id="mesh" title="Private network">
+    <Section id="mesh" title="Private network" actions={wireguard ? <RotateKey onRotate={onRotateKey} blocked={rotating ? "A rotation is in progress." : undefined} /> : undefined}>
       <div className={styles.blocks}>
         <DetailList items={items} termWidth="7rem" label="Mesh" />
         {data.peers.length > 0 ? (
@@ -344,8 +416,24 @@ function Mesh({ mesh }: { mesh: Loaded<ServerMesh> }) {
 function firewallState(report: FirewallReport): ReactNode {
   if (report.error) return <Status tone="danger" label="Failing" detail={report.error} />
   if (!report.managed) return <span className={styles.muted}>Not managed by Kubeify</span>
-  if (report.drift) return <Status tone="warning" label="Changed outside Kubeify" detail={report.drift_detail || undefined} />
-  return "Applied, no drift"
+  if (report.drift) return <Status tone="warning" label="Drifted" />
+  return "Applied"
+}
+
+// The agent reports drift as "- applied" and "+ live" lines, or as an error when it couldn't read the rules.
+function isRuleDiff(detail: string): boolean {
+  const lines = detail.split("\n").filter(Boolean)
+  return lines.length > 0 && lines.every((line) => line.startsWith("- ") || line.startsWith("+ "))
+}
+
+function DriftDiff({ detail }: { detail: string }) {
+  const lines = detail.split("\n").filter(Boolean)
+  const side = (sign: string) =>
+    lines
+      .filter((line) => line.startsWith(sign))
+      .map((line) => line.slice(2))
+      .join("\n")
+  return <DiffView label="Applied → live" before={side("- ")} after={side("+ ")} />
 }
 
 function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
@@ -365,14 +453,25 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
       </Section>
     )
   }
+  const reportedAt = firewall.data.reported_at
   const items: DetailItem[] = [
     { term: "State", value: firewallState(report) },
     { term: "Backend", value: report.backend ? <span className="mono">{report.backend}</span> : none },
-    { term: "Applied", value: report.applied_at ? <time dateTime={report.applied_at} title={formatTimestamp(report.applied_at)}>{formatRelative(report.applied_at)}</time> : none },
+    { term: "Last applied", value: report.applied_at ? <time dateTime={report.applied_at} title={formatTimestamp(report.applied_at)}>{formatRelative(report.applied_at)}</time> : none },
+    { term: "Reported", value: reportedAt ? formatRelative(reportedAt) : <span className={styles.muted}>Not yet</span> },
   ]
   return (
     <Section id="firewall" title="Firewall">
       <div className={styles.blocks}>
+        {report.managed && report.drift && !report.error ? (
+          <>
+            <Notice tone="warning" title="The live rules differ from what Kubeify applied">
+              Kubeify applies its rules again when the peer set changes and at boot.
+              {report.drift_detail && !isRuleDiff(report.drift_detail) ? ` ${report.drift_detail}` : null}
+            </Notice>
+            {isRuleDiff(report.drift_detail) ? <DriftDiff detail={report.drift_detail} /> : null}
+          </>
+        ) : null}
         <DetailList items={items} termWidth="7rem" label="Firewall" />
         {report.ruleset ? (
           <details className={styles.rules}>
@@ -387,7 +486,7 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
   )
 }
 
-export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing }: ServerOverviewProps) {
+export function ServerOverview({ server, now, metrics, events, mesh, firewall, onPing, onRotateKey }: ServerOverviewProps) {
   const list = server.status === "online" ? warnings(server, now) : []
   const pendingNote = server.status === "pending"
   return (
@@ -405,7 +504,7 @@ export function ServerOverview({ server, now, metrics, events, mesh, firewall, o
       <div className={styles.split}>
         <div className={styles.stack}>
           <Usage server={server} history={metrics} />
-          {mesh ? <Mesh mesh={mesh} /> : null}
+          {mesh ? <Mesh mesh={mesh} onRotateKey={onRotateKey} /> : null}
           {firewall ? <Firewall firewall={firewall} /> : null}
           <Events events={events} />
         </div>

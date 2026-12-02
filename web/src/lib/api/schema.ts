@@ -1087,6 +1087,27 @@ export interface paths {
         patch: operations["changeMemberRole"];
         trace?: never;
     };
+    "/api/v1/mesh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The instance's mesh settings (`instance:servers`). */
+        get: operations["getMeshSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Updates the mesh settings (`instance:servers`). Pushes new assignments
+         *     to every node.
+         */
+        patch: operations["updateMeshSettings"];
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -1220,8 +1241,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Lists role assignments in an org (those at scopes where the caller has
-         *     `member:read`).
+         * Lists role assignments in an org: those at scopes where the caller has
+         *     `member:read`, and always the caller's own (so they can leave).
          */
         get: operations["listMembers"];
         put?: never;
@@ -1455,6 +1476,64 @@ export interface paths {
         get: operations["listServerEvents"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/firewall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A server's firewall status (`instance:servers`): applied rule set,
+         *     when, and whether the live rules drifted.
+         */
+        get: operations["getServerFirewall"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/mesh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A server's mesh status (`instance:servers`). */
+        get: operations["getServerMesh"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/mesh/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotates a server's WireGuard key now (`instance:servers`): the
+         *     `agents` leader runs the staged rotation (new key generated on the
+         *     node, peers accept both keys, then switch) without dropping tunnels.
+         */
+        post: operations["rotateServerMeshKey"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2129,6 +2208,26 @@ export interface components {
             /** @description Human-readable explanation. */
             message: string;
         };
+        /** @description The host firewall as a node reported it. */
+        FirewallReport: {
+            /**
+             * Format: date-time
+             * @description When it was applied.
+             */
+            applied_at?: string | null;
+            /** @description `nftables`, `ufw`, `firewalld` or empty. */
+            backend: string;
+            /** @description The live rules differ from what was applied. */
+            drift: boolean;
+            /** @description What differs. */
+            drift_detail: string;
+            /** @description Error, if any. */
+            error: string;
+            /** @description Whether Kubeify manages the firewall on this host. */
+            managed: boolean;
+            /** @description The applied rule set, as text. */
+            ruleset: string;
+        };
         /**
          * @description Login or link.
          * @enum {string}
@@ -2548,8 +2647,111 @@ export interface components {
         };
         /** @description A list of memberships. */
         MembershipList: {
-            /** @description Memberships at scopes where the caller has `member:read`. */
+            /**
+             * @description Memberships at scopes where the caller has `member:read`, plus the
+             *     caller's own.
+             */
             items: components["schemas"]["Membership"][];
+        };
+        /** @description A peer of a server, as that server sees it. */
+        MeshPeerView: {
+            /** @description Allowed IPs (empty: a staged rotation key). */
+            allowed_ips: string[];
+            /** @description Current endpoint (a loopback address while relayed). */
+            endpoint: string;
+            /**
+             * Format: int64
+             * @description Seconds since the last handshake at report time.
+             */
+            handshake_age_secs?: number | null;
+            /**
+             * Format: date-time
+             * @description Last handshake.
+             */
+            last_handshake?: string | null;
+            /** @description Peer server name. */
+            name?: string | null;
+            /** @description Public key of this entry (base64). */
+            public_key: string;
+            /** @description Traffic goes through the relay. */
+            relayed: boolean;
+            /**
+             * Format: int64
+             * @description Bytes received.
+             */
+            rx_bytes: number;
+            /** @description Peer server ID. */
+            server_id: string;
+            /**
+             * Format: int64
+             * @description Bytes sent.
+             */
+            tx_bytes: number;
+        };
+        /** @description A node's mesh interface as it reported it. */
+        MeshReport: {
+            /**
+             * Format: int64
+             * @description Revision of the last applied assignment.
+             */
+            applied_revision: number;
+            /** @description Candidate endpoints. */
+            endpoints: string[];
+            /** @description Why the mesh is not working (empty when fine). */
+            error: string;
+            /** @description Interface name. */
+            interface: string;
+            /**
+             * Format: int32
+             * @description UDP port.
+             */
+            listen_port: number;
+            /** @description Overlay address (CIDR). */
+            overlay_address: string;
+            /** @description Peers. */
+            peers: components["schemas"]["PeerReport"][];
+            /** @description Prepared key of a rotation in progress (base64). */
+            pending_public_key?: string | null;
+            /** @description `wireguard`, `tailscale` or empty. */
+            provider: string;
+            /** @description WireGuard public key in use (base64). */
+            public_key?: string | null;
+            /** @description Whether the relay connection is up. */
+            relay_connected: boolean;
+        };
+        /** @description Instance mesh settings. */
+        MeshSettingsView: {
+            /** @description The CIDR can no longer change (a node has an address). */
+            cidr_locked: boolean;
+            /** @description Control endpoints agents use (mesh addresses of control-plane nodes). */
+            control_endpoints: string[];
+            /**
+             * Format: int32
+             * @description WireGuard UDP port.
+             */
+            listen_port: number;
+            /** @description WireGuard overlay CIDR. */
+            overlay_cidr?: string | null;
+            /** @description `none`, `wireguard` or `tailscale` (chosen at install; cannot change). */
+            provider: string;
+            /** @description Relay endpoint for nodes that cannot reach each other directly. */
+            relay_endpoint?: string | null;
+            /**
+             * Format: int64
+             * @description Current mesh revision.
+             */
+            revision: number;
+            /**
+             * Format: int64
+             * @description Key rotation interval in seconds (0 = never).
+             */
+            rotation_interval_secs: number;
+            tailscale?: components["schemas"]["TailscaleSettingsView"] | null;
+            /**
+             * Format: date-time
+             * @description Last change.
+             */
+            updated_at: string;
         };
         /** @description One health sample. */
         MetricsView: {
@@ -2758,6 +2960,34 @@ export interface components {
             last_used_at?: string | null;
             /** @description Name. */
             name: string;
+        };
+        /** @description A WireGuard peer as reported by a node. */
+        PeerReport: {
+            /** @description Allowed IPs (empty for a staged rotation key). */
+            allowed_ips: string[];
+            /** @description Current endpoint (`ip:port`; a loopback address while relayed). */
+            endpoint: string;
+            /**
+             * Format: date-time
+             * @description Last completed handshake.
+             */
+            last_handshake?: string | null;
+            /** @description Public key of this entry (base64). */
+            public_key: string;
+            /** @description Traffic goes through the control plane's relay. */
+            relayed: boolean;
+            /**
+             * Format: int64
+             * @description Bytes received from the peer.
+             */
+            rx_bytes: number;
+            /** @description The peer's server ID. */
+            server_id: string;
+            /**
+             * Format: int64
+             * @description Bytes sent to the peer.
+             */
+            tx_bytes: number;
         };
         /** @description The permission catalogue. */
         PermissionCatalog: {
@@ -3131,6 +3361,11 @@ export interface components {
             /** @description What happened. */
             status: string;
         };
+        /** @description Result of a rotation request. */
+        RotationRequested: {
+            /** @description The rotation starts at the next leader tick (within ~15 s). */
+            requested: boolean;
+        };
         /**
          * @description Scope level.
          * @enum {string}
@@ -3252,6 +3487,59 @@ export interface components {
             kind: string;
             /** @description Plain-language detail. */
             message: string;
+        };
+        /** @description A server's host firewall as its agent reported it. */
+        ServerFirewallView: {
+            report?: components["schemas"]["FirewallReport"] | null;
+            /**
+             * Format: date-time
+             * @description When the agent last reported.
+             */
+            reported_at?: string | null;
+        };
+        /** @description A server's mesh membership and the state its agent reported. */
+        ServerMeshView: {
+            /**
+             * Format: int64
+             * @description Revision the node applied last.
+             */
+            applied_revision: number;
+            /** @description Candidate endpoints reported by the node. */
+            endpoints: string[];
+            /** @description The node has the current configuration. */
+            in_sync: boolean;
+            /**
+             * Format: date-time
+             * @description Last finished key rotation.
+             */
+            last_rotated_at?: string | null;
+            /** @description Public addresses the control plane saw the node connect from. */
+            observed_ips: string[];
+            /** @description Mesh address. */
+            overlay_ip?: string | null;
+            /** @description Peers with handshake age. */
+            peers: components["schemas"]["MeshPeerView"][];
+            /** @description `none`, `wireguard`, `tailscale`. */
+            provider: string;
+            /** @description Public key the control plane expects the node to use (base64). */
+            public_key?: string | null;
+            /** @description Any peer is relayed. */
+            relay_in_use: boolean;
+            report?: components["schemas"]["MeshReport"] | null;
+            /**
+             * Format: date-time
+             * @description When the node last reported.
+             */
+            reported_at?: string | null;
+            /**
+             * Format: int64
+             * @description Current mesh revision.
+             */
+            revision: number;
+            /** @description A rotation was requested and starts at the next leader tick. */
+            rotation_requested: boolean;
+            /** @description Key rotation stage (`prepared`, `committed`) or `null`. */
+            rotation_stage?: string | null;
         };
         /**
          * @description Server state.
@@ -3461,6 +3749,15 @@ export interface components {
             /** @description What happened. */
             status: string;
         };
+        /** @description Tailscale / Headscale settings (secrets are write-only). */
+        TailscaleSettingsView: {
+            /** @description Whether an auth key is stored (never returned). */
+            auth_key_set: boolean;
+            /** @description Headscale (or other control server) URL; `null` = Tailscale's own. */
+            login_server?: string | null;
+            /** @description ACL tags nodes advertise. */
+            tags: string[];
+        };
         /** @description Send a test message. */
         TestMailRequest: {
             /** @description Recipient. */
@@ -3553,6 +3850,30 @@ export interface components {
              * @description Recovery window in days (1–365).
              */
             soft_delete_retention_days?: number | null;
+        };
+        /** @description Changes to the mesh settings. Omitted fields stay as they are. */
+        UpdateMeshSettingsRequest: {
+            /** @description New overlay CIDR (WireGuard; only while no node has an address). */
+            overlay_cidr?: string | null;
+            /**
+             * @description Must equal the current provider if given (changing providers after
+             *     installation is not supported).
+             */
+            provider?: string | null;
+            /**
+             * Format: int64
+             * @description Key rotation interval in seconds: 0 (never) or 3600–31622400.
+             */
+            rotation_interval_secs?: number | null;
+            /**
+             * Format: password
+             * @description New auth key (write-only); an empty string removes the stored key.
+             */
+            tailscale_auth_key?: string | null;
+            /** @description Headscale URL (`https://...`); an empty string means Tailscale's own. */
+            tailscale_login_server?: string | null;
+            /** @description ACL tags (`tag:name`). */
+            tailscale_tags?: string[] | null;
         };
         /** @description Update an organization (omitted fields are unchanged). */
         UpdateOrgRequest: {
@@ -3663,6 +3984,7 @@ export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaFieldError = components['schemas']['FieldError'];
+export type SchemaFirewallReport = components['schemas']['FirewallReport'];
 export type SchemaFlowMode = components['schemas']['FlowMode'];
 export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
@@ -3684,6 +4006,9 @@ export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
 export type SchemaMemberUser = components['schemas']['MemberUser'];
 export type SchemaMembership = components['schemas']['Membership'];
 export type SchemaMembershipList = components['schemas']['MembershipList'];
+export type SchemaMeshPeerView = components['schemas']['MeshPeerView'];
+export type SchemaMeshReport = components['schemas']['MeshReport'];
+export type SchemaMeshSettingsView = components['schemas']['MeshSettingsView'];
 export type SchemaMetricsView = components['schemas']['MetricsView'];
 export type SchemaMfaMethod = components['schemas']['MfaMethod'];
 export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
@@ -3697,6 +4022,7 @@ export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
 export type SchemaPasskeyVerifyRequest = components['schemas']['PasskeyVerifyRequest'];
 export type SchemaPasskeyView = components['schemas']['PasskeyView'];
+export type SchemaPeerReport = components['schemas']['PeerReport'];
 export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog'];
 export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
 export type SchemaPingResult = components['schemas']['PingResult'];
@@ -3727,12 +4053,15 @@ export type SchemaRoleRequest = components['schemas']['RoleRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
 export type SchemaRotatedKey = components['schemas']['RotatedKey'];
 export type SchemaRotatedReply = components['schemas']['RotatedReply'];
+export type SchemaRotationRequested = components['schemas']['RotationRequested'];
 export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
 export type SchemaScopeType = components['schemas']['ScopeType'];
 export type SchemaScopeView = components['schemas']['ScopeView'];
 export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
 export type SchemaServer = components['schemas']['Server'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
+export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
+export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
 export type SchemaServerState = components['schemas']['ServerState'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
@@ -3746,6 +4075,7 @@ export type SchemaSmtpInput = components['schemas']['SmtpInput'];
 export type SchemaSmtpSecurity = components['schemas']['SmtpSecurity'];
 export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
+export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
@@ -3757,6 +4087,7 @@ export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountReq
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
 export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
+export type SchemaUpdateMeshSettingsRequest = components['schemas']['UpdateMeshSettingsRequest'];
 export type SchemaUpdateOrgRequest = components['schemas']['UpdateOrgRequest'];
 export type SchemaUpdateProjectRequest = components['schemas']['UpdateProjectRequest'];
 export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderRequest'];
@@ -6487,6 +6818,95 @@ export interface operations {
             };
         };
     };
+    getMeshSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeshSettingsView"];
+                };
+            };
+            /** @description Missing `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Agent endpoints are disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateMeshSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMeshSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeshSettingsView"];
+                };
+            };
+            /** @description Missing `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Provider change, or CIDR change after the first node joined. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     openapi: {
         parameters: {
             query?: never;
@@ -7819,6 +8239,138 @@ export interface operations {
             };
             /** @description Unknown server. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerFirewall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Firewall status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFirewallView"];
+                };
+            };
+            /** @description Missing `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerMesh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mesh status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerMeshView"];
+                };
+            };
+            /** @description Missing `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotateServerMeshKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rotation requested. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotationRequested"];
+                };
+            };
+            /** @description Missing `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a WireGuard mesh node. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

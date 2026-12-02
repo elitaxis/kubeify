@@ -9,11 +9,10 @@ import { Button } from "@/components/ui/button"
 import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Status } from "@/components/ui/status"
-import type { HostFacts, Server, ServerEvent, ServerMetrics } from "@/lib/api/types"
+import type { HostFacts, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
 import { useNow } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { serverStatus } from "@/features/servers/model"
-import type { ServerFirewall, ServerMesh } from "@/features/servers/network"
 import { ServerOverview } from "@/features/servers/server-overview"
 import { LaterTab, ServerHeader } from "@/features/servers/server-screen"
 import { ServersTable } from "@/features/servers/servers-table"
@@ -200,7 +199,15 @@ const ruleset = `table inet kubeify {
 
 const firewall = (now: number): ServerFirewall => ({
   reported_at: iso(now, 40_000),
-  report: { managed: true, backend: "nftables", ruleset, applied_at: iso(now, 86_400_000 * 2), drift: false, drift_detail: "", error: "" },
+  report: {
+    managed: true,
+    backend: "nftables",
+    ruleset,
+    applied_at: iso(now, 86_400_000 * 2),
+    drift: true,
+    drift_detail: "+ tcp dport 8080 accept",
+    error: "",
+  },
 })
 
 export function ServerPoolSample() {
@@ -254,6 +261,7 @@ export function ServerHostSample() {
               mesh={{ data: mesh(now) }}
               firewall={{ data: firewall(now) }}
               onPing={() => new Promise((resolve) => setTimeout(() => resolve({ round_trip_ms: 38 }), 300))}
+              onRotateKey={() => new Promise((resolve) => setTimeout(resolve, 300))}
             />
           ) : value === "settings" ? (
             <p>Settings are shown on a real server.</p>

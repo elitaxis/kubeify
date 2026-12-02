@@ -184,9 +184,21 @@ test("sample servers list and server overview", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Firewall" })).toBeVisible()
   await page.getByText("Rule set").click()
   await expect(page.getByRole("region", { name: "Firewall rule set" }).or(page.getByLabel("Firewall rule set"))).toContainText("policy drop")
+  const peers = page.getByRole("table", { name: "Mesh peers" })
+  await expect(peers.getByRole("row").filter({ hasText: "lon-1" })).toContainText("relay")
+  await expect(peers.getByRole("row").filter({ hasText: "ams-1" })).not.toContainText("relay")
+  await expect(page.getByText("The live rules differ from what Kubeify applied")).toBeVisible()
+  await expect(page.getByRole("list", { name: "Changes to Applied → live" })).toContainText("tcp dport 8080 accept")
   await page.getByRole("button", { name: "Ping" }).click()
   await expect(page.getByText("Answered in 38 ms")).toBeVisible()
   await review(page, "server-overview-sample", phaseTwoShots)
+
+  await page.getByRole("button", { name: "Rotate key" }).click()
+  const confirm = page.getByRole("alertdialog", { name: "Rotate this server’s mesh key?" })
+  await expect(confirm).toContainText("Tunnels stay up")
+  await review(page, "server-rotate-key-sample", phaseTwoShots)
+  await confirm.getByRole("button", { name: "Rotate key" }).click()
+  await expect(confirm).toBeHidden()
 
   for (const [tab, text] of [
     ["Workloads", "Phase 3"],
