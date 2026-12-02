@@ -1,6 +1,5 @@
 import type { CSSProperties, ReactNode } from "react"
-import { Status } from "./status"
-import type { StatusTone } from "./status"
+import { Status, type StatusTone } from "./status"
 import styles from "./terminal-frame.module.css"
 
 export interface TerminalFrameProps {
@@ -33,7 +32,7 @@ export function TerminalFrame({ target, connection, actions, height, children, h
         </span>
         <Status tone={connection.tone} label={connection.label} />
         <span className={styles.spacer} />
-        <span className={styles.audit}>Sessions are recorded to the project’s Activity</span>
+        <span className={styles.audit}>Recorded to Activity</span>
         {actions ? <div className={styles.actions}>{actions}</div> : null}
       </div>
       <div className={styles.host} data-terminal-host="" ref={hostRef} tabIndex={0} aria-label="Terminal output">

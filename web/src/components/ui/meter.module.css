@@ -1,75 +1,82 @@
 .meter {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-1) var(--space-3);
+  align-items: baseline;
+  row-gap: var(--space-2);
   min-width: 0;
 }
 
 .label {
-  color: var(--color-text);
-  font-size: var(--text-sm);
+  color: var(--color-text-2);
 }
 
 .value {
-  color: var(--color-text-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
   text-align: end;
+  white-space: nowrap;
 }
 
-/* Hypsometric bands: the track is tinted in steps at each threshold, like elevation on a map. */
+.strong {
+  font-weight: var(--weight-medium);
+}
+
+.rest {
+  color: var(--color-text-2);
+}
+
 .track {
   position: relative;
   grid-column: 1 / -1;
-  height: 0.5rem;
+  height: 2px;
   overflow: hidden;
-  border-radius: var(--radius-sm);
-  background: linear-gradient(
-    to right,
-    var(--color-fill-hover) 0 var(--warn-at),
-    var(--color-warning-subtle) var(--warn-at) var(--danger-at),
-    var(--color-danger-subtle) var(--danger-at) 100%
-  );
-}
-
-.track::before,
-.track::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  z-index: 1;
-  width: 1px;
-  background: var(--color-border-strong);
-}
-
-.track::before {
-  left: var(--warn-at);
-}
-
-.track::after {
-  left: var(--danger-at);
+  background: var(--color-border);
 }
 
 .indicator {
   display: block;
   width: var(--meter-value);
   height: 100%;
-  background: var(--color-text-muted);
+  background: var(--color-ink);
   transition: width var(--duration-slow) var(--ease-out);
 }
 
 .meter[data-band="warn"] .indicator {
-  background: var(--color-warning);
+  background: var(--color-warn);
 }
 
 .meter[data-band="danger"] .indicator {
-  background: var(--color-danger);
+  background: var(--color-bad);
+}
+
+.meter:is([data-band="warn"], [data-band="danger"]) .strong {
+  color: var(--color-warn-text);
+}
+
+.meter[data-band="danger"] .strong {
+  color: var(--color-bad-text);
 }
 
 .note {
   grid-column: 1 / -1;
-  color: var(--color-text-muted);
+  color: var(--color-text-3);
   font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.meter[data-variant="compact"] {
+  grid-template-columns: 2.25rem 4rem;
+  align-items: center;
+  column-gap: var(--space-2);
+  row-gap: 0;
+}
+
+.meter[data-variant="compact"] .strong {
+  font-weight: var(--weight-regular);
+}
+
+.meter[data-variant="compact"]:is([data-band="warn"], [data-band="danger"]) .strong {
+  font-weight: var(--weight-medium);
+}
+
+.meter[data-variant="compact"] .track {
+  grid-column: auto;
 }

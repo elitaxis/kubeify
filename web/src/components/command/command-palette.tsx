@@ -21,12 +21,13 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
+import { Button } from "@ui-sdk/react/button"
 import { usePreference } from "@ui-sdk/react/preferences"
 import { Check, ChevronRight, Search } from "lucide-react"
 import { useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import { colorScheme } from "@/components/theme/color-scheme"
-import { useCommandGroups, type PaletteCommand, type PaletteContext } from "./registry"
+import { useCommandGroups, usePaletteController, type PaletteCommand, type PaletteContext } from "./registry"
 import styles from "./command-palette.module.css"
 
 function flatten(commands: PaletteCommand[], into: Map<string, PaletteCommand>) {
@@ -79,8 +80,30 @@ function CommandRow({ command, current }: { command: PaletteCommand; current: bo
   )
 }
 
-export function CommandPalette() {
+// The sidebar trigger is the dialog's one DialogTrigger (it names the dialog for agents and owns the
+// shortcut); the phone bar's button opens the same dialog through its controller.
+export function CommandPaletteTrigger({ variant }: { variant: "sidebar" | "icon" }) {
+  const palette = usePaletteController()
+  if (variant === "icon") {
+    return (
+      <Button className={styles.iconTrigger} aria-label="Search" onClick={() => void palette.open()}>
+        <Search aria-hidden="true" />
+      </Button>
+    )
+  }
+  return (
+    <DialogTrigger shortcut="mod+k" className={styles.trigger}>
+      <Search aria-hidden="true" className={styles.triggerIcon} />
+      <span className={styles.triggerLabel}>Search</span>
+      <DialogShortcut className={styles.triggerKbd} render={<kbd />} />
+    </DialogTrigger>
+  )
+}
+
+// The dialog root renders no element: it wraps the shell so both search triggers live inside it.
+export function CommandPalette({ children }: { children: ReactNode }) {
   const router = useRouter()
+  const palette = usePaletteController()
   const groups = useCommandGroups()
   const { value: theme } = usePreference(colorScheme)
   const [open, setOpen] = useState(false)
@@ -106,28 +129,24 @@ export function CommandPalette() {
 
   return (
     <Dialog
+      controller={palette}
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
         if (!next) setPages([])
       }}
     >
-      <DialogTrigger shortcut="mod+k" className={styles.trigger}>
-        <Search aria-hidden="true" className={styles.triggerIcon} />
-        <span className={styles.triggerLabel}>Search or jump to…</span>
-        <DialogShortcut className={styles.triggerKbd} render={<kbd />} />
-      </DialogTrigger>
+      {children}
       <DialogBackdrop className={styles.backdrop} />
       <DialogContent className={styles.content}>
         <DialogTitle className="visually-hidden">Command palette</DialogTitle>
         <Command className={styles.command} pages={pages} onPagesChange={setPages} onAction={runCommand}>
           <div className={styles.searchRow}>
-            <Search aria-hidden="true" className={styles.searchIcon} />
             {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
             <CommandInput
               className={styles.input}
               aria-label="Search commands"
-              placeholder={currentPageLabel ? "Filter…" : "Search or jump to…"}
+              placeholder={currentPageLabel ? "Filter" : "Search projects, servers, or actions"}
               autoComplete="off"
               spellCheck={false}
             />
@@ -157,10 +176,10 @@ export function CommandPalette() {
               <kbd>↑</kbd> <kbd>↓</kbd> to move
             </span>
             <span>
-              <kbd>Enter</kbd> to choose
+              <kbd>enter</kbd> to open
             </span>
             <span>
-              <kbd>Esc</kbd> {currentPage ? "to go back" : "to close"}
+              <kbd>esc</kbd> {currentPage ? "to go back" : "to close"}
             </span>
           </footer>
         </Command>

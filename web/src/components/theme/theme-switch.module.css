@@ -3,12 +3,11 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3) var(--space-6);
+  gap: var(--space-3) var(--space-5);
 }
 
 .text {
   display: grid;
-  gap: var(--space-1);
   min-width: 0;
 }
 
@@ -17,6 +16,7 @@
 }
 
 .description {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }

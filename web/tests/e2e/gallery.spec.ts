@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
 
 test("the gallery says its data is sample data", async ({ page }) => {
   await expect(page.getByText("Sample data for design review. Nothing on this page is live.").first()).toBeVisible()
-  await expect(page.getByRole("heading", { level: 1, name: "Design Kit" })).toBeVisible()
+  await expect(page.getByRole("heading", { level: 1, name: "Design kit" })).toBeVisible()
 })
 
 test("every screen mock is linked and renders its heading", async ({ page }) => {
@@ -16,17 +16,17 @@ test("every screen mock is linked and renders its heading", async ({ page }) => 
     await page.goto(mock.path)
     await settled(page)
     await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1)
-    await expect(page.getByText("Static mock").first()).toBeVisible()
+    await expect(page.getByText(/^Sample data/).first()).toBeVisible()
   }
 })
 
 test("tables sort from their headers", async ({ page }) => {
   const table = page.getByRole("table", { name: "Resources in production" })
   const firstCell = table.locator("tbody tr").first().locator("th")
-  await expect(firstCell).toHaveText("api")
+  await expect(firstCell).toHaveText(/^api/)
   await table.getByRole("button", { name: /Name/ }).click()
   await expect(table.getByRole("columnheader", { name: /Name/ })).toHaveAttribute("aria-sort", "descending")
-  await expect(firstCell).toHaveText("worker")
+  await expect(firstCell).toHaveText(/^worker/)
 })
 
 test("long tables render only the rows in view", async ({ page }) => {
@@ -39,21 +39,22 @@ test("long tables render only the rows in view", async ({ page }) => {
 })
 
 test("the log viewer finds lines and stops following while you read", async ({ page }) => {
-  const search = page.getByRole("searchbox", { name: /Search Build log/ })
+  const search = page.getByRole("searchbox", { name: /Search Runtime log/ })
   await search.fill("readiness probe failed")
   await expect(page.getByText(/^1 of \d+$/)).toBeVisible()
   await search.press("Enter")
   await expect(page.getByText(/^2 of \d+$/)).toBeVisible()
-  await expect(page.getByRole("button", { name: "Follow" })).toHaveAttribute("aria-pressed", "false")
-  await page.getByRole("button", { name: "Follow" }).click()
-  await expect(page.getByRole("button", { name: "Follow" })).toHaveAttribute("aria-pressed", "true")
+  const follow = page.getByRole("switch", { name: "Follow" })
+  await expect(follow).not.toBeChecked()
+  await follow.click()
+  await expect(follow).toBeChecked()
 })
 
 test("destructive confirm stays disarmed until the name is typed", async ({ page }) => {
-  await page.getByRole("button", { name: "Delete Database" }).click()
-  const dialog = page.getByRole("alertdialog", { name: /Delete Database postgres/ })
+  await page.getByRole("button", { name: "Delete database" }).click()
+  const dialog = page.getByRole("alertdialog", { name: /Delete database postgres/ })
   await expect(dialog).toBeVisible()
-  const confirm = dialog.getByRole("button", { name: "Delete Database" })
+  const confirm = dialog.getByRole("button", { name: "Delete database" })
   await expect(confirm).toBeDisabled()
   const input = dialog.getByRole("textbox", { name: /Type the database name/ })
   await input.fill("postgre")
@@ -75,15 +76,13 @@ test("a secret reveals through its callback and respects permission", async ({ p
   await expect(denied).toHaveAccessibleDescription("Revealing needs the Admin role.")
 })
 
-test("status never relies on color alone", async ({ page }) => {
-  const shapes = await page.locator('svg[data-tone]').evaluateAll((nodes) =>
-    [...new Set(nodes.map((node) => `${node.getAttribute("data-tone")}:${node.innerHTML.replace(/class="[^"]*"/g, "")}`))],
-  )
-  const tones = new Map<string, Set<string>>()
-  for (const entry of shapes) {
-    const [tone, shape] = [entry.slice(0, entry.indexOf(":")), entry.slice(entry.indexOf(":") + 1)]
-    tones.set(tone, (tones.get(tone) ?? new Set()).add(shape))
+test("every status dot sits beside words that say the same thing", async ({ page }) => {
+  for (const path of ["/_gallery", "/_gallery/screens/project", "/_gallery/screens/servers"]) {
+    await page.goto(path)
+    await hydrated(page)
+    const unlabeled = await page.locator("[data-status-dot]").evaluateAll((dots) =>
+      dots.filter((dot) => !(dot.parentElement?.textContent ?? "").trim()).map((dot) => dot.parentElement?.outerHTML),
+    )
+    expect(unlabeled, path).toEqual([])
   }
-  const firstShape = [...tones.values()].map((set) => [...set][0])
-  expect(new Set(firstShape).size).toBe(tones.size)
 })

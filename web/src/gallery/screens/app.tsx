@@ -1,11 +1,11 @@
 "use client"
 
-import type { Route } from "next"
 import Link from "next/link"
-import { RotateCcw } from "lucide-react"
+import { RotateCw, Undo2 } from "lucide-react"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { Copyable, Ref } from "@/components/ui/copyable"
+import { buttonClass } from "@/components/ui/button-class"
+import { Ref } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
 import { DetailList } from "@/components/ui/detail-list"
@@ -14,9 +14,9 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
-import { Status } from "@/components/ui/status"
-import type { Tone } from "@/components/ui/symbol"
-import { SAMPLE_NOTE } from "../fixtures"
+import { Status, type Tone } from "@/components/ui/status"
+import { deployments, mockRoutes } from "../fixtures"
+import { SampleTag } from "../sample-tag"
 import styles from "./screens.module.css"
 
 interface Replica {
@@ -25,23 +25,31 @@ interface Replica {
   tone: Tone
   status: string
   restarts: number
-  uptime: string
   memory: string
 }
 
 const replicas: Replica[] = [
-  { id: "api-7f9c4-2xk8q", server: "ams-1", tone: "success", status: "Ready", restarts: 0, uptime: "42 min", memory: "312 MB" },
-  { id: "api-7f9c4-9wmtn", server: "ams-2", tone: "success", status: "Ready", restarts: 0, uptime: "41 min", memory: "298 MB" },
-  { id: "api-7f9c4-r4j1d", server: "ams-2", tone: "success", status: "Ready", restarts: 1, uptime: "39 min", memory: "305 MB" },
+  { id: "api-7f9c4-2xk8q", server: "ams-1", tone: "success", status: "Ready", restarts: 0, memory: "312 MB" },
+  { id: "api-7f9c4-9wmtn", server: "ams-2", tone: "success", status: "Ready", restarts: 0, memory: "298 MB" },
+  { id: "api-7f9c4-r4j1d", server: "ams-2", tone: "success", status: "Ready", restarts: 1, memory: "305 MB" },
 ]
 
 const replicaColumns: Column<Replica>[] = [
-  { key: "id", header: "Replica", cell: (row) => <span className="mono">{row.id}</span>, sortValue: (row) => row.id },
-  { key: "status", header: "Status", cell: (row) => <Status tone={row.tone} label={row.status} /> },
-  { key: "server", header: "Server", cell: (row) => row.server, sortValue: (row) => row.server, muted: true },
-  { key: "restarts", header: "Restarts", cell: (row) => row.restarts, sortValue: (row) => row.restarts, align: "end", mono: true },
-  { key: "uptime", header: "Up", cell: (row) => row.uptime, align: "end", muted: true },
-  { key: "memory", header: "Memory", cell: (row) => row.memory, align: "end", mono: true },
+  { key: "id", header: "Name", cell: (row) => row.id, mono: true },
+  { key: "server", header: "Server", cell: (row) => row.server },
+  { key: "status", header: "State", cell: (row) => <Status tone={row.tone} label={row.status} />, hideOnNarrow: true },
+  { key: "restarts", header: "Restarts", cell: (row) => row.restarts, align: "end" },
+  { key: "memory", header: "Memory", cell: (row) => row.memory, align: "end" },
+]
+
+type Deployment = (typeof deployments)[number]
+const deploymentColumns: Column<Deployment>[] = [
+  { key: "number", header: "Deploy", cell: (row) => `#${row.number}`, sortValue: (row) => row.number, width: "6rem" },
+  { key: "status", header: "Status", cell: (row) => <Status tone={row.tone} label={row.status} />, sortValue: (row) => row.status, width: "9rem" },
+  { key: "message", header: "Commit", cell: (row) => row.message, sortValue: (row) => row.message },
+  { key: "sha", header: "SHA", cell: (row) => row.commit, mono: true, muted: true, width: "6rem", hideOnNarrow: true },
+  { key: "author", header: "By", cell: (row) => row.author, sortValue: (row) => row.author, muted: true, width: "6rem", hideOnNarrow: true },
+  { key: "duration", header: "Took", cell: (row) => `${Math.floor(row.durationSeconds / 60)}m ${row.durationSeconds % 60}s`, sortValue: (row) => row.durationSeconds, align: "end", width: "5rem", hideOnNarrow: true },
 ]
 
 export function AppMock() {
@@ -50,96 +58,149 @@ export function AppMock() {
     <>
       <PageHeader
         title="api"
-        trail={[{ label: "Projects", href: "/projects" }, { label: "larchwood", href: "/_gallery/screens/project" as Route }, { label: "production" }]}
-        status={<Status tone="success" label="Running" detail="3 of 3 healthy" size="md" />}
+        trail={[{ label: "Projects", href: mockRoutes.projects }, { label: "larchwood", href: mockRoutes.project }, { label: "production", href: mockRoutes.project, locked: true }]}
+        topbarEnd={<SampleTag />}
+        status={<Status tone="success" label="Running" detail="3 of 3 healthy" />}
         meta={
           <>
-            <Ref>app_7f3k2q</Ref>
-            <span>App · ghcr.io/larchwood/api</span>
-            <span>Deployed 42 min ago by tomasz</span>
+            <span>App</span>
+            <span className="mono hide-narrow">ghcr.io/larchwood/api:4.12.1</span>
           </>
         }
         actions={
           <>
-            <Button>Roll Back to #1481</Button>
+            <Button>
+              <Undo2 aria-hidden="true" />
+              Roll back to #1481
+            </Button>
             <Button variant="primary">
-              <RotateCcw aria-hidden="true" />
+              <RotateCw aria-hidden="true" />
               Redeploy
             </Button>
           </>
         }
       />
-      <div className={styles.mockNote}>
-        <Notice title="Static mock">{SAMPLE_NOTE}</Notice>
-      </div>
       <ResourceTabs label="api" tabs={tabsFrom(RESOURCE_TABS)} value={tab} onValueChange={setTab}>
         {(value) =>
-          value !== "overview" ? (
-            <p className={styles.panel}>This tab is designed in a later phase.</p>
+          value === "deployments" ? (
+            <DataTable
+              label="Deployments of api"
+              columns={deploymentColumns}
+              rows={deployments}
+              rowKey={(row) => row.id}
+              rowHref={() => mockRoutes.deployLog}
+              height="32rem"
+              footer={<span>{deployments.length} deploys</span>}
+            />
+          ) : value !== "overview" ? (
+            <p className={styles.panelNote}>This tab arrives in a later phase.</p>
           ) : (
-            <div className={styles.main}>
+            <div className={styles.panelStack}>
               <Notice
                 tone="pending"
                 title="A newer deploy is waiting for approval"
                 action={
-                  <Link href={"/_gallery/screens/project" as Route} className={styles.inlineLink}>
+                  <Link href={mockRoutes.project} className={buttonClass({ size: "sm" })}>
                     Review
                   </Link>
                 }
               >
-                api 4.12.1, requested by mira 7 min ago. Production deploys need one Maintainer approval.
+                Requested by mira 7 min ago · changes 2 variables
               </Notice>
-              <Section
-                id="current-deploy"
-                title="Current Deploy"
-                actions={
-                  <Link href={"/_gallery/screens/deploy-log" as Route} className={styles.inlineLink}>
-                    View Log
-                  </Link>
-                }
-              >
-                <div className={styles.main} style={{ gap: "var(--space-6)" }}>
-                  <DeployStages
-                    label="Deploy #1482 stages"
-                    stages={[
-                      { name: "Queued", tone: "success", duration: "0:02" },
-                      { name: "Build", tone: "success", duration: "1:48" },
-                      { name: "Push", tone: "success", duration: "0:21" },
-                      { name: "Roll out", tone: "success", duration: "1:12" },
-                      { name: "Healthy", tone: "success", duration: "0:30" },
-                    ]}
-                  />
-                  <DetailList
-                    columns={2}
-                    items={[
-                      { term: "Deploy", value: <Ref>#1482</Ref> },
-                      { term: "Commit", value: <span><span className="mono">9c1e4b2</span> Cache tenant lookups for 30 s</span> },
-                      { term: "Image", value: <span className="mono">ghcr.io/larchwood/api:4.12.1</span> },
-                      { term: "Took", value: <span className="mono">3m 53s</span> },
-                    ]}
-                  />
+              <div className={styles.split}>
+                <div className={styles.stack}>
+                  <Section
+                    id="current-deploy"
+                    title="Current deploy"
+                    actions={
+                      <button type="button" className={`link ${styles.linkButton}`} onClick={() => setTab("deployments")}>
+                        All deployments
+                      </button>
+                    }
+                  >
+                    <DetailList
+                      items={[
+                        {
+                          term: "Deploy",
+                          value: (
+                            <>
+                              <span>#1482</span>
+                              <span className={styles.muted}>by tomasz · 42 min ago</span>
+                            </>
+                          ),
+                        },
+                        {
+                          term: "Commit",
+                          value: (
+                            <>
+                              <Ref>9c1e4b2</Ref>
+                              <span>Cache tenant lookups for 30 s</span>
+                            </>
+                          ),
+                        },
+                        { term: "Image", value: <span className="mono">ghcr.io/larchwood/api:4.12.1</span> },
+                        { term: "Duration", value: "3m 53s" },
+                      ]}
+                    />
+                    <div className={styles.after}>
+                      <DeployStages
+                        label="Deploy #1482 stages, each as wide as it took"
+                        layout="proportional"
+                        stages={[
+                          { name: "Queued", tone: "success", duration: "0:02" },
+                          { name: "Build", tone: "success", duration: "1:48" },
+                          { name: "Push", tone: "success", duration: "0:21" },
+                          { name: "Roll out", tone: "success", duration: "1:12" },
+                          { name: "Healthy", tone: "success", duration: "0:30" },
+                        ]}
+                      />
+                    </div>
+                  </Section>
+                  <Section id="replicas" title="Replicas" description="3 of 3 ready">
+                    <DataTable label="Replicas" columns={replicaColumns} rows={replicas} rowKey={(row) => row.id} dense />
+                  </Section>
                 </div>
-              </Section>
-              <div className={styles.two}>
-                <Section id="replicas" title="Replicas">
-                  <DataTable label="Replicas" columns={replicaColumns} rows={replicas} rowKey={(row) => row.id} />
-                </Section>
-                <Section id="usage" title="Usage" description="Across all replicas, last 5 minutes.">
-                  <div className={styles.meters}>
-                    <UsageMeter label="CPU" value={38} max={100} note="Limit 1.5 cores per replica" />
-                    <UsageMeter label="Memory" value={0.9} max={1.5} unit="GB" />
-                  </div>
-                </Section>
+                <div className={styles.stack}>
+                  <Section id="usage" title="Usage" description="last 5 min">
+                    <div className={styles.usage}>
+                      <UsageMeter label="CPU" value={38} max={100} capacity="1.5 cores" />
+                      <UsageMeter label="Memory" value={0.9} max={1.5} unit="GB" />
+                    </div>
+                  </Section>
+                  <Section
+                    id="networking"
+                    title="Networking"
+                    actions={
+                      <button type="button" className={`link ${styles.linkButton}`} onClick={() => setTab("domains")}>
+                        Domains
+                      </button>
+                    }
+                  >
+                    <DetailList
+                      termWidth="6rem"
+                      items={[
+                        {
+                          term: "Public",
+                          value: (
+                            <a className="link" href="https://api.larchwood.example" rel="noreferrer">
+                              https://api.larchwood.example
+                            </a>
+                          ),
+                        },
+                        { term: "Internal", value: <span className="mono">http://api.production.internal:8080</span> },
+                        {
+                          term: "Health",
+                          value: (
+                            <span>
+                              <span className="mono">GET /healthz</span> <span className={styles.muted}>every 10 s</span>
+                            </span>
+                          ),
+                        },
+                      ]}
+                    />
+                  </Section>
+                </div>
               </div>
-              <Section id="connect" title="Connect">
-                <DetailList
-                  items={[
-                    { term: "Public", value: <Copyable value="https://api.larchwood.example" label="public URL" /> },
-                    { term: "Inside the project", value: <Copyable value="http://api.production.internal:8080" label="internal URL" /> },
-                    { term: "Health check", value: <span className="mono">GET /healthz every 10 s</span> },
-                  ]}
-                />
-              </Section>
             </div>
           )
         }

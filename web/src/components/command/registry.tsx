@@ -1,5 +1,6 @@
 "use client"
 
+import { createDialogController } from "@ui-sdk/react/dialog"
 import type { Route } from "next"
 import type { LucideIcon } from "lucide-react"
 import { createContext, use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
@@ -32,11 +33,15 @@ export interface PaletteGroup {
 type Registry = ReadonlyMap<string, PaletteGroup>
 type Register = (group: PaletteGroup) => () => void
 
+type PaletteController = ReturnType<typeof createDialogController<unknown, unknown>>
+
 const RegisterContext = createContext<Register | null>(null)
+const PaletteContext = createContext<PaletteController | null>(null)
 const GroupsContext = createContext<PaletteGroup[] | null>(null)
 
 export function CommandRegistryProvider({ children }: { children: ReactNode }) {
   const [registry, setRegistry] = useState<Registry>(() => new Map())
+  const [palette] = useState(() => createDialogController<unknown, unknown>())
 
   const register = useCallback<Register>((group) => {
     setRegistry((current) => new Map(current).set(group.id, group))
@@ -55,9 +60,11 @@ export function CommandRegistryProvider({ children }: { children: ReactNode }) {
   )
 
   return (
-    <RegisterContext value={register}>
-      <GroupsContext value={groups}>{children}</GroupsContext>
-    </RegisterContext>
+    <PaletteContext value={palette}>
+      <RegisterContext value={register}>
+        <GroupsContext value={groups}>{children}</GroupsContext>
+      </RegisterContext>
+    </PaletteContext>
   )
 }
 
@@ -75,4 +82,9 @@ export function useRegisterCommands(group: PaletteGroup | null): void {
 
 export function useCommandGroups(): PaletteGroup[] {
   return useRequired(use(GroupsContext))
+}
+
+// One palette, opened from the sidebar search, the phone bar, or code.
+export function usePaletteController(): PaletteController {
+  return useRequired(use(PaletteContext))
 }

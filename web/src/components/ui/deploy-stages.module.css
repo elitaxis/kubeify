@@ -1,6 +1,5 @@
 .stages {
   display: grid;
-  grid-template-columns: repeat(var(--stage-count), minmax(0, 1fr));
   margin: 0;
   padding: 0;
   list-style: none;
@@ -8,73 +7,119 @@
 
 .stage {
   position: relative;
-  display: grid;
-  gap: var(--space-1);
-  padding-top: var(--space-5);
-  padding-right: var(--space-3);
+  display: flex;
+  flex-direction: column;
   min-width: 0;
 }
 
-/* One baseline for every stage, at a fixed scale, so durations compare at a glance. */
-.stage::before {
-  content: "";
-  position: absolute;
-  top: 0.3125rem;
-  left: 0;
-  right: 0;
-  height: 1px;
-  background: var(--color-border-strong);
-}
-
-.stage[data-tone="success"]::before {
-  height: 2px;
-  background: var(--color-text-muted);
-}
-
-.mark {
-  position: absolute;
-  top: 0;
-  left: 0;
-  display: inline-flex;
-  padding-right: var(--space-1);
-  background: var(--color-bg);
-}
-
 .name {
-  overflow: hidden;
-  font-size: var(--text-sm);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   font-weight: var(--weight-medium);
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.stage[data-tone="idle"] .name {
-  color: var(--color-text-muted);
-}
-
 .time {
-  color: var(--color-text-muted);
+  color: var(--color-text-3);
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
+  font-size: var(--text-mono);
 }
 
-@media (max-width: 47.99rem) {
-  .stages {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-3);
-  }
+.icon {
+  width: 0.875rem !important;
+  height: 0.875rem !important;
+}
 
-  .stage {
-    padding-top: 0;
-    padding-left: var(--space-6);
-  }
+/* Steps: a ruled band, the stage that's done or running marked along its top edge. */
+.stages[data-layout="steps"] {
+  grid-template-columns: repeat(var(--stage-count), minmax(0, 1fr));
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
 
-  .stage::before {
+.stages[data-layout="steps"] .stage {
+  padding: var(--space-3) var(--space-3) var(--space-3) 0;
+}
+
+.stages[data-layout="steps"] .stage + .stage {
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--color-border);
+}
+
+.stages[data-layout="steps"] .stage::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: 0;
+  left: 0;
+  height: 2px;
+}
+
+.stages[data-layout="steps"] .stage[data-tone="success"]::before {
+  background: var(--color-ink);
+}
+
+.stages[data-layout="steps"] .stage[data-tone="progress"]::before {
+  background: var(--color-busy);
+}
+
+.stages[data-layout="steps"] .stage[data-tone="pending"]::before {
+  background: var(--color-warn);
+}
+
+.stages[data-layout="steps"] .stage[data-tone="danger"]::before {
+  background: var(--color-bad);
+}
+
+.stages[data-layout="steps"] .stage[data-tone="danger"] .name {
+  color: var(--color-bad-text);
+}
+
+.stages[data-layout="steps"] .stage[data-tone="idle"] .name {
+  color: var(--color-text-3);
+  font-weight: var(--weight-regular);
+}
+
+/* Proportional: a finished deploy, read left to right like a timeline. */
+.stages[data-layout="proportional"] {
+  grid-template-columns: var(--stage-columns);
+  column-gap: 2px;
+}
+
+.stages[data-layout="proportional"] .stage {
+  padding-top: var(--space-2);
+  border-top: 2px solid var(--color-ink);
+}
+
+.stages[data-layout="proportional"] .stage[data-tone="danger"] {
+  border-top-color: var(--color-bad);
+}
+
+.stages[data-layout="proportional"] .stage[data-tone="idle"] {
+  border-top-color: var(--color-border);
+}
+
+@media (max-width: 56.25rem) {
+  .stages[data-layout="steps"] .time {
     display: none;
   }
 
-  .mark {
-    top: 0.25rem;
+  .stages[data-layout="steps"] .stage {
+    padding-right: var(--space-2);
+  }
+
+  .stages[data-layout="steps"] .stage + .stage {
+    padding-left: var(--space-2);
+  }
+
+  .stages[data-layout="steps"] .name {
+    gap: var(--space-1);
+    font-size: var(--text-xs);
+  }
+
+  .stages[data-layout="proportional"] {
+    grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr));
+    row-gap: var(--space-3);
   }
 }

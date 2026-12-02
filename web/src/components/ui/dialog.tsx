@@ -21,7 +21,7 @@ import {
 import { useId, useState, type ReactNode } from "react"
 import { buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
-import { StatusSymbol } from "./symbol"
+import { StatusDot } from "./status"
 import styles from "./dialog.module.css"
 
 export interface TaskDialogProps {
@@ -43,8 +43,10 @@ export function TaskDialog({ trigger, title, description, children, submitLabel,
       </DialogTrigger>
       <DialogBackdrop className={styles.backdrop} />
       <DialogContent className={styles.content}>
-        <DialogTitle className={styles.title}>{title}</DialogTitle>
-        {description ? <DialogDescription className={styles.description}>{description}</DialogDescription> : null}
+        <div className={styles.header}>
+          <DialogTitle className={styles.title}>{title}</DialogTitle>
+          {description ? <DialogDescription className={styles.description}>{description}</DialogDescription> : null}
+        </div>
         <form
           className={styles.body}
           onSubmit={async (event) => {
@@ -82,19 +84,21 @@ export function DestructiveConfirm({ resourceName, resourceKind, actionLabel, co
   const hintId = useId()
   return (
     <AlertDialog onOpenChange={(open) => (open ? undefined : setTyped(""))}>
-      <AlertDialogTrigger className={buttonClass({ variant: "danger" })}>{actionLabel}</AlertDialogTrigger>
+      <AlertDialogTrigger className={buttonClass({ variant: "danger-secondary" })}>{actionLabel}</AlertDialogTrigger>
       <AlertDialogBackdrop className={styles.backdrop} />
       <AlertDialogContent className={styles.content}>
-        <AlertDialogTitle className={styles.title}>
-          {actionLabel} <span translate="no">{resourceName}</span>?
-        </AlertDialogTitle>
-        <AlertDialogDescription className={styles.description}>
-          This can’t be undone. Here’s what happens to this {resourceKind}:
-        </AlertDialogDescription>
+        <div className={styles.header}>
+          <AlertDialogTitle className={styles.title}>
+            {actionLabel} <span translate="no">{resourceName}</span>?
+          </AlertDialogTitle>
+          <AlertDialogDescription className={styles.description}>
+            This can’t be undone. Here’s what happens:
+          </AlertDialogDescription>
+        </div>
         <ul className={styles.consequences}>
           {consequences.map((item) => (
             <li key={item}>
-              <StatusSymbol tone="danger" />
+              <StatusDot tone="danger" className={styles.consequenceDot} />
               <span>{item}</span>
             </li>
           ))}

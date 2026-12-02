@@ -1,17 +1,9 @@
 "use client"
 
-import {
-  Toast,
-  ToastAction,
-  ToastClose,
-  ToastDescription,
-  ToastRegion,
-  ToastTitle,
-  createToaster,
-} from "@ui-sdk/react/toast"
+import { Toast, ToastAction, ToastClose, ToastDescription, ToastRegion, ToastTitle, createToaster } from "@ui-sdk/react/toast"
 import { X } from "lucide-react"
 import { buttonClass } from "./button"
-import { StatusSymbol, type Tone } from "./symbol"
+import { StatusDot, type Tone } from "./status"
 import styles from "./toast.module.css"
 
 // One queue for the app: notify("Deploy queued"), notify.success(...), notify.error(...).
@@ -31,9 +23,7 @@ export function ToastViewport() {
     <ToastRegion toaster={notify} className={styles.region} pendingAnnouncement="Working…">
       {(toast) => (
         <Toast className={styles.toast}>
-          <span className={styles.mark}>
-            <StatusSymbol tone={toneFor[toast.type] ?? "idle"} size="md" />
-          </span>
+          <StatusDot tone={toneFor[toast.type] ?? "idle"} className={styles.dot} />
           <div className={styles.text}>
             <ToastTitle className={styles.title} />
             <ToastDescription className={styles.description} />

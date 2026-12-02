@@ -1,48 +1,36 @@
-.banner {
-  margin-bottom: var(--space-6);
-}
-
 .toc {
-  margin-bottom: var(--space-8);
+  margin-top: 0;
 }
 
 .tocList {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1) var(--space-2);
-  margin: 0;
-  padding: 0;
+  gap: var(--space-1) var(--space-5);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
   list-style: none;
 }
 
-.tocList a {
-  display: inline-flex;
-  align-items: center;
-  height: 1.75rem;
-  padding: 0 var(--space-3);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-full);
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  text-decoration: none;
+.tocLink {
+  color: var(--color-text-2);
+  font-weight: var(--weight-medium);
 }
 
-.tocList a:hover {
-  border-color: var(--color-border-strong);
+.tocLink:hover {
   color: var(--color-text);
 }
 
 .specimens {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-8);
+  gap: var(--space-7);
 }
 
 .specimen {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-3);
   min-width: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
 }
 
 .specimenHead {
@@ -50,17 +38,21 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-1) var(--space-3);
+  margin-bottom: var(--space-4);
 }
 
 .specimenName {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
 }
 
 .specimenNote {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  color: var(--color-text-3);
+}
+
+.specimenBody {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
 }
 
 .row {
@@ -72,115 +64,147 @@
 
 .stack {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
-  max-width: 34rem;
+  min-width: 0;
 }
 
 .grid2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
-  gap: var(--space-6) var(--space-8);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-7) var(--space-8);
 }
 
 .swatches {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+  gap: var(--space-3) var(--space-5);
 }
 
 .swatch {
-  display: grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr);
+  display: flex;
   align-items: center;
   gap: var(--space-3);
+  min-width: 0;
 }
 
 .chip {
-  width: 2.25rem;
-  height: 2.25rem;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
 
 .swatchText {
   display: grid;
   min-width: 0;
-  font-size: var(--text-sm);
-  line-height: var(--leading-snug);
+  line-height: var(--leading-xs);
 }
 
-.swatchToken {
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.swatchName {
+  font-weight: var(--weight-medium);
 }
 
-.typeScale {
+.typeScale,
+.spaceScale {
   display: grid;
-  gap: var(--space-3);
+  border-top: 1px solid var(--color-border);
 }
 
-.typeRow {
+.typeRow,
+.spaceRow {
   display: grid;
-  grid-template-columns: 6rem minmax(0, 1fr);
+  grid-template-columns: 8.5rem minmax(0, 1fr);
   align-items: baseline;
   gap: var(--space-4);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.spaceRow {
+  align-items: center;
+  padding: var(--space-1) 0;
 }
 
 .typeMeta {
-  color: var(--color-text-muted);
+  color: var(--color-text-3);
   font-family: var(--font-mono);
+  font-size: var(--text-mono);
+}
+
+.spaceBar {
+  display: block;
+  height: 0.5rem;
+  background: var(--color-ink);
+}
+
+.radius {
+  display: inline-grid;
+  place-items: center;
+  width: 3rem;
+  height: 2rem;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  color: var(--color-text-3);
   font-size: var(--text-xs);
 }
 
 .legend {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
-  gap: var(--space-3) var(--space-6);
-  margin: 0;
+  gap: var(--space-2);
   padding: 0;
   list-style: none;
 }
 
-.mark {
-  width: 4rem;
-  height: 4rem;
-  color: var(--color-text);
+.frame {
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.frame > :not(:first-child) {
+  padding: 0 var(--space-6);
 }
 
 .mockList {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
   margin: 0;
   padding: 0;
+  border-top: 1px solid var(--color-border);
   list-style: none;
+}
+
+.mockList li {
+  border-bottom: 1px solid var(--color-border);
 }
 
 .mockLink {
   display: grid;
-  gap: var(--space-1);
-  height: 100%;
-  padding: var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  color: inherit;
-  text-decoration: none;
-  transition: border-color var(--duration-fast) var(--ease-out);
+  gap: 2px;
+  padding: var(--space-3) var(--space-3) var(--space-3) 0;
 }
 
-.mockLink:hover {
-  border-color: var(--color-border-strong);
+.mockLink:hover .mockTitle {
+  text-decoration: underline;
+  text-decoration-color: var(--color-border-strong);
+  text-underline-offset: 3px;
 }
 
 .mockTitle {
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-medium);
 }
 
 .mockNote {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  color: var(--color-text-2);
+}
+
+@media (max-width: 56.25rem) {
+  .grid2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .frame > :not(:first-child) {
+    padding: 0 var(--space-4);
+  }
 }

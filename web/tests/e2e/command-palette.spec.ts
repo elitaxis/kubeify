@@ -13,7 +13,7 @@ test("Ctrl+K opens the palette with the search focused", async ({ page }) => {
 })
 
 test("the trigger shows its shortcut", async ({ page }) => {
-  const trigger = page.getByRole("button", { name: /Search or jump to/ })
+  const trigger = page.getByRole("button", { name: /^Search/ })
   await expect(trigger).toHaveAttribute("aria-keyshortcuts", /Control\+K|Meta\+K/i)
   await expect(trigger.locator("kbd")).toHaveText(/Ctrl\+K|⌘K/)
 })
@@ -62,7 +62,7 @@ test("the theme page switches the theme from the keyboard", async ({ page }) => 
 })
 
 test("Escape goes back a page, clears the search, then closes and returns focus to the trigger", async ({ page }) => {
-  const trigger = page.getByRole("button", { name: /Search or jump to/ })
+  const trigger = page.getByRole("button", { name: /^Search/ })
   await trigger.click()
   await page.keyboard.type("theme")
   await page.keyboard.press("Enter")
