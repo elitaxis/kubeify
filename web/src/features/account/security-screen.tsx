@@ -79,7 +79,7 @@ export function SecurityScreen() {
             <PasswordSection account={account.data} />
             <TwoFactorSection account={account.data} run={reauth.run} onChange={onFactorChange} />
             <PasskeysSection run={reauth.run} onChange={onFactorChange} />
-            <IdentitiesSection />
+            <IdentitiesSection run={reauth.run} />
           </div>
         )}
       </AccountBody>
@@ -360,7 +360,8 @@ function RenameDialog({ passkey, onClose, onRenamed }: { passkey: PasskeyView | 
   )
 }
 
-function IdentitiesSection() {
+// Linking adds a way to sign in, so the server asks for re-authentication like other new factors.
+function IdentitiesSection({ run }: { run: ReturnType<typeof useReauth>["run"] }) {
   const identities = useApi<IdentityView[]>("/me/identities")
   const options = useApi<SignInOptions>("/auth/providers")
   const [unlinking, setUnlinking] = useState<IdentityView | null>(null)
@@ -403,9 +404,10 @@ function IdentitiesSection() {
                 key={provider.slug}
                 size="sm"
                 onClick={() =>
-                  startOAuth(provider.slug, { mode: "link", return_to: "/account/security" }).catch((caught: unknown) =>
-                    notify.error(`Couldn’t start linking ${provider.name}`, { description: errorMessage(caught) }),
-                  )
+                  run((proof) => startOAuth(provider.slug, { mode: "link", return_to: "/account/security", ...proof })).catch((caught: unknown) => {
+                    if (quiet(caught)) return
+                    notify.error(`Couldn’t start linking ${provider.name}`, { description: errorMessage(caught) })
+                  })
                 }
               >
                 <ProviderIcon kind={provider.kind} />

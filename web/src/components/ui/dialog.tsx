@@ -271,10 +271,12 @@ export interface ConfirmDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   tone?: "default" | "danger"
+  // Options that change what the confirmation does (a checkbox, say).
+  children?: ReactNode
 }
 
 // A yes/no question for actions that are easy to redo, like rotating keys or revoking an invite.
-export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default" }: ConfirmDialogProps) {
+export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default", children }: ConfirmDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogBackdrop className={styles.backdrop} />
@@ -283,6 +285,7 @@ export function ConfirmDialog({ title, description, confirmLabel, onConfirm, ope
           <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>
         </div>
+        {children ? <div className={styles.body}>{children}</div> : null}
         <AlertDialogClose
           value="confirm"
           className={buttonClass({ variant: tone === "danger" ? "danger" : "primary" })}

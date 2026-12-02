@@ -37,7 +37,7 @@ export function SidebarNav({
                   {projects.map((project) => {
                     const inside = project.paths?.includes(pathname) ?? pathname === project.href
                     return (
-                      <li key={project.name}>
+                      <li key={project.id ?? project.href}>
                         <Link href={project.href} className={styles.subLink} aria-current={inside ? "true" : undefined} onClick={onNavigate} translate="no">
                           {project.name}
                           {project.tone ? (

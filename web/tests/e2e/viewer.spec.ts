@@ -8,6 +8,7 @@ const baseURL = "http://localhost:3100"
 let projectId = ""
 let projectName = ""
 let viewerState = ""
+let viewerEmail = ""
 
 // The owner invites a Viewer through the API; the Viewer signs up with the invite.
 test.beforeAll(async ({}, testInfo) => {
@@ -19,6 +20,7 @@ test.beforeAll(async ({}, testInfo) => {
   const { items: roles } = await owner.get<{ items: { id: string; key: string }[] }>(`/orgs/${org.id}/roles`)
   const viewerRole = roles.find((role) => role.key === "viewer")!
   const email = `${unique("viewer")}@larchwood.example`
+  viewerEmail = email
   const invite = await owner.send<{ token: string }>("POST", `/orgs/${org.id}/invites`, { email, role_id: viewerRole.id, send_email: false })
   await owner.dispose()
 
@@ -70,7 +72,11 @@ test("a Viewer's settings hide what needs more access", async ({ browser }) => {
   await expect(nav.getByRole("link", { name: "Audit log" })).toHaveCount(0)
   await expect(nav.getByRole("link", { name: "Sign-in providers" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Invite member" })).toHaveCount(0)
-  await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0)
+  // Only their own row has actions, and the only one is leaving.
+  await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(1)
+  await page.getByRole("button", { name: `Actions for ${viewerEmail}` }).click()
+  await expect(page.getByRole("menuitem")).toHaveText(["Leave organization"])
+  await page.keyboard.press("Escape")
   await expect(page.getByRole("table", { name: "Pending invites" })).toHaveCount(0)
   await review(page, "viewer-members")
 
@@ -92,5 +98,22 @@ test("a Viewer's settings hide what needs more access", async ({ browser }) => {
   await page.keyboard.press("Control+k")
   await page.keyboard.type("audit")
   await expect(page.getByRole("dialog", { name: "Command palette" }).getByText("No matching commands.")).toBeVisible()
+  await page.context().close()
+})
+
+// Members without member:manage can still leave (the server keeps the last-owner rule).
+test("a Viewer can leave the organization", async ({ browser }) => {
+  const page = await asViewer(browser)
+  await page.goto("/settings/members")
+  await settledPage(page)
+  await page.getByRole("button", { name: `Actions for ${viewerEmail}` }).click()
+  await page.getByRole("menuitem", { name: "Leave organization" }).click()
+  const confirm = page.getByRole("alertdialog")
+  await expect(confirm.getByText("Your Viewer role at the organization is taken away right away.")).toBeVisible()
+  await confirm.getByRole("textbox").fill(viewerEmail)
+  await confirm.getByRole("button", { name: "Leave organization" }).click()
+  await expect(page.getByText("You left")).toBeVisible()
+  const viewer = Api.forPage(page)
+  await expect.poll(async () => (await viewer.get<{ items: unknown[] }>("/orgs")).items.length).toBe(0)
   await page.context().close()
 })

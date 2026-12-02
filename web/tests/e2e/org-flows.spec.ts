@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises"
 import { expect, test, type Page } from "@playwright/test"
 import { unique } from "./support/backend"
 import { review, settledPage } from "./support/ui"
@@ -148,16 +149,78 @@ test("the audit log shows those actions, with a diff for each", async ({ page })
 
 })
 
-test("exporting the filtered audit log downloads a CSV", async ({ page }) => {
-  test.fail(true, "Backend bug: GET .../audit/export panics (futures unfold polled after completion) when the response is compressed, which browsers always request")
-  test.setTimeout(20_000)
+async function exportAudit(page: Page, format: "CSV" | "NDJSON"): Promise<{ url: string; name: string; text: string }> {
   await page.goto("/settings/audit")
   await settledPage(page)
+  // The filter applies after a short debounce; export once the list has reloaded with it.
+  const filtered = page.waitForResponse((response) => /\/audit\?.*action=environment/.test(response.url()))
   await page.getByRole("searchbox", { name: "Filter by action" }).fill("environment.*")
+  await filtered
   await page.getByRole("button", { name: "Export" }).click()
   const download = page.waitForEvent("download", { timeout: 10_000 })
-  await page.getByRole("menuitem", { name: "CSV" }).click()
+  await page.getByRole("menuitem", { name: format }).click()
   const file = await download
-  expect(file.url()).toMatch(/\/api\/v1\/orgs\/[0-9a-f-]+\/audit\/export\?.*action=environment.*format=csv/)
-  expect(file.suggestedFilename()).toMatch(/^kubeify-audit-.*\.csv$/)
+  // Browsers ask for a compressed response; the whole stream must arrive.
+  expect(await file.failure()).toBeNull()
+  return { url: file.url(), name: file.suggestedFilename(), text: await readFile(await file.path(), "utf8") }
+}
+
+test("exporting the filtered audit log downloads a CSV", async ({ page }) => {
+  test.setTimeout(30_000)
+  const { url, name, text } = await exportAudit(page, "CSV")
+  expect(url).toMatch(/\/api\/v1\/orgs\/[0-9a-f-]+\/audit\/export\?.*action=environment.*format=csv/)
+  expect(name).toMatch(/^kubeify-audit-.*\.csv$/)
+  const [header, ...rows] = parseCsv(text)
+  expect(header?.slice(0, 3)).toEqual(["id", "occurred_at", "org_id"])
+  const action = header!.indexOf("action")
+  expect(rows.length).toBeGreaterThanOrEqual(3)
+  for (const row of rows) {
+    expect(row).toHaveLength(header!.length)
+    expect(row[action]).toMatch(/^environment\./)
+  }
+  expect(rows.some((row) => row[action] === "environment.update")).toBe(true)
+})
+
+// RFC 4180: quoted cells may hold commas, quotes ("") and line breaks.
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ""
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!
+    if (quoted) {
+      if (char === '"' && text[i + 1] === '"') {
+        cell += '"'
+        i++
+      } else if (char === '"') quoted = false
+      else cell += char
+    } else if (char === '"') quoted = true
+    else if (char === ",") {
+      row.push(cell)
+      cell = ""
+    } else if (char === "\r" && text[i + 1] === "\n") {
+      row.push(cell)
+      rows.push(row)
+      row = []
+      cell = ""
+      i++
+    } else cell += char
+  }
+  if (cell || row.length) rows.push([...row, cell])
+  return rows
+}
+
+test("exporting the filtered audit log downloads NDJSON", async ({ page }) => {
+  test.setTimeout(30_000)
+  const { url, name, text } = await exportAudit(page, "NDJSON")
+  expect(url).toMatch(/format=ndjson/)
+  expect(name).toMatch(/^kubeify-audit-.*\.ndjson$/)
+  const events = text
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { action: string; target: { label: string } })
+  expect(events.length).toBeGreaterThanOrEqual(3)
+  for (const event of events) expect(event.action).toMatch(/^environment\./)
+  expect(events.some((event) => event.action === "environment.update")).toBe(true)
 })
