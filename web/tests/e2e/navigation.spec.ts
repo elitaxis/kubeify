@@ -49,7 +49,6 @@ test("the page has one main and a named navigation; phones add one banner", asyn
 
 test("empty states offer one unavailable primary action and say why", async ({ page }) => {
   for (const [path, action] of [
-    ["/projects", "New project"],
     ["/servers", "Add server"],
     ["/backups", "Add destination"],
   ] as const) {

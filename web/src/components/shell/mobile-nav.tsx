@@ -39,7 +39,7 @@ export function MobileNav({ workspace }: { workspace?: Workspace }) {
         <SidebarNav label="Main" workspace={workspace} onNavigate={() => setOpen(false)} />
         <div className={styles.sidebarFooter}>
           {workspace ? null : <ApiStatus className={styles.api} />}
-          <UserArea account={workspace?.account} />
+          <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} onNavigate={() => setOpen(false)} />
         </div>
       </DrawerContent>
     </Drawer>

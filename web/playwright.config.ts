@@ -1,7 +1,9 @@
 import { defineConfig, devices } from "@playwright/test"
+import { ownerStatePath } from "./tests/e2e/support/backend"
 
 const port = Number(process.env.E2E_PORT ?? 3100)
-const baseURL = `http://127.0.0.1:${port}`
+// localhost, not 127.0.0.1: passkeys need a domain name, and the server's public URL uses it.
+const baseURL = `http://localhost:${port}`
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -9,17 +11,31 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
+  // Flows run axe in both themes and capture four screenshots per screen.
+  timeout: 90_000,
+  // The real API runs against a throwaway Postgres container (scripts/e2e-backend.mjs).
+  globalSetup: "./tests/e2e/support/global-setup.ts",
+  globalTeardown: "./tests/e2e/support/global-teardown.ts",
   use: {
     baseURL,
     trace: "retain-on-failure",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } } }],
+  projects: [
+    // First run: setup in the UI, TOTP enrollment and sign-in with it. Leaves a signed-in owner session behind.
+    { name: "first-run", testMatch: /first-run\.setup\.ts$/, use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } } },
+    {
+      name: "chromium",
+      dependencies: ["first-run"],
+      testIgnore: /first-run\.setup\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+  ],
   webServer: {
     // The suite also covers the design gallery, which only exists in builds made with KUBEIFY_GALLERY=1.
-    command: process.env.E2E_SKIP_BUILD ? "node scripts/serve.mjs" : "KUBEIFY_GALLERY=1 pnpm build && node scripts/serve.mjs",
-    url: `${baseURL}/projects`,
-    env: { PORT: String(port), HOSTNAME: "127.0.0.1", NEXT_TELEMETRY_DISABLED: "1", KUBEIFY_GALLERY: "1" },
+    command: process.env.E2E_SKIP_BUILD ? "node scripts/e2e-serve.mjs" : "KUBEIFY_GALLERY=1 pnpm build && node scripts/e2e-serve.mjs",
+    url: `${baseURL}/login`,
+    env: { PORT: String(port), NEXT_TELEMETRY_DISABLED: "1", KUBEIFY_GALLERY: "1" },
     reuseExistingServer: !process.env.CI,
-    timeout: 180_000,
+    timeout: 240_000,
   },
 })

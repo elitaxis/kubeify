@@ -10,6 +10,7 @@ import styles from "./data-table.module.css"
 
 export interface Column<T> {
   key: string
+  // Empty for a column of row actions; it's announced as "Actions".
   header: string
   cell: (row: T) => ReactNode
   sortValue?: (row: T) => string | number
@@ -38,6 +39,8 @@ export interface DataTableProps<T> {
   dense?: boolean
   // Makes each row open a page: the first cell becomes a link that covers the row.
   rowHref?: (row: T) => Route | undefined
+  // Makes each row open something in place (a drawer, a dialog): the first cell becomes a button.
+  onRowSelect?: (row: T) => void
 }
 
 // A name with a quieter line under it, like an image or a repository.
@@ -96,6 +99,7 @@ export function DataTable<T>({
   footer,
   dense = false,
   rowHref,
+  onRowSelect,
 }: DataTableProps<T>) {
   const [sort, setSort] = useState(defaultSort)
   const sorted = useMemo(() => {
@@ -150,7 +154,8 @@ export function DataTable<T>({
   const bottomSpace = isVirtual && last ? Math.max(0, virtual.size() - (last.start + last.size)) : 0
   const style = height ? ({ "--table-height": height } as CSSProperties) : undefined
 
-  const columnCount = columns.length + (rowHref ? 1 : 0)
+  const linked = Boolean(rowHref || onRowSelect)
+  const columnCount = columns.length + (linked ? 1 : 0)
 
   return (
     <div className={styles.root}>
@@ -184,13 +189,15 @@ export function DataTable<T>({
                         {column.header}
                         {active && sort.direction === "descending" ? <ArrowDown aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
                       </button>
-                    ) : (
+                    ) : column.header ? (
                       column.header
+                    ) : (
+                      <span className="visually-hidden">Actions</span>
                     )}
                   </th>
                 )
               })}
-              {rowHref ? (
+              {linked ? (
                 <th scope="col" className={`${styles.th} ${styles.chevron}`} data-optional="">
                   <span className="visually-hidden">Open</span>
                 </th>
@@ -206,7 +213,7 @@ export function DataTable<T>({
                       <Skeleton width={index % 2 ? "60%" : "80%"} />
                     </td>
                   ))}
-                  {rowHref ? <td className={styles.td} data-optional="" /> : null}
+                  {linked ? <td className={styles.td} data-optional="" /> : null}
                 </tr>
               ))
             ) : sorted.length === 0 ? (
@@ -224,8 +231,9 @@ export function DataTable<T>({
                 ) : null}
                 {visible.map(({ row, index }) => {
                   const href = rowHref?.(row)
+                  const selectable = !href && onRowSelect !== undefined
                   return (
-                    <tr key={rowKey(row)} className={styles.row} data-linked={href ? "" : undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
+                    <tr key={rowKey(row)} className={styles.row} data-linked={href || selectable ? "" : undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
                       {columns.map((column, columnIndex) => {
                         const Cell = columnIndex === 0 ? "th" : "td"
                         const content = column.cell(row)
@@ -243,15 +251,19 @@ export function DataTable<T>({
                               <Link href={href} className={styles.rowLink}>
                                 {content}
                               </Link>
+                            ) : columnIndex === 0 && selectable ? (
+                              <button type="button" className={`${styles.rowLink} ${styles.rowButton}`} onClick={() => onRowSelect(row)}>
+                                {content}
+                              </button>
                             ) : (
                               content
                             )}
                           </Cell>
                         )
                       })}
-                      {rowHref ? (
+                      {linked ? (
                         <td className={`${styles.td} ${styles.chevron}`} data-optional="">
-                          {href ? <ChevronRight aria-hidden="true" /> : null}
+                          {href || selectable ? <ChevronRight aria-hidden="true" /> : null}
                         </td>
                       ) : null}
                     </tr>

@@ -100,10 +100,12 @@ Light, dark and system. The choice is stored in `localStorage` (`kubeify-color-s
 
 ## Shell
 
-- **Sidebar** (`--color-bg-sunken`, hairline right edge): the org switcher (a ui-sdk Menu; until orgs exist the real app shows the Kubeify mark and name instead), the search button that opens the command palette (Cmd/Ctrl+K), the four sections (Projects, Servers, Backups, Settings) with 16px icons, Projects' nested project list with a dot only on projects that need a look, a server count, and the account at the bottom (until accounts exist: "Not signed in", plus the API connection status).
+- **Sidebar** (`--color-bg-sunken`, hairline right edge): the org (a plain link with the mark while the person belongs to one org; a ui-sdk Menu switcher once there are two or more, per D4), the search button that opens the command palette (Cmd/Ctrl+K), the four sections (Projects, Servers, Backups, Settings) with 16px icons, Projects' nested project list from the API with a dot only on projects that need a look, a server count, and the signed-in account at the bottom as a menu (Account, Security, Sign out).
 - **Topbar:** rendered by `PageHeader` as the first thing in `main`: breadcrumbs on the left (protected environments carry a lock), optional `topbarEnd` on the right.
 - **Phones (<900px):** a sticky 48px bar with the mark and org, a search button and a menu button that opens the sidebar as a drawer. Page head actions go full width; optional table columns and meta drop.
-- The shell takes an optional `workspace` (org, orgs, projects, server count, account). The real app passes nothing; the gallery's screen mocks pass sample data through `app/(mock)/layout.gallery.tsx`.
+- The shell takes an optional `workspace` (org, orgs, projects, server count, account, `onSelectOrg`, `onSignOut`) and `commands` (palette registrations). The real app's `AppFrame` checks the session, loads the org, permissions and projects, and passes them in through `LiveShell`; the gallery's screen mocks pass sample data through `app/(mock)/layout.gallery.tsx`, and the kit page renders the bare shell.
+- **Settings and Account** pages put their own navigation in the page body, under the page head: a 200px list on the left (groups: Organization, Instance for instance admins only, This browser), content on the right (`SubnavBody`). On phones the list shows only on the section's index page; deeper pages lead back through the breadcrumb.
+- **Auth screens** (setup, sign-in, second factor, sign-up, reset, verify, invite) use the centered 360px column from the sign-in mock, `--text-xl` titles and `lg` controls, with the version in the footer.
 
 ## Component kit
 
@@ -135,6 +137,11 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `Copyable`, `Ref` | `copyable.tsx` | Values people copy (IDs, URLs, join commands), inline or as a block; `Ref` for a short mono reference like a commit. |
 | `SecretValue` | `secret-value.tsx` | Masked secrets revealed through a server call, hidden again after 30 s. |
 | `Hint` | `tooltip.tsx` | A short tooltip with the action's shortcut. |
+| `ActionMenu` | `action-menu.tsx` | A row's secondary actions behind one ghost "More actions" button named after the row ("Actions for production"). Destructive items are red and separated; each opens its confirm. |
+| `SidePanel` | `side-panel.tsx` | A drawer from the end edge for the details of one row (an audit entry), beside the list it came from. |
+| `CodeField` | `forms.tsx` | A one-time code (TOTP): one native input drawn as six slots, so paste and autofill work; `onComplete` verifies as soon as the last digit is in. |
+| `CheckboxField`, `RadioField` | `forms.tsx` | A checkbox with a label and an optional description line (mono for permission names; `"indeterminate"` for a group's select-all); a few options, all visible, each with a line of explanation. |
+| `ConfirmDialog` | `dialog.tsx` | A yes/no question for actions that are easy to redo (rotating keys, signing out sessions). Anything that deletes uses `DestructiveConfirm`. |
 
 ### API changes in this redesign
 
@@ -149,6 +156,13 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - `ActivityEntry.tone` is optional. `AppShell` takes an optional `workspace`. `CommandPalette` is now the dialog only; `CommandPaletteTrigger` (`variant="sidebar" | "icon"`) opens it through the controller from `usePaletteController()`.
 - New: `EnvironmentBand`, `Tag`, `ChangeList`.
 
+### API changes in Phase 1
+
+- `TaskDialog`: the trigger is optional (open it with `open`/`onOpenChange` from a menu item); `onSubmit` may return `false` to stay open, and a thrown error shows above the buttons in plain language; `submitDisabled`, `size="lg"`, and `footer` (a result step, usually `DialogDone`).
+- `DestructiveConfirm`: `description` (soft deletes say how to get it back instead of "can't be undone"), `trigger={false}` with `open`/`onOpenChange`, `triggerLabel`, `triggerSize`, and `disabledReason` (a disabled trigger with the reason beside it). A failed confirm keeps the dialog open and shows the error.
+- `DataTable`: `onRowSelect` makes the first cell a button covering the row, for rows that open a `SidePanel` instead of a page.
+- `Workspace`: `orgs` takes `{ id, name }` objects as well as strings; new `currentOrgId`, `onSelectOrg`, `onSignOut`. `AppShell`: new `commands`.
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -156,8 +170,9 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 3. If there's a main subject and context about it, use a main column and the 360px aside (`grid-template-columns: minmax(0, 1fr) var(--aside-width)`, gap 48), stacking below 1180px.
 4. Lists are `DataTable` (add `rowHref` when a row opens a page); facts are `DetailList`; state is `Status`; usage is `UsageMeter`.
 5. Frame only what is one object: an approval, a notice, a log, a terminal, a diff.
-6. Empty: `EmptyState` with one primary action and, if it can't work yet, the reason. Loading: `SkeletonLines` or the table's `loading`. Errors: a `Notice` with tone `danger` and a "Try again" action.
-7. Check it at 390px, in both themes, with the keyboard, and with `pnpm test:e2e` (axe runs on every page in both themes).
+6. Empty: `EmptyState` with one primary action and, if it can't work yet, the reason. Loading: `SkeletonLines` or the table's `loading`. Errors: a `Notice` with tone `danger` and a "Try again" action (`LoadError`).
+7. Permissions: ask `usePermissions({ orgId, projectId })` (from `GET /me/permissions`) and hide actions the person can't take. When hiding would confuse (a form they can read but not change), show it disabled with a one-line reason instead. The API enforces everything regardless.
+8. Check it at 390px, in both themes, with the keyboard, and with `pnpm test:e2e` (axe runs on every page in both themes).
 
 ## Design gallery (development only)
 
@@ -165,4 +180,4 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ## Screenshots
 
-`pnpm test:e2e` writes screenshots to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.
+`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.

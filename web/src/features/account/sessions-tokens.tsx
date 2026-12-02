@@ -1,0 +1,342 @@
+"use client"
+
+import { Plus } from "lucide-react"
+import { useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { Copyable } from "@/components/ui/copyable"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { ConfirmDialog, DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
+import { Tag } from "@/components/ui/environment-band"
+import { EmptyState } from "@/components/ui/empty-state"
+import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { PermissionChecklist } from "@/features/settings/permissions"
+import { AccountBody } from "@/features/settings/settings-body"
+import { LoadError } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import type { ApiTokenView, CreatedToken, PermissionCatalog, SessionInfo } from "@/lib/api/types"
+import { useApi } from "@/lib/data"
+import { describeUserAgent, formatDate, formatRelative, plural } from "@/lib/format"
+import { useSession, useSignedInUser } from "@/lib/session"
+import screen from "@/features/shared/screens.module.css"
+
+const accountTrail = [{ label: "Account", href: "/account" as const }]
+
+const methodLabels: Record<string, string> = {
+  password: "Password",
+  totp: "Authenticator app",
+  passkey: "Passkey",
+  recovery_code: "Recovery code",
+  oauth: "Provider",
+  setup_token: "Setup",
+}
+
+export function SessionsScreen() {
+  const sessions = useApi<SessionInfo[]>("/me/sessions")
+  const { signOut } = useSession()
+  const [confirm, setConfirm] = useState<"others" | "all" | null>(null)
+  const list = sessions.data ?? []
+  const others = list.filter((item) => !item.current).length
+
+  const columns: Column<SessionInfo>[] = [
+    {
+      key: "device",
+      header: "Device",
+      cell: (row) => (
+        <StackedCell
+          primary={
+            <span className={screen.inlineName}>
+              {describeUserAgent(row.user_agent)}
+              {row.current ? <Tag>This browser</Tag> : null}
+            </span>
+          }
+          secondary={row.ip ?? undefined}
+          mono
+        />
+      ),
+      sortValue: (row) => (row.current ? "0" : `1${row.last_seen_at}`),
+    },
+    { key: "methods", header: "Signed in with", cell: (row) => row.auth_methods.map((method) => methodLabels[method] ?? method).join(" + "), muted: true, hideOnNarrow: true },
+    { key: "seen", header: "Last active", cell: (row) => (row.current ? "Now" : formatRelative(row.last_seen_at)), sortValue: (row) => row.last_seen_at, muted: true },
+    { key: "created", header: "Signed in", cell: (row) => formatDate(row.created_at), muted: true, hideOnNarrow: true },
+    {
+      key: "revoke",
+      header: "",
+      align: "end",
+      cell: (row) =>
+        row.current ? null : (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={`Sign out ${describeUserAgent(row.user_agent)}${row.ip ? ` at ${row.ip}` : ""}`}
+            onClick={async () => {
+              try {
+                await api.delete(`/me/sessions/${row.id}`)
+                notify.success("Signed out that session")
+                await sessions.reload()
+              } catch (caught) {
+                notify.error("Couldn’t sign it out", { description: errorMessage(caught) })
+              }
+            }}
+          >
+            Sign out
+          </Button>
+        ),
+    },
+  ]
+
+  return (
+    <>
+      <PageHeader
+        title="Sessions"
+        trail={accountTrail}
+        meta={sessions.data ? <span>{plural(list.length, "active session")}</span> : undefined}
+        actions={
+          others > 0 ? (
+            <Button variant="danger-secondary" onClick={() => setConfirm("others")}>
+              Sign out other sessions
+            </Button>
+          ) : undefined
+        }
+      />
+      <AccountBody>
+        {sessions.error ? (
+          <LoadError error={sessions.error} onRetry={() => sessions.reload()} what="sessions" />
+        ) : (
+          <DataTable label="Sessions" columns={columns} rows={list} rowKey={(row) => row.id} loading={!sessions.data} defaultSort={{ key: "device", direction: "ascending" }} />
+        )}
+        <Section id="everywhere" title="Sign out everywhere" description="Ends every session, including this one." layout="aside">
+          <div>
+            <Button variant="danger-secondary" onClick={() => setConfirm("all")}>
+              Sign out everywhere
+            </Button>
+          </div>
+        </Section>
+      </AccountBody>
+      <ConfirmDialog
+        open={confirm !== null}
+        onOpenChange={(open) => (open ? undefined : setConfirm(null))}
+        tone="danger"
+        title={confirm === "all" ? "Sign out everywhere?" : "Sign out other sessions?"}
+        description={confirm === "all" ? "Every browser, including this one, has to sign in again. API tokens keep working." : `${plural(others, "other session")} will have to sign in again. This browser stays signed in.`}
+        confirmLabel={confirm === "all" ? "Sign out everywhere" : "Sign out others"}
+        onConfirm={async () => {
+          const all = confirm === "all"
+          const result = await api.post<{ revoked: number }>("/me/sessions/revoke-all", { keep_current: !all })
+          if (all) {
+            await signOut().catch(() => undefined)
+            return
+          }
+          notify.success(result.revoked === 1 ? "Signed out 1 session" : `Signed out ${result.revoked} sessions`)
+          await sessions.reload()
+        }}
+      />
+    </>
+  )
+}
+
+export function TokensScreen() {
+  const tokens = useApi<ApiTokenView[]>("/me/tokens")
+  const [creating, setCreating] = useState(false)
+  const [revoking, setRevoking] = useState<ApiTokenView | null>(null)
+  const list = tokens.data ?? []
+  const active = list.filter((item) => item.status === "active")
+
+  const columns: Column<ApiTokenView>[] = [
+    { key: "name", header: "Name", cell: (row) => <StackedCell primary={row.name} secondary={`${row.prefix}…`} mono />, sortValue: (row) => row.name },
+    {
+      key: "scopes",
+      header: "Scopes",
+      cell: (row) => [plural(row.permissions.length, "permission"), row.instance_permissions.length ? `${row.instance_permissions.length} instance` : null].filter(Boolean).join(", "),
+      muted: true,
+      hideOnNarrow: true,
+    },
+    {
+      key: "status",
+      header: "Status",
+      cell: (row) =>
+        row.status === "active" ? (
+          <Status tone="success" label={`Expires ${formatDate(row.expires_at)}`} />
+        ) : (
+          <Status tone="idle" label={row.status === "expired" ? "Expired" : row.status === "revoked" ? "Revoked" : row.status} />
+        ),
+      sortValue: (row) => row.expires_at,
+    },
+    { key: "used", header: "Last used", cell: (row) => (row.last_used_at ? formatRelative(row.last_used_at) : "Never"), muted: true, hideOnNarrow: true },
+    {
+      key: "revoke",
+      header: "",
+      align: "end",
+      cell: (row) =>
+        row.status === "active" ? (
+          <Button size="sm" variant="ghost" onClick={() => setRevoking(row)} aria-label={`Revoke ${row.name}`}>
+            Revoke
+          </Button>
+        ) : null,
+    },
+  ]
+
+  return (
+    <>
+      <PageHeader
+        title="API tokens"
+        trail={accountTrail}
+        meta={tokens.data ? <span>{plural(active.length, "active token")}</span> : undefined}
+        actions={
+          list.length > 0 ? (
+            <Button variant="primary" onClick={() => setCreating(true)}>
+              <Plus aria-hidden="true" />
+              Create token
+            </Button>
+          ) : undefined
+        }
+      />
+      <AccountBody>
+        {tokens.error ? (
+          <LoadError error={tokens.error} onRetry={() => tokens.reload()} what="API tokens" />
+        ) : tokens.data && list.length === 0 ? (
+          <EmptyState id="tokens-empty" title="No API tokens" action={{ label: "Create token", onAction: () => setCreating(true) }}>
+            Tokens let the CLI and scripts act as you, limited to the scopes you pick.
+          </EmptyState>
+        ) : (
+          <DataTable label="API tokens" columns={columns} rows={list} rowKey={(row) => row.id} loading={!tokens.data} />
+        )}
+      </AccountBody>
+      <CreateTokenDialog open={creating} onOpenChange={setCreating} onCreated={() => tokens.reload()} />
+      {revoking ? (
+        <DestructiveConfirm
+          trigger={false}
+          open
+          onOpenChange={(open) => (open ? undefined : setRevoking(null))}
+          resourceName={revoking.name}
+          resourceKind="token"
+          actionLabel="Revoke token"
+          consequences={["Anything using it gets 401 Unauthorized from now on."]}
+          onConfirm={async () => {
+            await api.delete(`/me/tokens/${revoking.id}`)
+            notify.success(`Revoked ${revoking.name}`)
+            await tokens.reload()
+          }}
+        />
+      ) : null}
+    </>
+  )
+}
+
+const expiries = [
+  { value: "7", label: "7 days" },
+  { value: "30", label: "30 days" },
+  { value: "90", label: "90 days" },
+  { value: "365", label: "1 year" },
+]
+
+function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => void }) {
+  const user = useSignedInUser()
+  const catalog = useApi<PermissionCatalog>(open ? "/permissions" : null)
+  const [name, setName] = useState("")
+  const [days, setDays] = useState("30")
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [instance, setInstance] = useState<Set<string>>(new Set())
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [created, setCreated] = useState<CreatedToken | null>(null)
+  const instancePermissions = useMemo(
+    () => (catalog.data?.instance_permissions ?? []).map((item) => ({ name: item.name, description: item.description, level: "org" as const, owner_only: false })),
+    [catalog.data],
+  )
+
+  const reset = () => {
+    setName("")
+    setDays("30")
+    setSelected(new Set())
+    setInstance(new Set())
+    setErrors({})
+    setCreated(null)
+  }
+
+  const token = created as (CreatedToken & { token?: string }) | null
+
+  return (
+    <TaskDialog
+      size="lg"
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) reset()
+        onOpenChange(next)
+      }}
+      title={token ? "Token created" : "Create API token"}
+      description={token ? undefined : "It acts as you, limited to these scopes and never more than you hold."}
+      submitLabel="Create token"
+      footer={token ? <DialogDone /> : undefined}
+      onSubmit={async () => {
+        setErrors({})
+        if (selected.size === 0 && instance.size === 0) {
+          setErrors({ permissions: "Pick at least one scope." })
+          return false
+        }
+        try {
+          const result = await api.post<CreatedToken>("/me/tokens", {
+            name: name.trim(),
+            permissions: [...selected].sort(),
+            instance_permissions: [...instance].sort(),
+            expires_in_days: Number(days),
+          })
+          setCreated(result)
+          onCreated()
+          return false
+        } catch (caught) {
+          const byField = fieldErrors(caught)
+          setErrors(byField)
+          if (Object.keys(byField).length > 0) return false
+          throw caught
+        }
+      }}
+    >
+      {token ? (
+        <>
+          <Notice tone="warning" title="Copy it now. You won’t see it again." />
+          <FormField label={token.name}>
+            <Copyable variant="block" label="API token" value={token.token ?? ""} />
+          </FormField>
+          <p className={screen.note}>
+            Use it as <span className="mono">Authorization: Bearer …</span>. It expires {formatDate(token.expires_at)}.
+          </p>
+        </>
+      ) : (
+        <>
+          <div className={screen.split}>
+            <FormField label="Name" error={errors.name}>
+              <TextInput name="token-name" required placeholder="ci-deploy" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
+            </FormField>
+            <FormField label="Expires after" error={errors.expires_in_days}>
+              <SelectInput options={expiries} value={days} onValueChange={(value) => setDays(value ?? "30")} name="token-expiry" />
+            </FormField>
+          </div>
+          <div>
+            <p className={screen.legend}>Scopes</p>
+            {errors.permissions ? (
+              <p className={screen.errorBlock} role="alert">
+                {errors.permissions}
+              </p>
+            ) : null}
+            {catalog.error ? (
+              <LoadError error={catalog.error} onRetry={() => catalog.reload()} what="permissions" />
+            ) : (
+              <PermissionChecklist permissions={(catalog.data?.permissions ?? []).filter((item) => !item.owner_only)} selected={selected} onChange={setSelected} />
+            )}
+          </div>
+          {user.instance_admin && instancePermissions.length > 0 ? (
+            <div>
+              <p className={screen.legend}>Instance scopes</p>
+              <PermissionChecklist permissions={instancePermissions} selected={instance} onChange={setInstance} />
+            </div>
+          ) : null}
+        </>
+      )}
+    </TaskDialog>
+  )
+}

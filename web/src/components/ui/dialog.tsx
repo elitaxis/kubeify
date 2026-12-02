@@ -19,53 +19,127 @@ import {
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
 import { useId, useState, type ReactNode } from "react"
+import { errorMessage } from "@/lib/api/messages"
 import { buttonClass, type ButtonVariant } from "./button"
 import { FormField, TextInput } from "./forms"
 import { StatusDot } from "./status"
 import styles from "./dialog.module.css"
 
+export interface DialogTriggerSpec {
+  label: ReactNode
+  variant?: ButtonVariant
+  size?: "sm" | "md"
+  ariaLabel?: string
+}
+
 export interface TaskDialogProps {
-  trigger: { label: ReactNode; variant?: ButtonVariant; ariaLabel?: string }
+  // Leave out the trigger to open the dialog from elsewhere (a menu item) with `open`.
+  trigger?: DialogTriggerSpec
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
   title: string
   description?: ReactNode
   children: ReactNode
   submitLabel: string
-  onSubmit?: () => void | Promise<void>
+  // Return false (or throw) to keep the dialog open; a thrown error is shown above the buttons.
+  onSubmit?: () => void | boolean | Promise<void | boolean>
+  submitDisabled?: boolean
+  // Replaces the Cancel/submit buttons, for a result step ("Done").
+  footer?: ReactNode
+  size?: "md" | "lg"
 }
 
 // A focused task over the page: a form with one clear submit. Prefer inline editing when it fits.
-export function TaskDialog({ trigger, title, description, children, submitLabel, onSubmit }: TaskDialogProps) {
-  const [open, setOpen] = useState(false)
+export function TaskDialog({
+  trigger,
+  open: openProp,
+  onOpenChange,
+  title,
+  description,
+  children,
+  submitLabel,
+  onSubmit,
+  submitDisabled = false,
+  footer,
+  size = "md",
+}: TaskDialogProps) {
+  const [ownOpen, setOwnOpen] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const open = openProp ?? ownOpen
+  const setOpen = (next: boolean) => {
+    if (!next && pending) return
+    if (next) setError(null)
+    setOwnOpen(next)
+    onOpenChange?.(next)
+  }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger className={buttonClass({ variant: trigger.variant ?? "secondary" })} aria-label={trigger.ariaLabel}>
-        {trigger.label}
-      </DialogTrigger>
+      {trigger ? (
+        <DialogTrigger className={buttonClass({ variant: trigger.variant ?? "secondary", size: trigger.size })} aria-label={trigger.ariaLabel}>
+          {trigger.label}
+        </DialogTrigger>
+      ) : null}
       <DialogBackdrop className={styles.backdrop} />
-      <DialogContent className={styles.content}>
+      <DialogContent className={styles.content} data-size={size}>
         <div className={styles.header}>
           <DialogTitle className={styles.title}>{title}</DialogTitle>
           {description ? <DialogDescription className={styles.description}>{description}</DialogDescription> : null}
         </div>
         <form
           className={styles.body}
+          noValidate={false}
           onSubmit={async (event) => {
             event.preventDefault()
-            await onSubmit?.()
-            setOpen(false)
+            if (pending || footer) return
+            setPending(true)
+            setError(null)
+            try {
+              const result = await onSubmit?.()
+              setPending(false)
+              if (result !== false) {
+                setOwnOpen(false)
+                onOpenChange?.(false)
+              }
+            } catch (caught) {
+              setPending(false)
+              setError(errorMessage(caught))
+            }
           }}
         >
           {children}
+          {error ? (
+            <p className={styles.error} role="alert">
+              {error}
+            </p>
+          ) : null}
           <div className={styles.footer}>
-            <DialogClose className={buttonClass({ variant: "secondary" })}>Cancel</DialogClose>
-            <button type="submit" className={buttonClass({ variant: "primary" })}>
-              {submitLabel}
-            </button>
+            {footer ?? (
+              <>
+                <DialogClose className={buttonClass({ variant: "secondary" })} disabled={pending}>
+                  Cancel
+                </DialogClose>
+                <button
+                  type="submit"
+                  className={buttonClass({ variant: "primary" })}
+                  disabled={submitDisabled || pending}
+                  aria-busy={pending || undefined}
+                  data-pending={pending || undefined}
+                >
+                  {submitLabel}
+                </button>
+              </>
+            )}
           </div>
         </form>
       </DialogContent>
     </Dialog>
   )
+}
+
+// A plain Close button for a TaskDialog footer.
+export function DialogDone({ label = "Done", variant = "primary" }: { label?: string; variant?: ButtonVariant }) {
+  return <DialogClose className={buttonClass({ variant })}>{label}</DialogClose>
 }
 
 export interface DestructiveConfirmProps {
@@ -75,25 +149,67 @@ export interface DestructiveConfirmProps {
   actionLabel: string
   consequences: readonly string[]
   onConfirm: () => void | Promise<void>
+  // Defaults to "This can’t be undone." Soft deletes say how to get it back instead.
+  description?: ReactNode
+  // Leave out the trigger (open it with `open`) when a menu item starts it.
+  trigger?: boolean
+  triggerLabel?: string
+  triggerSize?: "sm" | "md"
+  // A disabled trigger with the reason beside it, when the action can't run right now.
+  disabledReason?: string
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }
 
 // Deleting, wiping or detaching production things: the person types the name to arm the button.
-export function DestructiveConfirm({ resourceName, resourceKind, actionLabel, consequences, onConfirm }: DestructiveConfirmProps) {
+export function DestructiveConfirm({
+  resourceName,
+  resourceKind,
+  actionLabel,
+  consequences,
+  onConfirm,
+  description = "This can’t be undone. Here’s what happens:",
+  trigger = true,
+  triggerLabel,
+  triggerSize,
+  disabledReason,
+  open,
+  onOpenChange,
+}: DestructiveConfirmProps) {
   const [typed, setTyped] = useState("")
   const armed = typed.trim() === resourceName
   const hintId = useId()
+  const reasonId = useId()
+  const controlled = open === undefined ? {} : { open }
   return (
-    <AlertDialog onOpenChange={(open) => (open ? undefined : setTyped(""))}>
-      <AlertDialogTrigger className={buttonClass({ variant: "danger-secondary" })}>{actionLabel}</AlertDialogTrigger>
+    <AlertDialog
+      {...controlled}
+      onOpenChange={(next) => {
+        if (!next) setTyped("")
+        onOpenChange?.(next)
+      }}
+    >
+      {trigger ? (
+        disabledReason ? (
+          <span className={styles.disabledTrigger}>
+            <button type="button" className={buttonClass({ variant: "danger-secondary", size: triggerSize })} aria-disabled="true" aria-describedby={reasonId}>
+              {triggerLabel ?? actionLabel}
+            </button>
+            <span id={reasonId} className={styles.reason}>
+              {disabledReason}
+            </span>
+          </span>
+        ) : (
+          <AlertDialogTrigger className={buttonClass({ variant: "danger-secondary", size: triggerSize })}>{triggerLabel ?? actionLabel}</AlertDialogTrigger>
+        )
+      ) : null}
       <AlertDialogBackdrop className={styles.backdrop} />
       <AlertDialogContent className={styles.content}>
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>
             {actionLabel} <span translate="no">{resourceName}</span>?
           </AlertDialogTitle>
-          <AlertDialogDescription className={styles.description}>
-            This can’t be undone. Here’s what happens:
-          </AlertDialogDescription>
+          <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>
         </div>
         <ul className={styles.consequences}>
           {consequences.map((item) => (
@@ -120,20 +236,73 @@ export function DestructiveConfirm({ resourceName, resourceKind, actionLabel, co
             name="confirm-name"
           />
         </FormField>
-        <div className={styles.footer}>
-          <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
-          <AlertDialogClose
-            value="confirm"
-            className={buttonClass({ variant: "danger" })}
-            disabled={!armed}
-            data-agent-confirm={`${actionLabel} ${resourceKind} ${resourceName}`}
-            action={async () => {
-              if (armed) await onConfirm()
-            }}
-          >
-            {actionLabel}
-          </AlertDialogClose>
+        <AlertDialogClose
+          value="confirm"
+          className={buttonClass({ variant: "danger" })}
+          disabled={!armed}
+          data-agent-confirm={`${actionLabel} ${resourceKind} ${resourceName}`}
+          action={async () => {
+            if (armed) await onConfirm()
+          }}
+          render={(props, state) => (
+            <>
+              {state.error ? (
+                <p className={styles.error} role="alert">
+                  {errorMessage(state.error)}
+                </p>
+              ) : null}
+              <div className={styles.footer}>
+                <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
+                <button {...props}>{actionLabel}</button>
+              </div>
+            </>
+          )}
+        />
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+export interface ConfirmDialogProps {
+  title: string
+  description: ReactNode
+  confirmLabel: string
+  onConfirm: () => void | Promise<void>
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  tone?: "default" | "danger"
+}
+
+// A yes/no question for actions that are easy to redo, like rotating keys or revoking an invite.
+export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default" }: ConfirmDialogProps) {
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogBackdrop className={styles.backdrop} />
+      <AlertDialogContent className={styles.content}>
+        <div className={styles.header}>
+          <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
+          <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>
         </div>
+        <AlertDialogClose
+          value="confirm"
+          className={buttonClass({ variant: tone === "danger" ? "danger" : "primary" })}
+          action={async () => {
+            await onConfirm()
+          }}
+          render={(props, state) => (
+            <>
+              {state.error ? (
+                <p className={styles.error} role="alert">
+                  {errorMessage(state.error)}
+                </p>
+              ) : null}
+              <div className={styles.footer}>
+                <AlertDialogClose className={buttonClass({ variant: "secondary" })}>Cancel</AlertDialogClose>
+                <button {...props}>{confirmLabel}</button>
+              </div>
+            </>
+          )}
+        />
       </AlertDialogContent>
     </AlertDialog>
   )

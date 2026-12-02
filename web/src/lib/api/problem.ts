@@ -58,6 +58,21 @@ export class ApiError extends Error {
   get fieldErrors(): FieldError[] {
     return this.problem.errors ?? []
   }
+
+  // Authentication flows add a machine-readable reason next to the code.
+  get reason(): string | undefined {
+    return typeof this.problem.reason === "string" ? this.problem.reason : undefined
+  }
+
+  // Seconds to wait, from `retry_after` or the Retry-After header.
+  get retryAfter(): number | undefined {
+    const value = this.problem.retry_after
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined
+  }
+
+  fieldError(field: string): string | undefined {
+    return this.fieldErrors.find((error) => error.field === field || error.field.endsWith(`/${field}`))?.message
+  }
 }
 
 export class NetworkError extends Error {
@@ -68,7 +83,11 @@ export class NetworkError extends Error {
 }
 
 export function problemFromResponse(response: Response, body: unknown): ProblemDetails {
-  if (isProblemDetails(body)) return body
+  if (isProblemDetails(body)) {
+    const header = Number(response.headers.get("Retry-After"))
+    if (body.retry_after === undefined && Number.isFinite(header) && header > 0) return { ...body, retry_after: header }
+    return body
+  }
   return {
     type: "about:blank",
     title: response.statusText || "Request failed",

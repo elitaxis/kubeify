@@ -145,6 +145,15 @@
   color: inherit;
 }
 
+.rowButton {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
 .rowLink::after {
   content: "";
   position: absolute;

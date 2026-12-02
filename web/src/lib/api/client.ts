@@ -1,9 +1,10 @@
-import { CSRF_HEADER, csrfToken, needsCsrf } from "./csrf"
+import { CSRF_HEADER, csrfToken, needsCsrf, rememberCsrfToken } from "./csrf"
 import { ApiError, NetworkError, PROBLEM_CONTENT_TYPE, problemFromResponse } from "./problem"
 
 export const API_BASE = "/api/v1"
 
-type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+// Request bodies are serialized as JSON unless they are FormData or a Blob.
+type Json = object | string | number | boolean | null
 
 export interface ApiRequestInit extends Omit<RequestInit, "body"> {
   body?: Json | FormData | Blob
@@ -46,6 +47,19 @@ async function readBody(response: Response): Promise<unknown> {
   return text.length > 0 ? text : undefined
 }
 
+type ProblemListener = (error: ApiError, path: string) => void
+const problemListeners = new Set<ProblemListener>()
+
+// The session layer listens here to send people to sign-in on a 401 and to enrollment when 2FA is required.
+export function onApiProblem(listener: ProblemListener): () => void {
+  problemListeners.add(listener)
+  return () => problemListeners.delete(listener)
+}
+
+export function apiUrl(path: string, query?: ApiRequestInit["query"]): string {
+  return buildUrl(path, query)
+}
+
 export async function apiFetch<T>(path: string, init: ApiRequestInit = {}): Promise<T> {
   const { body, query, headers, method = "GET", ...rest } = init
   const isJson = body !== undefined && !(body instanceof FormData) && !(body instanceof Blob)
@@ -55,7 +69,7 @@ export async function apiFetch<T>(path: string, init: ApiRequestInit = {}): Prom
     response = await fetch(buildUrl(path, query), {
       ...rest,
       method,
-      credentials: "include",
+      credentials: "same-origin",
       headers: withApiHeaders(method, headers, isJson),
       body: isJson ? JSON.stringify(body) : (body as BodyInit | undefined),
     })
@@ -65,7 +79,15 @@ export async function apiFetch<T>(path: string, init: ApiRequestInit = {}): Prom
   }
 
   const data = await readBody(response)
-  if (!response.ok) throw new ApiError(problemFromResponse(response, data))
+  if (!response.ok) {
+    const error = new ApiError(problemFromResponse(response, data))
+    for (const listener of problemListeners) listener(error, path)
+    throw error
+  }
+  if (data && typeof data === "object" && "csrf_token" in data) {
+    const token = (data as { csrf_token?: unknown }).csrf_token
+    if (typeof token === "string") rememberCsrfToken(token)
+  }
   return data as T
 }
 
@@ -77,6 +99,6 @@ export const api = {
     apiFetch<T>(path, { ...init, method: "PUT", body }),
   patch: <T>(path: string, body?: Json, init?: Omit<ApiRequestInit, "method" | "body">) =>
     apiFetch<T>(path, { ...init, method: "PATCH", body }),
-  delete: <T>(path: string, init?: Omit<ApiRequestInit, "method" | "body">) =>
-    apiFetch<T>(path, { ...init, method: "DELETE" }),
+  delete: <T>(path: string, body?: Json, init?: Omit<ApiRequestInit, "method" | "body">) =>
+    apiFetch<T>(path, { ...init, method: "DELETE", body }),
 }

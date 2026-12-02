@@ -41,7 +41,8 @@ test("arrow keys move the highlight", async ({ page }) => {
 test("keywords find sections by other names", async ({ page }) => {
   await page.keyboard.press("Control+k")
   await page.keyboard.type("nodes")
-  await expect(palette(page).getByRole("option")).toHaveText(["Servers"])
+  // Fuzzy matches may follow; the keyword hit comes first.
+  await expect(palette(page).getByRole("option").first()).toHaveText("Servers")
 })
 
 test("no matches says so", async ({ page }) => {

@@ -11,11 +11,25 @@ export interface WorkspaceProject {
   paths?: readonly string[]
 }
 
-// What the sidebar shows once accounts and orgs exist. The real app has none yet, so it passes nothing.
+export interface WorkspaceOrg {
+  id: string
+  name: string
+}
+
+// What the sidebar shows: the org, its projects and the signed-in person.
 export interface Workspace {
   org: string
-  orgs?: readonly string[]
+  // Every org the person belongs to; the switcher appears only when there is more than one.
+  orgs?: readonly (string | WorkspaceOrg)[]
+  currentOrgId?: string
+  onSelectOrg?: (id: string) => void
   projects: readonly WorkspaceProject[]
   serverCount?: number
   account: { name: string; email: string; initials: string }
+  // Turns the account into a menu (Account, Sign out).
+  onSignOut?: () => void
+}
+
+export function orgOptions(workspace: Workspace): WorkspaceOrg[] {
+  return (workspace.orgs ?? [workspace.org]).map((org) => (typeof org === "string" ? { id: org, name: org } : org))
 }

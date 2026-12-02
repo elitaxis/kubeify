@@ -1,0 +1,96 @@
+import { expect, test, type Browser, type Page } from "@playwright/test"
+import { Api, defaultOrg, ownerStatePath, unique } from "./support/backend"
+import { review, settledPage } from "./support/ui"
+
+test.describe.configure({ mode: "serial" })
+
+const baseURL = "http://localhost:3100"
+let projectId = ""
+let projectName = ""
+let viewerState = ""
+
+// The owner invites a Viewer through the API; the Viewer signs up with the invite.
+test.beforeAll(async ({}, testInfo) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(owner)
+  projectName = unique("viewer-sees")
+  const created = await owner.send<{ project: { id: string } }>("POST", `/orgs/${org.id}/projects`, { name: projectName, environments: ["production"] })
+  projectId = created.project.id
+  const { items: roles } = await owner.get<{ items: { id: string; key: string }[] }>(`/orgs/${org.id}/roles`)
+  const viewerRole = roles.find((role) => role.key === "viewer")!
+  const email = `${unique("viewer")}@larchwood.example`
+  const invite = await owner.send<{ token: string }>("POST", `/orgs/${org.id}/invites`, { email, role_id: viewerRole.id, send_email: false })
+  await owner.dispose()
+
+  const viewer = await Api.as(undefined, baseURL)
+  const password = "quiet meadow pebble lantern"
+  // Sign-up never signs in: with a valid invite the account is ready, so sign in next.
+  const signup = await viewer.send<{ status: string }>("POST", "/auth/signup", { email, password, display_name: "Vic Viewer", invite_token: invite.token }, 202)
+  expect(signup.status).toBe("sign_in")
+  const login = await viewer.send<{ status: string }>("POST", "/auth/login", { email, password })
+  expect(login.status).toBe("signed_in")
+  viewerState = testInfo.outputPath("viewer-state.json")
+  await viewer.context.storageState({ path: viewerState })
+  await viewer.dispose()
+})
+
+async function asViewer(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ storageState: viewerState, viewport: { width: 1280, height: 800 } })
+  return context.newPage()
+}
+
+test("a Viewer can see projects but not create or change them", async ({ browser }) => {
+  const page = await asViewer(browser)
+  await page.goto("/projects")
+  await settledPage(page)
+  await expect(page.getByRole("table", { name: "Projects", exact: true }).getByRole("link", { name: new RegExp(projectName) })).toBeVisible()
+  await expect(page.getByRole("button", { name: "New project" })).toHaveCount(0)
+  await expect(page.getByRole("radio", { name: "Recently deleted" })).toHaveCount(0)
+
+  await page.goto(`/projects/${projectId}`)
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: projectName })).toBeVisible()
+  await expect(page.getByRole("button", { name: "New environment" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Delete project" })).toHaveCount(0)
+  // Fields stay visible but read-only, with the reason beside them.
+  await expect(page.getByText("Only maintainers and admins can change these.")).toBeVisible()
+  await expect(page.getByLabel("Name")).toBeDisabled()
+  await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0)
+  await review(page, "viewer-project")
+  await page.context().close()
+})
+
+test("a Viewer's settings hide what needs more access", async ({ browser }) => {
+  const page = await asViewer(browser)
+  await page.goto("/settings/members")
+  await settledPage(page)
+  const nav = page.getByRole("navigation", { name: "Settings" })
+  await expect(nav.getByRole("link", { name: "Members" })).toBeVisible()
+  await expect(nav.getByRole("link", { name: "Audit log" })).toHaveCount(0)
+  await expect(nav.getByRole("link", { name: "Sign-in providers" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Invite member" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0)
+  await expect(page.getByRole("table", { name: "Pending invites" })).toHaveCount(0)
+  await review(page, "viewer-members")
+
+  await page.goto("/settings/roles")
+  await settledPage(page)
+  await expect(page.getByRole("link", { name: "New role" })).toHaveCount(0)
+
+  await page.goto("/settings/org")
+  await settledPage(page)
+  await expect(page.getByText("Only org admins can change these.")).toBeVisible()
+  await expect(page.getByRole("button", { name: "Delete organization" })).toHaveCount(0)
+
+  await page.goto("/settings/instance")
+  await expect(page.getByText("Only instance admins can see this.")).toBeVisible()
+
+  // The palette only offers what the Viewer can open.
+  await page.goto("/projects")
+  await settledPage(page)
+  await page.keyboard.press("Control+k")
+  await page.keyboard.type("audit")
+  await expect(page.getByRole("dialog", { name: "Command palette" }).getByText("No matching commands.")).toBeVisible()
+  await page.context().close()
+})
