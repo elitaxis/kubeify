@@ -93,7 +93,9 @@ export interface paths {
         /**
          * Streams a job's state and progress over a WebSocket.
          * @description Messages are JSON `JobStreamMessage` objects (see that schema). Closes
-         *     after the job reaches a terminal state.
+         *     after the job reaches a terminal state. Browser handshakes must come from
+         *     the panel's own origin (`server.public_base_url` or the `Host` the
+         *     request was sent to); other `Origin`s get `403`.
          */
         get: operations["jobEvents"];
         put?: never;
@@ -593,6 +595,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Cross-origin WebSocket handshake. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
             };
             /** @description No such job. */
             404: {

@@ -44,6 +44,27 @@ pub(crate) fn check(tag: &str) -> XResult<()> {
     Ok(())
 }
 
+/// `cargo xtask channel-head`: prints `newest=true` when `version` is newer
+/// than every release on its channel listed in `existing` (one tag per
+/// line), so a backport (e.g. 1.2.5 after 1.3.0) never moves `latest` or the
+/// channel image tag backwards.
+pub(crate) fn channel_head(version: &str, existing: &Path) -> XResult<()> {
+    let version = Version::parse(version.trim().trim_start_matches('v'))
+        .ctx(format!("'{version}' is not a semver version"))?;
+    let tags = fs::read_to_string(existing).ctx(existing.display())?;
+    println!("newest={}", is_channel_head(&version, tags.lines()));
+    Ok(())
+}
+
+fn is_channel_head<'a>(version: &Version, existing: impl IntoIterator<Item = &'a str>) -> bool {
+    let channel = Channel::for_version(version);
+    existing
+        .into_iter()
+        .filter_map(|t| Version::parse(t.trim().trim_start_matches('v')).ok())
+        .filter(|v| Channel::for_version(v) == channel && v != version)
+        .all(|v| v < *version)
+}
+
 fn parse_tag(tag: &str, workspace_version: &str) -> XResult<(Version, Channel)> {
     let raw = tag.strip_prefix('v').ok_or_else(|| {
         XError(format!(
@@ -328,6 +349,23 @@ mod tests {
         assert!(parse_tag("v1.2.3", "1.2.4").is_err());
         assert!(parse_tag("v1.2.3-dev", "1.2.3-dev").is_err());
         assert!(parse_tag("v1.2.3+meta", "1.2.3+meta").is_err());
+    }
+
+    #[test]
+    fn only_the_newest_release_of_a_channel_moves_its_pointers() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let existing = ["v1.2.4", "v1.3.0", "v1.4.0-rc.1", "garbage", "", "v1.2.5"];
+        // A 1.2.x backport after 1.3.0 is not the stable head.
+        assert!(!is_channel_head(&v("1.2.5"), existing));
+        assert!(!is_channel_head(&v("1.2.6"), existing));
+        assert!(is_channel_head(&v("1.3.1"), existing));
+        // Pre-releases compare only with pre-releases.
+        assert!(is_channel_head(&v("1.4.0-rc.2"), existing));
+        assert!(!is_channel_head(&v("1.3.1-rc.1"), existing));
+        assert!(!is_channel_head(&v("1.4.0-beta.1"), existing), "beta < rc");
+        // A re-run of the same release, or the very first one.
+        assert!(is_channel_head(&v("1.3.0"), existing));
+        assert!(is_channel_head(&v("0.1.0"), []));
     }
 
     #[test]

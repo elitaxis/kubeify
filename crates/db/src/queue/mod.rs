@@ -291,17 +291,22 @@ pub enum CancelOutcome {
     NotFound,
 }
 
+/// Default [`QueueConfig::idempotency_retention`]: 24 hours.
+pub const DEFAULT_IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 3600);
+
 /// Queue-wide settings.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
     /// How long an idempotency key keeps deduplicating after the job finished.
+    /// Pruning finished jobs sooner than this (see
+    /// [`JobQueue::prune_finished`]) shortens deduplication accordingly.
     pub idempotency_retention: Duration,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
-            idempotency_retention: Duration::from_secs(24 * 3600),
+            idempotency_retention: DEFAULT_IDEMPOTENCY_RETENTION,
         }
     }
 }
@@ -631,6 +636,7 @@ impl JobQueue {
             r#"WITH next AS (
                    SELECT id FROM jobs
                    WHERE state = 'queued' AND run_at <= now() AND kind = ANY($1)
+                     AND cancel_requested_at IS NULL
                    ORDER BY priority DESC, run_at, id
                    LIMIT $2
                    FOR UPDATE SKIP LOCKED
@@ -683,8 +689,11 @@ impl JobQueue {
 
     /// Extends a lease. Returns `None` if the lease was lost, otherwise
     /// whether cancellation has been requested.
+    ///
+    /// Runs on `pool` (the worker's reserved heartbeat pool, so heartbeats
+    /// are not starved when handlers exhaust the main pool).
     pub(crate) async fn heartbeat(
-        &self,
+        pool: &PgPool,
         id: JobId,
         lease_id: Uuid,
         lease: Duration,
@@ -700,7 +709,7 @@ impl JobQueue {
             lease_id,
             secs(lease),
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(pool)
         .await?;
         Ok(row)
     }
@@ -776,25 +785,34 @@ impl JobQueue {
             }
             Finish::Release => (JobState::Queued, None, Some(Duration::ZERO), true),
         };
+        let requested = state;
         let error = error.map(|e| truncate(e, MAX_MESSAGE_LEN));
         let mut tx = self.pool.begin().await?;
-        let attempts = sqlx::query_scalar!(
+        // A job whose cancellation was requested is never put back in the
+        // queue: a retry or release that races with `cancel` (the request
+        // landed after the handler returned but before this update) ends the
+        // job `cancelled` instead. `cancel_requested_at` is read from the
+        // locked row itself, so if this UPDATE waited for a concurrent
+        // `cancel` it sees the committed flag.
+        let row = sqlx::query!(
             r#"UPDATE jobs SET
-                   state = $3,
+                   state = CASE WHEN $3 = 'queued' AND cancel_requested_at IS NOT NULL
+                                THEN 'cancelled' ELSE $3 END,
                    last_error = COALESCE($4, last_error),
-                   run_at = CASE WHEN $3 = 'queued'
+                   run_at = CASE WHEN $3 = 'queued' AND cancel_requested_at IS NULL
                                  THEN now() + make_interval(secs => COALESCE($5::float8, 0))
                                  ELSE run_at END,
                    attempts = CASE WHEN $6 THEN GREATEST(attempts - 1, 0) ELSE attempts END,
-                   finished_at = CASE WHEN $3 IN ('succeeded', 'failed', 'cancelled')
-                                      THEN now() ELSE NULL END,
-                   progress_percent = CASE WHEN $3 = 'succeeded' THEN 100 ELSE progress_percent END,
+                   finished_at = CASE WHEN $3 = 'queued' AND cancel_requested_at IS NULL
+                                      THEN NULL ELSE now() END,
+                   progress_percent = CASE WHEN $3 = 'succeeded' THEN 100
+                                           ELSE progress_percent END,
                    lease_id = NULL,
                    locked_by = NULL,
                    lease_expires_at = NULL,
                    updated_at = now()
                WHERE id = $1 AND lease_id = $2 AND state = 'running'
-               RETURNING attempts"#,
+               RETURNING attempts, state AS "state: JobState""#,
             job.id as JobId,
             job.lease_id,
             state.as_str(),
@@ -804,9 +822,13 @@ impl JobQueue {
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(attempts) = attempts else {
+        let Some(row) = row else {
             return Ok(false);
         };
+        let (attempts, state) = (row.attempts, row.state);
+        if state != requested {
+            tracing::info!(job_id = %job.id, "cancellation was requested; not requeueing the job");
+        }
         let event = JobEvent::State {
             job_id: job.id,
             kind: job.kind.clone(),
@@ -825,7 +847,8 @@ impl JobQueue {
     }
 
     /// Requeues (or dead-letters / cancels) running jobs whose lease expired
-    /// because their worker died. Returns how many jobs were recovered.
+    /// because their worker died, and cancels any queued job whose
+    /// cancellation was requested. Returns how many jobs were affected.
     pub async fn reap_expired(&self) -> Result<u64, DbError> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query!(
@@ -858,6 +881,27 @@ impl JobQueue {
         )
         .fetch_all(&mut *tx)
         .await?;
+        // Defensive: a queued job must never carry a cancellation request
+        // (`cancel` and `finish` end such jobs `cancelled` directly, and
+        // `claim` skips them). Finish any that exist, e.g. from older code.
+        let stray = sqlx::query!(
+            r#"UPDATE jobs SET state = 'cancelled', finished_at = now(), updated_at = now()
+               WHERE state = 'queued' AND cancel_requested_at IS NOT NULL
+               RETURNING id AS "id: JobId", kind, attempts"#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in &stray {
+            tracing::warn!(job_id = %r.id, kind = %r.kind, "cancelled a queued job whose cancellation was requested");
+            let event = JobEvent::State {
+                job_id: r.id,
+                kind: r.kind.clone(),
+                state: JobState::Cancelled,
+                attempt: r.attempts,
+                error: None,
+            };
+            events::notify(&mut *tx, &event).await?;
+        }
         let mut requeued = false;
         for r in &rows {
             tracing::warn!(job_id = %r.id, kind = %r.kind, state = %r.state, "recovered job with expired lease");
@@ -877,7 +921,7 @@ impl JobQueue {
                 .await?;
         }
         tx.commit().await?;
-        Ok(rows.len() as u64)
+        Ok((rows.len() + stray.len()) as u64)
     }
 }
 

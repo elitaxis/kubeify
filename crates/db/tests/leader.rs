@@ -209,3 +209,96 @@ async fn run_singleton_only_runs_on_the_leader() {
     );
     assert_eq!(active.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn election_connection_applies_session_limits() {
+    use sqlx::Connection;
+    let db = db().await;
+    let election = LeaderElection::new(&db.pool, "limits", "instance-a").with_config(fast());
+    let mut conn = sqlx::PgConnection::connect_with(&election.connect_options())
+        .await
+        .unwrap();
+    // TCP settings read as 0 on Unix-socket connections.
+    let tcp: bool = sqlx::query_scalar("SELECT inet_client_addr() IS NOT NULL")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let mut expected = vec![
+        // 3 × 200 ms + 2 s.
+        ("idle_session_timeout", "2600ms"),
+    ];
+    if tcp {
+        expected.extend([("tcp_keepalives_count", "3"), ("tcp_user_timeout", "2600")]);
+    }
+    for (name, want) in expected {
+        let got: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SHOW {name}")))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{name}");
+    }
+    conn.close().await.unwrap();
+}
+
+/// A leader whose host freezes or vanishes (socket open, nothing sent) loses
+/// the lock once Postgres' `idle_session_timeout` ends its session, so a
+/// follower takes over in seconds; when the old leader resumes, its next
+/// ping fails and it steps down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frozen_leader_is_replaced_within_the_idle_session_timeout() {
+    let db = db().await;
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+    let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel();
+    let pool = db.pool.clone();
+    // Leader A runs on its own single-threaded runtime so the whole
+    // "process" can be frozen without closing its socket.
+    let frozen = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let stop = CancellationToken::new();
+            let (mut a, a_task) = LeaderElection::new(&pool, "frozen", "instance-a")
+                .with_config(fast())
+                .spawn(stop.clone());
+            let lead = tokio::time::timeout(T, a.acquired())
+                .await
+                .unwrap()
+                .unwrap();
+            acquired_tx.send(lead.term()).unwrap();
+            // Freeze: nothing on this runtime runs, the socket stays open.
+            std::thread::sleep(Duration::from_secs(8));
+            let stepped_down = tokio::time::timeout(Duration::from_secs(5), lead.lost())
+                .await
+                .is_ok();
+            resumed_tx.send(stepped_down).unwrap();
+            stop.cancel();
+            a_task.await.unwrap();
+        });
+    });
+
+    let term_a = acquired_rx.await.unwrap();
+    let frozen_at = std::time::Instant::now();
+    let stop = CancellationToken::new();
+    let (mut b, b_task) = LeaderElection::new(&db.pool, "frozen", "instance-b")
+        .with_config(fast())
+        .spawn(stop.clone());
+    let lead_b = tokio::time::timeout(T, b.acquired())
+        .await
+        .unwrap()
+        .unwrap();
+    // idle_session_timeout is 2.6 s with `fast()`; well before A thaws.
+    assert!(
+        frozen_at.elapsed() < Duration::from_secs(7),
+        "takeover took {:?}",
+        frozen_at.elapsed()
+    );
+    assert!(lead_b.term() > term_a);
+
+    assert!(resumed_rx.await.unwrap(), "old leader did not step down");
+    frozen.join().unwrap();
+    assert!(b.is_leader());
+    stop.cancel();
+    b_task.await.unwrap();
+}

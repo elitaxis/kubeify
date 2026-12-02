@@ -6,16 +6,20 @@
 //!    UUIDv7; set it on the request, the response and the error context.
 //! 2. **observe** — one tracing span per request (method, matched route,
 //!    path, status, latency, request ID; never headers or bodies), one log
-//!    line, and Prometheus metrics by matched route + status.
+//!    line, and Prometheus metrics by method (a fixed set, else `other`),
+//!    matched route template (else `unmatched`) and status, so clients
+//!    cannot create unbounded label values.
 //! 3. **compression** (gzip/br/zstd by `Accept-Encoding`).
 //! 4. **problem safety net** — any 4xx/5xx that isn't already
 //!    problem+json (axum/tower rejections: 405, 413, ...) is rewritten.
 //! 5. **panic catcher** — a panicking handler yields a generic 500.
 //! 6. **security headers** — `nosniff`, `Cache-Control: no-store`.
 //! 7. **timeout** — `server.request_timeout`, then 504 `timeout`.
-//! 8. **body limit** — `server.body_limit`, then 413.
-//! 9. **rate limit** — on `/api/v1` routes except health/readiness.
+//! 8. **rate limit** — every request under `/api` (including unmatched
+//!    paths answered by the 404 fallback) except health/readiness.
+//! 9. **body limit** — `server.body_limit`, then 413.
 
+pub mod origin;
 pub mod rate_limit;
 
 use std::any::Any;
@@ -63,15 +67,14 @@ pub fn router(state: AppState) -> Router {
     if cfg.dev_endpoints {
         api_routes = api_routes.merge(api::dev_router());
     }
-    if cfg.rate_limit.enabled {
-        let limiter = rate_limit::RateLimiter::new(
+    let limiter = cfg.rate_limit.enabled.then(|| {
+        rate_limit::RateLimiter::new(
             NonZeroU32::new(cfg.rate_limit.per_second).unwrap_or(NonZeroU32::MIN),
             NonZeroU32::new(cfg.rate_limit.burst).unwrap_or(NonZeroU32::MIN),
             cfg.rate_limit.trusted_proxies.clone(),
             state.metrics.clone(),
-        );
-        api_routes = api_routes.layer(middleware::from_fn_with_state(limiter, rate_limit::layer));
-    }
+        )
+    });
 
     let mut root = Router::new()
         .route("/healthz", get(api::system::health))
@@ -95,6 +98,12 @@ pub fn router(state: AppState) -> Router {
             HeaderValue::from_static("no-store"),
         ))
         .layer(middleware::from_fn_with_state(cfg.request_timeout, timeout))
+        // In the router-wide stack (not on the API routes) so the 404
+        // fallback is limited too.
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            rate_limit::api_layer,
+        ))
         .layer(RequestBodyLimitLayer::new(cfg.body_limit))
         .layer(DefaultBodyLimit::max(cfg.body_limit));
 
@@ -187,13 +196,31 @@ pub async fn observe(State(state): State<AppState>, req: Request, next: Next) ->
     });
     state.metrics.observe_http(
         &HttpLabels {
-            method: method.to_string(),
+            method: metric_method(&method).to_owned(),
             route,
             status: status.as_u16(),
         },
         elapsed,
     );
     response
+}
+
+/// The method as a metric label: the standard methods, else `other`.
+#[must_use]
+pub fn metric_method(method: &http::Method) -> &'static str {
+    use http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
+        _ => "other",
+    }
 }
 
 /// Rewrites non-problem error responses as problem+json.
@@ -248,7 +275,17 @@ fn panic_response(payload: Box<dyn Any + Send + 'static>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_request_id;
+    use super::{metric_method, valid_request_id};
+
+    #[test]
+    fn metric_methods_are_a_fixed_set() {
+        assert_eq!(metric_method(&http::Method::GET), "GET");
+        assert_eq!(metric_method(&http::Method::DELETE), "DELETE");
+        for custom in ["FOO", "PROPFIND", "X-RANDOM-1234"] {
+            let m = http::Method::from_bytes(custom.as_bytes()).unwrap();
+            assert_eq!(metric_method(&m), "other");
+        }
+    }
 
     #[test]
     fn request_id_validation() {

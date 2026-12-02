@@ -84,7 +84,7 @@ fn test_stack(cfg: &StackConfig, web_tag: &str) -> Stack {
     let names = Names::new(&cfg.prefix);
     Stack {
         instance: cfg.prefix.clone(),
-        networks: stack::networks(&cfg.prefix),
+        networks: stack::networks(cfg),
         volumes: vec![kubeify_cli::docker::VolumeSpec {
             name: names.postgres_volume(),
             labels: BTreeMap::from([
@@ -149,6 +149,8 @@ async fn reconcile_real_stack_against_docker() {
         }
     };
     let prefix = format!("kubeify-it-{}", kubeify_cli::host::random_hex(4).unwrap());
+    // A random /24 beside (never equal to) a real install's default subnet.
+    let octet = u8::from_str_radix(&kubeify_cli::host::random_hex(1).unwrap(), 16).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(&dir.path().join("etc"));
     let cfg = StackConfig {
@@ -158,6 +160,7 @@ async fn reconcile_real_stack_against_docker() {
         port: free_port(),
         public_url: String::new(),
         version: "0.0.0-test".into(),
+        internal_subnet: format!("10.214.{octet}.0/24"),
     };
 
     let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))
@@ -166,10 +169,7 @@ async fn reconcile_real_stack_against_docker() {
 
     // Always clean up, including volumes.
     let names = Names::new(&prefix);
-    let nets: Vec<String> = stack::networks(&prefix)
-        .into_iter()
-        .map(|n| n.name)
-        .collect();
+    let nets = stack::network_names(&prefix);
     let vols = vec![names.postgres_volume()];
     let removed = reconcile::remove_instance(&engine, &prefix, &nets, Some(&vols)).await;
     let left = engine
@@ -227,6 +227,25 @@ async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
     reconcile::apply(engine, &desired, &plan, opts, &say)
         .await
         .unwrap();
+    // The internal network has the configured subnet (the server's only
+    // trusted proxy range).
+    let internal = engine
+        .network(&Names::new(&cfg.prefix).internal_network())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        internal.subnet.as_deref(),
+        Some(cfg.internal_subnet.as_str())
+    );
+    assert!(internal.internal);
+    // A different required subnet is refused, not silently ignored.
+    let mut other = cfg.clone();
+    other.internal_subnet = "10.215.0.0/24".into();
+    let err = reconcile::plan(engine, &test_stack(&other, "web-v1"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("subnet"), "{err}");
 
     // Traefik terminates TLS with the generated certificate and routes /api to
     // the server and everything else to the web app.

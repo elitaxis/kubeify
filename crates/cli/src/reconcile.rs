@@ -126,6 +126,16 @@ pub async fn plan(docker: &dyn DockerApi, stack: &Stack) -> Result<Plan> {
                     net.name, found.internal, net.internal
                 )));
             }
+            Some(found) if net.subnet.is_some() && found.subnet != net.subnet => {
+                return Err(Error::Conflict(format!(
+                    "network '{}' uses subnet {} but {} is required; run `kubeify uninstall` \
+                     (keeps your data) and install again, or pass --internal-subnet {}",
+                    net.name,
+                    found.subnet.as_deref().unwrap_or("(none)"),
+                    net.subnet.as_deref().unwrap_or("(any)"),
+                    found.subnet.as_deref().unwrap_or("<cidr>"),
+                )));
+            }
             Some(_) => {}
         }
     }
@@ -420,6 +430,7 @@ pub(crate) mod tests {
                     NetworkInfo {
                         name: spec.name.clone(),
                         internal: spec.internal,
+                        subnet: spec.subnet.clone(),
                         labels: spec.labels.clone(),
                     },
                 );

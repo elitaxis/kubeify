@@ -2,13 +2,16 @@
 //!
 //! The client is the TCP peer, unless the peer is a trusted proxy (Traefik
 //! in front of the server), in which case it is the right-most address in
-//! `X-Forwarded-For` that is not itself a trusted proxy. Rejections are
-//! `429` problem+json `rate_limited` with `Retry-After`.
+//! `X-Forwarded-For` that is not itself a trusted proxy. IPv6 clients are
+//! limited per /64 (one end-user allocation), so rotating addresses inside
+//! a prefix doesn't escape the limit; IPv4-mapped IPv6 addresses count as
+//! IPv4. Rejections are `429` problem+json `rate_limited` with
+//! `Retry-After`.
 //!
 //! [`RateLimiter`] is reusable: Phase 1 instantiates stricter ones for auth
 //! routes.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,10 +80,48 @@ impl RateLimiter {
         if inner.checks.fetch_add(1, Ordering::Relaxed) % RETAIN_EVERY == RETAIN_EVERY - 1 {
             inner.limiter.retain_recent();
         }
-        inner.limiter.check_key(&client).map_err(|not_until| {
-            let wait = not_until.wait_time_from(inner.clock.now());
-            wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
-        })
+        inner
+            .limiter
+            .check_key(&bucket(client))
+            .map_err(|not_until| {
+                let wait = not_until.wait_time_from(inner.clock.now());
+                wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+            })
+    }
+}
+
+/// The rate-limit bucket of a client address: IPv4 as is, IPv6 by /64.
+#[must_use]
+pub fn bucket(client: IpAddr) -> IpAddr {
+    match client.to_canonical() {
+        IpAddr::V6(v6) => {
+            let prefix = u128::from(v6) & !((1_u128 << 64) - 1);
+            IpAddr::V6(Ipv6Addr::from(prefix))
+        }
+        v4 => v4,
+    }
+}
+
+/// Paths never rate limited: liveness/readiness probes.
+const EXEMPT: &[&str] = &["/api/v1/health", "/api/v1/ready"];
+
+/// Whether `path` is API traffic subject to the router-wide limit.
+#[must_use]
+pub fn is_limited_path(path: &str) -> bool {
+    (path == "/api" || path.starts_with("/api/")) && !EXEMPT.contains(&path)
+}
+
+/// Router-wide middleware: applies the limiter (if enabled) to every
+/// request under `/api` except [`EXEMPT`], whether or not a route matched.
+pub async fn api_layer(
+    State(limiter): State<Option<RateLimiter>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let limited = is_limited_path(req.uri().path());
+    match limiter {
+        Some(limiter) if limited => layer(State(limiter), req, next).await,
+        _ => next.run(req).await,
     }
 }
 
@@ -182,6 +223,39 @@ mod tests {
             client_ip(ip("127.0.0.1"), &headers(&["6.6.6.6, nope"]), &trusted),
             ip("127.0.0.1")
         );
+    }
+
+    #[test]
+    fn ipv6_clients_share_a_bucket_per_64() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(bucket(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+        assert_eq!(
+            bucket(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
+            bucket(ip("2001:db8:1:2::7"))
+        );
+        assert_ne!(bucket(ip("2001:db8:1:2::1")), bucket(ip("2001:db8:1:3::1")));
+        assert_eq!(bucket(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
+        assert_eq!(bucket(ip("192.0.2.7")), ip("192.0.2.7"));
+
+        let one = NonZeroU32::MIN;
+        let rl = RateLimiter::new(one, one, vec![], Metrics::new());
+        assert!(rl.check(ip("2001:db8::1")).is_ok());
+        assert!(
+            rl.check(ip("2001:db8::2")).is_err(),
+            "a new address in the same /64 is the same client"
+        );
+        assert!(rl.check(ip("2001:db8:0:1::1")).is_ok());
+    }
+
+    #[test]
+    fn limited_paths() {
+        assert!(is_limited_path("/api/v1/version"));
+        assert!(is_limited_path("/api/v1/does-not-exist"));
+        assert!(is_limited_path("/api"));
+        assert!(!is_limited_path("/api/v1/health"));
+        assert!(!is_limited_path("/api/v1/ready"));
+        assert!(!is_limited_path("/healthz"));
+        assert!(!is_limited_path("/apix"));
     }
 
     #[test]

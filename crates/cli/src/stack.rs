@@ -9,6 +9,12 @@
 //!
 //! Every object is named `<prefix>-<name>` and labelled with the instance, so
 //! tests can run a throwaway stack beside a real one.
+//!
+//! The internal network has a known subnet ([`DEFAULT_INTERNAL_SUBNET`] or
+//! `--internal-subnet`) and the server trusts `X-Forwarded-For` only from
+//! that subnet. Only Kubeify's own containers are attached to it (it has no
+//! egress and publishes nothing), so that is effectively "only from
+//! Traefik" — not from arbitrary private-range clients.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -26,6 +32,11 @@ use crate::traefik;
 pub const DEFAULT_PREFIX: &str = "kubeify";
 /// Default bootstrap dashboard port (D8).
 pub const DEFAULT_PORT: u16 = 8443;
+/// Default IPv4 subnet of the internal network. Outside Docker's default
+/// address pools (172.17–31/16, 192.168/16) so it never collides with
+/// networks Docker allocates; override with `--internal-subnet` if it
+/// clashes with a LAN route.
+pub const DEFAULT_INTERNAL_SUBNET: &str = "10.213.37.0/24";
 /// uid/gid of `postgres` in the Alpine Postgres image.
 pub const POSTGRES_UID: u32 = 70;
 /// uid/gid of the distroless `nonroot` user (server, web, traefik).
@@ -126,6 +137,8 @@ pub struct StackConfig {
     pub public_url: String,
     /// Release version (label only).
     pub version: String,
+    /// IPv4 CIDR of the internal network (the only trusted proxy range).
+    pub internal_subnet: String,
 }
 
 /// Everything to create.
@@ -282,8 +295,11 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         "KUBEIFY_SERVER_ALLOW_PUBLIC_BIND=true".to_owned(),
         format!("KUBEIFY_SERVER_PUBLIC_BASE_URL={}", cfg.public_url),
         "KUBEIFY_SERVER_DATA_DIR=/var/lib/kubeify".to_owned(),
-        "KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES=10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
-            .to_owned(),
+        // Only Traefik (on the internal network) may set X-Forwarded-For.
+        format!(
+            "KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES={}",
+            cfg.internal_subnet
+        ),
         "KUBEIFY_DATABASE_HOST=postgres".to_owned(),
         "KUBEIFY_DATABASE_PORT=5432".to_owned(),
         format!("KUBEIFY_DATABASE_USER={DB_NAME}"),
@@ -408,20 +424,29 @@ pub fn upstreams() -> traefik::Upstreams {
 
 /// The two networks.
 #[must_use]
-pub fn networks(prefix: &str) -> Vec<NetworkSpec> {
-    let n = Names::new(prefix);
+pub fn networks(cfg: &StackConfig) -> Vec<NetworkSpec> {
+    let n = Names::new(&cfg.prefix);
     vec![
         NetworkSpec {
             name: n.internal_network(),
             internal: true,
-            labels: object_labels(prefix),
+            subnet: Some(cfg.internal_subnet.clone()),
+            labels: object_labels(&cfg.prefix),
         },
         NetworkSpec {
             name: n.edge_network(),
             internal: false,
-            labels: object_labels(prefix),
+            subnet: None,
+            labels: object_labels(&cfg.prefix),
         },
     ]
+}
+
+/// Names of the two networks.
+#[must_use]
+pub fn network_names(prefix: &str) -> Vec<String> {
+    let n = Names::new(prefix);
+    vec![n.internal_network(), n.edge_network()]
 }
 
 /// The full stack.
@@ -430,7 +455,7 @@ pub fn build(cfg: &StackConfig, images: &Images) -> Stack {
     let n = Names::new(&cfg.prefix);
     Stack {
         instance: cfg.prefix.clone(),
-        networks: networks(&cfg.prefix),
+        networks: networks(cfg),
         volumes: [n.postgres_volume(), n.server_volume()]
             .into_iter()
             .map(|name| VolumeSpec {
@@ -459,6 +484,7 @@ pub(crate) mod tests {
             port: 8443,
             public_url: "https://203.0.113.7:8443".into(),
             version: "1.0.0".into(),
+            internal_subnet: DEFAULT_INTERNAL_SUBNET.into(),
         }
     }
 
@@ -516,6 +542,30 @@ pub(crate) mod tests {
         );
         let i = Images::from_manifest(&m, None).unwrap();
         assert!(i.traefik.starts_with("docker.io/library/traefik@sha256:"));
+    }
+
+    #[test]
+    fn server_trusts_only_the_internal_subnet_as_proxies() {
+        let mut cfg = config("k");
+        cfg.internal_subnet = "10.99.0.0/24".into();
+        let s = build(&cfg, &images());
+        let internal = s.networks.iter().find(|n| n.internal).unwrap();
+        assert_eq!(internal.subnet.as_deref(), Some("10.99.0.0/24"));
+        assert!(s.networks.iter().all(|n| n.internal || n.subnet.is_none()));
+        let server = s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        let trusted: Vec<&String> = server
+            .env
+            .iter()
+            .filter(|e| e.starts_with("KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES="))
+            .collect();
+        assert_eq!(
+            trusted,
+            ["KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES=10.99.0.0/24"]
+        );
     }
 
     #[test]

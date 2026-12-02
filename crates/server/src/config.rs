@@ -311,7 +311,7 @@ pub const KEYS: &[Key] = &[
         "jobs.retention",
         Kind::Duration,
         "7d",
-        "How long finished jobs are kept.",
+        "How long finished jobs are kept. At least 24h (the window in which idempotency keys deduplicate).",
     ),
     key(
         "jobs.maintenance_interval",
@@ -470,12 +470,25 @@ pub struct LogConfig {
 }
 
 /// Telemetry settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelemetryConfig {
-    /// OTLP/HTTP traces endpoint (full URL including `/v1/traces`).
+    /// OTLP/HTTP traces endpoint (full URL including `/v1/traces`). May
+    /// carry credentials; `Debug` redacts them.
     pub otlp_endpoint: Option<String>,
     /// Serve `/metrics`.
     pub metrics: bool,
+}
+
+impl fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetryConfig")
+            .field(
+                "otlp_endpoint",
+                &self.otlp_endpoint.as_deref().map(redact_url_userinfo),
+            )
+            .field("metrics", &self.metrics)
+            .finish()
+    }
 }
 
 /// Job execution settings.
@@ -846,7 +859,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let log = build_log(r);
     let telemetry = TelemetryConfig {
         otlp_endpoint: r.string("telemetry.otlp_endpoint").and_then(|u| {
-            match normalize_http_url(&u) {
+            match normalize_http_url(&u, true) {
                 Ok(u) => Some(otlp_traces_url(&u)),
                 Err(e) => {
                     r.err("telemetry.otlp_endpoint", e);
@@ -860,7 +873,13 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         enabled: r.bool("jobs.enabled", true),
         concurrency: r.int("jobs.concurrency", 4_usize, 1, 256),
         shutdown_grace: r.duration("jobs.shutdown_grace", secs(30), Duration::ZERO),
-        retention: r.duration("jobs.retention", secs(7 * 86_400), secs(60)),
+        // Pruning a finished job also forgets its idempotency key, so a
+        // shorter retention would silently shrink deduplication.
+        retention: r.duration(
+            "jobs.retention",
+            secs(7 * 86_400),
+            kubeify_db::queue::DEFAULT_IDEMPOTENCY_RETENTION,
+        ),
         maintenance_interval: r.duration(
             "jobs.maintenance_interval",
             secs(60),
@@ -927,7 +946,7 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
     }
 
     let public_base_url = r.string("server.public_base_url").and_then(|u| {
-        normalize_http_url(&u)
+        normalize_http_url(&u, false)
             .map_err(|e| r.err("server.public_base_url", e))
             .ok()
     });
@@ -1162,16 +1181,42 @@ fn build_log(r: &mut Reader<'_>) -> LogConfig {
 }
 
 /// Validates an absolute http(s) URL and strips a trailing slash.
-fn normalize_http_url(s: &str) -> Result<String, String> {
-    let uri: http::Uri = s.parse().map_err(|_| format!("'{s}' is not a valid URL"))?;
+/// Credentials in the URL (`user:pass@`) are only accepted when
+/// `allow_userinfo` (they are redacted in `Debug` output).
+fn normalize_http_url(s: &str, allow_userinfo: bool) -> Result<String, String> {
+    let uri: http::Uri = s
+        .parse()
+        .map_err(|_| format!("'{}' is not a valid URL", redact_url_userinfo(s)))?;
     let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
     if !scheme_ok || uri.authority().is_none() {
-        return Err(format!("'{s}' must be an absolute http:// or https:// URL"));
+        return Err(format!(
+            "'{}' must be an absolute http:// or https:// URL",
+            redact_url_userinfo(s)
+        ));
+    }
+    if !allow_userinfo && uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("must not contain credentials (user:password@)".to_owned());
     }
     if uri.query().is_some() {
-        return Err(format!("'{s}' must not contain a query string"));
+        return Err(format!(
+            "'{}' must not contain a query string",
+            redact_url_userinfo(s)
+        ));
     }
     Ok(s.trim_end_matches('/').to_owned())
+}
+
+/// Replaces the userinfo of `scheme://user:pass@host/...` with `***`.
+#[must_use]
+pub fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}://***@{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
 }
 
 /// OTLP/HTTP endpoints are used verbatim by the exporter: append the traces
@@ -1317,7 +1362,7 @@ mod tests {
             max_connections = 5
             [jobs]
             concurrency = 2
-            retention = 3600
+            retention = "2d"
             "#,
         );
         let l = load_from(
@@ -1347,7 +1392,7 @@ mod tests {
         assert_eq!(c.database.max_connections, 9);
         assert_eq!(c.database.url.expose(), "postgres://file:pw@db/k");
         assert_eq!(c.jobs.concurrency, 3);
-        assert_eq!(c.jobs.retention, Duration::from_secs(3600));
+        assert_eq!(c.jobs.retention, Duration::from_secs(2 * 86_400));
     }
 
     #[test]
@@ -1517,6 +1562,58 @@ mod tests {
             &env(&[DB, ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "ftp://x")]),
         ));
         assert!(errs[0].contains("public_base_url"));
+    }
+
+    #[test]
+    fn retention_cannot_undercut_idempotency_dedupe() {
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_JOBS_RETENTION", "1h")]),
+        ));
+        assert!(errs[0].contains("jobs.retention"), "{errs:?}");
+        let l = load_from(None, &env(&[DB, ("KUBEIFY_JOBS_RETENTION", "24h")])).unwrap();
+        assert_eq!(l.config.jobs.retention, Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn otlp_credentials_are_redacted_and_base_url_rejects_them() {
+        let l = load_from(
+            None,
+            &env(&[
+                DB,
+                (
+                    "KUBEIFY_TELEMETRY_OTLP_ENDPOINT",
+                    "https://tenant:s3cr3t@otel.example.com:4318",
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            l.config.telemetry.otlp_endpoint.as_deref(),
+            Some("https://tenant:s3cr3t@otel.example.com:4318/v1/traces"),
+            "the exporter still gets the credentials"
+        );
+        let shown = format!("{:#?}", l.config);
+        assert!(
+            !shown.contains("s3cr3t") && !shown.contains("tenant"),
+            "{shown}"
+        );
+        assert!(shown.contains("https://***@otel.example.com:4318/v1/traces"));
+
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_TELEMETRY_OTLP_ENDPOINT", "ftp://u:pw@x")]),
+        ));
+        assert!(!errs[0].contains("pw"), "{errs:?}");
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "https://u:pw@panel")]),
+        ));
+        assert!(errs[0].contains("public_base_url") && !errs[0].contains("pw"));
+
+        assert_eq!(redact_url_userinfo("http://h:1/p@x"), "http://h:1/p@x");
+        assert_eq!(redact_url_userinfo("http://a@b@h/x"), "http://***@h/x");
+        assert_eq!(redact_url_userinfo("no-scheme"), "no-scheme");
     }
 
     #[test]

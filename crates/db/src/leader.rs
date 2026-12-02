@@ -3,15 +3,30 @@
 //!
 //! Each role is a session-level `pg_try_advisory_lock` held on a **dedicated,
 //! non-pooled** connection: the lock lives exactly as long as that session,
-//! so a crashed instance loses leadership as soon as Postgres notices the
-//! connection is gone, and a healthy leader keeps it without renewals.
+//! so an instance loses leadership as soon as Postgres ends the session, and
+//! a healthy leader keeps it without renewals.
 //!
 //! The elector pings its connection every [`LeaderConfig::check_interval`].
 //! If a ping fails or times out it steps down immediately (cancelling the
-//! current [`Leadership`] token), reconnects and campaigns again. Because a
-//! partitioned leader only notices on its next ping, singleton work must
-//! tolerate a brief overlap: make it idempotent, and/or use
-//! [`Leadership::term`] as a fencing token (it increases on every
+//! current [`Leadership`] token), reconnects and campaigns again.
+//!
+//! # Failover bound
+//!
+//! A cleanly stopped or crashed *process* closes its socket, so Postgres
+//! releases the lock at once. A crashed or partitioned *host* sends nothing,
+//! so the election connection sets server-side session limits (see
+//! [`session_settings`]): `idle_session_timeout` of
+//! `3 × check_interval + op_timeout` (a live leader is never idle longer
+//! than about one `check_interval`), plus TCP keepalives and
+//! `tcp_user_timeout` for a session stuck mid-statement. Postgres therefore
+//! ends a vanished leader's session — releasing the lock — within that
+//! timeout, and a follower takes over at its next attempt: **at most
+//! `3 × check_interval + op_timeout + retry_interval`** (25 s with the
+//! defaults) instead of the kernel's ~2 h TCP keepalive default.
+//!
+//! A partitioned leader notices on its next ping (bounded by `op_timeout`),
+//! so singleton work must tolerate a brief overlap: make it idempotent,
+//! and/or use [`Leadership::term`] as a fencing token (it increases on every
 //! acquisition and is recorded in `leader_terms`).
 //!
 //! ```ignore
@@ -166,6 +181,13 @@ impl LeaderElection {
         self.key
     }
 
+    /// Connect options of the election connection, including the session
+    /// limits from [`session_settings`].
+    #[must_use]
+    pub fn connect_options(&self) -> PgConnectOptions {
+        self.options.clone().options(session_settings(&self.config))
+    }
+
     /// Starts campaigning. The task ends (stepping down cleanly and
     /// unlocking) when `shutdown` is cancelled.
     pub fn spawn(self, shutdown: CancellationToken) -> (LeaderHandle, JoinHandle<()>) {
@@ -266,7 +288,7 @@ impl LeaderElection {
     async fn connect(&self) -> Result<PgConnection, DbError> {
         match tokio::time::timeout(
             self.config.op_timeout,
-            PgConnection::connect_with(&self.options),
+            PgConnection::connect_with(&self.connect_options()),
         )
         .await
         {
@@ -307,6 +329,31 @@ impl LeaderElection {
     }
 }
 
+/// Server-side settings of the election connection, so Postgres ends the
+/// session (releasing the lock) soon after the leader's host vanishes. See
+/// the module docs for the resulting failover bound.
+#[must_use]
+pub fn session_settings(config: &LeaderConfig) -> Vec<(&'static str, String)> {
+    let idle = idle_session_timeout(config);
+    let keepalive_secs = config.check_interval.as_secs().clamp(1, 60);
+    vec![
+        // PG 14+. A live leader pings every `check_interval`.
+        ("idle_session_timeout", format!("{}ms", idle.as_millis())),
+        // Dead-peer detection while a statement is in flight.
+        ("tcp_keepalives_idle", keepalive_secs.to_string()),
+        ("tcp_keepalives_interval", keepalive_secs.to_string()),
+        ("tcp_keepalives_count", "3".to_owned()),
+        ("tcp_user_timeout", format!("{}", idle.as_millis())),
+    ]
+}
+
+/// `3 × check_interval + op_timeout`, at least one second.
+fn idle_session_timeout(config: &LeaderConfig) -> Duration {
+    (config.check_interval.saturating_mul(3))
+        .saturating_add(config.op_timeout)
+        .max(Duration::from_secs(1))
+}
+
 async fn close(conn: PgConnection) {
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.close()).await;
 }
@@ -343,5 +390,30 @@ pub async fn run_singleton<F, Fut>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_limits_track_the_ping_interval() {
+        let s = session_settings(&LeaderConfig::default());
+        let get = |k: &str| s.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        // 3 × 5 s + 5 s.
+        assert_eq!(get("idle_session_timeout"), Some("20000ms"));
+        assert_eq!(get("tcp_user_timeout"), Some("20000"));
+        assert_eq!(get("tcp_keepalives_idle"), Some("5"));
+        assert_eq!(get("tcp_keepalives_count"), Some("3"));
+
+        let fast = LeaderConfig {
+            retry_interval: Duration::from_millis(10),
+            check_interval: Duration::from_millis(10),
+            op_timeout: Duration::from_millis(10),
+        };
+        let s = session_settings(&fast);
+        assert_eq!(s[0], ("idle_session_timeout", "1000ms".to_owned()));
+        assert_eq!(s[1], ("tcp_keepalives_idle", "1".to_owned()));
     }
 }

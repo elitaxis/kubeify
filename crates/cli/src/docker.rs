@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use bollard::Docker;
 use bollard::models::{
     ContainerCreateBody, ContainerStateStatusEnum, EndpointSettings, HealthConfig,
-    HealthStatusEnum, HostConfig, HostConfigLogConfig, Mount, MountTypeEnum, NetworkConnectRequest,
-    NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
-    VolumeCreateRequest,
+    HealthStatusEnum, HostConfig, HostConfigLogConfig, Ipam, IpamConfig, Mount, MountTypeEnum,
+    NetworkConnectRequest, NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy,
+    RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptions, ListContainersOptions, LogsOptions,
@@ -76,6 +76,8 @@ pub struct NetworkSpec {
     pub name: String,
     /// `internal: true` networks have no route to the outside world.
     pub internal: bool,
+    /// Fixed IPv4 subnet (CIDR); `None` lets Docker choose.
+    pub subnet: Option<String>,
     /// Labels.
     pub labels: BTreeMap<String, String>,
 }
@@ -87,6 +89,8 @@ pub struct NetworkInfo {
     pub name: String,
     /// Whether it is internal.
     pub internal: bool,
+    /// Its (first) IPv4 subnet, as Docker reports it.
+    pub subnet: Option<String>,
     /// Labels.
     pub labels: BTreeMap<String, String>,
 }
@@ -472,6 +476,13 @@ impl DockerApi for Engine {
         Ok(n.map(|n| NetworkInfo {
             name: n.name.unwrap_or_default(),
             internal: n.internal.unwrap_or(false),
+            subnet: n
+                .ipam
+                .and_then(|ipam| ipam.config)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.subnet)
+                .find(|s| !s.contains(':')),
             labels: to_map(n.labels),
         }))
     }
@@ -484,6 +495,13 @@ impl DockerApi for Engine {
                 internal: Some(spec.internal),
                 attachable: Some(false),
                 labels: Some(spec.labels.clone().into_iter().collect()),
+                ipam: spec.subnet.as_ref().map(|subnet| Ipam {
+                    config: Some(vec![IpamConfig {
+                        subnet: Some(subnet.clone()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .await

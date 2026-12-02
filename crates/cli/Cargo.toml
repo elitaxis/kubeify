@@ -25,6 +25,7 @@ clap.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 minisign-verify.workspace = true
 rcgen.workspace = true
 rustix.workspace = true

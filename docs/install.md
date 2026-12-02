@@ -69,14 +69,17 @@ continue; it repairs the partial install.
 | `--san NAME` | | Extra certificate name or IP. Repeatable. |
 | `--registry HOST[/PATH]` | | Pull every image through a mirror (see below). |
 | `--download-url URL` | GitHub Releases | Mirror of the release files (see below). |
+| `--internal-subnet CIDR` | `10.213.37.0/24` | Private IPv4 subnet (/16–/28) of the `kubeify-internal` network. The server trusts `X-Forwarded-For` only from this subnet (i.e. from Traefik). Change it only if it clashes with a network on the host; an existing network keeps its subnet. |
 | `-v`, `--verbose` | | Show debug output on the terminal. |
 
 Settings are remembered. A later `kubeify install` (repair or upgrade) reuses
 them unless you pass new values.
 
 Environment variables for `install.sh`: `KUBEIFY_VERSION`,
-`KUBEIFY_DOWNLOAD_URL` and `KUBEIFY_NO_COSIGN=1` (skip cosign even when it is
-installed). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
+`KUBEIFY_DOWNLOAD_URL`, `KUBEIFY_NO_COSIGN=1` (skip cosign even when it is
+installed) and `KUBEIFY_ALLOW_INSECURE_HTTP=1` (permit a plain `http://`
+mirror; by default `install.sh` only downloads over `https://`, or `file://`
+with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 `kubeify install`.
 
 ## What gets installed
@@ -157,8 +160,11 @@ data kept, a later `kubeify install` picks up the same database.
 - **Release files**: copy the release assets into the same layout as GitHub,
   `<base>/download/v<version>/<file>` (plus `<base>/latest/download/` if you
   want "latest"). Then set `KUBEIFY_DOWNLOAD_URL=<base>`. `https://`, `http://`
-  and `file:///path` all work: the manifest is signature-checked, so the
-  transport is not the trust anchor.
+  and `file:///path` all work for `kubeify install`: the manifest is
+  signature-checked, so the transport is not the trust anchor. `install.sh`
+  is stricter, because it verifies the CLI binary only against `SHA256SUMS`
+  from the same source (plus cosign when installed): it refuses `http://`
+  unless `KUBEIFY_ALLOW_INSECURE_HTTP=1` is set.
 - **Images**: mirror `ghcr.io/elitaxis/kubeify-server`,
   `ghcr.io/elitaxis/kubeify-web`, `docker.io/library/postgres` and
   `docker.io/library/traefik` with their digests intact, for example with

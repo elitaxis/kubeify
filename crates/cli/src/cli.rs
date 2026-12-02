@@ -74,6 +74,12 @@ pub struct InstallArgs {
     #[arg(long = "san", value_name = "NAME")]
     pub sans: Vec<String>,
 
+    /// Private IPv4 subnet (CIDR, /16 to /28) for the internal Docker
+    /// network [default: the existing network's, else 10.213.37.0/24].
+    /// Change it only if the default clashes with a network on this host.
+    #[arg(long, value_name = "CIDR")]
+    pub internal_subnet: Option<String>,
+
     /// Pull images through this registry mirror (`host[:port][/path]`).
     /// Images are still pinned by digest.
     #[arg(long, value_name = "HOST", env = "KUBEIFY_REGISTRY")]
@@ -137,6 +143,8 @@ mod tests {
             "10.0.0.5",
             "--registry",
             "mirror.local",
+            "--internal-subnet",
+            "10.50.0.0/24",
         ])
         .unwrap();
         let Command::Install(a) = cli.command else {
@@ -145,6 +153,7 @@ mod tests {
         assert!(a.yes && !a.dry_run);
         assert_eq!(a.port, Some(9443));
         assert_eq!(a.sans, vec!["10.0.0.5"]);
+        assert_eq!(a.internal_subnet.as_deref(), Some("10.50.0.0/24"));
     }
 
     #[test]

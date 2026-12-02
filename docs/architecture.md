@@ -63,7 +63,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`;
 |---|---|
 | `config` | defaults → `/etc/kubeify/server.toml` (or `--config`/`KUBEIFY_CONFIG`) → `KUBEIFY_*` env; validates everything at once; secrets via `*_file`, redacted in `Debug`. `kubeify-server config-reference` lists every key. |
 | `telemetry` | JSON logs (prod) or pretty (dev, on a TTY); optional OTLP/HTTP trace export |
-| `http` | axum router and the tower stack: request ID → tracing/metrics → compression → problem+json safety net → panic catcher → security headers → timeout → body limit → per-client rate limit |
+| `http` | axum router and the tower stack: request ID → tracing/metrics → compression → problem+json safety net → panic catcher → security headers → timeout → per-client rate limit (all `/api` traffic except health/ready, including 404s) → body limit |
 | `error` | `ApiError`: every `kubeify_core::Error` → RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`, `code`, `errors`, `request_id`); 5xx causes are logged, never returned |
 | `api` | `/api/v1` handlers, registered via `utoipa-axum` so routes and the OpenAPI document come from one declaration |
 | `jobs` | job handlers (Phase 0: `dev.demo`), wrapped for spans and metrics |
@@ -132,7 +132,10 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
 - Singleton work (Phase 0: maintenance; later schedulers, reconcilers,
   certificate renewal) runs under a named leader role: a session-level
   advisory lock on a dedicated connection, so a crashed leader loses the role
-  as soon as Postgres drops its session. Each acquisition bumps a fencing
+  as soon as Postgres drops its session. That connection sets
+  `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
+  a vanished host's session ends within `3 × check_interval + op_timeout`
+  (20 s by default) and a follower takes over at its next retry. Each acquisition bumps a fencing
   term in `leader_terms`. Singleton tasks must be idempotent because a
   partitioned leader notices loss only at its next connection check.
 - Multi-instance HA requires an external HA Postgres (D10); the bundled
@@ -156,13 +159,16 @@ Per D7–D9 and spec §1:
   on 443 that accepts only join tokens (D7), and the WireGuard UDP port
   (51820 by default, nftables-restricted to known peers, D7).
 - Traefik serves `/api` and the web app on the same origin, so session
-  cookies can be `Secure` and no CORS is needed. `/metrics`, `/healthz` and
+  cookies can be `Secure` and no CORS is needed. WebSocket handshakes (not
+  covered by CORS) must carry a same-origin `Origin` (`docs/api.md`). `/metrics`, `/healthz` and
   `/readyz` live outside `/api` and are not routed publicly; scrape them over
   the mesh.
 - Postgres, the Docker socket and the Kubernetes API are never exposed
   outside the mesh/localhost.
 - Rate limiting identifies clients by TCP peer, or by `X-Forwarded-For` when
-  the peer is a trusted proxy (`server.rate_limit.trusted_proxies`).
+  the peer is a trusted proxy (`server.rate_limit.trusted_proxies`; the
+  installer sets it to the internal network's subnet, so only Traefik
+  qualifies). IPv6 clients are limited per /64.
 
 ## Observability
 
@@ -174,7 +180,8 @@ Per D7–D9 and spec §1:
   problem body.
 - Traces: OTLP/HTTP export when `telemetry.otlp_endpoint` is set.
 - Metrics (`/metrics`, Prometheus text): `kubeify_http_requests_total` and
-  `kubeify_http_request_duration_seconds` by method/route/status,
+  `kubeify_http_request_duration_seconds` by method (standard methods, else
+  `other`)/matched route (else `unmatched`)/status,
   in-flight requests, rate-limited requests, open WebSockets,
   `kubeify_jobs{state}` (cluster-wide, sampled at scrape),
   `kubeify_job_executions_total`/`kubeify_job_execution_duration_seconds` by

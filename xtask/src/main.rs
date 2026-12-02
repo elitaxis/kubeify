@@ -5,6 +5,7 @@
 //! | Command            | What it does |
 //! |--------------------|--------------|
 //! | `release-check`    | Validates a `v*` tag against the workspace version; prints `version`, `channel`, `prerelease` for `$GITHUB_OUTPUT`. |
+//! | `channel-head`     | Prints `newest=true|false`: whether a version is newer than every existing release on its channel (moves `latest` / the channel tag only then). |
 //! | `dist`             | Reproducible static musl release binaries (`kubeify`, `kubeify-server`, `kubeify-agent`) into `dist/`. |
 //! | `release-manifest` | Writes `manifest.json` (binaries + SHA-256, images by digest, compatibility). |
 //! | `sign-manifest`    | Signs it with minisign (`MINISIGN_SECRET_KEY`, optional `MINISIGN_PASSWORD`) and verifies the result against the committed public key. |
@@ -59,6 +60,16 @@ enum Cmd {
         /// Tag, e.g. `v1.2.3` or `v1.3.0-rc.1`.
         #[arg(long, env = "GITHUB_REF_NAME")]
         tag: String,
+    },
+    /// Whether `version` is newer than every existing release on its channel;
+    /// prints `newest=true|false` for `$GITHUB_OUTPUT`.
+    ChannelHead {
+        /// The version being released (e.g. `1.2.3` or `v1.3.0-rc.1`).
+        #[arg(long)]
+        version: String,
+        /// File with the existing release tags, one per line.
+        #[arg(long)]
+        existing: PathBuf,
     },
     /// Build static release binaries for one target into the dist directory.
     Dist {
@@ -116,6 +127,7 @@ fn main() -> ExitCode {
     let args = Args::parse();
     let result = match args.command {
         Cmd::ReleaseCheck { tag } => release::check(&tag),
+        Cmd::ChannelHead { version, existing } => release::channel_head(&version, &existing),
         Cmd::Dist {
             target,
             out,

@@ -689,3 +689,146 @@ async fn healthcheck_subcommand_probes_readyz() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmatched_paths_are_rate_limited_and_metric_labels_stay_bounded() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(
+        &db,
+        &[
+            ("KUBEIFY_SERVER_RATE_LIMIT_PER_SECOND", "1"),
+            ("KUBEIFY_SERVER_RATE_LIMIT_BURST", "3"),
+        ],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // The 404 fallback under /api counts against the client's budget.
+    let mut statuses = Vec::new();
+    for i in 0..8 {
+        let resp = client
+            .get(url(&s, &format!("/api/v1/no-such-route-{i}")))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(resp.status());
+    }
+    assert_eq!(statuses[0], StatusCode::NOT_FOUND);
+    assert!(
+        statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "unmatched /api paths were never limited: {statuses:?}"
+    );
+
+    // Arbitrary methods and paths (not limited outside /api) never become
+    // label values.
+    for (i, method) in ["FOO", "BAR", "X-SCAN-123"].iter().enumerate() {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let resp = client
+            .request(m.clone(), url(&s, "/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        client
+            .request(m, url(&s, &format!("/random-{i}")))
+            .send()
+            .await
+            .unwrap();
+    }
+    let text = client
+        .get(url(&s, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for needle in ["FOO", "BAR", "X-SCAN", "no-such-route", "random-"] {
+        assert!(
+            !text.contains(needle),
+            "{needle} leaked into metrics:\n{text}"
+        );
+    }
+    assert!(
+        text.contains(r#"method="other",route="/healthz",status="405""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"method="other",route="unmatched",status="404""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"method="GET",route="unmatched",status="429""#),
+        "{text}"
+    );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_rejects_cross_origin_handshakes() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(
+        &db,
+        &[(
+            "KUBEIFY_SERVER_PUBLIC_BASE_URL",
+            "https://panel.example.com",
+        )],
+    )
+    .await;
+    let id = enqueue(&s, json!({"steps": 1, "step_ms": 0})).await;
+    let ws_url = format!("ws://{}/api/v1/jobs/{id}/events", s.local_addr());
+    let with_origin = |origin: Option<&str>| {
+        let mut req = ws_url.as_str().into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("origin", o.parse().unwrap());
+        }
+        req
+    };
+
+    for bad in [
+        "https://evil.example",
+        "null",
+        "https://panel.example.com:8443",
+    ] {
+        match tokio_tungstenite::connect_async(with_origin(Some(bad))).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status().as_u16(), 403, "{bad}");
+            }
+            other => panic!("{bad}: expected HTTP 403, got {other:?}"),
+        }
+    }
+    let host_origin = format!("http://{}", s.local_addr());
+    for good in [
+        None,
+        Some("https://panel.example.com"),
+        Some(host_origin.as_str()),
+    ] {
+        let (mut ws, _) = tokio_tungstenite::connect_async(with_origin(good))
+            .await
+            .unwrap_or_else(|e| panic!("{good:?}: {e}"));
+        let first = ws.next().await.unwrap().unwrap();
+        assert!(first.is_text(), "{good:?}");
+    }
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_until_reports_an_http_server_failure() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[]).await;
+    s.simulate_http_failure();
+    let res = tokio::time::timeout(Duration::from_secs(20), s.run_until(std::future::pending()))
+        .await
+        .expect("run_until returned");
+    assert!(
+        matches!(res, Err(kubeify_server::ServerError::HttpStopped(_))),
+        "{res:?}"
+    );
+
+    // A requested shutdown is clean.
+    let s = start(&db, &[]).await;
+    let res = s.run_until(async {}).await;
+    assert!(res.is_ok(), "{res:?}");
+}
