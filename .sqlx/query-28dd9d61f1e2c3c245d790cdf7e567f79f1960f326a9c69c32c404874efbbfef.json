@@ -1,0 +1,148 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: CaCertificateId\", kind, parent_id AS \"parent_id: CaCertificateId\",\n                  trust_domain, cert_der, key_ciphertext, fingerprint_sha256, not_before,\n                  not_after, active, created_at\n           FROM ca_certificates WHERE kind = $1 AND active",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: CaCertificateId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "parent_id: CaCertificateId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "parent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "trust_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "trust_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "cert_der",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "cert_der"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "key_ciphertext",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "key_ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "fingerprint_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "fingerprint_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "not_before",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "not_before"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "not_after",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "not_after"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "active",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "active"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ca_certificates",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "28dd9d61f1e2c3c245d790cdf7e567f79f1960f326a9c69c32c404874efbbfef"
+}

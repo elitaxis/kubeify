@@ -18,3 +18,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
 | D12 | TLS ownership | The control plane performs ACME (HTTP-01/DNS-01), stores certs encrypted, and distributes them to each Traefik (file provider in Docker mode, Secrets in Kubernetes). Traefik's built-in ACME is not used. |
 | D13 | Web runtime | As spec: standalone Next.js build in a container behind Traefik. No auth or business logic in Next.js middleware/server actions. |
 | D14 | Clean room | Never open, copy or reference Coolify code, schemas, layouts, naming or UI. |
+
+## Notes
+
+- **2026-12-02, D8**: until Phase 2 ships the internal Kubeify CA, the
+  bootstrap port is served with a **self-signed** certificate generated
+  by the installer; the CLI still prints its SHA-256 fingerprint to verify
+  on first visit. The decision itself is unchanged: the bootstrap
+  certificate moves to the internal CA in Phase 2.

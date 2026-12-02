@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mesh_settings (provider, overlay_cidr, listen_port, rotation_interval_secs,\n                                      tailscale_login_server, tailscale_auth_key)\n           VALUES ($1, $2, $3, $4, $5, $6)\n           ON CONFLICT (id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Int8",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7018d300ab6c510b399f05a8edbed5c4a5ccf0cf5d2065e709ccc15256d73ef9"
+}

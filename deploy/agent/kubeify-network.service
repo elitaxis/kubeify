@@ -1,0 +1,22 @@
+# Kubeify network (decision D7): restores the private mesh interface
+# (kubeify0, or joins the tailnet) and the host firewall at boot, before
+# Docker starts containers — the control plane publishes its agent
+# endpoint on the mesh address, which must exist by then. The running
+# agent keeps both current afterwards.
+# Installed by `kubeify join` / `kubeify install`; overwritten on upgrade.
+[Unit]
+Description=Kubeify mesh interface and host firewall
+Documentation=https://github.com/elitaxis/kubeify/blob/main/docs/install.md
+After=network-online.target tailscaled.service
+Wants=network-online.target
+Before=docker.service kubeify-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/kubeify-agent network up
+Environment=KUBEIFY_AGENT_LOG=warn
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=multi-user.target

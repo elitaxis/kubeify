@@ -1,0 +1,138 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", at, cpu_percent, load_1,\n                  memory_total_bytes, memory_available_bytes, disk_total_bytes,\n                  disk_available_bytes, docker_disk_bytes, docker_reclaimable_bytes\n           FROM server_metrics WHERE server_id = $1 AND at >= $2\n           ORDER BY at DESC LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "cpu_percent",
+        "type_info": "Float4",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "cpu_percent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "load_1",
+        "type_info": "Float4",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "load_1"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "memory_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "memory_total_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "memory_available_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "memory_available_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "disk_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "disk_total_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "disk_available_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "disk_available_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "docker_disk_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "docker_disk_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "docker_reclaimable_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_metrics",
+            "name": "docker_reclaimable_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "75cf2eb46768b2ddbb6ef3db2f8f0a73daeaf03c75cd68d6c46c647e402ebcc0"
+}

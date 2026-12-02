@@ -1,0 +1,515 @@
+//! Commands for agents: the async API other modules call (deploys in
+//! Phase 3, updates in Phase 8), and its cross-instance routing.
+//!
+//! ```text
+//!  caller (any instance)                       instance holding the agent's stream
+//!  ─────────────────────                       ───────────────────────────────────
+//!  dispatch(): INSERT agent_commands (pending)
+//!              NOTIFY kubeify_agent_commands ──▶ LISTEN: claim (pending → running,
+//!                                                holder = me), send Command frame,
+//!                                                relay Progress / LogChunk / Result
+//!                                                into the row, NOTIFY
+//!  wait() ◀──── LISTEN kubeify_agent_command_events ◀──┘   (+ polling fallback)
+//!  cancel(): flag row, NOTIFY ─────────────────▶ send Cancel frame to the agent
+//! ```
+//!
+//! - **Typed**: [`AgentCommand`] in, [`CommandOutput`] out; the wire form is
+//!   the protobuf `Command`/`CommandResult` stored in the row.
+//! - **Idempotent**: an idempotency key returns the existing command for the
+//!   same server instead of queueing a second one.
+//! - **Deadlines**: `deliver_by` (agent must be reachable by then, else
+//!   `agent_unavailable`) and an overall `timeout` (the holder cancels the
+//!   command on the agent and records `timed_out`; the agent also enforces it).
+//! - **HA**: NOTIFY is best-effort, so holders also scan for pending
+//!   commands of their sessions periodically, and the agents leader fails
+//!   commands whose holder died or whose deadlines passed.
+//! - **Reconnects**: agents report in-flight request IDs in `Hello`; the new
+//!   holder re-attaches them, so a command survives the agent moving to
+//!   another control-plane instance.
+
+use std::time::Duration;
+
+use kubeify_core::{AgentCommandId, ServerId};
+use kubeify_db::servers::{self as db, CommandRecord, CommandState};
+use kubeify_db::{DbError, PgPool};
+use kubeify_proto::agent::v1 as pb;
+use prost::Message;
+use time::OffsetDateTime;
+
+use super::facts::HostFactsView;
+
+/// Most output stored per command.
+pub const LOG_CAP_BYTES: i64 = 1024 * 1024;
+/// Longest accepted `Sleep`.
+pub const MAX_SLEEP: Duration = Duration::from_secs(600);
+
+/// A command an agent can execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentCommand {
+    /// Round trip.
+    Ping,
+    /// Collect host facts.
+    HostFacts,
+    /// Sample resource usage.
+    Metrics {
+        /// Also measure Docker disk usage (slower).
+        include_docker_disk: bool,
+    },
+    /// Diagnostic: hold for the duration (progress every second).
+    Sleep(Duration),
+    /// Apply a mesh assignment.
+    ApplyMesh(Box<pb::MeshAssignment>),
+    /// Report the mesh interface state.
+    MeshStatus,
+    /// Key rotation stage 1: generate a new mesh key on the node.
+    PrepareMeshKey,
+    /// Report the host firewall state.
+    FirewallStatus,
+}
+
+impl AgentCommand {
+    /// Stable kind name (stored, logged).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Ping => "ping",
+            Self::HostFacts => "host_facts",
+            Self::Metrics { .. } => "metrics_snapshot",
+            Self::Sleep(_) => "sleep",
+            Self::ApplyMesh(_) => "apply_mesh",
+            Self::MeshStatus => "mesh_status",
+            Self::PrepareMeshKey => "prepare_mesh_key",
+            Self::FirewallStatus => "firewall_status",
+        }
+    }
+
+    /// The protobuf command.
+    #[must_use]
+    pub fn to_proto(
+        &self,
+        timeout: Option<Duration>,
+        idempotency_key: Option<&str>,
+    ) -> pb::Command {
+        let kind = match self {
+            Self::Ping => pb::command::Kind::Ping(pb::Ping {}),
+            Self::HostFacts => pb::command::Kind::GetHostFacts(pb::GetHostFacts {}),
+            Self::Metrics {
+                include_docker_disk,
+            } => pb::command::Kind::GetMetrics(pb::GetMetrics {
+                cpu_sample: Some(proto_duration(Duration::from_secs(1))),
+                include_docker_disk: *include_docker_disk,
+            }),
+            Self::Sleep(d) => pb::command::Kind::Sleep(pb::Sleep {
+                duration: Some(proto_duration((*d).min(MAX_SLEEP))),
+            }),
+            Self::ApplyMesh(a) => pb::command::Kind::ApplyMesh(pb::ApplyMesh {
+                assignment: Some((**a).clone()),
+            }),
+            Self::MeshStatus => pb::command::Kind::GetMeshStatus(pb::GetMeshStatus {}),
+            Self::PrepareMeshKey => pb::command::Kind::PrepareMeshKey(pb::PrepareMeshKey {}),
+            Self::FirewallStatus => pb::command::Kind::GetFirewallStatus(pb::GetFirewallStatus {}),
+        };
+        pb::Command {
+            timeout: timeout.map(proto_duration),
+            idempotency_key: idempotency_key.unwrap_or_default().to_owned(),
+            kind: Some(kind),
+        }
+    }
+}
+
+/// `std` duration → protobuf duration.
+#[must_use]
+pub fn proto_duration(d: Duration) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        nanos: i32::try_from(d.subsec_nanos()).unwrap_or(0),
+    }
+}
+
+/// Protobuf timestamp of `t`.
+#[must_use]
+pub fn proto_time(t: OffsetDateTime) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: t.unix_timestamp(),
+        nanos: i32::try_from(t.nanosecond()).unwrap_or(0),
+    }
+}
+
+/// Decoded output of a successful command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandOutput {
+    /// `ping`.
+    Pong,
+    /// `host_facts`.
+    HostFacts(Box<HostFactsView>),
+    /// `metrics_snapshot` (the sample, and the raw snapshot).
+    Metrics(Box<pb::MetricsSnapshot>),
+    /// `sleep` finished.
+    Slept,
+    /// `apply_mesh`, `mesh_status`, `prepare_mesh_key`.
+    MeshStatus(Box<pb::MeshStatus>),
+    /// `firewall_status`.
+    FirewallStatus(Box<pb::FirewallStatus>),
+    /// No output.
+    None,
+}
+
+impl CommandOutput {
+    /// Decodes the output of a `CommandResult`.
+    #[must_use]
+    pub fn from_result(r: &pb::CommandResult) -> Self {
+        match &r.output {
+            Some(pb::command_result::Output::Pong(_)) => Self::Pong,
+            Some(pb::command_result::Output::HostFacts(f)) => {
+                Self::HostFacts(Box::new(HostFactsView::from(f)))
+            }
+            Some(pb::command_result::Output::Metrics(m)) => Self::Metrics(Box::new(*m)),
+            Some(pb::command_result::Output::Slept(_)) => Self::Slept,
+            Some(pb::command_result::Output::MeshStatus(m)) => {
+                Self::MeshStatus(Box::new(m.clone()))
+            }
+            Some(pb::command_result::Output::FirewallStatus(f)) => {
+                Self::FirewallStatus(Box::new(f.clone()))
+            }
+            None => Self::None,
+        }
+    }
+}
+
+/// The finished (or current) state of a command, decoded.
+#[derive(Debug, Clone)]
+pub struct CommandOutcome {
+    /// Command ID.
+    pub id: AgentCommandId,
+    /// State.
+    pub state: CommandState,
+    /// Output (succeeded commands).
+    pub output: Option<CommandOutput>,
+    /// Error code (failures).
+    pub error_code: Option<String>,
+    /// Error message (failures).
+    pub error_message: Option<String>,
+    /// Last progress.
+    pub progress_percent: Option<i16>,
+    /// Last progress message.
+    pub progress_message: Option<String>,
+}
+
+impl CommandOutcome {
+    /// Decodes a row.
+    #[must_use]
+    pub fn from_record(r: &CommandRecord) -> Self {
+        let output = r
+            .result
+            .as_deref()
+            .and_then(|b| pb::CommandResult::decode(b).ok())
+            .map(|res| CommandOutput::from_result(&res));
+        Self {
+            id: r.id,
+            state: r.state,
+            output,
+            error_code: r.error_code.clone(),
+            error_message: r.error_message.clone(),
+            progress_percent: r.progress_percent,
+            progress_message: r.progress_message.clone(),
+        }
+    }
+}
+
+/// Options for [`super::AgentHub::dispatch`].
+#[derive(Debug, Clone)]
+pub struct DispatchOptions {
+    /// How long the command may wait for the agent to be reachable.
+    pub deliver_within: Duration,
+    /// Overall deadline from dispatch (delivery + execution). `None` = no
+    /// deadline.
+    pub timeout: Option<Duration>,
+    /// Deduplicates repeated dispatches for the same server.
+    pub idempotency_key: Option<String>,
+    /// Who asked (shown in the command row; e.g. `user:<id>`, `job:<id>`).
+    pub requested_by: String,
+}
+
+impl Default for DispatchOptions {
+    fn default() -> Self {
+        Self {
+            deliver_within: Duration::from_secs(60),
+            timeout: Some(Duration::from_secs(300)),
+            idempotency_key: None,
+            requested_by: "system".to_owned(),
+        }
+    }
+}
+
+/// Command API failures.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommandError {
+    /// The server does not exist or was removed.
+    #[error("server {0} does not exist")]
+    UnknownServer(ServerId),
+    /// The command does not exist.
+    #[error("agent command {0} does not exist")]
+    UnknownCommand(AgentCommandId),
+    /// Waiting gave up (the command keeps going).
+    #[error("timed out waiting for agent command {0}")]
+    WaitTimeout(AgentCommandId),
+    /// The agent's stream closed while a direct request was running.
+    #[error("the agent disconnected")]
+    Disconnected,
+    /// The agent replied with something unexpected.
+    #[error("unexpected agent reply: {0}")]
+    Protocol(String),
+    /// Database error.
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<CommandError> for kubeify_core::Error {
+    fn from(e: CommandError) -> Self {
+        match e {
+            CommandError::UnknownServer(id) => Self::NotFound {
+                kind: "server",
+                id: id.to_string(),
+            },
+            CommandError::UnknownCommand(id) => Self::NotFound {
+                kind: "agent command",
+                id: id.to_string(),
+            },
+            CommandError::WaitTimeout(_) => Self::Timeout,
+            CommandError::Disconnected => Self::Unavailable("the agent disconnected".into()),
+            CommandError::Db(d) => d.into(),
+            other => Self::internal(other),
+        }
+    }
+}
+
+/// What changed about a command (from `LISTEN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandNotice {
+    /// Command.
+    pub id: AgentCommandId,
+    /// What happened.
+    pub kind: NoticeKind,
+}
+
+/// Kinds of command notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Progress was recorded.
+    Progress,
+    /// Output was stored.
+    Log,
+    /// The command reached a terminal state.
+    Finished,
+}
+
+impl NoticeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Progress => "progress",
+            Self::Log => "log",
+            Self::Finished => "finished",
+        }
+    }
+}
+
+/// Payload on [`db::CHANNEL_COMMAND_EVENTS`].
+#[must_use]
+pub fn notice_payload(id: AgentCommandId, kind: NoticeKind) -> String {
+    format!("{id}:{}", kind.as_str())
+}
+
+/// Parses a [`db::CHANNEL_COMMAND_EVENTS`] payload.
+#[must_use]
+pub fn parse_notice(payload: &str) -> Option<CommandNotice> {
+    let (id, kind) = payload.split_once(':')?;
+    let kind = match kind {
+        "progress" => NoticeKind::Progress,
+        "log" => NoticeKind::Log,
+        "finished" => NoticeKind::Finished,
+        _ => return None,
+    };
+    Some(CommandNotice {
+        id: id.parse().ok()?,
+        kind,
+    })
+}
+
+/// What the command channel carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// A command was queued.
+    Queued(AgentCommandId),
+    /// Cancellation was requested.
+    Cancel(AgentCommandId),
+}
+
+/// Payload on [`db::CHANNEL_COMMANDS`].
+#[must_use]
+pub fn route_payload(r: Route) -> String {
+    match r {
+        Route::Queued(id) => format!("queue:{id}"),
+        Route::Cancel(id) => format!("cancel:{id}"),
+    }
+}
+
+/// Parses a [`db::CHANNEL_COMMANDS`] payload.
+#[must_use]
+pub fn parse_route(payload: &str) -> Option<Route> {
+    let (kind, id) = payload.split_once(':')?;
+    let id = id.parse().ok()?;
+    match kind {
+        "queue" => Some(Route::Queued(id)),
+        "cancel" => Some(Route::Cancel(id)),
+        _ => None,
+    }
+}
+
+/// Maps a protobuf status to a terminal state.
+#[must_use]
+pub fn state_of(status: i32) -> CommandState {
+    match pb::command_result::Status::try_from(status) {
+        Ok(pb::command_result::Status::Succeeded) => CommandState::Succeeded,
+        Ok(pb::command_result::Status::Cancelled) => CommandState::Cancelled,
+        Ok(pb::command_result::Status::TimedOut) => CommandState::TimedOut,
+        Ok(pb::command_result::Status::Unsupported) => CommandState::Unsupported,
+        _ => CommandState::Failed,
+    }
+}
+
+/// Inserts a command row and its routing notification inside `conn` (the
+/// caller's transaction, so a job can queue agent work atomically with its
+/// own writes). Returns the row and whether it was newly created.
+pub async fn queue_in(
+    conn: &mut sqlx::PgConnection,
+    server_id: ServerId,
+    command: &AgentCommand,
+    opts: &DispatchOptions,
+) -> Result<(CommandRecord, bool), CommandError> {
+    let server = db::get_server(&mut *conn, server_id)
+        .await?
+        .filter(|s| s.removed_at.is_none())
+        .ok_or(CommandError::UnknownServer(server_id))?;
+    let now = OffsetDateTime::now_utc();
+    let to_time = |d: Duration| time::Duration::try_from(d).unwrap_or(time::Duration::MAX);
+    let deadline = opts.timeout.map(|t| now + to_time(t));
+    let deliver_by = match deadline {
+        Some(d) => (now + to_time(opts.deliver_within)).min(d),
+        None => now + to_time(opts.deliver_within),
+    };
+    // The agent enforces the remaining time after delivery.
+    let payload = command
+        .to_proto(opts.timeout, opts.idempotency_key.as_deref())
+        .encode_to_vec();
+    let id = AgentCommandId::generate();
+    let (record, created) = db::insert_command(
+        conn,
+        &db::NewCommand {
+            id,
+            server_id: server.id,
+            kind: command.kind(),
+            payload: &payload,
+            idempotency_key: opts.idempotency_key.as_deref(),
+            requested_by: &opts.requested_by,
+            deliver_by,
+            deadline,
+        },
+    )
+    .await?;
+    if created {
+        db::notify(
+            &mut *conn,
+            db::CHANNEL_COMMANDS,
+            &route_payload(Route::Queued(record.id)),
+        )
+        .await?;
+    }
+    Ok((record, created))
+}
+
+/// Requests cancellation of a command (any instance).
+pub async fn request_cancel(
+    pool: &PgPool,
+    id: AgentCommandId,
+    reason: &str,
+) -> Result<CommandState, CommandError> {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let state = db::request_cancel(&mut tx, id, reason)
+        .await?
+        .ok_or(CommandError::UnknownCommand(id))?;
+    if state == CommandState::Running {
+        db::notify(
+            &mut *tx,
+            db::CHANNEL_COMMANDS,
+            &route_payload(Route::Cancel(id)),
+        )
+        .await?;
+    } else if state == CommandState::Cancelled {
+        db::notify(
+            &mut *tx,
+            db::CHANNEL_COMMAND_EVENTS,
+            &notice_payload(id, NoticeKind::Finished),
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payloads_roundtrip() {
+        let id = AgentCommandId::generate();
+        for r in [Route::Queued(id), Route::Cancel(id)] {
+            assert_eq!(parse_route(&route_payload(r)), Some(r));
+        }
+        for k in [NoticeKind::Progress, NoticeKind::Log, NoticeKind::Finished] {
+            assert_eq!(
+                parse_notice(&notice_payload(id, k)),
+                Some(CommandNotice { id, kind: k })
+            );
+        }
+        assert_eq!(parse_route("queue:nope"), None);
+        assert_eq!(
+            parse_route("other:0190a0a0-0000-7000-8000-000000000000"),
+            None
+        );
+        assert_eq!(parse_notice("x"), None);
+    }
+
+    #[test]
+    fn commands_encode_their_kind() {
+        let c = AgentCommand::Sleep(Duration::from_secs(9999))
+            .to_proto(Some(Duration::from_secs(5)), Some("k"));
+        let Some(pb::command::Kind::Sleep(s)) = c.kind else {
+            panic!("not sleep")
+        };
+        assert_eq!(s.duration.unwrap().seconds, 600, "capped");
+        assert_eq!(c.idempotency_key, "k");
+        assert_eq!(c.timeout.unwrap().seconds, 5);
+        assert_eq!(AgentCommand::Ping.kind(), "ping");
+        assert_eq!(
+            AgentCommand::Metrics {
+                include_docker_disk: false
+            }
+            .kind(),
+            "metrics_snapshot"
+        );
+    }
+
+    #[test]
+    fn status_mapping() {
+        use pb::command_result::Status;
+        assert_eq!(state_of(Status::Succeeded.into()), CommandState::Succeeded);
+        assert_eq!(
+            state_of(Status::Unsupported.into()),
+            CommandState::Unsupported
+        );
+        assert_eq!(state_of(Status::TimedOut.into()), CommandState::TimedOut);
+        assert_eq!(state_of(99), CommandState::Failed);
+    }
+}

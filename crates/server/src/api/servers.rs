@@ -1,0 +1,998 @@
+//! The server pool: servers, their health, join tokens.
+//!
+//! Reads need `instance:servers` or an org-level `server:read`
+//! ([`kubeify_core::authz::authorize_pool_read`]); changes need
+//! `instance:servers`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
+use http::StatusCode;
+use kubeify_core::authz::{InstancePermission, authorize_pool_read};
+use kubeify_core::join_token::JoinToken;
+use kubeify_core::{Error as CoreError, JoinTokenId, SecretBytes, ServerId};
+use kubeify_db::servers::{self as db, JoinTokenRow, Server, ServerStatus};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::common::{ConfirmRequest, Fields, check_confirm};
+use crate::actor::Caller;
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, DispatchOptions};
+use crate::agents::facts::{HostFactsView, MetricsView};
+use crate::audit::{AuditEntry, AuditExempt, AuditTarget, Mutation};
+use crate::error::{ApiError, ApiJson, Problem};
+use crate::state::AppState;
+
+fn hub(state: &AppState) -> Result<&AgentHub, ApiError> {
+    state.agents.as_ref().ok_or_else(|| {
+        CoreError::Unavailable(
+            "agent endpoints are disabled on this control plane (agent.enabled, or no secrets \
+             master key)"
+                .into(),
+        )
+        .into()
+    })
+}
+
+fn pool_read(caller: &Caller) -> Result<(), ApiError> {
+    authorize_pool_read(&caller.actor).map_err(|d| CoreError::from(d).into())
+}
+
+fn not_found(id: impl ToString) -> ApiError {
+    CoreError::NotFound {
+        kind: "server",
+        id: id.to_string(),
+    }
+    .into()
+}
+
+/// Server state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerState {
+    /// Enrolled, never connected.
+    Pending,
+    /// The agent is connected.
+    Online,
+    /// The agent is not connected.
+    Offline,
+    /// Removed from the pool.
+    Removed,
+}
+
+impl ServerState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+impl From<ServerStatus> for ServerState {
+    fn from(s: ServerStatus) -> Self {
+        match s {
+            ServerStatus::Pending => Self::Pending,
+            ServerStatus::Online => Self::Online,
+            ServerStatus::Offline => Self::Offline,
+            ServerStatus::Removed => Self::Removed,
+        }
+    }
+}
+
+/// A managed server.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Server)]
+pub struct ServerView {
+    /// ID.
+    pub id: Uuid,
+    /// Display name (unique in the pool).
+    pub name: String,
+    /// State.
+    pub status: ServerState,
+    /// Whether the control plane runs on this server.
+    pub is_control_plane: bool,
+    /// Labels (`role=builder`).
+    pub labels: BTreeMap<String, String>,
+    /// Host name reported by the agent.
+    pub hostname: String,
+    /// Agent version.
+    pub agent_version: String,
+    /// OS ID (os-release).
+    pub os_id: String,
+    /// OS version.
+    pub os_version: String,
+    /// CPU architecture.
+    pub arch: String,
+    /// Latest host facts.
+    pub facts: Option<HostFactsView>,
+    /// When the facts were collected.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub facts_at: Option<OffsetDateTime>,
+    /// Latest health sample (last 24 hours).
+    pub metrics: Option<MetricsView>,
+    /// Expiry of the agent's current certificate.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub cert_not_after: Option<OffsetDateTime>,
+    /// Last heartbeat.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen_at: Option<OffsetDateTime>,
+    /// Since when the current connection is open.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub connected_since: Option<OffsetDateTime>,
+    /// Control-plane instance holding the connection.
+    pub connected_to: Option<Uuid>,
+    /// Address it enrolled from.
+    pub enrolled_from: String,
+    /// Enrollment time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub enrolled_at: OffsetDateTime,
+    /// Removal time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub removed_at: Option<OffsetDateTime>,
+}
+
+fn labels_of(v: &serde_json::Value) -> BTreeMap<String, String> {
+    serde_json::from_value(v.clone()).unwrap_or_default()
+}
+
+impl ServerView {
+    fn new(s: Server, metrics: Option<MetricsView>) -> Self {
+        let facts = s
+            .facts
+            .as_ref()
+            .and_then(|f| serde_json::from_value::<HostFactsView>(f.clone()).ok());
+        Self {
+            id: s.id.as_uuid(),
+            labels: labels_of(&s.labels),
+            name: s.name,
+            status: s.status.into(),
+            is_control_plane: s.is_control_plane,
+            hostname: s.hostname,
+            agent_version: s.agent_version,
+            os_id: s.os_id,
+            os_version: s.os_version,
+            arch: s.arch,
+            facts,
+            facts_at: s.facts_at,
+            metrics,
+            cert_not_after: s.cert_not_after,
+            last_seen_at: s.last_seen_at,
+            connected_since: s.session_started_at,
+            connected_to: s.session_instance.map(|i| i.as_uuid()),
+            enrolled_from: s.enrolled_from,
+            enrolled_at: s.enrolled_at,
+            removed_at: s.removed_at,
+        }
+    }
+}
+
+/// Listing filter.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListServersQuery {
+    /// Include removed servers.
+    #[serde(default)]
+    pub include_removed: bool,
+}
+
+/// Lists the server pool (control-plane hosts first).
+#[utoipa::path(
+    get, path = "/api/v1/servers", tag = "servers", operation_id = "listServers",
+    params(ListServersQuery),
+    responses(
+        (status = 200, description = "Servers.", body = [ServerView]),
+        (status = 403, description = "Missing `server:read` / `instance:servers`.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_servers(
+    State(state): State<AppState>,
+    caller: Caller,
+    Query(q): Query<ListServersQuery>,
+) -> Result<Json<Vec<ServerView>>, ApiError> {
+    pool_read(&caller)?;
+    let servers = db::list_servers(&state.pool, q.include_removed).await?;
+    let mut latest: BTreeMap<ServerId, MetricsView> = db::latest_metrics(&state.pool)
+        .await?
+        .iter()
+        .map(|m| (m.server_id, m.into()))
+        .collect();
+    Ok(Json(
+        servers
+            .into_iter()
+            .map(|s| {
+                let m = latest.remove(&s.id);
+                ServerView::new(s, m)
+            })
+            .collect(),
+    ))
+}
+
+async fn load(state: &AppState, id: Uuid) -> Result<Server, ApiError> {
+    db::get_server(&state.pool, ServerId::from_uuid(id))
+        .await?
+        .ok_or_else(|| not_found(id))
+}
+
+/// Reads one server.
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "getServer",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    responses(
+        (status = 200, description = "Server.", body = ServerView),
+        (status = 404, description = "Unknown server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_server(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+) -> Result<Json<ServerView>, ApiError> {
+    pool_read(&caller)?;
+    let s = load(&state, server_id).await?;
+    let m = db::metrics_since(
+        &state.pool,
+        s.id,
+        OffsetDateTime::now_utc() - time::Duration::DAY,
+        1,
+    )
+    .await?
+    .first()
+    .map(MetricsView::from);
+    Ok(Json(ServerView::new(s, m)))
+}
+
+/// Change a server's name or labels (omitted fields unchanged).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateServerRequest {
+    /// New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Replaces all labels.
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+fn check_server_name(fields: &mut Fields, name: &str) -> String {
+    let n = name.trim();
+    let ok = !n.is_empty()
+        && n.len() <= 63
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    if !ok {
+        fields.push(
+            "name",
+            "invalid_server_name",
+            "1-63 letters, digits, '.', '-' or '_'",
+        );
+    }
+    n.to_owned()
+}
+
+fn check_labels(fields: &mut Fields, labels: &BTreeMap<String, String>) {
+    if let Err(e) = kubeify_core::node::validate_labels(labels) {
+        fields.push("labels", "invalid_label", e.to_string());
+    }
+}
+
+#[derive(Serialize)]
+struct ServerSnapshot<'a> {
+    name: &'a str,
+    labels: BTreeMap<String, String>,
+}
+
+/// Renames a server or replaces its labels (`instance:servers`).
+#[utoipa::path(
+    patch, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "updateServer",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    request_body = UpdateServerRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ServerView),
+        (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Name taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_server(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    ApiJson(req): ApiJson<UpdateServerRequest>,
+) -> Result<Json<ServerView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let mut fields = Fields::default();
+    let name = req
+        .name
+        .as_deref()
+        .map(|n| check_server_name(&mut fields, n));
+    if let Some(l) = &req.labels {
+        check_labels(&mut fields, l);
+    }
+    fields.finish()?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let current = db::lock_server(m.conn(), ServerId::from_uuid(server_id))
+        .await?
+        .filter(|s| s.removed_at.is_none())
+        .ok_or_else(|| not_found(server_id))?;
+    let new_name = name.unwrap_or_else(|| current.name.clone());
+    if !new_name.eq_ignore_ascii_case(&current.name)
+        && db::name_taken(&mut *m.conn(), &new_name).await?
+    {
+        return Err(CoreError::AlreadyExists {
+            kind: "server",
+            key: new_name,
+        }
+        .into());
+    }
+    let labels = req.labels.unwrap_or_else(|| labels_of(&current.labels));
+    let labels_json = serde_json::to_value(&labels).map_err(ApiError::internal)?;
+    db::update_server_meta(m.conn(), current.id, &new_name, &labels_json).await?;
+    let before = ServerSnapshot {
+        name: &current.name,
+        labels: labels_of(&current.labels),
+    };
+    let after = ServerSnapshot {
+        name: &new_name,
+        labels: labels.clone(),
+    };
+    m.commit(
+        AuditEntry::new(
+            "server.update",
+            AuditTarget::instance("server", Some(current.id.to_string()), new_name.clone()),
+        )
+        .diff(Some(&before), Some(&after)),
+    )
+    .await?;
+    let s = load(&state, server_id).await?;
+    Ok(Json(ServerView::new(s, None)))
+}
+
+/// Removes a server from the pool (`instance:servers`): its certificate is
+/// revoked immediately (rejected at the next TLS handshake on every
+/// control-plane instance), a connected agent is told to delete its
+/// identity and stop. Type the server's name to confirm. Workloads on the
+/// server are not touched.
+#[utoipa::path(
+    delete, path = "/api/v1/servers/{server_id}", tag = "servers", operation_id = "removeServer",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    request_body = ConfirmRequest,
+    responses(
+        (status = 204, description = "Removed."),
+        (status = 404, description = "Unknown or already removed.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match the name.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn remove_server(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<StatusCode, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let id = ServerId::from_uuid(server_id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let s = db::lock_server(m.conn(), id)
+        .await?
+        .filter(|s| s.removed_at.is_none())
+        .ok_or_else(|| not_found(server_id))?;
+    check_confirm(&req.confirm, &s.name)?;
+    db::mark_removed(m.conn(), id, caller.user_id()).await?;
+    if let Some(hub) = &state.agents {
+        hub.mesh()
+            .on_remove(m.conn(), id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    db::insert_event(
+        &mut *m.conn(),
+        id,
+        "removed",
+        "removed from the pool; its certificate is revoked",
+        state.agents.as_ref().map(AgentHub::instance_id),
+    )
+    .await?;
+    db::notify(&mut *m.conn(), db::CHANNEL_SERVERS, &id.to_string()).await?;
+    m.commit(
+        AuditEntry::new(
+            "server.remove",
+            AuditTarget::instance("server", Some(id.to_string()), s.name.clone()),
+        )
+        .metadata(serde_json::json!({
+            "hostname": s.hostname,
+            "certificate_serial": s.cert_serial,
+            "was_control_plane": s.is_control_plane,
+        })),
+    )
+    .await?;
+    if let Some(hub) = &state.agents {
+        hub.revoke(id);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Health history query.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct MetricsQuery {
+    /// Start (RFC 3339; default: 24 hours ago).
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[param(value_type = Option<String>, format = DateTime)]
+    pub since: Option<OffsetDateTime>,
+    /// Most samples (the latest ones; default 1440, max 10000).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Health history of a server (oldest first).
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}/metrics", tag = "servers", operation_id = "getServerMetrics",
+    params(("server_id" = Uuid, Path, description = "Server ID."), MetricsQuery),
+    responses(
+        (status = 200, description = "Samples.", body = [MetricsView]),
+        (status = 404, description = "Unknown server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn server_metrics(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    Query(q): Query<MetricsQuery>,
+) -> Result<Json<Vec<MetricsView>>, ApiError> {
+    pool_read(&caller)?;
+    let s = load(&state, server_id).await?;
+    let since = q
+        .since
+        .unwrap_or_else(|| OffsetDateTime::now_utc() - time::Duration::DAY);
+    let limit = i64::from(q.limit.unwrap_or(1440).clamp(1, 10_000));
+    let rows = db::metrics_since(&state.pool, s.id, since, limit).await?;
+    Ok(Json(rows.iter().map(MetricsView::from).collect()))
+}
+
+/// A server lifecycle event.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ServerEventView {
+    /// Sequence ID.
+    pub id: i64,
+    /// `enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,
+    /// `removed`, `decommissioned`.
+    pub kind: String,
+    /// Plain-language detail.
+    pub message: String,
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+/// Events query.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct EventsQuery {
+    /// Most events (newest first; default 50, max 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Recent lifecycle events of a server (newest first).
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}/events", tag = "servers", operation_id = "listServerEvents",
+    params(("server_id" = Uuid, Path, description = "Server ID."), EventsQuery),
+    responses(
+        (status = 200, description = "Events.", body = [ServerEventView]),
+        (status = 404, description = "Unknown server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn server_events(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Json<Vec<ServerEventView>>, ApiError> {
+    pool_read(&caller)?;
+    let s = load(&state, server_id).await?;
+    let limit = i64::from(q.limit.unwrap_or(50).clamp(1, 500));
+    let rows = db::list_events(&state.pool, s.id, limit).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|e| ServerEventView {
+                id: e.id,
+                kind: e.kind,
+                message: e.message,
+                at: e.at,
+            })
+            .collect(),
+    ))
+}
+
+/// Result of a round trip to the agent.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PingResult {
+    /// Round-trip time through the control plane in milliseconds.
+    pub round_trip_ms: u64,
+    /// Control-plane instance that relayed it.
+    pub relayed_by: Option<Uuid>,
+}
+
+/// Round trip to the server's agent through whichever control-plane
+/// instance holds its connection (pool readers; not audited: changes
+/// nothing).
+#[utoipa::path(
+    post, path = "/api/v1/servers/{server_id}/ping", tag = "servers", operation_id = "pingServer",
+    params(("server_id" = Uuid, Path, description = "Server ID.")),
+    responses(
+        (status = 200, description = "The agent answered.", body = PingResult),
+        (status = 404, description = "Unknown server.", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "The agent did not answer (offline).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn ping_server(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(server_id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    pool_read(&caller)?;
+    let hub = hub(&state)?;
+    let s = load(&state, server_id).await?;
+    if s.removed_at.is_some() {
+        return Err(not_found(server_id));
+    }
+    if s.status != ServerStatus::Online {
+        return Err(CoreError::Unavailable(format!(
+            "the server is {} (its agent is not connected)",
+            ServerState::from(s.status).label()
+        ))
+        .into());
+    }
+    let started = std::time::Instant::now();
+    let opts = DispatchOptions {
+        deliver_within: Duration::from_secs(5),
+        timeout: Some(Duration::from_secs(10)),
+        idempotency_key: None,
+        requested_by: format!(
+            "user:{}",
+            caller.user_id().map(|u| u.to_string()).unwrap_or_default()
+        ),
+    };
+    let record = hub
+        .dispatch(s.id, &AgentCommand::Ping, &opts)
+        .await
+        .map_err(CoreError::from)?;
+    let outcome = match hub.wait(record.id, Duration::from_secs(15)).await {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = hub.cancel(record.id, "no answer in time").await;
+            return Err(CoreError::from(e).into());
+        }
+    };
+    if outcome.state != db::CommandState::Succeeded {
+        return Err(CoreError::Unavailable(format!(
+            "the agent did not answer: {}",
+            outcome
+                .error_message
+                .unwrap_or_else(|| outcome.state.as_str().to_owned())
+        ))
+        .into());
+    }
+    let record = db::get_command(&state.pool, outcome.id).await?;
+    let mut resp = Json(PingResult {
+        round_trip_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        relayed_by: record.and_then(|r| r.holder_instance).map(|i| i.as_uuid()),
+    })
+    .into_response();
+    resp.extensions_mut().insert(AuditExempt);
+    Ok(resp)
+}
+
+// ---------------------------------------------------------- join tokens
+
+/// Where a join token stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinTokenState {
+    /// Usable.
+    Active,
+    /// A server enrolled with it.
+    Used,
+    /// Past its expiry.
+    Expired,
+    /// Revoked by an admin.
+    Revoked,
+}
+
+/// A join token (never the secret).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = JoinToken)]
+pub struct JoinTokenView {
+    /// ID.
+    pub id: Uuid,
+    /// State.
+    pub state: JoinTokenState,
+    /// Name the server will get (else its host name).
+    pub server_name: Option<String>,
+    /// Labels the server will get.
+    pub labels: BTreeMap<String, String>,
+    /// Join endpoint embedded in the token.
+    pub join_address: String,
+    /// CA fingerprint the agent pins (`AB:CD:...`).
+    pub ca_fingerprint: String,
+    /// Creator.
+    pub created_by: Option<Uuid>,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Expiry.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// When it was used.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub used_at: Option<OffsetDateTime>,
+    /// The server it enrolled.
+    pub used_by_server_id: Option<Uuid>,
+    /// When it was revoked.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+impl From<&JoinTokenRow> for JoinTokenView {
+    fn from(t: &JoinTokenRow) -> Self {
+        let now = OffsetDateTime::now_utc();
+        let state = if t.used_at.is_some() {
+            JoinTokenState::Used
+        } else if t.revoked_at.is_some() {
+            JoinTokenState::Revoked
+        } else if t.expires_at <= now {
+            JoinTokenState::Expired
+        } else {
+            JoinTokenState::Active
+        };
+        Self {
+            id: t.id.as_uuid(),
+            state,
+            server_name: t.server_name.clone(),
+            labels: labels_of(&t.labels),
+            join_address: t.join_address.clone(),
+            ca_fingerprint: kubeify_core::join_token::format_fingerprint(&t.ca_fingerprint),
+            created_by: t.created_by.map(|u| u.as_uuid()),
+            created_at: t.created_at,
+            expires_at: t.expires_at,
+            used_at: t.used_at,
+            used_by_server_id: t.used_by_server_id.map(|s| s.as_uuid()),
+            revoked_at: t.revoked_at,
+        }
+    }
+}
+
+/// Lists recent join tokens (newest first, at most 100; `instance:servers`).
+#[utoipa::path(
+    get, path = "/api/v1/join-tokens", tag = "servers", operation_id = "listJoinTokens",
+    responses(
+        (status = 200, description = "Tokens (secrets are never returned).", body = [JoinTokenView]),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_join_tokens(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<Vec<JoinTokenView>>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let rows = db::list_join_tokens(&state.pool, 100).await?;
+    Ok(Json(rows.iter().map(JoinTokenView::from).collect()))
+}
+
+/// A new join token.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateJoinTokenRequest {
+    /// Name for the server (default: its host name).
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Labels for the server, e.g. `{"role": "builder"}`.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).
+    #[serde(default)]
+    pub ttl_seconds: Option<u32>,
+    /// Join endpoint the new server dials (`host[:port]`; default
+    /// `agent.join_address`).
+    #[serde(default)]
+    pub join_address: Option<String>,
+}
+
+/// The created token. `token` and `command` contain the secret and are
+/// shown only once.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CreatedJoinToken {
+    /// The stored token.
+    #[serde(flatten)]
+    pub token: JoinTokenView,
+    /// The token (`kbj1_...`). Shown once.
+    pub secret: String,
+    /// The one-line command to run on the new server as root.
+    pub command: String,
+}
+
+/// The `install.sh` URL of this release.
+#[must_use]
+pub fn install_script_url(hub: &AgentHub) -> String {
+    hub.config().install_script_url.clone().unwrap_or_else(|| {
+        format!(
+            "https://github.com/elitaxis/kubeify/releases/download/v{}/install.sh",
+            crate::build_info::VERSION
+        )
+    })
+}
+
+/// The one-line join command.
+#[must_use]
+pub fn join_command(install_url: &str, version: &str, token: &str, address: &str) -> String {
+    format!(
+        "curl -fsSL '{install_url}' | sh -s -- --version {version} join --token '{token}' --server '{address}'"
+    )
+}
+
+/// Options for [`issue_join_token`].
+#[derive(Debug, Clone, Default)]
+pub struct IssueOptions {
+    /// Server name.
+    pub server_name: Option<String>,
+    /// Labels.
+    pub labels: BTreeMap<String, String>,
+    /// Lifetime.
+    pub ttl: Option<Duration>,
+    /// Join address.
+    pub join_address: Option<String>,
+    /// Marks a control-plane host.
+    pub control_plane: bool,
+}
+
+/// Defaults for new join tokens.
+#[derive(Debug, Clone)]
+pub struct TokenDefaults {
+    /// Lifetime.
+    pub ttl: Duration,
+    /// Join address.
+    pub join_address: Option<String>,
+}
+
+impl TokenDefaults {
+    /// The hub's defaults.
+    #[must_use]
+    pub fn of(hub: &AgentHub) -> Self {
+        Self {
+            ttl: hub.config().join_token_ttl,
+            join_address: hub.default_join_address(),
+        }
+    }
+}
+
+/// Creates a join token in `conn` (the caller audits). Returns the row and
+/// the token text.
+pub async fn issue_join_token(
+    conn: &mut sqlx::PgConnection,
+    ca: &crate::ca::Authority,
+    defaults: &TokenDefaults,
+    created_by: Option<kubeify_core::UserId>,
+    opts: &IssueOptions,
+) -> Result<(JoinTokenRow, kubeify_core::SecretString), ApiError> {
+    let address = opts
+        .join_address
+        .clone()
+        .or_else(|| defaults.join_address.clone())
+        .ok_or_else(|| {
+            CoreError::PreconditionFailed(
+                "no join address: set agent.join_address (or server.public_base_url) or pass \
+                 join_address"
+                    .into(),
+            )
+        })?;
+    let mut secret = vec![0_u8; kubeify_core::join_token::SECRET_LEN];
+    getrandom::fill(&mut secret).map_err(ApiError::internal)?;
+    let secret = SecretBytes::new(secret);
+    let token = JoinToken::new(ca.root_fingerprint(), secret, &address).map_err(|e| {
+        ApiError::invalid_field("join_address", "invalid_join_address", e.to_string())
+    })?;
+    let ttl = opts.ttl.unwrap_or(defaults.ttl);
+    let expires_at =
+        OffsetDateTime::now_utc() + time::Duration::try_from(ttl).map_err(ApiError::internal)?;
+    let labels = serde_json::to_value(&opts.labels).map_err(ApiError::internal)?;
+    let row = db::insert_join_token(
+        conn,
+        &db::NewJoinToken {
+            id: JoinTokenId::generate(),
+            secret_hash: &crate::agents::enroll::secret_hash(token.secret().expose()),
+            ca_fingerprint: token.ca_fingerprint(),
+            join_address: token.join_address(),
+            server_name: opts.server_name.as_deref(),
+            labels: &labels,
+            is_control_plane: opts.control_plane,
+            created_by,
+            expires_at,
+        },
+    )
+    .await?;
+    Ok((row, token.encode()))
+}
+
+/// Creates a single-use join token and returns it with the exact command to
+/// run on the new server (`instance:servers`).
+#[utoipa::path(
+    post, path = "/api/v1/join-tokens", tag = "servers", operation_id = "createJoinToken",
+    request_body = CreateJoinTokenRequest,
+    responses(
+        (status = 201, description = "Created. The secret is shown only now.", body = CreatedJoinToken),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Agent endpoints are disabled.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_join_token(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<CreateJoinTokenRequest>,
+) -> Result<(StatusCode, Json<CreatedJoinToken>), ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let hub = hub(&state)?;
+    let mut fields = Fields::default();
+    let server_name = req
+        .server_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| check_server_name(&mut fields, n));
+    check_labels(&mut fields, &req.labels);
+    if let Some(t) = req.ttl_seconds
+        && !(60..=86_400).contains(&t)
+    {
+        fields.push(
+            "ttl_seconds",
+            "out_of_range",
+            "between 60 and 86400 seconds",
+        );
+    }
+    let join_address = match &req.join_address {
+        Some(a) => match kubeify_core::join_token::validate_address(a) {
+            Ok(a) => Some(a),
+            Err(_) => {
+                fields.push(
+                    "join_address",
+                    "invalid_join_address",
+                    "host[:port] without scheme or path",
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    fields.finish()?;
+    let opts = IssueOptions {
+        server_name,
+        labels: req.labels,
+        ttl: req.ttl_seconds.map(|s| Duration::from_secs(u64::from(s))),
+        join_address,
+        control_plane: false,
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let (row, secret) = issue_join_token(
+        m.conn(),
+        hub.ca(),
+        &TokenDefaults::of(hub),
+        caller.user_id(),
+        &opts,
+    )
+    .await?;
+    let view = JoinTokenView::from(&row);
+    m.commit(
+        AuditEntry::new(
+            "server.join_token_create",
+            AuditTarget::instance(
+                "join_token",
+                Some(row.id.to_string()),
+                row.server_name
+                    .clone()
+                    .unwrap_or_else(|| "join token".into()),
+            ),
+        )
+        .metadata(serde_json::json!({
+            "expires_at": row.expires_at.unix_timestamp(),
+            "labels": view.labels,
+            "join_address": row.join_address,
+        })),
+    )
+    .await?;
+    let command = join_command(
+        &install_script_url(hub),
+        crate::build_info::VERSION,
+        secret.expose(),
+        &row.join_address,
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedJoinToken {
+            token: view,
+            secret: secret.expose().to_owned(),
+            command,
+        }),
+    ))
+}
+
+/// Revokes an unused join token (`instance:servers`).
+#[utoipa::path(
+    delete, path = "/api/v1/join-tokens/{token_id}", tag = "servers", operation_id = "revokeJoinToken",
+    params(("token_id" = Uuid, Path, description = "Join token ID.")),
+    responses(
+        (status = 204, description = "Revoked."),
+        (status = 404, description = "Unknown token.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Already used or revoked.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn revoke_join_token(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(token_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let id = JoinTokenId::from_uuid(token_id);
+    let row = db::get_join_token(&state.pool, id)
+        .await?
+        .ok_or_else(|| -> ApiError {
+            CoreError::NotFound {
+                kind: "join token",
+                id: token_id.to_string(),
+            }
+            .into()
+        })?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::revoke_join_token(m.conn(), id, caller.user_id()).await? {
+        return Err(
+            CoreError::Conflict("the join token was already used or revoked".into()).into(),
+        );
+    }
+    m.commit(AuditEntry::new(
+        "server.join_token_revoke",
+        AuditTarget::instance(
+            "join_token",
+            Some(id.to_string()),
+            row.server_name.unwrap_or_else(|| "join token".into()),
+        ),
+    ))
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_command_shape() {
+        let c = join_command(
+            "https://example/install.sh",
+            "1.2.3",
+            "kbj1_abc",
+            "203.0.113.7:443",
+        );
+        assert_eq!(
+            c,
+            "curl -fsSL 'https://example/install.sh' | sh -s -- --version 1.2.3 join --token 'kbj1_abc' --server '203.0.113.7:443'"
+        );
+    }
+
+    #[test]
+    fn server_names() {
+        let mut f = Fields::default();
+        assert_eq!(check_server_name(&mut f, " web-1 "), "web-1");
+        assert!(f.finish().is_ok());
+        for bad in ["", "a b", &"x".repeat(64), "ü"] {
+            let mut f = Fields::default();
+            check_server_name(&mut f, bad);
+            assert!(f.finish().is_err(), "{bad}");
+        }
+    }
+}

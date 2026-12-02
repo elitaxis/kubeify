@@ -640,6 +640,38 @@ pub fn authorize_instance(actor: &Actor, permission: InstancePermission) -> Resu
     })
 }
 
+/// The policy check for **reading** the server pool (server list, health,
+/// facts, metrics): instance admins (`instance:servers`), or anyone holding
+/// `server:read` on some organization. Servers are an install-wide pool
+/// that every organization deploys to (no per-org server assignment yet),
+/// so an org-level `server:read` grant shows the whole pool. Changing the
+/// pool (join tokens, labels, removal) needs `instance:servers` through
+/// [`authorize_instance`].
+pub fn authorize_pool_read(actor: &Actor) -> Result<(), Denied> {
+    if actor
+        .instance_permissions()
+        .contains(InstancePermission::Servers)
+    {
+        return Ok(());
+    }
+    let has_org_read = actor.grants.iter().any(|g| {
+        let target = Target::Org {
+            org_id: g.scope.org_id(),
+        };
+        g.scope == target.scope()
+            && actor
+                .permissions_at(&target)
+                .contains(Permission::ServerRead)
+    });
+    if has_org_read {
+        return Ok(());
+    }
+    Err(Denied {
+        permission: Permission::ServerRead.as_str(),
+        reason: DenyReason::NotGranted,
+    })
+}
+
 /// Why a role change was refused by the escalation / ownership rules.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

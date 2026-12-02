@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE orgs SET is_default = FALSE, updated_at = now() WHERE is_default AND id <> $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "79d15ec5935ca9d43ff1d92e4571743ee59632e0974e30880e1f035c76ebe71b"
+}

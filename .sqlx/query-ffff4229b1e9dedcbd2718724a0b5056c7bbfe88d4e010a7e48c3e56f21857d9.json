@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET status = CASE WHEN removed_at IS NULL THEN 'offline' ELSE status END,\n                              session_instance = NULL, session_id = NULL,\n                              session_started_at = NULL, updated_at = now()\n           WHERE id = $1 AND session_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ffff4229b1e9dedcbd2718724a0b5056c7bbfe88d4e010a7e48c3e56f21857d9"
+}

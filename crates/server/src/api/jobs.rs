@@ -360,9 +360,9 @@ pub async fn job_events(
     // attached to them).
     let public = state.config.server.public_base_url.as_deref();
     let allowed = if session.is_some() {
-        origin::allowed_strict(&headers, public)
+        origin::allowed_strict(&headers, public, state.auth.insecure_cookies)
     } else {
-        origin::allowed(&headers, public)
+        origin::allowed(&headers, public, state.auth.insecure_cookies)
     };
     if !allowed {
         return Err(ApiError::new(

@@ -19,6 +19,7 @@ name = "kubeify"
 path = "src/main.rs"
 
 [dependencies]
+kubeify-core.workspace = true
 async-trait.workspace = true
 base64 = "0.22.1"
 bollard.workspace = true

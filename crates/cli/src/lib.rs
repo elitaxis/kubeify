@@ -24,15 +24,19 @@
 //!   [`extdb`]: `--database-url` probing and redaction.
 //! - [`commands`]: the subcommands.
 //!
+//! - [`agent`]: the `kubeify-agent` service on this host (`join`, and the
+//!   control-plane host's own agent during `install`).
+//!
 //! `admin reset` / `admin list-admins` wrap `kubeify-server admin` inside
-//! the server container. Later phases implement `join` (Phase 2) and
-//! `restore` (Phase 7).
+//! the server container. `restore` arrives in Phase 7.
 
+pub mod agent;
 pub mod cli;
 pub mod commands;
 pub mod docker;
 pub mod error;
 pub mod extdb;
+pub mod firewall;
 pub mod host;
 pub mod logging;
 pub mod manifest;

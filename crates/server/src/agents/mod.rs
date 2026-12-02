@@ -1,0 +1,1058 @@
+//! Agents: enrollment, the mTLS control channel, command routing and
+//! server health (spec §1 "Multi-server and high availability", D5, D7).
+//!
+//! Every control-plane instance runs an [`AgentHub`]:
+//!
+//! - two gRPC listeners ([`tls`]): **enrollment** (TLS; only
+//!   `Enrollment.Enroll`, only join tokens; published by Traefik through
+//!   TLS passthrough on SNI `join.kubeify.internal`) and **control** (mTLS
+//!   with node certificates; `AgentControl.Session` and
+//!   `RenewCertificate`; SNI `control.kubeify.internal`);
+//! - the sessions of the agents connected to *this* instance
+//!   ([`session`]): heartbeats mark servers online/offline, collectors
+//!   sample facts and metrics into Postgres;
+//! - command routing ([`commands`]): any instance may dispatch a command;
+//!   the instance holding the agent's stream claims and relays it
+//!   (`LISTEN/NOTIFY` + the `agent_commands` row);
+//! - a heartbeat row in `control_plane_instances`, and — on the instance
+//!   that wins the `agents` leader role — sweeps for stale sessions,
+//!   expired commands, certificate expiry, intermediate CA renewal and
+//!   history retention ([`health`]).
+//!
+//! Agents may connect to any instance and reconnect to another one at any
+//! time (backoff with jitter on the agent side); the database row of the
+//! server names the current holder and its stream ID, so a stale stream on
+//! another instance notices it was superseded at its next heartbeat.
+
+pub mod commands;
+pub mod enroll;
+pub mod facts;
+pub mod health;
+pub mod mesh;
+pub mod session;
+pub mod tls;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kubeify_core::{AgentCommandId, InstanceId, ServerId};
+use kubeify_db::servers::{self as db, CommandRecord, CommandState};
+use kubeify_db::{DbError, LeaderConfig, LeaderElection, PgPool};
+use kubeify_proto::agent::v1 as pb;
+use prost::Message;
+use sqlx::postgres::PgListener;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+use self::commands::{
+    AgentCommand, CommandError, CommandNotice, CommandOutcome, DispatchOptions, NoticeKind, Route,
+};
+use self::mesh::MeshAllocator;
+use self::session::{Frame, SessionHandle};
+use self::tls::{ReloadableCert, TrustState};
+use crate::ca::{self, Authority, CaError};
+use crate::config::{AgentConfig, Config};
+use crate::http::rate_limit::RateLimiter;
+use crate::metrics::Metrics;
+use crate::secrets::Keyring;
+
+/// Leader role of the agents singleton.
+pub const ROLE: &str = "agents";
+/// How often an instance refreshes its heartbeat row.
+pub const INSTANCE_HEARTBEAT: Duration = Duration::from_secs(5);
+/// An instance whose heartbeat is older than this is considered gone.
+pub const INSTANCE_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Start-up failures of the agent subsystem.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HubError {
+    /// The CA could not be loaded or created.
+    #[error("internal CA: {0}")]
+    Ca(#[from] CaError),
+    /// TLS configuration failed.
+    #[error("TLS: {0}")]
+    Tls(#[from] rustls::Error),
+    /// Database error.
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// The mesh provider could not start.
+    #[error(transparent)]
+    Mesh(#[from] mesh::MeshError),
+    /// A listener could not bind.
+    #[error("cannot listen on {addr}: {source}")]
+    Bind {
+        /// Address.
+        addr: SocketAddr,
+        /// Cause.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The agent subsystem of one control-plane instance. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct AgentHub(Arc<Inner>);
+
+/// Shared state of the hub.
+pub struct Inner {
+    pool: PgPool,
+    instance_id: InstanceId,
+    config: AgentConfig,
+    public_base_url: Option<String>,
+    ca: Authority,
+    trust: Arc<TrustState>,
+    listener_cert: Arc<ReloadableCert>,
+    sessions: Mutex<HashMap<ServerId, SessionHandle>>,
+    notices: broadcast::Sender<CommandNotice>,
+    mesh: Arc<dyn MeshAllocator>,
+    /// Mesh revision last pushed to each agent stream held here.
+    mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64)>>,
+    relay: Arc<mesh::relay::RelayHub>,
+    enroll_limiter: RateLimiter,
+    stop: CancellationToken,
+    enroll_addr: SocketAddr,
+    control_addr: SocketAddr,
+    relay_addr: Option<SocketAddr>,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHub")
+            .field("instance_id", &self.instance_id)
+            .field("enroll_addr", &self.enroll_addr)
+            .field("control_addr", &self.control_addr)
+            .field("mesh", &self.mesh.provider())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for AgentHub {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+/// Spawned tasks of a started hub.
+#[derive(Debug)]
+pub struct HubTasks {
+    /// Background tasks (joined on shutdown).
+    pub tasks: Vec<JoinHandle<()>>,
+}
+
+impl AgentHub {
+    /// Loads (or creates) the CA, binds both listeners and starts the
+    /// background tasks. Everything stops when `stop` is cancelled (call
+    /// [`Self::shutdown`] first for a clean handover).
+    pub async fn start(
+        pool: PgPool,
+        config: &Config,
+        keyring: Keyring,
+        instance_id: InstanceId,
+        metrics: Arc<Metrics>,
+        mesh: Arc<dyn MeshAllocator>,
+        stop: CancellationToken,
+    ) -> Result<(Self, HubTasks), HubError> {
+        let cfg = config.agent.clone();
+        let (ca, report) = Authority::load_or_init(pool.clone(), keyring).await?;
+        tracing::info!(
+            root = %kubeify_core::join_token::format_fingerprint(&ca.root_fingerprint()),
+            trust_domain = %ca.trust_domain(),
+            created_root = report.created_root,
+            "internal CA ready"
+        );
+        let trust = Arc::new(TrustState::new(&ca)?);
+        trust.set_revoked(db::removed_server_ids(&pool).await?);
+        let listener = ca.issue_listener(
+            instance_id,
+            &cfg.listener_names,
+            time::OffsetDateTime::now_utc(),
+        )?;
+        let listener_cert = Arc::new(ReloadableCert::new(&listener)?);
+
+        let bind = |addr: SocketAddr| async move {
+            TcpListener::bind(addr)
+                .await
+                .map_err(|source| HubError::Bind { addr, source })
+        };
+        let enroll_listener = bind(cfg.enroll_listen).await?;
+        let control_listener = bind(cfg.control_listen).await?;
+        // The relay only exists for the built-in WireGuard mesh.
+        let relay_listener = if mesh.wireguard().is_some() {
+            Some(bind(cfg.relay_listen).await?)
+        } else {
+            None
+        };
+        let relay_addr = match &relay_listener {
+            Some(l) => Some(l.local_addr().map_err(|source| HubError::Bind {
+                addr: cfg.relay_listen,
+                source,
+            })?),
+            None => None,
+        };
+        let enroll_addr = enroll_listener
+            .local_addr()
+            .map_err(|source| HubError::Bind {
+                addr: cfg.enroll_listen,
+                source,
+            })?;
+        let control_addr = control_listener
+            .local_addr()
+            .map_err(|source| HubError::Bind {
+                addr: cfg.control_listen,
+                source,
+            })?;
+
+        let per_minute =
+            std::num::NonZeroU32::new(cfg.enroll_per_minute).unwrap_or(std::num::NonZeroU32::MIN);
+        let burst =
+            std::num::NonZeroU32::new(cfg.enroll_burst).unwrap_or(std::num::NonZeroU32::MIN);
+        let (notices, _) = broadcast::channel(1024);
+        let hub = Self(Arc::new(Inner {
+            pool: pool.clone(),
+            instance_id,
+            enroll_limiter: RateLimiter::per_minute(per_minute, burst, Vec::new(), metrics),
+            config: cfg.clone(),
+            public_base_url: config.server.public_base_url.clone(),
+            ca,
+            trust: trust.clone(),
+            listener_cert: listener_cert.clone(),
+            sessions: Mutex::new(HashMap::new()),
+            notices,
+            mesh,
+            mesh_pushed: Mutex::new(HashMap::new()),
+            relay: Arc::new(mesh::relay::RelayHub::default()),
+            stop: stop.clone(),
+            enroll_addr,
+            control_addr,
+            relay_addr,
+        }));
+        db::instance_heartbeat(
+            &pool,
+            instance_id,
+            &crate::server::hostname(),
+            crate::build_info::VERSION,
+        )
+        .await?;
+
+        let mut tasks = Vec::new();
+        // Enrollment endpoint: only the Enrollment service.
+        let enroll_tls = Arc::new(tls::enroll_config(listener_cert.clone())?);
+        let incoming = tls::accept_loop(
+            enroll_listener,
+            tls::ListenerSpec {
+                name: "enroll",
+                tls: enroll_tls,
+                proxy_from: cfg.proxy_protocol_from.clone(),
+                max_connections: 64,
+                identify_client: false,
+                trust: None,
+            },
+            stop.clone(),
+        );
+        let svc =
+            pb::enrollment_server::EnrollmentServer::new(enroll::EnrollService::new(hub.clone()))
+                .max_decoding_message_size(64 * 1024)
+                .max_encoding_message_size(256 * 1024);
+        let s = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            let r = tonic::transport::Server::builder()
+                .timeout(Duration::from_secs(30))
+                .concurrency_limit_per_connection(4)
+                .http2_keepalive_interval(Some(Duration::from_secs(30)))
+                .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+                .add_service(svc)
+                .serve_with_incoming_shutdown(ReceiverStream::new(incoming), s.cancelled_owned())
+                .await;
+            if let Err(e) = r {
+                tracing::error!(error = %e, "enrollment endpoint stopped");
+            }
+        }));
+
+        // Relay endpoint: MeshRelay over mTLS (public via Traefik by SNI).
+        if let Some(listener) = relay_listener {
+            let relay_tls = Arc::new(tls::control_config(listener_cert.clone(), trust.clone())?);
+            let incoming = tls::accept_loop(
+                listener,
+                tls::ListenerSpec {
+                    name: "relay",
+                    tls: relay_tls,
+                    proxy_from: cfg.proxy_protocol_from.clone(),
+                    max_connections: 256,
+                    identify_client: true,
+                    trust: Some(trust.clone()),
+                },
+                stop.clone(),
+            );
+            let svc = pb::mesh_relay_server::MeshRelayServer::new(mesh::relay::RelayService::new(
+                hub.clone(),
+            ))
+            .max_decoding_message_size(128 * 1024)
+            .max_encoding_message_size(128 * 1024);
+            let s = stop.clone();
+            tasks.push(tokio::spawn(async move {
+                let r = tonic::transport::Server::builder()
+                    .http2_keepalive_interval(Some(Duration::from_secs(20)))
+                    .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+                    .add_service(svc)
+                    .serve_with_incoming_shutdown(
+                        ReceiverStream::new(incoming),
+                        s.cancelled_owned(),
+                    )
+                    .await;
+                if let Err(e) = r {
+                    tracing::error!(error = %e, "mesh relay endpoint stopped");
+                }
+            }));
+        }
+
+        // Control endpoint: AgentControl over mTLS.
+        let control_tls = Arc::new(tls::control_config(listener_cert, trust.clone())?);
+        let incoming = tls::accept_loop(
+            control_listener,
+            tls::ListenerSpec {
+                name: "control",
+                tls: control_tls,
+                proxy_from: cfg.proxy_protocol_from.clone(),
+                max_connections: 256,
+                identify_client: true,
+                trust: Some(trust),
+            },
+            stop.clone(),
+        );
+        let svc = pb::agent_control_server::AgentControlServer::new(session::ControlService::new(
+            hub.clone(),
+        ))
+        .max_decoding_message_size(8 * 1024 * 1024)
+        .max_encoding_message_size(8 * 1024 * 1024);
+        let s = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            let r = tonic::transport::Server::builder()
+                .http2_keepalive_interval(Some(Duration::from_secs(20)))
+                .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+                .add_service(svc)
+                .serve_with_incoming_shutdown(ReceiverStream::new(incoming), s.cancelled_owned())
+                .await;
+            if let Err(e) = r {
+                tracing::error!(error = %e, "agent control endpoint stopped");
+            }
+        }));
+
+        tasks.push(tokio::spawn(listen_loop(hub.clone())));
+        tasks.push(tokio::spawn(housekeeping_loop(hub.clone())));
+
+        let (leader, election) = LeaderElection::new(&pool, ROLE, instance_id.to_string())
+            .with_config(LeaderConfig {
+                retry_interval: config.leader.retry_interval,
+                check_interval: config.leader.check_interval,
+                op_timeout: Duration::from_secs(5),
+            })
+            .spawn(stop.clone());
+        tasks.push(election);
+        let h = hub.clone();
+        tasks.push(tokio::spawn(kubeify_db::leader::run_singleton(
+            leader,
+            stop.clone(),
+            move |leadership| health::leader_loop(h.clone(), leadership),
+        )));
+
+        tracing::info!(
+            enroll = %enroll_addr,
+            control = %control_addr,
+            relay = ?relay_addr,
+            mesh = hub.mesh.provider(),
+            "agent endpoints listening"
+        );
+        Ok((hub, HubTasks { tasks }))
+    }
+
+    /// The enrollment endpoint's bound address.
+    #[must_use]
+    pub fn enroll_addr(&self) -> SocketAddr {
+        self.enroll_addr
+    }
+
+    /// The control endpoint's bound address.
+    #[must_use]
+    pub fn control_addr(&self) -> SocketAddr {
+        self.control_addr
+    }
+
+    /// The relay endpoint's bound address (WireGuard mesh only).
+    #[must_use]
+    pub fn relay_addr(&self) -> Option<SocketAddr> {
+        self.relay_addr
+    }
+
+    /// The relay of this instance.
+    #[must_use]
+    pub fn mesh_relay(&self) -> &Arc<mesh::relay::RelayHub> {
+        &self.relay
+    }
+
+    /// Resolves when the hub stops.
+    pub async fn stopping(&self) {
+        self.stop.cancelled().await;
+    }
+
+    /// Agent streams held by this instance.
+    #[must_use]
+    pub fn local_sessions(&self) -> Vec<SessionHandle> {
+        self.sessions
+            .lock()
+            .map(|s| s.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// This instance.
+    #[must_use]
+    pub fn instance_id(&self) -> InstanceId {
+        self.instance_id
+    }
+
+    /// The CA.
+    #[must_use]
+    pub fn ca(&self) -> &Authority {
+        &self.ca
+    }
+
+    /// Settings.
+    #[must_use]
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    /// The connection pool.
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The mesh allocator.
+    #[must_use]
+    pub fn mesh(&self) -> &Arc<dyn MeshAllocator> {
+        &self.mesh
+    }
+
+    /// The join address embedded in new tokens: `agent.join_address`, else
+    /// the host of `server.public_base_url` on port 443.
+    #[must_use]
+    pub fn default_join_address(&self) -> Option<String> {
+        join_address_of(&self.config, self.public_base_url.as_deref())
+    }
+
+    /// Control endpoints advertised to agents (mesh first, then
+    /// configured).
+    #[must_use]
+    pub fn control_endpoints(&self) -> Vec<String> {
+        let mut out = self.mesh.control_endpoints();
+        for e in &self.config.control_endpoints {
+            if !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether this instance holds the server's stream.
+    #[must_use]
+    pub fn is_connected_here(&self, server: ServerId) -> bool {
+        self.session(server).is_some()
+    }
+
+    /// Number of agent streams held by this instance.
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn session(&self, server: ServerId) -> Option<SessionHandle> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&server).cloned())
+    }
+
+    pub(crate) fn register(&self, handle: SessionHandle) {
+        let old = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut s| s.insert(handle.server_id, handle));
+        if let Some(old) = old {
+            old.close("superseded by a new stream from the same agent");
+        }
+    }
+
+    pub(crate) fn unregister(&self, handle: &SessionHandle) {
+        if let Ok(mut s) = self.sessions.lock()
+            && s.get(&handle.server_id)
+                .is_some_and(|h| h.session_id == handle.session_id)
+        {
+            s.remove(&handle.server_id);
+        }
+    }
+
+    /// Whether `server` is removed (rejected).
+    #[must_use]
+    pub fn is_revoked(&self, server: ServerId) -> bool {
+        self.trust.is_revoked(server)
+    }
+
+    /// Called after a server was removed (also via NOTIFY on other
+    /// instances): reject it from now on and decommission its stream if
+    /// this instance holds it.
+    pub fn revoke(&self, server: ServerId) {
+        self.trust.revoke(server);
+        self.relay.disconnect(server);
+        if let Some(h) = self.session(server) {
+            h.decommission("this server was removed from Kubeify");
+        }
+    }
+
+    async fn refresh_revoked(&self) {
+        match db::removed_server_ids(&self.pool).await {
+            Ok(ids) => {
+                for id in &ids {
+                    if let Some(h) = self.session(*id) {
+                        h.decommission("this server was removed from Kubeify");
+                    }
+                }
+                self.trust.set_revoked(ids);
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot refresh removed servers"),
+        }
+    }
+
+    // ---------------------------------------------------------- commands
+
+    /// Queues a command for a server's agent (delivered by whichever
+    /// instance holds its stream). Returns the command row; use
+    /// [`Self::wait`] for the outcome.
+    pub async fn dispatch(
+        &self,
+        server: ServerId,
+        command: &AgentCommand,
+        opts: &DispatchOptions,
+    ) -> Result<CommandRecord, CommandError> {
+        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let (record, created) = commands::queue_in(&mut tx, server, command, opts).await?;
+        tx.commit().await.map_err(DbError::from)?;
+        if created {
+            self.try_deliver(record.id).await;
+        }
+        Ok(record)
+    }
+
+    /// Dispatches and waits for the outcome.
+    pub async fn run(
+        &self,
+        server: ServerId,
+        command: &AgentCommand,
+        opts: &DispatchOptions,
+    ) -> Result<CommandOutcome, CommandError> {
+        let record = self.dispatch(server, command, opts).await?;
+        let wait = opts
+            .timeout
+            .unwrap_or(Duration::from_secs(3600))
+            .max(opts.deliver_within)
+            + Duration::from_secs(10);
+        self.wait(record.id, wait).await
+    }
+
+    /// The current state of a command.
+    pub async fn get(&self, id: AgentCommandId) -> Result<CommandOutcome, CommandError> {
+        db::get_command(&self.pool, id)
+            .await?
+            .map(|r| CommandOutcome::from_record(&r))
+            .ok_or(CommandError::UnknownCommand(id))
+    }
+
+    /// Waits until the command finishes (or `timeout`; the command itself
+    /// keeps going).
+    pub async fn wait(
+        &self,
+        id: AgentCommandId,
+        timeout: Duration,
+    ) -> Result<CommandOutcome, CommandError> {
+        let mut rx = self.notices.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let r = db::get_command(&self.pool, id)
+                .await?
+                .ok_or(CommandError::UnknownCommand(id))?;
+            if r.state.is_terminal() {
+                return Ok(CommandOutcome::from_record(&r));
+            }
+            // NOTIFY is best-effort: re-read at least every two seconds.
+            let poll = tokio::time::sleep(Duration::from_secs(2));
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => return Err(CommandError::WaitTimeout(id)),
+                () = poll => {}
+                n = rx.recv() => match n {
+                    Ok(n) if n.id == id && n.kind == NoticeKind::Finished => {}
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Requests cancellation. Returns the state after the request.
+    pub async fn cancel(
+        &self,
+        id: AgentCommandId,
+        reason: &str,
+    ) -> Result<CommandState, CommandError> {
+        let state = commands::request_cancel(&self.pool, id, reason).await?;
+        if state == CommandState::Running {
+            self.forward_cancel(id).await;
+        }
+        Ok(state)
+    }
+
+    /// Stored output of a command after `after_seq`.
+    pub async fn logs(
+        &self,
+        id: AgentCommandId,
+        after_seq: i32,
+    ) -> Result<Vec<db::CommandLog>, CommandError> {
+        Ok(db::command_logs(&self.pool, id, after_seq).await?)
+    }
+
+    /// Notices about every command (progress, output, completion).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CommandNotice> {
+        self.notices.subscribe()
+    }
+
+    /// Delivers a pending command if this instance holds its server's
+    /// stream.
+    pub(crate) async fn try_deliver(&self, id: AgentCommandId) {
+        let record = match db::get_command(&self.pool, id).await {
+            Ok(Some(r)) if r.state == CommandState::Pending => r,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(command = %id, error = %e, "cannot read agent command");
+                return;
+            }
+        };
+        let Some(handle) = self.session(record.server_id) else {
+            return;
+        };
+        let record = match db::claim_command(&self.pool, id, self.instance_id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(command = %id, error = %e, "cannot claim agent command");
+                return;
+            }
+        };
+        let mut command = match pb::Command::decode(record.payload.as_slice()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.finish(
+                    id,
+                    CommandState::Failed,
+                    None,
+                    Some("invalid_command"),
+                    Some(&format!("stored command is unreadable: {e}")),
+                )
+                .await;
+                return;
+            }
+        };
+        // The agent enforces the time that is left.
+        if let Some(deadline) = record.deadline {
+            let left = (deadline - time::OffsetDateTime::now_utc()).max(time::Duration::ZERO);
+            command.timeout = Some(commands::proto_duration(
+                Duration::try_from(left).unwrap_or_default(),
+            ));
+        }
+        let hub = self.clone();
+        tokio::spawn(async move {
+            match handle.start(id.to_string(), command).await {
+                Ok(rx) => hub.relay(handle, record, rx).await,
+                Err(_) => {
+                    // Never reached the agent: hand it back to the queue.
+                    if let Err(e) = db::unclaim_command(&hub.pool, id, hub.instance_id).await {
+                        tracing::warn!(command = %id, error = %e, "cannot requeue agent command");
+                    }
+                }
+            }
+        });
+    }
+
+    async fn forward_cancel(&self, id: AgentCommandId) {
+        let Ok(Some(r)) = db::get_command(&self.pool, id).await else {
+            return;
+        };
+        if r.holder_instance != Some(self.instance_id) || r.state != CommandState::Running {
+            return;
+        }
+        if let Some(h) = self.session(r.server_id) {
+            h.cancel(
+                &id.to_string(),
+                r.cancel_reason.as_deref().unwrap_or("cancelled"),
+            )
+            .await;
+        }
+    }
+
+    /// Records a terminal state and announces it.
+    pub(crate) async fn finish(
+        &self,
+        id: AgentCommandId,
+        state: CommandState,
+        result: Option<&[u8]>,
+        code: Option<&str>,
+        message: Option<&str>,
+    ) {
+        let done = db::finish_command(
+            &self.pool,
+            id,
+            &db::CommandOutcome {
+                state,
+                result,
+                error_code: code,
+                error_message: message,
+            },
+        )
+        .await;
+        match done {
+            Ok(true) => self.announce(id, NoticeKind::Finished).await,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(command = %id, error = %e, "cannot record command outcome"),
+        }
+    }
+
+    pub(crate) async fn announce(&self, id: AgentCommandId, kind: NoticeKind) {
+        if let Err(e) = db::notify(
+            &self.pool,
+            db::CHANNEL_COMMAND_EVENTS,
+            &commands::notice_payload(id, kind),
+        )
+        .await
+        {
+            tracing::debug!(error = %e, "cannot publish command event");
+        }
+    }
+
+    /// Relays an agent's frames for a routed command into its row.
+    pub(crate) async fn relay(
+        &self,
+        handle: SessionHandle,
+        record: CommandRecord,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+    ) {
+        let id = record.id;
+        let request_id = id.to_string();
+        let deadline = record.deadline.map(|d| {
+            let left = (d - time::OffsetDateTime::now_utc()).max(time::Duration::ZERO);
+            tokio::time::Instant::now() + Duration::try_from(left).unwrap_or_default()
+        });
+        let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
+        loop {
+            let expired = async {
+                match deadline {
+                    // Give the agent a moment to report its own timeout.
+                    Some(d) => tokio::time::sleep_until(d + Duration::from_secs(5)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let frame = tokio::select! {
+                () = expired => {
+                    handle.cancel(&request_id, "deadline exceeded").await;
+                    handle.detach(&request_id);
+                    self.finish(id, CommandState::TimedOut, None, Some("timed_out"),
+                        Some("the command ran past its deadline")).await;
+                    return;
+                }
+                f = rx.recv() => f,
+            };
+            match frame {
+                Some(Frame::Progress(p)) => {
+                    // At most four progress writes per second.
+                    if last_progress.elapsed() >= Duration::from_millis(250) {
+                        last_progress = tokio::time::Instant::now();
+                        let percent = p.percent.and_then(|v| i16::try_from(v.min(100)).ok());
+                        let msg: String = p.message.chars().take(500).collect();
+                        if db::set_progress(&self.pool, id, percent, &msg)
+                            .await
+                            .is_ok()
+                        {
+                            self.announce(id, NoticeKind::Progress).await;
+                        }
+                    }
+                }
+                Some(Frame::Log(chunk)) => {
+                    let stream = match pb::log_chunk::Stream::try_from(chunk.stream) {
+                        Ok(pb::log_chunk::Stream::Stderr) => "stderr",
+                        Ok(pb::log_chunk::Stream::Stdout) => "stdout",
+                        _ => "system",
+                    };
+                    let stored = async {
+                        let mut conn = self.pool.acquire().await.map_err(DbError::from)?;
+                        db::append_log(&mut conn, id, stream, &chunk.data, commands::LOG_CAP_BYTES)
+                            .await
+                    }
+                    .await;
+                    if matches!(stored, Ok(true)) {
+                        self.announce(id, NoticeKind::Log).await;
+                    }
+                }
+                Some(Frame::Result(result)) => {
+                    let result = *result;
+                    let state = commands::state_of(result.status);
+                    let bytes = result.encode_to_vec();
+                    let code =
+                        (!result.error_code.is_empty()).then_some(result.error_code.as_str());
+                    let message =
+                        (!result.error_message.is_empty()).then_some(result.error_message.as_str());
+                    self.finish(id, state, Some(&bytes), code, message).await;
+                    return;
+                }
+                // The stream closed: the agent keeps running the command and
+                // reports it in-flight on reconnect (possibly elsewhere).
+                Some(Frame::Disconnected) | None => return,
+            }
+        }
+    }
+
+    /// Delivers every pending command of servers connected here (missed
+    /// NOTIFYs, reconnects).
+    pub(crate) async fn deliver_pending(&self) {
+        let servers: Vec<ServerId> = self
+            .sessions
+            .lock()
+            .map(|s| s.keys().copied().collect())
+            .unwrap_or_default();
+        for server in servers {
+            match db::pending_commands(&self.pool, server).await {
+                Ok(ids) => {
+                    for id in ids {
+                        self.try_deliver(id).await;
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "cannot list pending agent commands"),
+            }
+        }
+    }
+
+    /// Clean shutdown: closes this instance's agent streams (agents
+    /// reconnect to another instance), marks their servers offline and
+    /// removes the instance's heartbeat row.
+    pub async fn shutdown(&self) {
+        let handles: Vec<SessionHandle> = self
+            .sessions
+            .lock()
+            .map(|s| s.values().cloned().collect())
+            .unwrap_or_default();
+        for h in &handles {
+            h.close("the control-plane instance is shutting down");
+            if let Ok(true) = db::close_session(&self.pool, h.server_id, h.session_id).await {
+                let _ = db::insert_event(
+                    &self.pool,
+                    h.server_id,
+                    "offline",
+                    "the control-plane instance holding the connection shut down",
+                    Some(self.instance_id),
+                )
+                .await;
+            }
+        }
+        if let Err(e) = db::instance_remove(&self.pool, self.instance_id).await {
+            tracing::debug!(error = %e, "cannot remove the instance heartbeat row");
+        }
+        self.stop.cancel();
+    }
+
+    async fn on_route(&self, route: Route) {
+        match route {
+            Route::Queued(id) => self.try_deliver(id).await,
+            Route::Cancel(id) => self.forward_cancel(id).await,
+        }
+    }
+
+    async fn housekeeping(&self, tick: u64) {
+        if let Err(e) = db::instance_heartbeat(
+            &self.pool,
+            self.instance_id,
+            &crate::server::hostname(),
+            crate::build_info::VERSION,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "cannot refresh the instance heartbeat");
+        }
+        // Every 15 s: pending commands of local sessions.
+        if tick.is_multiple_of(3) {
+            self.deliver_pending().await;
+        }
+        // Every minute: revocations, CA changes, listener certificate.
+        if tick.is_multiple_of(12) {
+            self.refresh_revoked().await;
+            if let Err(e) = self.ca.refresh().await {
+                tracing::warn!(error = %e, "cannot refresh the CA");
+            } else if let Err(e) = self.trust.reload_roots(&self.ca) {
+                tracing::warn!(error = %e, "cannot reload trusted roots");
+            }
+            self.renew_listener_if_due().await;
+            // Mesh: cached control endpoints, and pushes missed NOTIFYs.
+            if let Err(e) = self.mesh.refresh(&self.pool).await {
+                tracing::warn!(error = %e, "cannot refresh the mesh state");
+            }
+            let h = self.clone();
+            tokio::spawn(async move { h.push_mesh_all().await });
+        }
+    }
+
+    async fn renew_listener_if_due(&self) {
+        let now = time::OffsetDateTime::now_utc();
+        let due = self
+            .listener_cert
+            .not_after()
+            .is_none_or(|t| t - now < ca::LISTENER_RENEW_BEFORE);
+        if !due {
+            return;
+        }
+        match self
+            .ca
+            .issue_listener(self.instance_id, &self.config.listener_names, now)
+        {
+            Ok(c) => match self.listener_cert.replace(&c) {
+                Ok(()) => {
+                    tracing::info!(not_after = %c.not_after, "renewed the agent endpoint certificate")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot install the renewed endpoint certificate")
+                }
+            },
+            Err(e) => tracing::warn!(error = %e, "cannot renew the agent endpoint certificate"),
+        }
+    }
+}
+
+/// The join address embedded in new tokens (also the relay address):
+/// `agent.join_address`, else the host of `server.public_base_url` on
+/// port 443.
+#[must_use]
+pub fn default_join_address(config: &Config) -> Option<String> {
+    join_address_of(&config.agent, config.server.public_base_url.as_deref())
+}
+
+fn join_address_of(config: &AgentConfig, public_base_url: Option<&str>) -> Option<String> {
+    if let Some(a) = &config.join_address {
+        return Some(a.clone());
+    }
+    let url = public_base_url?;
+    let uri: http::Uri = url.parse().ok()?;
+    let host = uri.host()?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Some(format!(
+        "{host}:{}",
+        kubeify_core::join_token::DEFAULT_JOIN_PORT
+    ))
+}
+
+async fn listen_loop(hub: AgentHub) {
+    let mut backoff = Duration::from_millis(200);
+    loop {
+        let listener = tokio::select! {
+            () = hub.stop.cancelled() => return,
+            r = connect_listener(&hub.pool) => r,
+        };
+        let mut listener = match listener {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "agent notification listener: connect failed");
+                tokio::select! {
+                    () = hub.stop.cancelled() => return,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+                continue;
+            }
+        };
+        backoff = Duration::from_millis(200);
+        // Catch up on anything missed while disconnected.
+        hub.refresh_revoked().await;
+        hub.deliver_pending().await;
+        loop {
+            let n = tokio::select! {
+                () = hub.stop.cancelled() => return,
+                n = listener.recv() => n,
+            };
+            match n {
+                Ok(n) => match n.channel() {
+                    c if c == db::CHANNEL_COMMANDS => {
+                        if let Some(route) = commands::parse_route(n.payload()) {
+                            let h = hub.clone();
+                            tokio::spawn(async move { h.on_route(route).await });
+                        }
+                    }
+                    c if c == db::CHANNEL_COMMAND_EVENTS => {
+                        if let Some(notice) = commands::parse_notice(n.payload()) {
+                            let _ = hub.notices.send(notice);
+                        }
+                    }
+                    c if c == kubeify_db::mesh::CHANNEL_MESH => {
+                        let h = hub.clone();
+                        tokio::spawn(async move { h.push_mesh_all().await });
+                    }
+                    c if c == db::CHANNEL_SERVERS => {
+                        if let Ok(id) = n.payload().parse::<ServerId>() {
+                            hub.revoke(id);
+                        } else {
+                            hub.refresh_revoked().await;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "agent notification listener failed; reconnecting");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn connect_listener(pool: &PgPool) -> Result<PgListener, DbError> {
+    let mut l = PgListener::connect_with(pool).await?;
+    l.listen_all([
+        db::CHANNEL_COMMANDS,
+        db::CHANNEL_COMMAND_EVENTS,
+        db::CHANNEL_SERVERS,
+        kubeify_db::mesh::CHANNEL_MESH,
+    ])
+    .await?;
+    Ok(l)
+}
+
+async fn housekeeping_loop(hub: AgentHub) {
+    let mut tick = tokio::time::interval(INSTANCE_HEARTBEAT);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n: u64 = 0;
+    loop {
+        tokio::select! {
+            () = hub.stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        n = n.wrapping_add(1);
+        hub.housekeeping(n).await;
+    }
+}

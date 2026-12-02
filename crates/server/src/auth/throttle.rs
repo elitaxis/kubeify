@@ -31,6 +31,12 @@
 //! all pass the check before any of them is recorded: at most `threshold`
 //! attempts are verified per lock period.
 //!
+//! **Mail sends** requested anonymously (verification resends, password
+//! reset links) are throttled with the same table: at most
+//! [`SEND_PER_ACCOUNT`] per address and kind and [`SEND_PER_NETWORK`] per
+//! client network per [`SEND_WINDOW`] (see [`allow_send`]). Callers answer
+//! exactly as if the mail was sent, so throttling reveals nothing.
+//!
 //! Reaching a threshold is a **brute-force alert**: an
 //! `auth.brute_force_detected` audit event, and mail to the account owner
 //! (if the account exists) and to every instance admin (for existing
@@ -420,6 +426,80 @@ async fn report_failure(
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
     Ok(())
+}
+
+/// Most mails of one kind per address per [`SEND_WINDOW`].
+pub const SEND_PER_ACCOUNT: i32 = 5;
+/// Most anonymously requested mails per client network per [`SEND_WINDOW`].
+pub const SEND_PER_NETWORK: i32 = 30;
+/// The send-throttling window (restarts after a window without sends).
+pub const SEND_WINDOW: Duration = Duration::from_secs(3600);
+
+/// A mail that anonymous clients can trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendKind {
+    /// Email verification resend.
+    Verification,
+    /// Password reset link.
+    PasswordReset,
+}
+
+impl SendKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verification => "verify",
+            Self::PasswordReset => "reset",
+        }
+    }
+}
+
+/// The send counter key of an address for one kind of mail.
+#[must_use]
+pub fn send_account_key(kind: SendKind, email: &str) -> String {
+    format!("send:{}:{}", kind.as_str(), account_key(email))
+}
+
+/// The send counter key of a client network.
+#[must_use]
+pub fn send_network_key(ip: IpAddr) -> String {
+    format!("send:{}", network_key(ip))
+}
+
+/// Whether another `kind` mail to `email`, requested from `ip`, may be
+/// sent now; counts it when it may. Call it for every request, whether
+/// the account exists or not, and answer the same either way.
+pub async fn allow_send(
+    state: &AppState,
+    kind: SendKind,
+    email: &str,
+    ip: Option<IpAddr>,
+) -> Result<bool, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let mut keys = vec![(send_account_key(kind, email), SEND_PER_ACCOUNT)];
+    if let Some(ip) = ip {
+        keys.push((send_network_key(ip), SEND_PER_NETWORK));
+    }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let mut next = Vec::with_capacity(keys.len());
+    for (key, limit) in keys {
+        let row = db::lock_throttle(&mut tx, &key).await?;
+        let restart = row.failures <= 0 || row.last_failure_at + SEND_WINDOW < now;
+        let sent = if restart { 0 } else { row.failures };
+        if sent >= limit {
+            tx.rollback().await.map_err(kubeify_db::DbError::from)?;
+            return Ok(false);
+        }
+        next.push((key, sent.saturating_add(1), restart));
+    }
+    for (key, count, restart) in next {
+        db::set_throttle(&mut tx, &key, count, restart, None).await?;
+    }
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(true)
 }
 
 #[cfg(test)]

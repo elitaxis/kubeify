@@ -5,7 +5,8 @@ dashboard (`kubeify-web`), an agent on every managed server
 (`kubeify-agent`) and a CLI (`kubeify`). This page describes how they fit
 together. `docs/spec.md` is the product spec and `docs/decisions.md` (which
 wins where the two differ) records the agreed decisions, referenced here as
-D1–D14. Items are marked **Phase 0** (built) or **later** (planned).
+D1–D14. Items are marked **Phase 0** (built) or **later** (planned);
+Phase 1 and Phase 2 parts are called out where they appear.
 
 ## Components
 
@@ -29,8 +30,8 @@ D1–D14. Items are marked **Phase 0** (built) or **later** (planned).
                        │ mesh (WireGuard / Tailscale), mTLS gRPC, agent dials out
                ┌───────┴────────┐
                │ kubeify-agent  │ static binary under systemd, as root (D5)
-               │ Docker / k3s   │ on every managed server            (later)
-               └────────────────┘
+               │ Docker / k3s   │ on every managed server (Phase 2: facts,
+               └────────────────┘ metrics, command framework)
 ```
 
 | Component | Runs as | Role |
@@ -39,22 +40,23 @@ D1–D14. Items are marked **Phase 0** (built) or **later** (planned).
 | `kubeify-web` | container (D13) | Next.js dashboard; pure frontend, calls `/api/v1` on the same origin, no business logic |
 | PostgreSQL 16+ | container (D10) or external | all persistent state, job queue, leader locks, event notifications |
 | Traefik | container | public entry: dashboard/API routing, bootstrap port, join endpoint, app ingress (later) |
-| `kubeify-agent` | systemd, host (D5) | **later**: executes host/Docker/k3s work for the control plane |
+| `kubeify-agent` | systemd, host (D5) | **Phase 2**: enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, executes typed commands; later host/Docker/k3s work |
 | `kubeify` CLI | host binary | install, preflight, admin recovery, scripting against the public API |
 
 ## Workspace crates
 
 | Crate | Contents | I/O? |
 |---|---|---|
-| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators, **`authz`** (permission catalogue, built-in/custom roles, scopes, `Actor`, the central `authorize` policy), `secret` (non-printing secret types), `registration` (sign-up policy) | none |
-| `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases; typed queries for `tenancy` (users, orgs, projects, environments, roles, memberships, invites, instance settings), `auth` (sessions, passwords, second factors, providers, identities, API tokens, throttling), `audit`, `keys` (wrapped data keys) and `mail` | Postgres |
-| `crates/proto` | gRPC definitions for enrollment and the agent control stream | none |
+| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators, **`authz`** (permission catalogue, built-in/custom roles, scopes, `Actor`, the central `authorize` policy, `authorize_pool_read`), `secret` (non-printing secret types), `registration` (sign-up policy), `join_token` (the `kbj1_` format shared by server, CLI and agent), `node` (node identity URIs, TLS server names, server labels) | none |
+| `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases; typed queries for `tenancy` (users, orgs, projects, environments, roles, memberships, invites, instance settings), `auth` (sessions, passwords, second factors, providers, identities, API tokens, throttling), `audit`, `keys` (wrapped data keys), `mail`, and **`servers`** (CA certificates, servers, join tokens, control-plane instances, agent commands, health samples, server events) | Postgres |
+| `crates/proto` | gRPC definitions for enrollment and the agent control stream (wire-stable, additive changes only) | none |
 | `crates/server` | the `kubeify-server` binary and library (below) | everything |
-| `crates/agent` | `kubeify-agent` | host |
+| `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh slot | host |
 | `crates/cli` | `kubeify` | host, API |
 | `xtask` | release and dev automation | — |
 
-Dependency direction: `server → db → core`, `server/agent → proto`;
+Dependency direction: `server → db → core`, `server/agent → proto`,
+`agent/cli → core`;
 `core` never depends on anything with I/O.
 
 ### Inside `kubeify-server`
@@ -76,6 +78,8 @@ Dependency direction: `server → db → core`, `server/agent → proto`;
 | `events` | one `LISTEN` connection per instance fanned out to WebSocket subscribers |
 | `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
+| `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
+| `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
 
 ## Processes and lifecycle
@@ -96,6 +100,10 @@ Dependency direction: `server → db → core`, `server/agent → proto`;
    instead of failing on first use.
 6. Start the HTTP server, the job worker, the job event listener and the
    leader election for the `maintenance` role.
+7. **Phase 2** (with a master key and `agent.enabled`): load or create the
+   internal CA, bind the enrollment and control listeners, register the
+   instance in `control_plane_instances`, start the agent notification
+   listener and the election for the `agents` role.
 
 On SIGTERM/SIGINT (a second signal exits immediately): readiness fails and
 WebSockets close with 1001 → HTTP stops accepting and drains
@@ -132,10 +140,7 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
 - **Mail** is queued in the caller's transaction (`mail.send`, retried with
   backoff, 8 attempts); the payload is encrypted with the instance data
   key so single-use links never sit in `jobs` in plaintext.
-- **Agents (later, Phase 2)**: agents dial out over the mesh to the server's
-  gRPC endpoint with mTLS identities from the internal CA; jobs that need a
-  host are dispatched over that stream, and results/progress flow back into
-  the same job rows and events.
+- **Agents (Phase 2)**: see [Servers and agents](#servers-and-agents-phase-2).
 
 ## Tenancy and authorization (Phase 1)
 
@@ -235,13 +240,135 @@ memberships.managed_by_provider   org memberships maintained by an OIDC group ma
 Ceremony state lives in Postgres, not in process memory, so any instance
 can finish a flow another one started.
 
+## Servers and agents (Phase 2)
+
+```text
+ new server                         control-plane host(s)
+ ──────────                         ──────────────────────────────────────────────
+ kubeify join ─▶ kubeify-agent enroll
+   key + CSR generated locally ──TLS, SNI join.kubeify.internal──▶ Traefik :443/:8443
+   root pinned by token fp          (TCP passthrough + PROXY v2) ─▶ server :8444 Enrollment
+                                     token consumed, server row, node cert (14 d)
+ systemd: kubeify-agent run
+   mTLS, SNI control.kubeify.internal ─▶ Traefik ─▶ server :8445 AgentControl.Session
+   Hello(in-flight) ─▶ Welcome          heartbeats, commands, progress/logs/results
+   RenewCertificate at half-life        collectors: host facts (1 h), metrics (60 s)
+```
+
+**Enrollment.** An instance admin creates a join token (`POST
+/join-tokens`): 32 random bytes (only a domain-separated SHA-256 is
+stored), the SHA-256 of the CA root and the join address, encoded as
+`kbj1_…`. The API returns the one-line command. On the new server the CLI
+installs the verified agent binary, then `kubeify-agent enroll` generates
+an ECDSA P-256 key, connects with TLS that only succeeds if the presented
+chain contains a root with the pinned fingerprint, and sends token + CSR +
+host facts. The server consumes the token atomically (single use, expiry,
+revocation), creates the `servers` row, signs a node certificate (URI SAN
+`kubeify://<trust-domain>/server/<id>`, client auth, 14 days), records it,
+audits `server.enroll` and returns chain, CA bundle and control endpoints.
+The control-plane host's own agent is enrolled the same way by `kubeify
+install` (a token issued with `kubeify-server agent issue-join-token
+--control-plane` inside the server container).
+
+**Control channel.** The agent dials out (never listens), presents its
+certificate (mTLS, TLS 1.3, ALPN h2) and opens `AgentControl.Session`. The
+control listener verifies the chain, the trust domain and that the server
+is not removed *during the handshake*. `Hello` lists commands still
+running from a previous stream; `Welcome` carries the heartbeat interval,
+the instance ID and current control endpoints. Heartbeats flow both ways;
+three missed ones end the stream. The agent reconnects with exponential
+backoff (1 s → 60 s) and ±50 % jitter, trying announced endpoints first and
+its join address last, and renews its certificate (new key) once half of its
+lifetime has passed. A removed server's agent gets `Decommission` (or a
+`certificate_revoked` alert / `PERMISSION_DENIED`), deletes its identity and
+exits with status 78, which systemd does not restart.
+
+**Commands** (`agents::commands`): typed (`ping`, `host_facts`,
+`metrics_snapshot`, and a diagnostic `sleep`), with request IDs,
+idempotency keys, delivery deadline, overall timeout, cooperative
+cancellation, progress and streamed output (capped at 1 MiB per command).
+The async API other modules use:
+
+```rust
+let rec = hub.dispatch(server_id, &AgentCommand::HostFacts, &opts).await?; // any instance
+let out = hub.wait(rec.id, timeout).await?;      // or hub.run(...) for both
+hub.cancel(rec.id, "reason").await?;
+commands::queue_in(&mut tx, server_id, &cmd, &opts).await?; // inside a job's transaction
+```
+
+**Routing across instances (HA).** `agent_commands` is the routing record.
+`dispatch` inserts a `pending` row and `NOTIFY kubeify_agent_commands`.
+Every instance `LISTEN`s; the one holding the agent's stream (its session
+registry, mirrored in `servers.session_instance`/`session_id`) claims the
+row (`pending → running`, `holder_instance`), sends the command, writes
+progress/output/result into the row and `NOTIFY`s
+`kubeify_agent_command_events`; waiters on any instance wake up (and poll
+every 2 s, since NOTIFY is best-effort). Cancellation flags the row and
+notifies the holder. Holders also rescan pending commands every 15 s. When
+an agent reconnects to another instance, that instance re-attaches the
+in-flight commands the agent reports and fails `running` ones the agent no
+longer has (`agent_lost_command`). Each instance heartbeats its
+`control_plane_instances` row every 5 s; the `agents` leader marks servers
+offline whose holder stopped heartbeating or that went silent, fails
+commands nobody can deliver (`agent_unavailable`) or whose holder died, and
+times out commands past their deadline. Removal is broadcast with
+`NOTIFY kubeify_servers` so every instance revokes immediately (and
+re-reads the removed set every minute).
+
+**Health.** While connected, the holding instance samples metrics every
+`agent.metrics_interval` (Docker disk usage every 15 minutes) into
+`server_metrics` and refreshes host facts every `agent.facts_interval` into
+`servers.facts`. `server_events` records `enrolled`, `online`, `offline`,
+`cert_renewed`, `cert_expiring`, `removed`; Phase 9 turns them into
+notifications. Samples, events and finished commands are pruned after
+`agent.metrics_retention` (7 days).
+
+**Private mesh (Phase 2b).** `MeshAllocator` (server, `agents::mesh`) and
+`MeshAgent` (agent, `kubeify_agent::mesh`) per provider, selected per
+install (`agent.mesh.provider`, recorded in `mesh_settings`; a different
+provider later is refused):
+
+```text
+ enroll ──▶ advertisement: WG public key, candidate endpoints     (key generated on the node)
+         ◀── assignment: overlay /32 from mesh_addresses (in the enrollment tx), full peer list
+ any change (join, removal, endpoints, rotation stage, settings)
+   └─ mesh_settings.revision++ ; NOTIFY kubeify_mesh
+        └─ every instance: ApplyMesh to the agents it holds (Welcome also carries the assignment)
+ agent: kubeify0 via `ip`/`wg` (WgBackend trait), peers converged, firewall follows peer set
+ control plane on the mesh: Traefik `mesh` entrypoint on <cp-overlay-ip>:8445 → server :8445
+ NAT'd peers: local UDP proxy ⇄ MeshRelay.Tunnel (gRPC/mTLS, SNI relay.kubeify.internal :443) ⇄ server :8446
+```
+
+- **WireGuard** (`agents::mesh::wireguard`, `kubeify_core::mesh`):
+  deterministic allocation (lowest never-used address of the overlay CIDR,
+  default `10.213.128.0/17`), peer lists from `servers.mesh`
+  (`WgNode`: address, key, endpoints, observed public IPs, rotation stage),
+  keepalive 25 s on every peer, staged key rotation by the `agents` leader
+  (`agents::mesh::rotation`), relay fallback (`agents::mesh::relay`, agent
+  `mesh::relay`).
+- **Tailscale/Headscale** (`agents::mesh::tailscale`): encrypted auth key,
+  nodes report tailnet addresses, which become mesh addresses and control
+  endpoints.
+- **Status**: agents answer `GetMeshStatus` / `GetFirewallStatus` (collected
+  every metrics interval / five intervals) into `server_network_status`.
+- **Host firewall** (`kubeify_agent::firewall`): policy → nftables table
+  `inet kubeify` / ufw / firewalld, Docker-published ports governed by a
+  `forward` chain, revert timer, drift; applied by the agent after the
+  installer/join asked. `kubeify-network.service` restores mesh and
+  firewall at boot before Docker.
+
+See `docs/security.md` (mesh trust model, relay, firewall) and
+`docs/install.md` (flags, prompts).
+
 ## High availability and leader election
 
 - Any number of `kubeify-server` instances can run against one Postgres;
   all serve API traffic and run job workers (`FOR UPDATE SKIP LOCKED` keeps
   them from double-processing).
-- Singleton work (Phase 0: maintenance; later schedulers, reconcilers,
-  certificate renewal) runs under a named leader role: a session-level
+- Singleton work (Phase 0: maintenance; Phase 2: `agents` — stale
+  sessions, command expiry, certificate expiry events, intermediate CA
+  renewal, health retention; later schedulers, reconcilers) runs under a
+  named leader role: a session-level
   advisory lock on a dedicated connection, so a crashed leader loses the role
   as soon as Postgres drops its session. That connection sets
   `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
@@ -251,6 +378,11 @@ can finish a flow another one started.
   partitioned leader notices loss only at its next connection check.
 - Multi-instance HA requires an external HA Postgres (D10); the bundled
   Postgres is single-node and protected by self-backups.
+- Agents may be connected to any instance; commands are routed to the
+  holder (above). All instances share the CA (it lives in Postgres,
+  encrypted with the shared master key), so a second instance needs the
+  same `secrets.master_key_file`. Adding an instance is described in
+  `docs/install.md` ("A second control-plane instance").
 - Rolling updates rely on expand/contract migrations so old and new binaries
   share the schema (`docs/migrations.md`).
 
@@ -313,5 +445,5 @@ Per D7–D9 and spec §1:
 |---|---|---|
 | Server | config, logging, tracing, metrics, problem+json, health/ready/version, OpenAPI, job queue end to end, leader-elected maintenance, graceful shutdown; **Phase 1:** tenancy, RBAC, audit log, secrets encryption, mail | agents, CA, mesh (2); deployments (3+) |
 | Auth | **Phase 1:** setup, sessions + CSRF, passwords, TOTP, passkeys, OAuth/OIDC, API tokens, lockout, admin reset; authorization | full security review (10) |
-| Agents | gRPC definitions only | enrollment, mTLS stream, job dispatch (2) |
+| Agents | gRPC definitions only | **Phase 2:** internal CA, join tokens, enrollment, mTLS stream, command routing across instances, facts/metrics/health, removal and revocation, WireGuard/Tailscale mesh with relay and key rotation, host firewall (2b); deploy commands (3) |
 | HA | multiple instances, advisory-lock leaders | rolling self-update with rollback (8) |

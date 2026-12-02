@@ -1,0 +1,507 @@
+//! The control loop: one outbound mTLS stream to the control plane,
+//! re-established with exponential backoff and jitter on any failure.
+//!
+//! Per connection: renew the certificate if more than half of its lifetime
+//! has passed (`RenewCertificate`, new key every time), open
+//! `AgentControl.Session`, send `Hello` (with in-flight commands), wait for
+//! `Welcome`, then exchange heartbeats and execute commands until the
+//! stream ends. Endpoints announced by the control plane are tried in
+//! order, the join address last.
+//!
+//! When the control plane says this server was removed (a `Decommission`
+//! frame, `PERMISSION_DENIED`, or a `certificate_revoked` TLS alert), the
+//! agent deletes its identity, records `decommissioned` and exits with
+//! [`crate::EXIT_DECOMMISSIONED`] (systemd does not restart it).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kubeify_proto::agent::v1 as pb;
+use kubeify_proto::agent::v1::envelope::Payload;
+use rustls_pki_types::CertificateDer;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
+
+use crate::AgentError;
+use crate::commands::{Executor, envelope};
+use crate::config::{AgentConfig, Paths};
+use crate::facts::FactsSource;
+use crate::identity::{self, Identity};
+use crate::mesh::MeshAgent;
+use crate::status::{State, Status};
+
+/// Why [`run`] returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exit {
+    /// Asked to stop.
+    Stopped,
+    /// The server was removed; the identity was deleted.
+    Decommissioned(String),
+}
+
+/// Reconnect timing.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// First retry delay.
+    pub initial_backoff: Duration,
+    /// Longest retry delay.
+    pub max_backoff: Duration,
+    /// Connect + TLS timeout.
+    pub connect_timeout: Duration,
+    /// How often to check whether the certificate needs renewal.
+    pub renew_check: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(15),
+            renew_check: Duration::from_secs(600),
+        }
+    }
+}
+
+/// A random factor in [0.5, 1.5).
+fn jitter() -> f64 {
+    let mut b = [0_u8; 4];
+    let _ = getrandom::fill(&mut b);
+    0.5 + f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0)
+}
+
+enum End {
+    Stopped,
+    Decommissioned(String),
+    Lost(String, Duration),
+}
+
+struct StatusWriter {
+    paths: Paths,
+    status: Status,
+}
+
+impl StatusWriter {
+    fn set(&mut self, state: State, endpoint: &str, instance: &str, error: Option<String>) {
+        if self.status.state != state {
+            self.status.since = time::OffsetDateTime::now_utc();
+        }
+        self.status.state = state;
+        endpoint.clone_into(&mut self.status.endpoint);
+        instance.clone_into(&mut self.status.instance_id);
+        if error.is_some() || state == State::Connected {
+            self.status.last_error = error;
+        }
+        if let Err(e) = self.status.save(&self.paths) {
+            tracing::debug!(error = %e, "cannot write the status file");
+        }
+    }
+}
+
+/// Runs the agent until `stop` or decommissioning.
+pub async fn run(
+    paths: Paths,
+    mesh: Arc<dyn MeshAgent>,
+    firewall: Option<Arc<crate::firewall::Manager>>,
+    timing: Timing,
+    stop: CancellationToken,
+) -> Result<Exit, AgentError> {
+    let config = AgentConfig::load(&paths)?;
+    let identity = Identity::load(&paths)?;
+    let executor = Executor::new(FactsSource {
+        docker_socket: config.docker_socket.clone(),
+        root: "/".into(),
+    })
+    .with_network(mesh.clone(), firewall.clone());
+    // Bring the mesh back first (reboot, agent upgrade): the control
+    // endpoint is normally on it.
+    match mesh.restore().await {
+        Ok(true) => tracing::info!("restored the mesh from the last assignment"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "cannot restore the mesh"),
+    }
+    let mut status = StatusWriter {
+        paths: paths.clone(),
+        status: Status {
+            state: State::Connecting,
+            server_id: config.server_id.clone(),
+            endpoint: String::new(),
+            instance_id: String::new(),
+            version: crate::VERSION.to_owned(),
+            last_error: None,
+            cert_not_after: Some(identity.not_after),
+            since: time::OffsetDateTime::now_utc(),
+            pid: std::process::id(),
+        },
+    };
+    status.set(State::Connecting, "", "", None);
+    let mut backoff = timing.initial_backoff;
+    let mut attempt: usize = 0;
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        let config = AgentConfig::load(&paths)?;
+        let endpoints = config.endpoints();
+        let endpoint = endpoints[attempt % endpoints.len().max(1)].clone();
+        attempt = attempt.wrapping_add(1);
+        let end = session(
+            &paths,
+            &config,
+            &endpoint,
+            &executor,
+            &mesh,
+            &timing,
+            &stop,
+            &mut status,
+        )
+        .await;
+        match end {
+            Ok(End::Stopped) => break,
+            Ok(End::Decommissioned(reason)) => {
+                return decommission(&paths, &executor, mesh.as_ref(), &mut status, reason).await;
+            }
+            Ok(End::Lost(why, lasted)) => {
+                tracing::warn!(%endpoint, reason = %why, "control stream ended; reconnecting");
+                status.set(State::Connecting, &endpoint, "", Some(why));
+                if lasted > Duration::from_secs(30) {
+                    backoff = timing.initial_backoff;
+                    attempt = 0;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if crate::tls::is_revoked(&msg) {
+                    return decommission(
+                        &paths,
+                        &executor,
+                        mesh.as_ref(),
+                        &mut status,
+                        "the control plane revoked this server's certificate".into(),
+                    )
+                    .await;
+                }
+                tracing::warn!(%endpoint, error = %msg, retry_in = ?backoff, "cannot reach the control plane");
+                status.set(State::Connecting, &endpoint, "", Some(msg));
+            }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let wait = Duration::from_millis((backoff.as_millis() as f64 * jitter()) as u64);
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(wait) => {}
+        }
+        backoff = (backoff * 2).min(timing.max_backoff);
+    }
+    executor.cancel_all();
+    status.set(State::Stopped, "", "", None);
+    Ok(Exit::Stopped)
+}
+
+async fn decommission(
+    paths: &Paths,
+    executor: &Executor,
+    mesh: &dyn MeshAgent,
+    status: &mut StatusWriter,
+    reason: String,
+) -> Result<Exit, AgentError> {
+    tracing::error!(%reason, "this server was removed from Kubeify; deleting the agent identity and stopping");
+    executor.cancel_all();
+    if let Err(e) = mesh.teardown().await {
+        tracing::warn!(error = %e, "mesh teardown failed");
+    }
+    Identity::remove(paths)?;
+    status.set(State::Decommissioned, "", "", Some(reason.clone()));
+    Ok(Exit::Decommissioned(reason))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn session(
+    paths: &Paths,
+    config: &AgentConfig,
+    endpoint: &str,
+    executor: &Executor,
+    mesh: &Arc<dyn MeshAgent>,
+    timing: &Timing,
+    stop: &CancellationToken,
+    status: &mut StatusWriter,
+) -> Result<End, AgentError> {
+    let mut identity = Identity::load(paths)?;
+    let channel = crate::tls::connect(
+        endpoint,
+        &config.control_server_name,
+        crate::tls::control_config(&identity)?,
+        timing.connect_timeout,
+    )
+    .await?;
+    let mut client = pb::agent_control_client::AgentControlClient::new(channel)
+        .max_decoding_message_size(8 * 1024 * 1024);
+    if identity.renewal_due(time::OffsetDateTime::now_utc()) {
+        match renew(&mut client, paths, &identity).await {
+            Ok(i) => {
+                status.status.cert_not_after = Some(i.not_after);
+                identity = i;
+            }
+            Err(e) if is_denied(&e) => return Ok(End::Decommissioned(e.to_string())),
+            Err(e) => tracing::warn!(error = %e, "certificate renewal failed; will retry"),
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<pb::Envelope>(256);
+    let hello = envelope(
+        "",
+        Payload::Hello(pb::Hello {
+            agent: Some(crate::agent_info()),
+            protocol_version: kubeify_proto::PROTOCOL_VERSION,
+            capabilities: capabilities(mesh.as_ref()),
+            in_flight_request_ids: executor.in_flight(),
+        }),
+    );
+    tx.send(hello)
+        .await
+        .map_err(|_| AgentError::Config("stream closed".into()))?;
+    let response = client.session(ReceiverStream::new(rx)).await;
+    let mut inbound = match response {
+        Ok(r) => r.into_inner(),
+        Err(s) if s.code() == tonic::Code::PermissionDenied => {
+            return Ok(End::Decommissioned(s.message().to_owned()));
+        }
+        Err(s) => {
+            return Err(AgentError::Connect {
+                endpoint: endpoint.to_owned(),
+                message: status_text(&s),
+            });
+        }
+    };
+    let first = tokio::time::timeout(Duration::from_secs(15), inbound.message()).await;
+    let welcome = match first {
+        Ok(Ok(Some(pb::Envelope {
+            payload: Some(Payload::Welcome(w)),
+            ..
+        }))) => w,
+        Ok(Err(s)) if s.code() == tonic::Code::PermissionDenied => {
+            return Ok(End::Decommissioned(s.message().to_owned()));
+        }
+        Ok(Err(s)) => return Ok(End::Lost(status_text(&s), Duration::ZERO)),
+        Ok(Ok(_)) => {
+            return Ok(End::Lost(
+                "no welcome from the control plane".into(),
+                Duration::ZERO,
+            ));
+        }
+        Err(_) => {
+            return Ok(End::Lost(
+                "timed out waiting for welcome".into(),
+                Duration::ZERO,
+            ));
+        }
+    };
+    if let Some(m) = welcome.mesh.clone() {
+        // Converge on the full assignment (missed pushes while offline).
+        let mesh = mesh.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mesh.apply(&m).await {
+                tracing::warn!(error = %e, "cannot apply the mesh assignment");
+            }
+        });
+    }
+    if !welcome.control_endpoints.is_empty()
+        && welcome.control_endpoints != config.control_endpoints
+    {
+        let mut c = config.clone();
+        c.control_endpoints = welcome.control_endpoints.clone();
+        if let Err(e) = c.save(paths) {
+            tracing::warn!(error = %e, "cannot store the announced control endpoints");
+        }
+    }
+    let interval = welcome
+        .heartbeat_interval
+        .as_ref()
+        .and_then(|d| u64::try_from(d.seconds).ok())
+        .map_or(Duration::from_secs(10), Duration::from_secs)
+        .max(Duration::from_secs(1));
+    tracing::info!(%endpoint, instance = %welcome.instance_id, "connected to the control plane");
+    status.set(State::Connected, endpoint, &welcome.instance_id, None);
+    executor.attach(tx.clone());
+
+    let started = Instant::now();
+    let mut last_heard = Instant::now();
+    let mut beat = tokio::time::interval(interval);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut renew_tick = tokio::time::interval(timing.renew_check);
+    renew_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    renew_tick.tick().await;
+    // Connected through a fallback (e.g. the join address before the mesh
+    // was up): move to the preferred endpoint once it answers.
+    let mut prefer_tick = tokio::time::interval(PREFER_CHECK);
+    prefer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    prefer_tick.tick().await;
+    let mut seq: u64 = 0;
+    let end = loop {
+        tokio::select! {
+            () = stop.cancelled() => {
+                // Let running commands report cancellation before closing.
+                executor.cancel_all();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                break End::Stopped;
+            }
+            _ = beat.tick() => {
+                if last_heard.elapsed() > interval * 3 + Duration::from_secs(5) {
+                    break End::Lost("no heartbeat from the control plane".into(), started.elapsed());
+                }
+                seq += 1;
+                let hb = envelope("", Payload::Heartbeat(pb::Heartbeat {
+                    sequence: seq,
+                    running_commands: executor.running_count(),
+                }));
+                if tx.send(hb).await.is_err() {
+                    break End::Lost("stream closed".into(), started.elapsed());
+                }
+            }
+            _ = prefer_tick.tick() => {
+                let preferred = AgentConfig::load(paths)
+                    .ok()
+                    .and_then(|c| c.endpoints().into_iter().next());
+                if let Some(p) = preferred
+                    && p != endpoint
+                    && reachable(&p).await
+                {
+                    tracing::info!(%endpoint, preferred = %p, "moving to the preferred control endpoint");
+                    break End::Lost(
+                        format!("moving to the preferred control endpoint {p}"),
+                        started.elapsed().max(Duration::from_secs(31)),
+                    );
+                }
+            }
+            _ = renew_tick.tick() => {
+                if identity.renewal_due(time::OffsetDateTime::now_utc()) {
+                    match renew(&mut client, paths, &identity).await {
+                        Ok(i) => {
+                            status.status.cert_not_after = Some(i.not_after);
+                            identity = i;
+                        }
+                        Err(e) if is_denied(&e) => break End::Decommissioned(e.to_string()),
+                        Err(e) => tracing::warn!(error = %e, "certificate renewal failed; will retry"),
+                    }
+                }
+            }
+            msg = inbound.message() => match msg {
+                Ok(Some(env)) => {
+                    last_heard = Instant::now();
+                    match env.payload {
+                        Some(Payload::Command(c)) => executor.start(env.request_id, c),
+                        Some(Payload::Cancel(_)) => executor.cancel(&env.request_id),
+                        Some(Payload::Decommission(d)) => break End::Decommissioned(d.reason),
+                        Some(Payload::Heartbeat(_) | Payload::Welcome(_)) => {}
+                        _ => tracing::debug!("ignoring an unexpected frame"),
+                    }
+                }
+                Ok(None) => break End::Lost("the control plane closed the stream".into(), started.elapsed()),
+                Err(s) if s.code() == tonic::Code::PermissionDenied => {
+                    break End::Decommissioned(s.message().to_owned());
+                }
+                Err(s) => break End::Lost(status_text(&s), started.elapsed()),
+            },
+        }
+    };
+    executor.detach();
+    Ok(end)
+}
+
+/// How often a session on a fallback endpoint checks the preferred one.
+pub const PREFER_CHECK: Duration = Duration::from_secs(300);
+
+/// Whether a TCP connection to `endpoint` opens within 3 s.
+async fn reachable(endpoint: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(endpoint)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+fn capabilities(mesh: &dyn MeshAgent) -> Vec<String> {
+    let mut caps = vec!["host_facts".to_owned(), "metrics".to_owned()];
+    caps.extend(mesh.capabilities());
+    caps
+}
+
+fn status_text(s: &tonic::Status) -> String {
+    use std::error::Error as _;
+    match s.source() {
+        Some(src) => format!("{}: {}", s.message(), crate::tls::error_chain(src)),
+        None => s.message().to_owned(),
+    }
+}
+
+fn is_denied(e: &AgentError) -> bool {
+    matches!(e, AgentError::Decommissioned(_))
+}
+
+/// Renews the node certificate over an open control channel (new key),
+/// storing the new identity.
+pub async fn renew(
+    client: &mut pb::agent_control_client::AgentControlClient<Channel>,
+    paths: &Paths,
+    current: &Identity,
+) -> Result<Identity, AgentError> {
+    let (key, csr) = identity::new_key_and_csr(&crate::facts::hostname())?;
+    let resp = client
+        .renew_certificate(pb::RenewCertificateRequest { csr_der: csr })
+        .await
+        .map_err(|s| {
+            if s.code() == tonic::Code::PermissionDenied {
+                AgentError::Decommissioned(s.message().to_owned())
+            } else {
+                AgentError::Refused(status_text(&s))
+            }
+        })?
+        .into_inner();
+    let chain = resp
+        .certificate_chain_der
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let ca = if resp.ca_bundle_der.is_empty() {
+        current.ca.clone()
+    } else {
+        resp.ca_bundle_der
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect()
+    };
+    let id = Identity::from_parts(key, chain, ca)?;
+    if id.server_id != current.server_id {
+        return Err(AgentError::Identity(
+            "the renewed certificate names a different server".into(),
+        ));
+    }
+    id.store(paths)?;
+    if !resp.control_endpoints.is_empty() {
+        let mut cfg = AgentConfig::load(paths)?;
+        if cfg.control_endpoints != resp.control_endpoints {
+            cfg.control_endpoints = resp.control_endpoints;
+            cfg.save(paths)?;
+        }
+    }
+    tracing::info!(not_after = %id.not_after, "renewed the node certificate");
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_range() {
+        for _ in 0..100 {
+            let j = jitter();
+            assert!((0.5..1.5).contains(&j), "{j}");
+        }
+    }
+}

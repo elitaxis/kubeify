@@ -142,7 +142,8 @@ pub struct RoleRequest {
     /// Display name.
     pub name: String,
     /// Key (slug); derived from the name when omitted. Built-in keys are
-    /// reserved.
+    /// reserved. Fixed once the role exists: on update it may be omitted
+    /// or repeated, but not changed (`422 key_immutable`).
     #[serde(default)]
     pub key: Option<String>,
     /// Description.
@@ -153,23 +154,37 @@ pub struct RoleRequest {
     pub permissions: Vec<String>,
 }
 
+/// Validates a role request. `existing_key` is the key of the role being
+/// updated: keys are immutable (audit events, exports and API clients
+/// refer to roles by key), so it is kept, and a different one is refused.
 fn validate_role_request(
     req: &RoleRequest,
+    existing_key: Option<&str>,
 ) -> Result<(DisplayName, Slug, String, PermissionSet), ApiError> {
     let mut fields = Fields::default();
     let name = fields.check("name", DisplayName::parse(&req.name));
-    let key = match &req.key {
-        Some(k) => fields.check("key", Slug::parse(k.trim())),
-        None => name.as_ref().and_then(|n| Slug::suggest(n.as_str())),
+    let key = match (existing_key, &req.key) {
+        (Some(current), Some(k)) if k.trim() != current => {
+            fields.push(
+                "key",
+                "key_immutable",
+                "a role's key cannot be changed after it is created",
+            );
+            None
+        }
+        (Some(current), _) => Slug::parse(current).ok(),
+        (None, Some(k)) => fields.check("key", Slug::parse(k.trim())),
+        (None, None) => name.as_ref().and_then(|n| Slug::suggest(n.as_str())),
     };
-    if key.is_none() && req.key.is_none() && name.is_some() {
+    if existing_key.is_none() && key.is_none() && req.key.is_none() && name.is_some() {
         fields.push(
             "key",
             "key_required",
             "cannot derive a key from the name; provide one",
         );
     }
-    if let Some(k) = &key
+    if existing_key.is_none()
+        && let Some(k) = &key
         && BuiltinRole::ALL.iter().any(|b| b.key() == k.as_str())
     {
         fields.push(
@@ -212,7 +227,7 @@ pub async fn create_role(
     ApiJson(req): ApiJson<RoleRequest>,
 ) -> Result<(StatusCode, Json<RoleView>), ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
-    let (name, key, description, perms) = validate_role_request(&req)?;
+    let (name, key, description, perms) = validate_role_request(&req, None)?;
     authorize_role_definition(&caller.actor, org.id, perms).map_err(CoreError::from)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let role = tenancy::create_role(
@@ -280,8 +295,9 @@ pub async fn get_role(
     Ok(Json(RoleView::from(&role)))
 }
 
-/// Replaces a custom role (`role:manage`; only permissions you hold). The
-/// change applies to everyone holding the role.
+/// Replaces a custom role's name, description and permissions
+/// (`role:manage`; only permissions you hold). The change applies to
+/// everyone holding the role. The key never changes.
 #[utoipa::path(
     put, path = "/api/v1/roles/{role_id}", tag = "members", operation_id = "updateRole",
     params(("role_id" = Uuid, Path, description = "Role ID")),
@@ -289,8 +305,8 @@ pub async fn get_role(
     responses(
         (status = 200, description = "Updated.", body = RoleView),
         (status = 403, description = "Missing role:manage or a granted permission.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Built-in role, or key taken.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Built-in role.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input (`key_immutable` when the key differs).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn update_role(
@@ -300,7 +316,7 @@ pub async fn update_role(
     ApiJson(req): ApiJson<RoleRequest>,
 ) -> Result<Json<RoleView>, ApiError> {
     let (role, org) = load_custom_role(&state, &caller, RoleId::from_uuid(role_id)).await?;
-    let (name, key, description, perms) = validate_role_request(&req)?;
+    let (name, key, description, perms) = validate_role_request(&req, Some(&role.key))?;
     // Must hold both what the role grants today and what it will grant.
     authorize_role_definition(&caller.actor, org, perms.union(role.permissions))
         .map_err(CoreError::from)?;
@@ -438,12 +454,13 @@ async fn roles_by_id(state: &AppState, org: OrgId) -> Result<HashMap<RoleId, Rol
 /// A list of memberships.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MembershipList {
-    /// Memberships at scopes where the caller has `member:read`.
+    /// Memberships at scopes where the caller has `member:read`, plus the
+    /// caller's own.
     pub items: Vec<MembershipView>,
 }
 
-/// Lists role assignments in an org (those at scopes where the caller has
-/// `member:read`).
+/// Lists role assignments in an org: those at scopes where the caller has
+/// `member:read`, and always the caller's own (so they can leave).
 #[utoipa::path(
     get, path = "/api/v1/orgs/{org_id}/members", tag = "members", operation_id = "listMembers",
     params(("org_id" = Uuid, Path, description = "Org ID")),
@@ -463,7 +480,9 @@ pub async fn list_members(
         .await?
         .iter()
         .filter(|m| {
-            authz::authorize(&caller.actor, Permission::MemberRead, &m.scope.as_target()).is_ok()
+            caller.user_id() == Some(m.user_id)
+                || authz::authorize(&caller.actor, Permission::MemberRead, &m.scope.as_target())
+                    .is_ok()
         })
         .map(|m| membership_view(m, &roles))
         .collect();

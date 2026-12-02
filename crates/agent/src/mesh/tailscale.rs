@@ -1,0 +1,366 @@
+//! Tailscale / Headscale as the mesh on a node.
+//!
+//! The node joins the tailnet with `tailscale up` (auth key passed as a
+//! `file:` path, never on the command line), the configured tags and
+//! optional Headscale login server, then reports its tailnet IPv4 address
+//! (`tailscale ip -4`) as its mesh address. Tailscale handles NAT
+//! traversal and relaying (DERP) itself.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use kubeify_core::SecretString;
+use kubeify_core::mesh::{TAILSCALE_INTERFACE, TsConfig};
+use kubeify_proto::agent::v1 as pb;
+use tokio::sync::Mutex;
+
+use super::MeshError;
+use crate::config::{Paths, write_private};
+
+/// The `tailscale` command line, behind a trait for tests.
+#[async_trait]
+pub trait TsCli: Send + Sync + std::fmt::Debug {
+    /// `tailscale version` (first line), `None` when not installed.
+    async fn version(&self) -> Option<String>;
+    /// `tailscale ip -4`.
+    async fn ip4(&self) -> Result<Option<String>, MeshError>;
+    /// `tailscale up ...`.
+    async fn up(&self, args: &[String]) -> Result<(), MeshError>;
+    /// `tailscale status --json`.
+    async fn status_json(&self) -> Result<serde_json::Value, MeshError>;
+    /// `tailscale logout` (decommissioning).
+    async fn logout(&self) -> Result<(), MeshError>;
+}
+
+/// The real CLI.
+#[derive(Debug, Clone, Default)]
+pub struct TailscaleCli;
+
+async fn ts(args: &[&str]) -> Result<String, MeshError> {
+    let out = tokio::process::Command::new("tailscale")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| MeshError(format!("cannot run tailscale: {e}")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(MeshError(format!(
+            "`tailscale {}` failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+#[async_trait]
+impl TsCli for TailscaleCli {
+    async fn version(&self) -> Option<String> {
+        ts(&["version"])
+            .await
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+    }
+    async fn ip4(&self) -> Result<Option<String>, MeshError> {
+        match ts(&["ip", "-4"]).await {
+            Ok(s) => Ok(s
+                .lines()
+                .next()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())),
+            Err(_) => Ok(None),
+        }
+    }
+    async fn up(&self, args: &[String]) -> Result<(), MeshError> {
+        let mut a: Vec<&str> = vec!["up"];
+        a.extend(args.iter().map(String::as_str));
+        ts(&a).await.map(|_| ())
+    }
+    async fn status_json(&self) -> Result<serde_json::Value, MeshError> {
+        let s = ts(&["status", "--json"]).await?;
+        serde_json::from_str(&s).map_err(|e| MeshError(format!("tailscale status: {e}")))
+    }
+    async fn logout(&self) -> Result<(), MeshError> {
+        ts(&["logout"]).await.map(|_| ())
+    }
+}
+
+/// The Tailscale driver.
+#[derive(Debug)]
+pub struct TailscaleDriver {
+    cli: Arc<dyn TsCli>,
+    paths: Paths,
+    state: Mutex<Option<TsConfig>>,
+    error: Mutex<Option<String>>,
+}
+
+/// `tailscale up` arguments (the auth key is referenced by file).
+#[must_use]
+pub fn up_args(cfg: &TsConfig, key_file: Option<&str>) -> Vec<String> {
+    let mut a = vec![
+        format!("--hostname={}", cfg.hostname),
+        "--accept-dns=false".to_owned(),
+        "--accept-routes=false".to_owned(),
+    ];
+    if !cfg.tags.is_empty() {
+        a.push(format!("--advertise-tags={}", cfg.tags.join(",")));
+    }
+    if let Some(u) = &cfg.login_server {
+        a.push(format!("--login-server={u}"));
+    }
+    if let Some(f) = key_file {
+        a.push(format!("--auth-key=file:{f}"));
+    }
+    a
+}
+
+impl TailscaleDriver {
+    /// A driver.
+    #[must_use]
+    pub fn new(paths: &Paths, cli: Arc<dyn TsCli>) -> Self {
+        Self {
+            cli,
+            paths: paths.clone(),
+            state: Mutex::new(None),
+            error: Mutex::new(None),
+        }
+    }
+
+    /// `tailscale version`, if installed.
+    pub async fn version(&self) -> Option<String> {
+        self.cli.version().await
+    }
+
+    /// Joins the tailnet if needed.
+    pub async fn apply(
+        &self,
+        cfg: &TsConfig,
+        auth_key: Option<&SecretString>,
+    ) -> Result<(), MeshError> {
+        let r = self.apply_inner(cfg, auth_key).await;
+        *self.error.lock().await = r.as_ref().err().map(ToString::to_string);
+        r
+    }
+
+    async fn apply_inner(
+        &self,
+        cfg: &TsConfig,
+        auth_key: Option<&SecretString>,
+    ) -> Result<(), MeshError> {
+        if self.cli.version().await.is_none() {
+            return Err(MeshError(
+                "tailscale is not installed on this server; install it (see docs/install.md) and \
+                 the agent joins the tailnet automatically"
+                    .into(),
+            ));
+        }
+        if self.cli.ip4().await?.is_none() {
+            let Some(key) = auth_key else {
+                return Err(MeshError(
+                    "this server is not on the tailnet and no auth key was provided; set one in \
+                     the mesh settings"
+                        .into(),
+                ));
+            };
+            let dir = self.paths.config_dir.join("identity");
+            crate::config::ensure_private_dir(&dir).map_err(|e| MeshError(e.to_string()))?;
+            let file = dir.join(".tailscale-auth-key");
+            write_private(&file, key.expose().as_bytes()).map_err(|e| MeshError(e.to_string()))?;
+            let r = self
+                .cli
+                .up(&up_args(cfg, Some(&file.display().to_string())))
+                .await;
+            let _ = std::fs::remove_file(&file);
+            r?;
+            tracing::info!("joined the tailnet");
+        }
+        *self.state.lock().await = Some(cfg.clone());
+        Ok(())
+    }
+
+    /// Current state.
+    pub async fn status(&self) -> pb::MeshStatus {
+        let cfg = self.state.lock().await.clone();
+        let mut s = pb::MeshStatus {
+            provider: "tailscale".to_owned(),
+            interface: TAILSCALE_INTERFACE.to_owned(),
+            applied_revision: cfg.as_ref().map_or(0, |c| c.revision),
+            error: self.error.lock().await.clone().unwrap_or_default(),
+            ..pb::MeshStatus::default()
+        };
+        match self.cli.ip4().await {
+            Ok(Some(ip)) => s.overlay_address = format!("{ip}/32"),
+            Ok(None) => {}
+            Err(e) => s.error = e.to_string(),
+        }
+        let ids: std::collections::HashMap<String, String> = cfg
+            .iter()
+            .flat_map(|c| {
+                c.peers
+                    .iter()
+                    .map(|p| (p.address.to_string(), p.server_id.clone()))
+            })
+            .collect();
+        if let Ok(v) = self.cli.status_json().await
+            && let Some(peers) = v.get("Peer").and_then(|p| p.as_object())
+        {
+            for p in peers.values() {
+                let addr = p
+                    .get("TailscaleIPs")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default();
+                let Some(id) = ids.get(addr) else { continue };
+                let cur = p
+                    .get("CurAddr")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default();
+                let relay = p.get("Relay").and_then(|c| c.as_str()).unwrap_or_default();
+                let hs = p
+                    .get("LastHandshake")
+                    .and_then(|h| h.as_str())
+                    .and_then(|h| {
+                        time::OffsetDateTime::parse(
+                            h,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .filter(|t| t.year() > 2000);
+                s.peers.push(pb::MeshPeerStatus {
+                    server_id: id.clone(),
+                    public_key: Vec::new(),
+                    endpoint: if cur.is_empty() {
+                        format!("derp:{relay}")
+                    } else {
+                        cur.to_owned()
+                    },
+                    last_handshake: hs.map(|t| prost_types::Timestamp {
+                        seconds: t.unix_timestamp(),
+                        nanos: 0,
+                    }),
+                    rx_bytes: p
+                        .get("RxBytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    tx_bytes: p
+                        .get("TxBytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    relayed: cur.is_empty() && !relay.is_empty(),
+                    allowed_ips: vec![format!("{addr}/32")],
+                });
+            }
+        }
+        s
+    }
+
+    /// Leaves the tailnet (decommissioning).
+    pub async fn teardown(&self) -> Result<(), MeshError> {
+        if self.cli.version().await.is_some() && self.state.lock().await.is_some() {
+            self.cli.logout().await?;
+        }
+        *self.state.lock().await = None;
+        Ok(())
+    }
+}
+
+/// A fake `tailscale` for tests.
+#[derive(Debug, Default)]
+pub struct FakeTailscale {
+    /// Calls made.
+    pub calls: std::sync::Mutex<Vec<Vec<String>>>,
+    /// The address after `up`.
+    pub address: std::sync::Mutex<Option<String>>,
+    /// Address to assign on `up`.
+    pub assign: String,
+}
+
+#[async_trait]
+impl TsCli for FakeTailscale {
+    async fn version(&self) -> Option<String> {
+        Some("1.90.0".into())
+    }
+    async fn ip4(&self) -> Result<Option<String>, MeshError> {
+        Ok(self.address.lock().ok().and_then(|a| a.clone()))
+    }
+    async fn up(&self, args: &[String]) -> Result<(), MeshError> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(args.to_vec());
+        }
+        if let Ok(mut a) = self.address.lock() {
+            *a = Some(self.assign.clone());
+        }
+        Ok(())
+    }
+    async fn status_json(&self) -> Result<serde_json::Value, MeshError> {
+        Ok(serde_json::json!({"Peer": {}}))
+    }
+    async fn logout(&self) -> Result<(), MeshError> {
+        if let Ok(mut a) = self.address.lock() {
+            *a = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> TsConfig {
+        TsConfig {
+            revision: 3,
+            login_server: Some("https://hs.example".into()),
+            tags: vec!["tag:kubeify".into()],
+            hostname: "kubeify-web-1".into(),
+            peers: vec![],
+        }
+    }
+
+    #[test]
+    fn up_arguments_reference_the_key_by_file() {
+        let a = up_args(&cfg(), Some("/etc/kubeify-agent/identity/.k"));
+        assert!(a.contains(&"--login-server=https://hs.example".to_owned()));
+        assert!(a.contains(&"--advertise-tags=tag:kubeify".to_owned()));
+        assert!(a.contains(&"--auth-key=file:/etc/kubeify-agent/identity/.k".to_owned()));
+        assert!(a.contains(&"--hostname=kubeify-web-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn joins_once_and_reports_the_tailnet_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        let fake = Arc::new(FakeTailscale {
+            assign: "100.64.0.7".into(),
+            ..FakeTailscale::default()
+        });
+        let d = TailscaleDriver::new(&paths, fake.clone());
+        // Without a key a fresh node cannot join.
+        assert!(d.apply(&cfg(), None).await.is_err());
+        let key = SecretString::new("tskey-auth-secret");
+        d.apply(&cfg(), Some(&key)).await.unwrap();
+        // Already on the tailnet: no second `up`, no key needed.
+        d.apply(&cfg(), None).await.unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].iter().any(|a| a.contains("tskey-auth-secret")));
+        // The key file is removed after use.
+        assert!(
+            !paths
+                .config_dir
+                .join("identity/.tailscale-auth-key")
+                .exists()
+        );
+        let s = d.status().await;
+        assert_eq!(s.overlay_address, "100.64.0.7/32");
+        assert_eq!(s.applied_revision, 3);
+        assert!(s.error.is_empty());
+    }
+}

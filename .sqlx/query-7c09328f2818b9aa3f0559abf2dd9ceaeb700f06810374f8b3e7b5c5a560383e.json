@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_network_status (server_id, firewall_status, firewall_reported_at)\n           VALUES ($1, $2, now())\n           ON CONFLICT (server_id) DO UPDATE\n               SET firewall_status = EXCLUDED.firewall_status, firewall_reported_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7c09328f2818b9aa3f0559abf2dd9ceaeb700f06810374f8b3e7b5c5a560383e"
+}

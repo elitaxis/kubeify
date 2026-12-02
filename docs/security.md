@@ -3,8 +3,9 @@
 What Kubeify protects, how, and what is not built yet. This describes the
 system **as built through Phase 0 and the Phase 1 backend**: authorization,
 audit, secrets encryption, mail and authentication (sessions, passwords,
-TOTP, passkeys, OAuth/OIDC, API tokens, lockout, account recovery); later
-phases are listed at the end.
+TOTP, passkeys, OAuth/OIDC, API tokens, lockout, account recovery), and the
+first half of Phase 2 (internal CA, join tokens, agent enrollment and the
+mTLS control channel); later phases are listed at the end.
 Decisions D1–D14 refer to [`decisions.md`](decisions.md). Report
 vulnerabilities privately to the maintainers, not in public issues.
 
@@ -17,6 +18,8 @@ vulnerabilities privately to the maintainers, not in public issues.
 | Browser → API | the dashboard origin | other web origins | same-origin deployment (no CORS); `__Host-` `HttpOnly` `SameSite=Lax` session cookie; CSRF token on every write; `Origin` check on writes and WebSocket handshakes |
 | Release source → host | the minisign release key embedded in the CLI | GitHub, mirrors, the network | signature + SHA-256 verification chain (below) |
 | CI → releases | the tagged commit and pinned toolchains/actions | caches and artifacts from other workflows | no caches in release jobs, actions pinned by SHA |
+| New server → control plane (enrollment) | the CA root pinned by the join token | the network between them, the join endpoint's other clients | TLS passthrough to the server, root fingerprint pinning, single-use hashed tokens, CSR (key never leaves the host), rate limits, audit |
+| Agent ↔ control plane | node certificates from the internal CA | the network, other agents | mTLS (TLS 1.3) both ways, identity from the URI SAN, revocation at the handshake, outbound-only agents |
 
 Root on the control-plane host, the Docker daemon and the Postgres superuser
 are fully trusted: anyone with them controls Kubeify.
@@ -27,16 +30,40 @@ What the installer creates today:
 
 ```text
 host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge, egress) ── server (outbound only)
-                                   │
+host :443 (--join-port)  ──▶      │
                                    └── kubeify-internal (internal: no egress, 10.213.37.0/24)
-                                          ├── server :8080
+                                          ├── server :8080 (API)   :8444 (enroll)   :8445 (agent control)
                                           ├── web    :3000
                                           └── postgres :5432
 ```
 
-- **One published port**: Traefik's bootstrap entrypoint (default 8443/tcp,
-  HTTPS only, TLS 1.2+). `/api` goes to the server, everything else to the
-  dashboard, on one origin. Traefik's own API/dashboard is disabled.
+- **Published ports**: Traefik's bootstrap entrypoint (default 8443/tcp,
+  HTTPS only, TLS 1.2+; `/api` goes to the server, everything else to the
+  dashboard, on one origin) and, from Phase 2, the `websecure` entrypoint
+  on host port 443 (`--join-port`, 0 to not publish it). Traefik's own
+  API/dashboard is disabled.
+- **The join endpoint (D7)**: on both entrypoints exactly two TLS server
+  names are routed by TCP **passthrough** — `join.kubeify.internal` to the
+  server's enrollment listener (only `Enrollment.Enroll`, only join
+  tokens, rate limited, at most 20 concurrent connections per client
+  address in Traefik) and `control.kubeify.internal` to the agent control
+  listener (mTLS: a client without a valid, unrevoked node certificate
+  cannot complete the TLS handshake). Traefik never terminates this TLS,
+  so the agent verifies the internal CA end to end and Traefik sees no
+  tokens, CSRs or commands. A PROXY protocol v2 header (accepted only from
+  the internal network, `agent.proxy_protocol_from`) carries the client
+  address for rate limiting and audit. Any other SNI on 443 matches no
+  router.
+- **The control endpoint moves to the mesh (Phase 2b)**: while the
+  control-plane host's own agent is still joining the mesh, agents reach
+  the control listener through the passthrough above (mTLS, revocation at
+  the handshake). As soon as that agent has a mesh address, the installer
+  publishes Traefik's `mesh` entrypoint **only on that address**
+  (`<overlay-ip>:8445`), routes `control.kubeify.internal` only there and
+  removes the public control route; the server announces the mesh endpoint
+  (`MeshAllocator::control_endpoints`, `Welcome.control_endpoints`). A
+  client sending SNI `control.kubeify.internal` to port 443 now gets the
+  bootstrap certificate and no route.
 - **`kubeify-internal`** is a Docker `internal` network: no route to or from
   the outside, no published ports. The web app and Postgres are only
   attached to it. Its subnet is fixed (`--internal-subnet`) and is the only
@@ -55,13 +82,128 @@ host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge, egres
   container network) and then logs a security warning.
 - `/metrics`, `/healthz` and `/readyz` are outside `/api` and not routed by
   Traefik.
-- The installer does not yet manage the host firewall; it prints which port
-  to allow. Phase 1/2 add nftables/ufw configuration (spec §1).
+- The host firewall is managed by the agent after the admin agrees
+  ([Host firewall](#host-firewall-phase-2b)).
 
-Later (D7): the mesh (WireGuard on UDP 51820, nftables-restricted to known
-peers, relay over 443) and a narrow join endpoint on 443 that accepts only
-join tokens. The API, agent gRPC, Postgres, the Docker socket and the
-Kubernetes API stay mesh/localhost-only.
+Exposure before and after the mesh (control-plane host, defaults):
+
+| | Before (Phase 2a / mesh not up yet) | After (Phase 2b, mesh up) |
+|---|---|---|
+| 443/tcp | Traefik: `join.` + `control.` passthrough | Traefik: `join.` + `relay.` passthrough (mTLS for relay) |
+| 8443/tcp | dashboard/API + the same passthrough | dashboard/API + `join.`/`relay.` |
+| 8445/tcp | — | Traefik `mesh` entrypoint, bound to the overlay address only |
+| 51820/udp | — | WireGuard (kernel), firewall: known peer addresses only |
+| API :8080, gRPC :8444/:8445/:8446, Postgres | container network only | unchanged (never published) |
+| Docker socket, kube API | local only | unchanged |
+| inbound default | whatever the host had | dropped by `inet kubeify` (SSH, public ports, mesh allowed) |
+
+The agent never listens on any TCP port; WireGuard's UDP socket belongs to
+the kernel.
+
+## Private mesh (Phase 2b, D7)
+
+Spec §1: a pluggable `MeshProvider`, chosen at install (`--mesh`) and
+recorded in `mesh_settings` (changing it later is refused by the CLI, the
+server and the API).
+
+**Built-in WireGuard (default).**
+
+- *Keys*: X25519 key pairs are generated **on the node**
+  (`/etc/kubeify-agent/identity/mesh-keys.json`, 0600). Only public keys
+  travel (enrollment advertisement, `MeshStatus`). The control plane never
+  holds a WireGuard private key.
+- *Addresses*: allocated inside the enrollment transaction from the overlay
+  CIDR (default `10.213.128.0/17`, validated against the internal Docker
+  network and Docker's default pools; read-only once a node has an address);
+  the lowest never-used address first, retired addresses only reused when
+  the range is exhausted.
+- *Trust model*: WireGuard authenticates peers by key; the peer list each
+  node applies comes only from the control plane over the mTLS agent
+  channel (`Welcome.mesh`, `ApplyMesh`), so a node can only peer with
+  enrolled, non-removed servers. Removing a server retires its address,
+  pushes peer lists without it to every node (its tunnels stop at once) and
+  revokes its certificate (no relay, no control channel). A compromised
+  node can reach other nodes' overlay addresses — the mesh is the
+  cluster-internal trust zone; services on it still authenticate (mTLS for
+  the agent channel).
+- *Key rotation*: scheduled by the `agents` leader (`rotation_interval_secs`,
+  default 30 days; or `POST /servers/{id}/mesh/rotate`), one node at a time,
+  in three pushed stages: the node generates a new key and peers accept it
+  for handshakes (no allowed IPs) → the node switches, peers route its
+  address to the new key → the old key is dropped everywhere and deleted.
+  Tunnels re-handshake within one round trip; nothing is torn down.
+- *Firewall*: the WireGuard UDP port is open only to peers' known public
+  addresses (their endpoints and the addresses the control plane saw them
+  connect from). If some peer has no known address (behind NAT, never
+  observed), the port is open to all with a rate limit
+  (200 packets/s, burst 400) — WireGuard ignores unauthenticated packets
+  cheaply (cookie mechanism under load).
+
+**Relay (NAT'd nodes, D7 "relay over 443").** Nodes that cannot exchange
+UDP directly fall back to `MeshRelay.Tunnel`: a gRPC stream over TLS 1.3
+with the node certificate (mTLS), reached through Traefik's passthrough on
+SNI `relay.kubeify.internal` (443 / the bootstrap port). The agent points
+WireGuard's endpoint for that peer at a local UDP proxy
+(`127.0.0.1:<port>`, accepting datagrams only from WireGuard's own port);
+the control plane forwards opaque WireGuard packets between the two
+servers named by the certificates. The relay cannot decrypt or forge
+traffic (WireGuard's end-to-end encryption), drops when a queue is full,
+and refuses removed servers. Trade-offs: every packet crosses the
+control-plane host twice over TCP (latency, bandwidth bound by that host,
+TCP-over-TCP stalls under loss); relay pairs must be connected to the same
+control-plane instance. Agents detect a broken direct path (no handshake
+within 35 s of configuring a peer, or none for 160 s) and switch, and retry
+the direct path every 15 minutes.
+
+**Tailscale / Headscale.** The auth key (and optional Headscale URL, tags
+default `tag:kubeify`) is stored encrypted by the keyring
+(`mesh.tailscale_auth_key`), write-only in the API, and sent to a node
+only inside its assignment until it reports a tailnet address. The agent
+passes it to `tailscale up --auth-key=file:...` through a 0600 file that
+is deleted right after; it is never persisted in the agent's assignment
+copy, logs or command lines. Tailscale handles NAT traversal and relaying
+(DERP); control-plane nodes' tailnet addresses become the control
+endpoints.
+
+## Host firewall (Phase 2b)
+
+The agent (root, D5) manages it after the admin agreed in `kubeify
+install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
+
+- inbound **drop** by default, except: loopback, established/related,
+  ICMP/ICMPv6, DHCP replies, **SSH** (every port from `sshd -T`,
+  `sshd_config`, listening `sshd` sockets and the installer's own
+  `SSH_CONNECTION` — never empty), the public TCP ports (Traefik 80/443,
+  the bootstrap and join ports), everything on the mesh interface, traffic
+  from Docker bridges to the host, WireGuard from known peers (above);
+- **Docker coexistence**: Docker-published ports are DNATed before
+  `input` and normally bypass host rules. A `forward` chain at priority
+  `filter - 5` (before Docker's chains; a drop in any base chain is final)
+  drops DNATed connections from outside whose original destination port is
+  not public. Docker's own tables are never modified.
+- **Backends**: nftables — one table `inet kubeify`, replaced atomically
+  (`nft -f`), other tables untouched; ufw when active — `ufw allow ...
+  comment 'kubeify: ...'`, only rules Kubeify added are recorded and
+  removed later (pre-existing identical rules are left alone); firewalld
+  when running — ports, rich rules for WireGuard peers and the mesh
+  interface in the `trusted` zone via `firewall-cmd --permanent`. ufw and
+  firewalld still get the `forward` table for Docker. (ufw and firewalld
+  are unit-tested but were not exercised on a real host yet.)
+- **Never locking the admin out**: interactive applies arm a revert timer
+  first (`systemd-run` transient timer, or a detached process) that
+  restores the previous state after 180 s unless confirmed. `kubeify
+  install` / `join` confirm only after the agent reconnected through the
+  new rules and — interactively — the admin confirmed a *new* SSH session
+  works. If the installer's SSH session dies, the timer reverts.
+- **Persistence and drift**: `kubeify-network.service` re-applies the
+  mesh and firewall at boot before Docker; the agent re-applies when the
+  peer set changes and reports drift (live rules differ from what it
+  applied) in `GET /servers/{id}/firewall`.
+- **Revert**: `kubeify uninstall` (and `kubeify-agent network down`)
+  removes the mesh interface and restores the firewall exactly
+  (nftables: delete `inet kubeify`; ufw/firewalld: delete the recorded
+  rules). Decommissioning (server removed) tears down the mesh but keeps
+  the firewall, so a removed host does not suddenly open up.
 
 ## TLS
 
@@ -70,9 +212,107 @@ Kubernetes API stay mesh/localhost-only.
   of expiry or when names change). The CLI prints its SHA-256 fingerprint;
   users compare it with the browser's warning once. HTTPS is mandatory
   because session cookies will be `Secure` (D8).
-- Later: certificates from the internal Kubeify CA (Phase 2) and, for the
-  panel domain, Let's Encrypt via the control plane's own ACME client (D12,
-  Phase 5); the bootstrap port can then be disabled.
+- Agent traffic (Phase 2) uses the internal Kubeify CA (below). The
+  bootstrap port still uses the installer's self-signed certificate:
+  moving it to the internal CA (D8) needs the CA before Traefik starts and
+  is left for a later step. For the panel domain: Let's Encrypt via the
+  control plane's own ACME client (D12, Phase 5); the bootstrap port can
+  then be disabled.
+
+## Node identity and the internal CA (Phase 2)
+
+### Hierarchy
+
+```text
+Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by every join token
+└─ intermediate CA       ECDSA P-256, 1 year, pathlen 0      renewed by the agents leader 90 days ahead
+   ├─ node certificates  client auth, 14 days (agent.node_cert_validity, 1 h–90 d)
+   │                     URI SAN kubeify://<trust-domain>/server/<server-id>
+   └─ listener certs     server auth, 30 days, one per control-plane instance (renewed 10 days ahead)
+                         DNS SANs join.kubeify.internal, control.kubeify.internal (+ agent.listener_names)
+                         URI SAN kubeify://<trust-domain>/control-plane/<instance-id>
+```
+
+- The CA is created on first start (under an advisory lock, so concurrent
+  instances agree on one). The trust domain (`kubeify-<16 hex>`) is
+  random per installation; identities from another installation never
+  match.
+- **Keys at rest**: root and intermediate private keys live in
+  `ca_certificates`, encrypted with XChaCha20-Poly1305 under the instance
+  data key (wrapped by the master key), bound to the purpose
+  `ca.private_key` and the certificate ID. Listener keys exist only in
+  memory. Node keys are generated on the node and never leave it
+  (`/etc/kubeify-agent/identity/node.key`, 0600 in a 0700 directory).
+- **Root usage**: only to sign intermediates. Day-to-day signing uses the
+  intermediate, so the root key can later be exported and removed from the
+  database without affecting operations.
+- **Backups**: the CA (certificates and encrypted keys) is in Postgres and
+  decrypts only with the master key. Phase 7's self-backup must capture the
+  database **and** `/etc/kubeify/secrets/master-key`; restoring one without
+  the other loses the CA, and every server would have to join again.
+
+### Trust chain
+
+- **Enrollment**: the agent has no CA yet. The join token carries the SHA-256
+  of the root; the agent accepts the TLS handshake only if the presented
+  chain (leaf, intermediate, root) contains a root with exactly that
+  fingerprint and verifies to it for `join.kubeify.internal`, and it checks
+  that the returned CA bundle contains the pinned root before storing it.
+- **Control**: the agent verifies the control endpoint against its CA bundle
+  (`control.kubeify.internal`); the control plane verifies the agent's chain
+  to a trusted root, client-auth EKU, the trust domain and the server ID in
+  the URI SAN, and refuses removed servers in the same verifier.
+- The control plane authorizes agent requests by the server ID from the
+  verified certificate only (`PeerInfo`); nothing in a request can claim
+  another server.
+
+### Join tokens
+
+- `kbj1_` + base64url(root SHA-256 ‖ 32 random bytes ‖ join address).
+  Only `SHA-256("kubeify/join-token/v1\0" ‖ secret)` is stored.
+- Created by instance admins (`instance:servers`), audited
+  (`server.join_token_create`), shown once, single use (consumed atomically
+  in the enrollment transaction), short-lived (default 15 minutes,
+  1 minute–24 hours), revocable (`server.join_token_revoke`). Invalid,
+  expired, revoked, replayed and unknown tokens get the same answer;
+  failures are audited (`server.enroll_denied`) and rate limited (10/min per
+  client address, burst 5; `agent.enroll_rate_limit.*`).
+- The one-line command puts the token on the new server's command line
+  (visible in its process list while `kubeify join` runs); it is single
+  use and expires within minutes. `kubeify join` passes it to the agent
+  through the environment, and `KUBEIFY_JOIN_TOKEN` avoids the command line
+  entirely.
+
+### Rotation and revocation
+
+- Agents renew their certificate over the existing mTLS channel
+  (`RenewCertificate`, audited `server.certificate_renew`) once half of its
+  lifetime has passed, generating a new key each time. A renewal writes the
+  new key and certificate next to the old ones and renames them into place,
+  so an interrupted renewal never leaves a mismatched pair.
+- The agents leader records `cert_expiring` events for certificates that
+  expire within `agent.cert_expiry_warning` (3 days) — renewal should have
+  happened at half-life, so this means the agent is down or cut off.
+- **Revocation is by server**: removing a server (`DELETE /servers/{id}`,
+  type its name) marks it `removed`, marks its certificates revoked,
+  `NOTIFY`s every instance (and each re-reads the set every minute) and
+  sends the connected agent `Decommission`. From then on every handshake
+  with any of its certificates fails with a `certificate_revoked` alert;
+  the agent deletes its identity and stops. A certificate superseded by a
+  renewal stays valid until it expires (at most 14 days by default);
+  revoking individual certificates is not needed for that.
+
+### The agent on the host (D5)
+
+- Runs as root under systemd (`deploy/agent/kubeify-agent.service`) with
+  the hardening that its duties allow (`NoNewPrivileges`, `PrivateTmp`,
+  `ProtectHome=read-only`, `ProtectClock`, `ProtectKernelModules`,
+  `ProtectKernelLogs`, `ProtectHostname`, `RestrictSUIDSGID`,
+  `RestrictRealtime`, `LockPersonality`, `RestrictAddressFamilies`,
+  `UMask=0077`); the unit file documents what is left out and why.
+- Talks to Docker only through the local socket; never listens on a port.
+- Commands are a closed, typed set; unknown kinds are answered
+  `UNSUPPORTED`.
 
 ## Release signing and verification (D6)
 
@@ -121,9 +361,14 @@ scope relationship (`crates/core/src/authz/tests.rs`).
 - **Instance admins** (D4) hold every `instance:*` permission. That level is
   separate from org roles: being an instance admin grants nothing inside an
   org, and no org role grants instance permissions. The first owner gets
-  both.
+  both. Accordingly `GET /orgs` lists only the orgs the caller is a member
+  of, instance admin or not; the instance directory is
+  `GET /instance/orgs` (`instance:orgs`: names, slugs, the default flag,
+  nothing inside the orgs).
 - **API tokens** act as their user restricted to the token's scopes
-  (intersection) and never more than the user holds.
+  (intersection) and never more than the user holds. Creating one is also
+  refused (`422 permission_not_held`) for org permissions the user holds in
+  no grant at all (the same no-escalation rule as role assignment).
 - **Owner-only**: `org:delete` and `owner:manage` (granting, changing or
   revoking Owner). Custom roles cannot contain them. An org always keeps at
   least one active org-scope owner (checked under a row lock on the org,
@@ -286,7 +531,11 @@ decides. Everything below produces that identity.
   check (under the lock) also refuses while any org or Owner membership
   exists, so neither the token file nor deleting orgs can re-open setup.
   Org deletions are serialized by an instance-wide advisory lock, so the
-  last org can never be deleted. Wrong tokens count towards the network
+  last org can never be deleted. The **default org** (where group mappings
+  apply) is never deleted on its own: `409 default_org` unless the same
+  request names its successor (`new_default_org_id`, needs
+  `instance:orgs`); instance admins can also switch it with
+  `PUT /instance/default-org`. Wrong tokens count towards the network
   lockout and are audited (`auth.sign_in_failed`, method `setup_token`).
 
 ### Passwords
@@ -307,13 +556,16 @@ decides. Everything below produces that identity.
   `password_too_long`, `password_too_common`, `password_contains_email`.
 - Changing the password needs the current one (or a TOTP code / a sign-in
   within 10 minutes when no password is set), signs out every other
-  session and rotates the current one.
+  session and rotates the current one. It leaves API tokens alone (the
+  user proved they know the password); "sign out everywhere" can revoke
+  them too.
 - **Reset**: `POST /auth/password/forgot` always answers `202`; when the
   account exists a single-use link (`/reset-password#token=kbr_...`, 1 hour,
   SHA-256 at rest, earlier links invalidated) is mailed. Using it sets the
-  password, signs out everywhere and clears the account lockout (not the
-  second-factor counter); it does not sign in (the second factor still
-  applies).
+  password, signs out everywhere, **revokes every live API token** (whoever
+  had the account before recovery may have minted them; audited as
+  `tokens_revoked`) and clears the account lockout (not the second-factor
+  counter); it does not sign in (the second factor still applies).
 - **Email verification**: single-use `kbv_` links (24 hours). Accounts
   created by self sign-up (no invite) cannot sign in until verified when
   mail is configured; `email_domain` registration requires mail.
@@ -343,17 +595,24 @@ decides. Everything below produces that identity.
   to the session and changes when it rotates. In addition, any unsafe
   request whose `Origin` is present and not the dashboard's is refused
   (`reason: cross_origin`), which also covers unauthenticated endpoints
-  (login CSRF); `SameSite=Lax` keeps the cookie off cross-site
+  (login CSRF). The dashboard's origin is `server.public_base_url`'s
+  (scheme, host and port), or the request's own `Host` for an `https`
+  origin (the bootstrap address); the `Host` header has no scheme, so an
+  `http` origin passes that fallback only with `auth.insecure_cookies`
+  (plain-HTTP development); `SameSite=Lax` keeps the cookie off cross-site
   subrequests. Bearer-token requests need no CSRF token (not ambient).
 - **Rotation**: the session token is replaced (new cookies in the
-  response) after a password change, TOTP enable/disable and passkey
-  add/remove; other sessions are revoked on password change and reset.
+  response) after a password change, TOTP enable/disable, passkey
+  add/remove and linking a sign-in provider; other sessions are revoked on
+  password change and reset.
   Role and instance-admin changes need no rotation: grants are loaded on
   every request.
 - **Session management**: `GET /me/sessions` (device, IP, sign-in methods,
   last seen), `DELETE /me/sessions/{id}` (remote revoke),
   `POST /me/sessions/revoke-all` (sign out everywhere, optionally keeping
-  the current one), `POST /auth/logout`. Disabled users' sessions and
+  the current one, and with `revoke_tokens: true` also revoking every live
+  API token; the dashboard offers that checked; the count is returned and
+  audited as `tokens_revoked`), `POST /auth/logout`. Disabled users' sessions and
   tokens stop working immediately.
 - **Mandatory 2FA** (`require_two_factor`, instance setting): a session of
   a user without TOTP or a passkey may only reach sign-in, session and
@@ -429,10 +688,24 @@ decides. Everything below produces that identity.
   owner inside Kubeify. A membership assigned by
   hand is never touched (a manual role change takes a managed membership
   over); a managed one follows the groups and is removed when none match;
-  the last owner is never removed.
+  the last owner is never removed. The groups of each sign-in are stored
+  on the identity, and managed memberships are **reconciled at once**,
+  in the same transaction and audited (`member.sync_remove` /
+  `member.sync_role_change` with a `reason`), when the provider is
+  disabled or deleted (all removed), when its group rules change (removed,
+  or downgraded to what the stored groups still justify; never upgraded:
+  that waits for the next sign-in), and when another org becomes the
+  default (those in the old default org are removed). There is no
+  periodic sync: a user removed from a group at the identity provider
+  keeps the role until their next sign-in or one of these changes.
 - **Linking** (one user, many identities; one identity per provider per
   user): a known identity signs in its user; `mode: link` from a signed-in
-  session links to that user; otherwise the provider must say the email is
+  session links to that user. Starting a link adds a sign-in method, so it
+  needs re-authentication like TOTP and passkeys (current password or
+  code, or a sign-in within 10 minutes); the flow is bound to that session
+  and only it can complete it, which rotates the session token, audits
+  `auth.identity_link` and mails a "new sign-in method" notice (also sent
+  when a verified email links an identity automatically); otherwise the provider must say the email is
   verified, and it links to an existing account only if that account's own
   email is verified too and the provider does not merely assume verified
   emails (else `account_exists`). Unverified emails never link and never
@@ -460,7 +733,13 @@ decides. Everything below produces that identity.
   (`reason: invalid_token`).
 - Tokens cannot manage credentials, sessions or tokens (all account routes
   except `GET /me` need a browser session: `reason: session_required`).
-  Creating one mails the user.
+  Creating one needs re-authentication (current password or TOTP code, or
+  a sign-in within the last 10 minutes; a token outlives the session), may
+  only carry org permissions the user holds somewhere
+  (`GET /me/permissions` reports them as `held_anywhere`) and mails the
+  user.
+- Account recovery revokes them: a password reset and `admin reset` revoke
+  every live token of the user; "sign out everywhere" can.
 
 ### Abuse protection
 
@@ -493,7 +772,10 @@ decides. Everything below produces that identity.
   (`invalid_credentials`) whether the account exists, the password is wrong
   or the account is disabled; unknown accounts still cost one argon2
   verification. Forgot-password and resend-verification always answer
-  `202`. Sign-up never signs in and answers the same status and body for
+  `202`, and mail at most 5 times per address (per kind) and 30 times per
+  client network per hour (counters in `auth_throttle`, keyed like the
+  lockout; unknown addresses count too); beyond that they still answer
+  `202` and send nothing, so throttling reveals nothing either. Sign-up never signs in and answers the same status and body for
   new and existing addresses in every registration mode (`202`,
   `verification_required` or `sign_in`, decided only by the instance's
   settings and the invite). Token comparisons
@@ -503,7 +785,7 @@ decides. Everything below produces that identity.
 
 Mailed (when a mail provider is configured): new sign-in from a device/IP
 not seen in 90 days (`auth.notify_new_sign_in`), a new sign-in method
-added (authenticator app or passkey), two-factor disabled (last factor
+added (authenticator app, passkey or linked provider), two-factor disabled (last factor
 removed), API token created, repeated failed sign-ins (password or second
 factor). Messages are
 queued in the same transaction as the change.
@@ -528,11 +810,12 @@ It needs no credential beyond root on the host (which already controls
 Kubeify) and, in one transaction audited as `system`
 (`auth.admin_reset`): issues a single-use password reset link (1 hour,
 printed as `{public_base_url}/reset-password#token=kbr_...` and as the bare
-token), signs the user out everywhere (unless `--keep-sessions`), clears the
+token), signs the user out everywhere (unless `--keep-sessions`), revokes
+every live API token of the user, clears the
 account lockout, re-enables a disabled account, re-enables password
 sign-in if it was turned off, and optionally removes TOTP + recovery codes
 and passkeys; it also clears the second-factor lockout. `--json` prints `{user_id, email, reset_url, reset_token,
-expires_at, sessions_revoked, two_factor_disabled, passkeys_removed,
+expires_at, sessions_revoked, tokens_revoked, two_factor_disabled, passkeys_removed,
 account_enabled, password_sign_in_enabled}`. Exit code 0 on success, 1 on
 failure (unknown email, database unreachable).
 
@@ -608,8 +891,10 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 | Authentication, sessions, API tokens | built (above); job routes stay **dev-only** (`server.dev_endpoints`) until jobs are scoped to orgs | Phase 10: full review of the auth flows |
 | Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
 | Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
-| Host firewall | not managed | Phase 1–2: nftables/ufw, shown to the user |
-| Node identity | none | Phase 2: internal CA, mTLS agent gRPC, key rotation |
+| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only) | explicitly published app ports (Phase 3/5) |
+| Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint | Phase 7: CA in self-backups |
+| Mesh relay | single-instance pairing; no per-node bandwidth limit | cross-instance forwarding with HA control planes |
+| Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
 | Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |
 

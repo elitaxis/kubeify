@@ -121,6 +121,28 @@ pub struct InstallState {
         with = "time::serde::rfc3339::option"
     )]
     pub setup_token_issued_at: Option<OffsetDateTime>,
+    /// Host port of the agent join endpoint (0 = not published; absent in
+    /// states written before Phase 2 = 443).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_port: Option<u16>,
+    /// Server ID of this host's own agent (control-plane host), when it
+    /// is enrolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_agent: Option<String>,
+    /// Overlay CIDR of the WireGuard mesh (`--mesh-cidr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_cidr: Option<String>,
+    /// This host's mesh address, once its agent joined the mesh (the agent
+    /// control endpoint is published there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_address: Option<String>,
+    /// `--headscale-url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_login_server: Option<String>,
+    /// Whether the admin let Kubeify manage the host firewall (`None`: not
+    /// asked yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<bool>,
     /// Prerequisites the installer installed (never removed by uninstall).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerequisites_installed: Vec<String>,
@@ -197,6 +219,12 @@ mod tests {
             kubeconfig: None,
             master_key_created_at: Some(now),
             setup_token_issued_at: None,
+            join_port: None,
+            local_agent: None,
+            mesh_cidr: None,
+            mesh_address: None,
+            tailscale_login_server: None,
+            firewall: None,
             prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,
             updated_at: now,

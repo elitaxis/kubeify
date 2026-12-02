@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT provider, overlay_cidr, listen_port, rotation_interval_secs, revision,\n                  tailscale_login_server, tailscale_tags, tailscale_auth_key, updated_at\n           FROM mesh_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "overlay_cidr",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "overlay_cidr"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "listen_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "listen_port"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rotation_interval_secs",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "rotation_interval_secs"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tailscale_login_server",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "tailscale_login_server"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tailscale_tags",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "tailscale_tags"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "tailscale_auth_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "tailscale_auth_key"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "mesh_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "68e5d0c1877fc3124b125bf129e90059fd1c201342c61e161bddda4dcd183c25"
+}

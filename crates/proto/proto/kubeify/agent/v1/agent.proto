@@ -40,6 +40,9 @@ message EnrollRequest {
   bytes csr_der = 2;
   // Facts about the enrolling host, used to pre-fill the server record.
   AgentInfo agent = 3;
+  // What the agent can offer the private mesh (decision D7). Filled by the
+  // agent's mesh module; empty until a mesh provider is configured.
+  MeshAdvertisement mesh = 4;
 }
 
 message EnrollResponse {
@@ -55,6 +58,35 @@ message EnrollResponse {
   // gRPC endpoints (mesh addresses) where `AgentControl` is served, in
   // preference order. Multiple entries for multi-instance control planes.
   repeated string control_endpoints = 5;
+  // The server's display name as recorded by the control plane.
+  string server_name = 6;
+  // Mesh membership assigned by the control plane's mesh allocator. Unset
+  // until a mesh provider is configured.
+  MeshAssignment mesh = 7;
+  // TLS server name the control endpoints present (the agent verifies it;
+  // `control.kubeify.internal`).
+  string control_server_name = 8;
+}
+
+// Mesh information an agent advertises (enrollment) - an extension point
+// for the mesh provider (built-in WireGuard, Tailscale/Headscale).
+message MeshAdvertisement {
+  // Mesh providers the host can run, e.g. "wireguard", "tailscale".
+  repeated string supported_providers = 1;
+  // Provider-specific data, e.g. "wireguard.public_key" -> 32 bytes,
+  // "wireguard.endpoints" -> UTF-8 list. Keys are namespaced by provider.
+  map<string, bytes> provider_data = 2;
+}
+
+// Mesh membership assigned to an agent by the control plane.
+message MeshAssignment {
+  // Provider in use, e.g. "wireguard".
+  string provider = 1;
+  // The node's overlay address (CIDR notation, e.g. "10.214.0.7/32").
+  string overlay_address = 2;
+  // Provider-specific configuration (peers, keys, relay endpoints), keys
+  // namespaced by provider.
+  map<string, bytes> provider_data = 3;
 }
 
 // Static facts about an agent's host.
@@ -70,6 +102,8 @@ message AgentInfo {
   string kernel_version = 6;
   // "x86_64" or "aarch64".
   string arch = 7;
+  // Human-readable OS name from os-release, e.g. "Debian GNU/Linux 13 (trixie)".
+  string os_pretty_name = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +152,9 @@ message Envelope {
     LogChunk log_chunk = 16;
     // control plane -> agent: request cooperative cancellation of a command.
     Cancel cancel = 17;
+    // control plane -> agent: the server was removed from the pool; the agent
+    // must delete its identity and stop (it will be rejected from now on).
+    Decommission decommission = 18;
   }
 }
 
@@ -139,6 +176,14 @@ message Welcome {
   google.protobuf.Duration heartbeat_interval = 2;
   // The control-plane instance that accepted the stream (for diagnostics).
   string instance_id = 3;
+  // Current control endpoints, in preference order (the agent persists them
+  // and tries them on reconnect; empty = keep what it has).
+  repeated string control_endpoints = 4;
+  // The server ID the control plane resolved from the client certificate.
+  string server_id = 5;
+  // The node's current mesh assignment (full peer list), so a reconnecting
+  // agent converges even if it missed updates. Unset without a mesh.
+  MeshAssignment mesh = 6;
 }
 
 message Heartbeat {
@@ -162,7 +207,107 @@ message Command {
     Ping ping = 10;
     // Collect current host facts and resource usage.
     GetHostFacts get_host_facts = 11;
+    // Sample CPU, memory, disk and Docker disk usage.
+    GetMetrics get_metrics = 12;
+    // Diagnostic: hold for `duration`, reporting progress and a log line
+    // every second. Used to verify timeouts, cancellation and command
+    // routing end to end. Agents cap it at 10 minutes.
+    Sleep sleep = 13;
+    // Apply a new mesh assignment (peers changed, key rotation stage,
+    // endpoints). Answered with `mesh_status`.
+    ApplyMesh apply_mesh = 14;
+    // Report the mesh interface state. Answered with `mesh_status`.
+    GetMeshStatus get_mesh_status = 15;
+    // Key rotation, stage 1: generate a new mesh key pair on the node
+    // (the private key never leaves it) and keep using the current one
+    // until an assignment names the new public key. Answered with
+    // `mesh_status` (`pending_public_key` set).
+    PrepareMeshKey prepare_mesh_key = 16;
+    // Report the host firewall state. Answered with `firewall_status`.
+    GetFirewallStatus get_firewall_status = 17;
   }
+}
+
+message ApplyMesh {
+  MeshAssignment assignment = 1;
+}
+
+message GetMeshStatus {}
+
+message PrepareMeshKey {}
+
+message GetFirewallStatus {}
+
+// State of the node's mesh interface.
+message MeshStatus {
+  // "wireguard", "tailscale" or empty (no mesh).
+  string provider = 1;
+  // Interface name, e.g. "kubeify0" or "tailscale0".
+  string interface = 2;
+  // Overlay address in CIDR notation (e.g. "10.213.128.2/17"); for
+  // Tailscale the tailnet IPv4 address.
+  string overlay_address = 3;
+  // WireGuard public key in use (32 bytes).
+  bytes public_key = 4;
+  // A prepared key not yet in use (rotation stage 1), 32 bytes.
+  bytes pending_public_key = 5;
+  uint32 listen_port = 6;
+  // Candidate endpoints ("ip:port") other nodes may use to reach this one.
+  repeated string endpoints = 7;
+  // Revision of the last applied assignment.
+  uint64 applied_revision = 8;
+  repeated MeshPeerStatus peers = 9;
+  // Why the mesh is not working (empty when fine). No secrets.
+  string error = 10;
+  // Whether the relay connection is up.
+  bool relay_connected = 11;
+}
+
+message MeshPeerStatus {
+  string server_id = 1;
+  bytes public_key = 2;
+  // Current endpoint ("ip:port"); a loopback address while relayed.
+  string endpoint = 3;
+  // Unset = never.
+  google.protobuf.Timestamp last_handshake = 4;
+  uint64 rx_bytes = 5;
+  uint64 tx_bytes = 6;
+  // Traffic to this peer goes through the control plane's relay.
+  bool relayed = 7;
+  // Allowed IPs (empty for a staged rotation key).
+  repeated string allowed_ips = 8;
+}
+
+// State of the host firewall as managed by the agent.
+message FirewallStatus {
+  // Whether Kubeify manages the firewall on this host.
+  bool managed = 1;
+  // "nftables", "ufw", "firewalld" or empty.
+  string backend = 2;
+  // The applied rule set, as text.
+  string ruleset = 3;
+  google.protobuf.Timestamp applied_at = 4;
+  // The live rules differ from what the agent applied.
+  bool drift = 5;
+  string drift_detail = 6;
+  string error = 7;
+}
+
+message GetMetrics {
+  // How long to sample CPU usage (default 1s, at most 10s).
+  google.protobuf.Duration cpu_sample = 1;
+  // Also compute Docker disk usage (slower: walks images, containers,
+  // volumes and the build cache).
+  bool include_docker_disk = 2;
+}
+
+message Sleep {
+  google.protobuf.Duration duration = 1;
+}
+
+// Sent before the control plane closes a removed server's stream.
+message Decommission {
+  string reason = 1;
 }
 
 message Ping {}
@@ -190,6 +335,13 @@ message CommandResult {
   oneof output {
     Pong pong = 10;
     HostFacts host_facts = 11;
+    MetricsSnapshot metrics = 12;
+    // `Sleep` finished (empty).
+    Pong slept = 13;
+    // `apply_mesh`, `get_mesh_status`, `prepare_mesh_key`.
+    MeshStatus mesh_status = 14;
+    // `get_firewall_status`.
+    FirewallStatus firewall_status = 15;
   }
 }
 
@@ -203,6 +355,79 @@ message HostFacts {
   uint64 disk_total_bytes = 5;
   uint64 disk_available_bytes = 6;
   google.protobuf.Duration uptime = 7;
+  // CPU model name from /proc/cpuinfo.
+  string cpu_model = 8;
+  DockerFacts docker = 9;
+  // containerd version (from Docker's component list), empty if unknown.
+  string containerd_version = 10;
+  TimeSync time_sync = 11;
+  // cgroup version of the host (1 or 2; 0 = unknown).
+  uint32 cgroup_version = 12;
+}
+
+message DockerFacts {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    // The Docker Engine API answers on the local socket.
+    STATE_RUNNING = 1;
+    // The socket exists but the Engine does not answer.
+    STATE_NOT_RESPONDING = 2;
+    // No Docker socket on this host.
+    STATE_NOT_INSTALLED = 3;
+  }
+  State state = 1;
+  string version = 2;
+  string api_version = 3;
+  string storage_driver = 4;
+  string root_dir = 5;
+  uint32 containers_running = 6;
+  uint32 containers_total = 7;
+  uint32 images = 8;
+  // Why the state is not RUNNING (no secrets).
+  string error = 9;
+}
+
+message TimeSync {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_SYNCHRONIZED = 1;
+    STATE_NOT_SYNCHRONIZED = 2;
+    // Could not be determined (no timedatectl / adjtimex).
+    STATE_UNKNOWN = 3;
+  }
+  State state = 1;
+  // e.g. "systemd-timesyncd", "chrony".
+  string service = 2;
+}
+
+// Resource usage at one moment.
+message MetricsSnapshot {
+  google.protobuf.Timestamp sampled_at = 1;
+  // Whole-host CPU utilisation over the sample window, 0-100.
+  double cpu_percent = 2;
+  uint32 cpu_cores = 3;
+  double load_1 = 4;
+  double load_5 = 5;
+  double load_15 = 6;
+  uint64 memory_total_bytes = 7;
+  uint64 memory_available_bytes = 8;
+  uint64 swap_total_bytes = 9;
+  uint64 swap_free_bytes = 10;
+  // Root filesystem.
+  uint64 disk_total_bytes = 11;
+  uint64 disk_available_bytes = 12;
+  // Docker data usage (only with `include_docker_disk`).
+  optional DockerDiskUsage docker_disk = 13;
+}
+
+message DockerDiskUsage {
+  uint64 images_bytes = 1;
+  uint64 containers_bytes = 2;
+  uint64 volumes_bytes = 3;
+  uint64 build_cache_bytes = 4;
+  // Bytes a prune could reclaim (unused images, stopped containers, unused
+  // volumes and build cache), as reported by the Engine.
+  uint64 reclaimable_bytes = 5;
 }
 
 // Progress of a running command.
@@ -237,6 +462,29 @@ message LogChunk {
 message Cancel {
   // Why it was cancelled (shown in the UI).
   string reason = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Mesh relay (decision D7: relay over 443 for NAT'd nodes)
+// ---------------------------------------------------------------------------
+
+// Tunnels WireGuard UDP datagrams between nodes that cannot reach each
+// other directly. Reached through Traefik's TLS passthrough on SNI
+// `relay.kubeify.internal` (443 / the join port), mTLS with node
+// certificates. The relay only forwards opaque, already-encrypted
+// WireGuard packets between enrolled servers; it cannot read them.
+service MeshRelay {
+  // Agent -> relay: `peer` names the destination server; relay -> agent:
+  // `peer` names the source server. Datagrams are best effort (dropped
+  // when the destination is not connected or too slow).
+  rpc Tunnel(stream RelayPacket) returns (stream RelayPacket);
+}
+
+message RelayPacket {
+  // Server ID (UUID) of the destination (upstream) or source (downstream).
+  string peer = 1;
+  // One WireGuard datagram (at most 65535 bytes; normally <= MTU + 80).
+  bytes data = 2;
 }
 
 message RenewCertificateRequest {

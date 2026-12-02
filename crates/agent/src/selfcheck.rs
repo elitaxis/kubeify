@@ -1,0 +1,131 @@
+//! `kubeify-agent self-check`: verifies the installation without changing
+//! anything (files and permissions, certificate validity, Docker access,
+//! reachability of the control plane over mTLS).
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+use crate::config::{AgentConfig, Paths};
+use crate::identity::Identity;
+
+/// One check.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Check {
+    /// What was checked.
+    pub name: String,
+    /// Whether it passed.
+    pub ok: bool,
+    /// Detail.
+    pub detail: String,
+}
+
+fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
+    Check {
+        name: name.to_owned(),
+        ok,
+        detail: detail.into(),
+    }
+}
+
+fn private(path: &Path, want: u32) -> Check {
+    let name = format!("permissions {}", path.display());
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mode = m.permissions().mode() & 0o777;
+            let owner_ok = m.uid() == 0 || m.uid() == rustix::process::geteuid().as_raw();
+            check(
+                &name,
+                mode == want && owner_ok,
+                format!("mode {mode:o} (want {want:o}), owner uid {}", m.uid()),
+            )
+        }
+        Err(e) => check(&name, false, e.to_string()),
+    }
+}
+
+/// Runs every check.
+pub async fn run(paths: &Paths) -> Vec<Check> {
+    let mut out = Vec::new();
+    let cfg = match AgentConfig::load(paths) {
+        Ok(c) => {
+            out.push(check(
+                "configuration",
+                true,
+                format!("server {} ({})", c.server_name, c.server_id),
+            ));
+            Some(c)
+        }
+        Err(e) => {
+            out.push(check("configuration", false, e.to_string()));
+            None
+        }
+    };
+    out.push(private(&paths.config_dir, 0o700));
+    out.push(private(&paths.config_file(), 0o600));
+    out.push(private(&paths.identity_dir(), 0o700));
+    out.push(private(&paths.key_file(), 0o600));
+    let identity = match Identity::load(paths) {
+        Ok(i) => {
+            let now = time::OffsetDateTime::now_utc();
+            let left = i.not_after - now;
+            out.push(check(
+                "certificate",
+                left > time::Duration::ZERO,
+                format!(
+                    "valid until {} ({} h left{})",
+                    i.not_after,
+                    left.whole_hours(),
+                    if i.renewal_due(now) {
+                        ", renewal due"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+            Some(i)
+        }
+        Err(e) => {
+            out.push(check("certificate", false, e.to_string()));
+            None
+        }
+    };
+    if let Some(c) = &cfg {
+        let (docker, _) = crate::facts::docker_facts(&c.docker_socket).await;
+        let running =
+            docker.state == i32::from(kubeify_proto::agent::v1::docker_facts::State::Running);
+        out.push(check(
+            "docker",
+            running,
+            if running {
+                format!("Docker Engine {} on {}", docker.version, c.docker_socket)
+            } else {
+                docker.error
+            },
+        ));
+    }
+    if let (Some(c), Some(i)) = (&cfg, &identity) {
+        for endpoint in c.endpoints() {
+            let r = async {
+                let tls = crate::tls::control_config(i)?;
+                crate::tls::connect(
+                    &endpoint,
+                    &c.control_server_name,
+                    tls,
+                    Duration::from_secs(10),
+                )
+                .await
+            }
+            .await;
+            out.push(match r {
+                Ok(_) => check(
+                    &format!("control plane {endpoint}"),
+                    true,
+                    "mTLS connection established",
+                ),
+                Err(e) => check(&format!("control plane {endpoint}"), false, e.to_string()),
+            });
+        }
+    }
+    out
+}

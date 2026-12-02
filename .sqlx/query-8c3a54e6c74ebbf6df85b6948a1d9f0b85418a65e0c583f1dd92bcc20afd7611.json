@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers SET last_seen_at = now(), status = 'online'\n           WHERE id = $1 AND session_id = $2 AND removed_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8c3a54e6c74ebbf6df85b6948a1d9f0b85418a65e0c583f1dd92bcc20afd7611"
+}

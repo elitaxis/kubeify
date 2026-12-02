@@ -1,0 +1,322 @@
+//! Keeping agents' mesh configuration current, and recording what they
+//! report.
+//!
+//! - **Push**: when `mesh_settings.revision` changes (`NOTIFY
+//!   kubeify_mesh`, plus a once-a-minute safety net), every control-plane
+//!   instance sends `ApplyMesh` with the new assignment to each agent whose
+//!   stream it holds and that has not received that revision yet. The
+//!   result (`MeshStatus`) is recorded right away.
+//! - **Reconnect**: `Welcome` carries the full assignment, so an agent that
+//!   was offline during changes converges at once.
+//! - **Status**: while connected, the session collector asks for
+//!   `MeshStatus` every metrics interval and for `FirewallStatus` every
+//!   five; the allocator learns changed endpoints from it.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use kubeify_core::ServerId;
+use kubeify_db::mesh as db;
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+
+use super::super::AgentHub;
+use super::super::commands::{AgentCommand, CommandError};
+use super::super::session::SessionHandle;
+
+/// How long an `ApplyMesh` may take on the agent.
+pub const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A WireGuard peer as reported by a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PeerReport {
+    /// The peer's server ID.
+    pub server_id: String,
+    /// Public key of this entry (base64).
+    pub public_key: String,
+    /// Current endpoint (`ip:port`; a loopback address while relayed).
+    pub endpoint: String,
+    /// Last completed handshake.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_handshake: Option<OffsetDateTime>,
+    /// Bytes received from the peer.
+    pub rx_bytes: u64,
+    /// Bytes sent to the peer.
+    pub tx_bytes: u64,
+    /// Traffic goes through the control plane's relay.
+    pub relayed: bool,
+    /// Allowed IPs (empty for a staged rotation key).
+    pub allowed_ips: Vec<String>,
+}
+
+/// A node's mesh interface as it reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MeshReport {
+    /// `wireguard`, `tailscale` or empty.
+    pub provider: String,
+    /// Interface name.
+    pub interface: String,
+    /// Overlay address (CIDR).
+    pub overlay_address: String,
+    /// WireGuard public key in use (base64).
+    pub public_key: Option<String>,
+    /// Prepared key of a rotation in progress (base64).
+    pub pending_public_key: Option<String>,
+    /// UDP port.
+    pub listen_port: u32,
+    /// Candidate endpoints.
+    pub endpoints: Vec<String>,
+    /// Revision of the last applied assignment.
+    pub applied_revision: u64,
+    /// Whether the relay connection is up.
+    pub relay_connected: bool,
+    /// Why the mesh is not working (empty when fine).
+    pub error: String,
+    /// Peers.
+    pub peers: Vec<PeerReport>,
+}
+
+fn key64(b: &[u8]) -> Option<String> {
+    (b.len() == 32).then(|| STANDARD.encode(b))
+}
+
+fn time_of(t: Option<&prost_types::Timestamp>) -> Option<OffsetDateTime> {
+    let t = t?;
+    if t.seconds <= 0 {
+        return None;
+    }
+    OffsetDateTime::from_unix_timestamp(t.seconds).ok()
+}
+
+impl From<&pb::MeshStatus> for MeshReport {
+    fn from(s: &pb::MeshStatus) -> Self {
+        Self {
+            provider: s.provider.clone(),
+            interface: s.interface.clone(),
+            overlay_address: s.overlay_address.clone(),
+            public_key: key64(&s.public_key),
+            pending_public_key: key64(&s.pending_public_key),
+            listen_port: s.listen_port,
+            endpoints: s.endpoints.clone(),
+            applied_revision: s.applied_revision,
+            relay_connected: s.relay_connected,
+            error: s.error.chars().take(2000).collect(),
+            peers: s
+                .peers
+                .iter()
+                .map(|p| PeerReport {
+                    server_id: p.server_id.clone(),
+                    public_key: key64(&p.public_key).unwrap_or_default(),
+                    endpoint: p.endpoint.clone(),
+                    last_handshake: time_of(p.last_handshake.as_ref()),
+                    rx_bytes: p.rx_bytes,
+                    tx_bytes: p.tx_bytes,
+                    relayed: p.relayed,
+                    allowed_ips: p.allowed_ips.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The host firewall as a node reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FirewallReport {
+    /// Whether Kubeify manages the firewall on this host.
+    pub managed: bool,
+    /// `nftables`, `ufw`, `firewalld` or empty.
+    pub backend: String,
+    /// The applied rule set, as text.
+    pub ruleset: String,
+    /// When it was applied.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub applied_at: Option<OffsetDateTime>,
+    /// The live rules differ from what was applied.
+    pub drift: bool,
+    /// What differs.
+    pub drift_detail: String,
+    /// Error, if any.
+    pub error: String,
+}
+
+impl From<&pb::FirewallStatus> for FirewallReport {
+    fn from(s: &pb::FirewallStatus) -> Self {
+        Self {
+            managed: s.managed,
+            backend: s.backend.clone(),
+            ruleset: s.ruleset.chars().take(64 * 1024).collect(),
+            applied_at: time_of(s.applied_at.as_ref()),
+            drift: s.drift,
+            drift_detail: s.drift_detail.chars().take(4000).collect(),
+            error: s.error.chars().take(2000).collect(),
+        }
+    }
+}
+
+impl AgentHub {
+    /// Records a node's mesh status (and lets the allocator learn from it).
+    pub async fn record_mesh_status(&self, server: ServerId, status: &pb::MeshStatus) {
+        let r = async {
+            let mut tx = self
+                .pool()
+                .begin()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            if let Err(e) = self.mesh().observe(&mut tx, server, status).await {
+                tracing::warn!(server = %server, error = %e, "cannot update the mesh node");
+            }
+            let json = serde_json::to_value(MeshReport::from(status))
+                .map_err(kubeify_db::DbError::from)?;
+            db::record_mesh_status(
+                &mut *tx,
+                server,
+                &json,
+                i64::try_from(status.applied_revision).unwrap_or(0),
+            )
+            .await?;
+            tx.commit().await.map_err(kubeify_db::DbError::from)
+        }
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(server = %server, error = %e, "cannot record mesh status");
+        }
+    }
+
+    /// Records a node's firewall status.
+    pub async fn record_firewall_status(&self, server: ServerId, status: &pb::FirewallStatus) {
+        let r = async {
+            let json = serde_json::to_value(FirewallReport::from(status))
+                .map_err(kubeify_db::DbError::from)?;
+            db::record_firewall_status(self.pool(), server, &json).await
+        }
+        .await;
+        if let Err(e) = r {
+            tracing::warn!(server = %server, error = %e, "cannot record firewall status");
+        }
+    }
+
+    /// The current assignment of `server`, if the mesh has one.
+    pub async fn mesh_assignment(&self, server: ServerId) -> Option<super::Assignment> {
+        let mut conn = match self.pool().acquire().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the mesh assignment");
+                return None;
+            }
+        };
+        match self.mesh().assignment(&mut conn, server).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(server = %server, error = %e, "cannot build the mesh assignment");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn mesh_mark_pushed(&self, handle: &SessionHandle, revision: i64) -> bool {
+        let Ok(mut m) = self.mesh_pushed.lock() else {
+            return false;
+        };
+        match m.get(&handle.server_id) {
+            Some((sid, rev)) if *sid == handle.session_id && *rev >= revision => false,
+            _ => {
+                m.insert(handle.server_id, (handle.session_id, revision));
+                true
+            }
+        }
+    }
+
+    fn mesh_unmark(&self, handle: &SessionHandle) {
+        if let Ok(mut m) = self.mesh_pushed.lock()
+            && m.get(&handle.server_id)
+                .is_some_and(|(s, _)| *s == handle.session_id)
+        {
+            m.remove(&handle.server_id);
+        }
+    }
+
+    /// Sends the current assignment to one agent held here, unless it
+    /// already has that revision.
+    pub async fn push_mesh(&self, handle: &SessionHandle) {
+        let Some(a) = self.mesh_assignment(handle.server_id).await else {
+            return;
+        };
+        if !self.mesh_mark_pushed(handle, a.revision) {
+            return;
+        }
+        tracing::debug!(server = %handle.server_id, revision = a.revision, "pushing the mesh assignment");
+        match handle
+            .request(&AgentCommand::ApplyMesh(Box::new(a.proto)), APPLY_TIMEOUT)
+            .await
+        {
+            Ok(r) => {
+                if let Some(pb::command_result::Output::MeshStatus(s)) = &r.output {
+                    self.record_mesh_status(handle.server_id, s).await;
+                }
+                if r.status != i32::from(pb::command_result::Status::Succeeded) {
+                    tracing::warn!(server = %handle.server_id, error = %r.error_message,
+                        "the agent could not apply the mesh assignment");
+                    self.mesh_unmark(handle);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(server = %handle.server_id, error = %e, "mesh push failed");
+                self.mesh_unmark(handle);
+            }
+        }
+    }
+
+    /// Pushes to every agent held by this instance (in parallel).
+    pub async fn push_mesh_all(&self) {
+        if self.mesh().provider() == "none" {
+            return;
+        }
+        let handles = self.local_sessions();
+        let mut set = tokio::task::JoinSet::new();
+        for h in handles {
+            let hub = self.clone();
+            set.spawn(async move { hub.push_mesh(&h).await });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// Collector hook (every metrics interval while connected).
+    pub(crate) async fn mesh_collect(&self, handle: &SessionHandle, tick: u64) {
+        if self.mesh().provider() != "none" {
+            match handle
+                .request(&AgentCommand::MeshStatus, Duration::from_secs(30))
+                .await
+            {
+                Ok(r) => {
+                    if let Some(pb::command_result::Output::MeshStatus(s)) = &r.output {
+                        self.record_mesh_status(handle.server_id, s).await;
+                    }
+                }
+                Err(CommandError::Disconnected) => return,
+                Err(e) => {
+                    tracing::debug!(server = %handle.server_id, error = %e, "mesh status unavailable")
+                }
+            }
+        }
+        if tick.is_multiple_of(5) {
+            match handle
+                .request(&AgentCommand::FirewallStatus, Duration::from_secs(30))
+                .await
+            {
+                Ok(r) => {
+                    if let Some(pb::command_result::Output::FirewallStatus(s)) = &r.output {
+                        self.record_firewall_status(handle.server_id, s).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(server = %handle.server_id, error = %e, "firewall status unavailable")
+                }
+            }
+        }
+    }
+}

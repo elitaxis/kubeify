@@ -1,0 +1,142 @@
+//! Enrollment: exchange a join token and a locally generated CSR for a node
+//! certificate, over TLS pinned to the CA fingerprint in the token.
+
+use std::time::Duration;
+
+use kubeify_core::join_token::JoinToken;
+use kubeify_core::node::JOIN_SERVER_NAME;
+use kubeify_proto::agent::v1 as pb;
+use rustls_pki_types::CertificateDer;
+use sha2::{Digest, Sha256};
+
+use crate::AgentError;
+use crate::config::{AgentConfig, Paths};
+use crate::identity::{self, Identity};
+use crate::mesh::MeshAgent;
+
+/// What enrollment produced.
+#[derive(Debug, Clone)]
+pub struct Enrolled {
+    /// Server ID.
+    pub server_id: String,
+    /// Server name.
+    pub server_name: String,
+    /// Certificate expiry.
+    pub not_after: time::OffsetDateTime,
+    /// Pinned CA fingerprint.
+    pub ca_fingerprint: String,
+}
+
+/// Enrolls this host. `server` overrides the join address embedded in the
+/// token. Writes the identity and `agent.toml`. Refuses when an identity
+/// already exists unless `force` (re-enrollment after removal).
+pub async fn enroll(
+    paths: &Paths,
+    token_text: &str,
+    server: Option<&str>,
+    mesh: &dyn MeshAgent,
+    force: bool,
+) -> Result<Enrolled, AgentError> {
+    let token = JoinToken::parse(token_text).map_err(|e| AgentError::Config(e.to_string()))?;
+    if Identity::exists(paths) && !force {
+        return Err(AgentError::Config(format!(
+            "this host is already enrolled ({} exists); remove it first or pass --force",
+            paths.identity_dir().display()
+        )));
+    }
+    let address = match server {
+        Some(s) => kubeify_core::join_token::validate_address(s).map_err(|_| {
+            AgentError::Config(format!("invalid --server '{s}' (expected host[:port])"))
+        })?,
+        None => token.join_address().to_owned(),
+    };
+    let fp = *token.ca_fingerprint();
+    let info = crate::agent_info();
+    let (key_der, csr) = identity::new_key_and_csr(&info.hostname)?;
+    let advertisement = mesh
+        .advertisement()
+        .await
+        .map_err(|e| AgentError::Config(e.to_string()))?;
+
+    tracing::info!(
+        endpoint = %address,
+        ca = %token.ca_fingerprint_text(),
+        "enrolling with the control plane (CA pinned by the join token)"
+    );
+    let channel = crate::tls::connect(
+        &address,
+        JOIN_SERVER_NAME,
+        crate::tls::enroll_config(fp)?,
+        Duration::from_secs(15),
+    )
+    .await?;
+    let mut client = pb::enrollment_client::EnrollmentClient::new(channel);
+    let resp = client
+        .enroll(pb::EnrollRequest {
+            join_token: token.encode().expose().to_owned(),
+            csr_der: csr,
+            agent: Some(info),
+            mesh: advertisement,
+        })
+        .await
+        .map_err(|s| AgentError::Refused(s.message().to_owned()))?
+        .into_inner();
+
+    // The stream was pinned, but check the bundle anyway: it becomes the
+    // trust anchor for every later connection.
+    if !resp
+        .ca_bundle_der
+        .iter()
+        .any(|c| <[u8; 32]>::from(Sha256::digest(c)) == fp)
+    {
+        return Err(AgentError::Identity(
+            "the control plane's CA bundle does not contain the pinned root".into(),
+        ));
+    }
+    let chain: Vec<CertificateDer<'static>> = resp
+        .certificate_chain_der
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let ca: Vec<CertificateDer<'static>> = resp
+        .ca_bundle_der
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let id = Identity::from_parts(key_der, chain, ca)?;
+    if id.server_id.map(|s| s.to_string()).as_deref() != Some(resp.server_id.as_str()) {
+        return Err(AgentError::Identity(
+            "the issued certificate does not name the assigned server".into(),
+        ));
+    }
+    id.store(paths)?;
+    let cfg = AgentConfig {
+        server_id: resp.server_id.clone(),
+        server_name: resp.server_name.clone(),
+        join_address: address,
+        control_endpoints: resp.control_endpoints,
+        control_server_name: if resp.control_server_name.is_empty() {
+            kubeify_core::node::CONTROL_SERVER_NAME.to_owned()
+        } else {
+            resp.control_server_name
+        },
+        ca_fingerprint: token.ca_fingerprint_text(),
+        docker_socket: "/var/run/docker.sock".to_owned(),
+        mesh_endpoint: None,
+        mesh_listen_port: None,
+        firewall: crate::firewall::Settings::default(),
+    };
+    cfg.save(paths)?;
+    if let Some(m) = resp.mesh {
+        mesh.apply(&m)
+            .await
+            .map_err(|e| AgentError::Config(e.to_string()))?;
+    }
+    tracing::info!(server_id = %resp.server_id, name = %resp.server_name, "enrolled");
+    Ok(Enrolled {
+        server_id: resp.server_id,
+        server_name: resp.server_name,
+        not_after: id.not_after,
+        ca_fingerprint: token.ca_fingerprint_text(),
+    })
+}

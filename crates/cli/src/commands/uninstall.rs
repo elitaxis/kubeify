@@ -1,10 +1,13 @@
-//! `kubeify uninstall`: remove Kubeify's containers and networks; delete data
-//! only after a separate, explicit confirmation (or `--yes --purge`). Docker
-//! itself and anything not labelled as this install are never touched.
+//! `kubeify uninstall`: remove the Kubeify agent (asks first) and
+//! Kubeify's containers and networks; delete data only after a separate,
+//! explicit confirmation (or `--yes --purge`). Docker itself and anything
+//! not labelled as this install are never touched. On a server that only
+//! joined (no control plane), only the agent is removed.
 
 use std::path::Path;
 use std::process::ExitCode;
 
+use crate::agent::AgentLayout;
 use crate::cli::{Cli, UninstallArgs};
 use crate::docker::{DockerApi, LABEL_INSTANCE};
 use crate::error::{Error, Result};
@@ -22,7 +25,21 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
     crate::logging::init(Some(&cli.log_file), cli.verbose)?;
     tracing::info!("kubeify uninstall started");
     let layout = Layout::new(&cli.state_dir);
-    let (engine, _) = super::connect_docker().await?;
+    let control_plane = layout.state_file().exists() || layout.base.join("secrets").exists();
+    // On a control-plane host whose data is kept, keep the agent's identity
+    // too: a reinstall reconnects as the same server.
+    let agent_removed = remove_agent(args, control_plane)?;
+    let engine = match super::connect_docker().await {
+        Ok((e, _)) => e,
+        // A server that only joined may not even have Docker.
+        Err(_) if !control_plane => {
+            if !agent_removed {
+                ui::out("Kubeify is not installed on this server; nothing to remove.");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(e) => return Err(e),
+    };
     let st = state::load(&layout).ok().flatten();
     let prefix = st
         .as_ref()
@@ -45,6 +62,57 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
         }
     }
     result
+}
+
+/// Removes the agent if present (asking first unless `--yes`). Returns
+/// whether it was removed.
+fn remove_agent(args: &UninstallArgs, control_plane: bool) -> Result<bool> {
+    let layout = AgentLayout::default();
+    if !layout.is_present() {
+        return Ok(false);
+    }
+    let who = crate::agent::status(&layout)
+        .map(|s| format!(" (server {})", s.server_id))
+        .unwrap_or_default();
+    let keep_identity = control_plane && !args.purge;
+    let identity = if keep_identity {
+        format!(
+            "Its identity in {} is kept with the rest of the data (a reinstall reconnects as \
+             the same server; --purge deletes it).",
+            layout.config_dir.display()
+        )
+    } else {
+        format!(
+            "It also deletes {} and its identity in {} (the server can no longer connect).",
+            layout.state_dir.display(),
+            layout.config_dir.display()
+        )
+    };
+    ui::out(&format!(
+        "The Kubeify agent is installed{who}. Removing it stops the service and deletes {} \
+         and {}. {identity} Containers and data on this server are not touched.",
+        layout.unit.display(),
+        layout.binary.display(),
+    ));
+    let answer = if args.yes {
+        Answer::AssumeYes
+    } else {
+        Answer::Interactive
+    };
+    if !prompt::confirm(answer, "Remove the Kubeify agent?")? {
+        ui::out("Keeping the agent.");
+        return Ok(false);
+    }
+    for line in crate::agent::remove(&layout, keep_identity)? {
+        ui::detail(&line);
+    }
+    if !control_plane {
+        ui::out(
+            "The agent was removed. Also remove this server under Servers in the dashboard (if \
+             it is still listed) so its certificate is revoked.",
+        );
+    }
+    Ok(true)
 }
 
 async fn uninstall(
@@ -129,6 +197,10 @@ async fn uninstall(
     if purge {
         remove_state(layout)?;
         ui::detail(&format!("deleted {}", layout.base.display()));
+        // The agent identity belongs to the deleted installation.
+        for line in crate::agent::remove(&AgentLayout::default(), false)? {
+            ui::detail(&line);
+        }
         ui::out("\nKubeify and all of its data were removed.");
     } else {
         ui::out(&format!(

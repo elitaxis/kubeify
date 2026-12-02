@@ -432,6 +432,10 @@ struct ExportState {
 }
 
 fn export_stream(st: ExportState) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> {
+    use futures::StreamExt as _;
+    // `unfold` panics if polled again after it ended; response layers (the
+    // compression layer, for one) may do exactly that, so the stream is
+    // fused.
     futures::stream::unfold(st, |mut st| async move {
         if st.done {
             return None;
@@ -472,6 +476,7 @@ fn export_stream(st: ExportState) -> impl futures::Stream<Item = Result<Bytes, s
             }
         }
     })
+    .fuse()
 }
 
 async fn export(

@@ -12,6 +12,8 @@
 //!   sign-in providers, API tokens, throttling.
 //! - [`audit`]: the append-only audit log.
 //! - [`keys`]: wrapped data encryption keys; [`mail`]: mail provider row.
+//! - [`servers`]: the internal CA's certificates, servers, join tokens,
+//!   control-plane instances, agent commands, health history and events.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
 //!
 //! All queries are compile-time checked (`sqlx::query!`). Offline query data
@@ -24,9 +26,11 @@ pub mod keys;
 pub mod leader;
 pub mod lock;
 pub mod mail;
+pub mod mesh;
 pub mod migrate;
 pub mod pool;
 pub mod queue;
+pub mod servers;
 pub mod tenancy;
 #[cfg(feature = "testing")]
 pub mod testing;

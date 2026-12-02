@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_network_status (server_id, mesh_status, mesh_reported_at, applied_revision)\n           VALUES ($1, $2, now(), $3)\n           ON CONFLICT (server_id) DO UPDATE\n               SET mesh_status = EXCLUDED.mesh_status, mesh_reported_at = now(),\n                   applied_revision = GREATEST(server_network_status.applied_revision,\n                                               EXCLUDED.applied_revision)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9f88610fd3dacc3ed3ca8049ffbb294e091b4504dc7b399db7aa1a7ba831bded"
+}

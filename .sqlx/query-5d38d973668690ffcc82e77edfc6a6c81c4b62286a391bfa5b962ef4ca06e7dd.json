@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM join_tokens\n           WHERE expires_at < $1 AND (used_at IS NULL OR used_at < $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5d38d973668690ffcc82e77edfc6a6c81c4b62286a391bfa5b962ef4ca06e7dd"
+}

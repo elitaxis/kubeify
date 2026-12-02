@@ -5,7 +5,13 @@
 # repairs it, uninstalls it keeping data, reinstalls, then purges everything.
 # Never run it on a workstation (decision D3).
 #
-#   KUBEIFY_E2E_DISPOSABLE_HOST=1 deploy/ci/install-e2e.sh <server-image> <web-image> <kubeify-binary>
+#   KUBEIFY_E2E_DISPOSABLE_HOST=1 deploy/ci/install-e2e.sh <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]
+#
+# With the agent binary, the release mirror carries it too: the installer
+# enrolls this host's own agent when systemd runs here, and a second
+# "server" in a container joins through the 443 TLS passthrough (join token
+# issued inside the server container), connects over mTLS and reports facts
+# and metrics.
 #
 # Runs as a normal user with passwordless sudo and Docker access. A local
 # registry on 127.0.0.1:5000 stands in for ghcr.io/Docker Hub (exercising
@@ -20,10 +26,16 @@ set -eu
   echo "Set KUBEIFY_E2E_DISPOSABLE_HOST=1 only on a throwaway host." >&2
   exit 2
 }
-[ $# -eq 3 ] || { echo "usage: $0 <server-image> <web-image> <kubeify-binary>" >&2; exit 2; }
+[ $# -eq 3 ] || [ $# -eq 4 ] || {
+  echo "usage: $0 <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]" >&2
+  exit 2
+}
 SERVER_IMAGE=$1
 WEB_IMAGE=$2
 BIN=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+AGENT_BIN=
+if [ $# -eq 4 ]; then AGENT_BIN=$(cd "$(dirname "$4")" && pwd)/$(basename "$4"); fi
+NODE_IMAGE=mirror.gcr.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 XTASK=${XTASK:-cargo xtask}
 REG=127.0.0.1:5000
@@ -37,7 +49,7 @@ say() { printf '\n=== %s\n' "$*"; }
 fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
 cleanup() {
   sudo /usr/local/bin/kubeify uninstall --yes --purge >/dev/null 2>&1 || true
-  docker rm -f kubeify-e2e-registry >/dev/null 2>&1 || true
+  docker rm -f kubeify-e2e-registry kubeify-e2e-node >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -77,6 +89,7 @@ done
 say "signed release mirror for $VERSION"
 mkdir -p "$REL"
 cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
+if [ -n "$AGENT_BIN" ]; then cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-linux-musl"; fi
 cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$ROOT" && $XTASK keygen --out "$WORK/key" --unencrypted)
 (cd "$ROOT" && $XTASK release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
@@ -108,6 +121,51 @@ sudo stat -c '%a %U %n' /etc/kubeify /etc/kubeify/install.json /etc/kubeify/secr
 published=$(docker ps --filter label=dev.kubeify.instance=kubeify --format '{{.Names}} {{.Ports}}' | grep -c -- '->' || true)
 [ "$published" = 1 ] || fail "only Traefik may publish ports (found $published)"
 
+if [ -n "$AGENT_BIN" ]; then
+  psql_q() { docker exec kubeify-postgres psql -U kubeify -d kubeify -tAc "$1"; }
+  if [ -d /run/systemd/system ]; then
+    say "this host's own agent was enrolled by the installer"
+    systemctl is-active --quiet kubeify-agent || fail "kubeify-agent.service is not active"
+    sudo /usr/local/bin/kubeify-agent status
+    [ "$(psql_q "select count(*) from servers where is_control_plane and status = 'online'")" = 1 ] \
+      || fail "the control-plane host is not an online server"
+  fi
+  say "a server in a container joins through the 443 passthrough"
+  JOIN=$(docker exec kubeify-server /usr/local/bin/kubeify-server agent issue-join-token --name e2e-node --json)
+  NODE_TOKEN=$(printf '%s\n' "$JOIN" | jq -r 'select(.token != null) | .token' | tail -n 1)
+  case $NODE_TOKEN in kbj1_*) ;; *) fail "no join token from kubeify-server: $JOIN" ;; esac
+  GW=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+  docker run -d --name kubeify-e2e-node -e KUBEIFY_JOIN_TOKEN="$NODE_TOKEN" -e GW="$GW" \
+    -v "$AGENT_BIN:/usr/local/bin/kubeify-agent:ro" "$NODE_IMAGE" \
+    sh -c 'kubeify-agent enroll --server "$GW:443" && exec kubeify-agent run' >/dev/null
+  i=0
+  until [ "$(psql_q "select status from servers where name = 'e2e-node'")" = online ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || { docker logs kubeify-e2e-node; fail "the containerized server did not come online"; }
+    sleep 1
+  done
+  i=0
+  until [ "$(psql_q "select count(*) from server_metrics m join servers s on s.id = m.server_id where s.name = 'e2e-node'")" -ge 1 ] \
+    && [ "$(psql_q "select facts is not null from servers where name = 'e2e-node'")" = t ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "no facts/metrics from the containerized server"
+    sleep 1
+  done
+  psql_q "select name, status, arch, os_id, agent_version, enrolled_from from servers order by enrolled_at"
+  docker exec kubeify-e2e-node kubeify-agent status
+  # The enrollment endpoint saw the client's address through PROXY v2, not Traefik's.
+  [ "$(psql_q "select enrolled_from from servers where name = 'e2e-node'")" != "" ] || fail "no enrollment address"
+  # A replayed token is refused.
+  if docker run --rm -e KUBEIFY_JOIN_TOKEN="$NODE_TOKEN" -v "$AGENT_BIN:/usr/local/bin/kubeify-agent:ro" \
+    "$NODE_IMAGE" kubeify-agent enroll --server "$GW:443" >/dev/null 2>&1; then
+    fail "a used join token was accepted again"
+  fi
+  # Only the two SNI names are routed on 443: the API is not (Traefik 404).
+  code=$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' "https://$GW:443/api/v1/health" || true)
+  [ "$code" = 404 ] || [ "$code" = 000 ] || fail "443 served the API (HTTP $code) for a name other than the agent endpoints"
+  docker rm -f kubeify-e2e-node >/dev/null
+fi
+
 say "setup token printed once (only its hash stored); master key is a 0400 file"
 TOKEN=$(sed -n 's/^ *Setup token: \(kubeify_setup_[a-z2-7]*\)$/\1/p' "$WORK/install.out")
 [ -n "$TOKEN" ] || fail "no setup token printed"
@@ -137,11 +195,18 @@ sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
 curl -fsS --cacert "$WORK/ca.pem" "https://localhost:$PORT/api/v1/ready" >/dev/null || fail "not ready after reinstall"
 [ "$(sudo sha256sum /etc/kubeify/secrets/master-key)" = "$MASTER_KEY" ] || fail "the master key changed on reinstall"
 
+if [ -n "$AGENT_BIN" ] && [ -d /run/systemd/system ]; then
+  say "uninstall --yes also removed the agent; the reinstall enrolled it again"
+  systemctl is-active --quiet kubeify-agent || fail "kubeify-agent.service is not active after the reinstall"
+fi
+
 say "purge removes everything Kubeify created"
 sudo /usr/local/bin/kubeify uninstall --yes --purge
 [ -z "$(docker ps -aq --filter label=dev.kubeify.instance=kubeify)" ] || fail "containers left"
 [ -z "$(docker volume ls -q --filter label=dev.kubeify.instance=kubeify)" ] || fail "volumes left"
 [ -z "$(docker network ls -q --filter label=dev.kubeify.instance=kubeify)" ] || fail "networks left"
 sudo test ! -e /etc/kubeify || fail "/etc/kubeify left behind"
+sudo test ! -e /etc/kubeify-agent || fail "/etc/kubeify-agent left behind"
+test ! -e /usr/local/bin/kubeify-agent || fail "the agent binary was left behind"
 
 say "PASS"

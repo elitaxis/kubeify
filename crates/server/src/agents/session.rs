@@ -1,0 +1,613 @@
+//! `AgentControl`: the long-lived agent stream and certificate renewal.
+//!
+//! A session starts with the agent's `Hello`; the control plane records
+//! that this instance holds the stream (`servers.session_*`, status
+//! `online`), re-attaches commands the agent still runs, answers `Welcome`
+//! and delivers pending commands. Heartbeats flow both ways every
+//! `agent.heartbeat_interval`; three missed heartbeats end the stream.
+//! While connected, a collector samples metrics (and periodically host
+//! facts) into Postgres.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::Stream;
+use kubeify_core::ServerId;
+use kubeify_core::node::{CONTROL_SERVER_NAME, NodeIdentity};
+use kubeify_db::DbError;
+use kubeify_db::servers::{self as db, ServerStatus};
+use kubeify_proto::agent::v1 as pb;
+use kubeify_proto::agent::v1::envelope::Payload;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status, Streaming};
+use uuid::Uuid;
+
+use super::AgentHub;
+use super::commands::{self, AgentCommand, CommandError, NoticeKind};
+use super::facts::{self, HostFactsView};
+use super::tls::PeerInfo;
+use crate::audit::{AuditEntry, AuditTarget};
+
+/// A frame the agent sent about one request.
+#[derive(Debug)]
+pub enum Frame {
+    /// Progress.
+    Progress(pb::Progress),
+    /// Output.
+    Log(pb::LogChunk),
+    /// The terminal result.
+    Result(Box<pb::CommandResult>),
+    /// The stream closed.
+    Disconnected,
+}
+
+type Outbound = mpsc::Sender<Result<pb::Envelope, Status>>;
+
+/// Handle to one agent stream held by this instance.
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    /// Server.
+    pub server_id: ServerId,
+    /// Stream ID (`servers.session_id`).
+    pub session_id: Uuid,
+    outbound: Outbound,
+    requests: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>>,
+    closed: CancellationToken,
+    close_status: Arc<Mutex<Option<Status>>>,
+}
+
+/// An envelope with a fresh message ID and the current time.
+#[must_use]
+pub fn envelope(request_id: &str, payload: Payload) -> pb::Envelope {
+    pb::Envelope {
+        message_id: Uuid::now_v7().to_string(),
+        request_id: request_id.to_owned(),
+        sent_at: Some(commands::proto_time(time::OffsetDateTime::now_utc())),
+        payload: Some(payload),
+    }
+}
+
+impl SessionHandle {
+    fn new(server_id: ServerId, outbound: Outbound) -> Self {
+        Self {
+            server_id,
+            session_id: Uuid::now_v7(),
+            outbound,
+            requests: Arc::new(Mutex::new(HashMap::new())),
+            closed: CancellationToken::new(),
+            close_status: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn send(&self, env: pb::Envelope) -> Result<(), CommandError> {
+        if self.closed.is_cancelled() {
+            return Err(CommandError::Disconnected);
+        }
+        self.outbound
+            .send(Ok(env))
+            .await
+            .map_err(|_| CommandError::Disconnected)
+    }
+
+    /// Registers interest in a request's frames.
+    pub fn attach(&self, request_id: String) -> mpsc::UnboundedReceiver<Frame> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut r) = self.requests.lock() {
+            r.insert(request_id, tx);
+        }
+        rx
+    }
+
+    /// Stops routing a request's frames.
+    pub fn detach(&self, request_id: &str) {
+        if let Ok(mut r) = self.requests.lock() {
+            r.remove(request_id);
+        }
+    }
+
+    /// Sends a command and returns its frames.
+    pub async fn start(
+        &self,
+        request_id: String,
+        command: pb::Command,
+    ) -> Result<mpsc::UnboundedReceiver<Frame>, CommandError> {
+        let rx = self.attach(request_id.clone());
+        if let Err(e) = self
+            .send(envelope(&request_id, Payload::Command(command)))
+            .await
+        {
+            self.detach(&request_id);
+            return Err(e);
+        }
+        Ok(rx)
+    }
+
+    /// Asks the agent to cancel a request.
+    pub async fn cancel(&self, request_id: &str, reason: &str) {
+        let _ = self
+            .send(envelope(
+                request_id,
+                Payload::Cancel(pb::Cancel {
+                    reason: reason.to_owned(),
+                }),
+            ))
+            .await;
+    }
+
+    /// Runs a command directly on this stream (no database row): for the
+    /// collectors and quick probes. Cancels it on the agent on timeout.
+    pub async fn request(
+        &self,
+        command: &AgentCommand,
+        timeout: Duration,
+    ) -> Result<pb::CommandResult, CommandError> {
+        let request_id = Uuid::now_v7().to_string();
+        let mut rx = self
+            .start(request_id.clone(), command.to_proto(Some(timeout), None))
+            .await?;
+        let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(2);
+        loop {
+            let frame = tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {
+                    self.cancel(&request_id, "timed out").await;
+                    self.detach(&request_id);
+                    return Err(CommandError::Protocol("no reply before the timeout".into()));
+                }
+                f = rx.recv() => f,
+            };
+            match frame {
+                Some(Frame::Result(r)) => return Ok(*r),
+                Some(Frame::Progress(_) | Frame::Log(_)) => {}
+                Some(Frame::Disconnected) | None => return Err(CommandError::Disconnected),
+            }
+        }
+    }
+
+    fn route(&self, request_id: &str, frame: Frame) {
+        let terminal = matches!(frame, Frame::Result(_));
+        let Ok(mut r) = self.requests.lock() else {
+            return;
+        };
+        match r.get(request_id) {
+            Some(tx) => {
+                let _ = tx.send(frame);
+                if terminal {
+                    r.remove(request_id);
+                }
+            }
+            None => {
+                tracing::debug!(server = %self.server_id, request_id, "frame for an unknown request")
+            }
+        }
+    }
+
+    fn disconnect_all(&self) {
+        if let Ok(mut r) = self.requests.lock() {
+            for (_, tx) in r.drain() {
+                let _ = tx.send(Frame::Disconnected);
+            }
+        }
+    }
+
+    /// Ends the stream with `UNAVAILABLE` (the agent reconnects).
+    pub fn close(&self, reason: &str) {
+        self.end(Status::unavailable(reason.to_owned()));
+    }
+
+    /// Tells the agent it was removed, then ends the stream with
+    /// `PERMISSION_DENIED` (the agent deletes its identity and stops).
+    pub fn decommission(&self, reason: &str) {
+        let env = envelope(
+            "",
+            Payload::Decommission(pb::Decommission {
+                reason: reason.to_owned(),
+            }),
+        );
+        let _ = self.outbound.try_send(Ok(env));
+        self.end(Status::permission_denied(reason.to_owned()));
+    }
+
+    fn end(&self, status: Status) {
+        if let Ok(mut s) = self.close_status.lock()
+            && s.is_none()
+        {
+            *s = Some(status);
+        }
+        self.closed.cancel();
+    }
+}
+
+/// The `AgentControl` service.
+#[derive(Debug, Clone)]
+pub struct ControlService {
+    hub: AgentHub,
+}
+
+impl ControlService {
+    /// Wraps the hub.
+    #[must_use]
+    pub fn new(hub: AgentHub) -> Self {
+        Self { hub }
+    }
+}
+
+fn peer<T>(req: &Request<T>) -> Result<(PeerInfo, ServerId), Status> {
+    let info = req
+        .extensions()
+        .get::<PeerInfo>()
+        .copied()
+        .ok_or_else(|| Status::unauthenticated("no verified client certificate"))?;
+    let id = info
+        .server_id
+        .ok_or_else(|| Status::unauthenticated("no verified client certificate"))?;
+    Ok((info, id))
+}
+
+fn internal(e: impl std::fmt::Display) -> Status {
+    tracing::error!(error = %e, "agent control error");
+    Status::internal("internal error")
+}
+
+type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::Envelope, Status>> + Send + 'static>>;
+
+#[tonic::async_trait]
+impl pb::agent_control_server::AgentControl for ControlService {
+    type SessionStream = SessionStream;
+
+    async fn session(
+        &self,
+        request: Request<Streaming<pb::Envelope>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        let (info, server_id) = peer(&request)?;
+        if self.hub.is_revoked(server_id) {
+            return Err(Status::permission_denied("this server was removed"));
+        }
+        let mut inbound = request.into_inner();
+        // The first frame must be Hello.
+        let first = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("expected hello"))??;
+        let Some(pb::Envelope {
+            payload: Some(Payload::Hello(hello)),
+            ..
+        }) = first
+        else {
+            return Err(Status::invalid_argument("the first frame must be hello"));
+        };
+        let (tx, rx) = mpsc::channel(256);
+        let handle = SessionHandle::new(server_id, tx);
+        let hub = self.hub.clone();
+        let opened = open(&hub, &handle, &hello).await?;
+        tracing::info!(
+            server = %server_id,
+            peer = %info.remote,
+            agent_version = %hello.agent.as_ref().map(|a| a.agent_version.as_str()).unwrap_or(""),
+            "agent connected"
+        );
+        tokio::spawn(run(hub, handle, inbound, opened));
+        let closer = rx;
+        Ok(Response::new(Box::pin(ReceiverStream::new(closer))))
+    }
+
+    async fn renew_certificate(
+        &self,
+        request: Request<pb::RenewCertificateRequest>,
+    ) -> Result<Response<pb::EnrollResponse>, Status> {
+        let (info, server_id) = peer(&request)?;
+        let req = request.into_inner();
+        let hub = &self.hub;
+        let now = time::OffsetDateTime::now_utc();
+        let issued = hub
+            .ca()
+            .issue_node(
+                &req.csr_der,
+                NodeIdentity::Server(server_id),
+                hub.config().node_cert_validity,
+                now,
+            )
+            .map_err(|e| match e {
+                crate::ca::CaError::BadCsr(m) => Status::invalid_argument(m),
+                other => internal(other),
+            })?;
+        let mut tx = hub.pool().begin().await.map_err(internal)?;
+        let server = db::lock_server(&mut tx, server_id)
+            .await
+            .map_err(internal)?
+            .filter(|s| s.removed_at.is_none())
+            .ok_or_else(|| Status::permission_denied("this server was removed"))?;
+        db::record_certificate(
+            &mut tx,
+            &db::NewServerCertificate {
+                serial: &issued.serial,
+                server_id,
+                fingerprint_sha256: &issued.fingerprint,
+                issuer_id: issued.issuer_id,
+                not_before: issued.not_before,
+                not_after: issued.not_after,
+                reason: "renew",
+            },
+        )
+        .await
+        .map_err(internal)?;
+        db::insert_event(
+            &mut *tx,
+            server_id,
+            "cert_renewed",
+            &format!("certificate renewed until {}", issued.not_after.date()),
+            Some(hub.instance_id()),
+        )
+        .await
+        .map_err(internal)?;
+        crate::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "server.certificate_renew",
+                AuditTarget::instance("server", Some(server_id.to_string()), server.name.clone()),
+            )
+            .metadata(serde_json::json!({
+                "serial": issued.serial,
+                "not_after": issued.not_after.unix_timestamp(),
+                "peer": info.remote.ip().to_string(),
+            })),
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        tracing::info!(server = %server_id, not_after = %issued.not_after, "renewed a node certificate");
+        Ok(Response::new(pb::EnrollResponse {
+            server_id: server_id.to_string(),
+            certificate_chain_der: issued.chain_der,
+            ca_bundle_der: hub.ca().trust_bundle(),
+            certificate_not_after: Some(commands::proto_time(issued.not_after)),
+            control_endpoints: hub.control_endpoints(),
+            server_name: server.name,
+            mesh: None,
+            control_server_name: CONTROL_SERVER_NAME.to_owned(),
+        }))
+    }
+}
+
+struct Opened {
+    reattached: Vec<db::CommandRecord>,
+}
+
+async fn open(hub: &AgentHub, handle: &SessionHandle, hello: &pb::Hello) -> Result<Opened, Status> {
+    let agent = hello.agent.clone().unwrap_or_default();
+    let in_flight: Vec<Uuid> = hello
+        .in_flight_request_ids
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let mut tx = hub.pool().begin().await.map_err(internal)?;
+    let previous = db::open_session(
+        &mut tx,
+        &db::SessionOpen {
+            server_id: handle.server_id,
+            instance: hub.instance_id(),
+            session_id: handle.session_id,
+            agent_version: &agent.agent_version,
+            hostname: &agent.hostname,
+            os_id: &agent.os_id,
+            os_version: &agent.os_version,
+            arch: &agent.arch,
+        },
+    )
+    .await
+    .map_err(internal)?;
+    let Some(previous) = previous else {
+        // Removed (or unknown) between the handshake and now.
+        return Err(Status::permission_denied("this server was removed"));
+    };
+    let (reattached, failed) =
+        db::reattach_commands(&mut tx, handle.server_id, hub.instance_id(), &in_flight)
+            .await
+            .map_err(internal)?;
+    if previous != ServerStatus::Online {
+        let message = if previous == ServerStatus::Pending {
+            "connected for the first time"
+        } else {
+            "connected"
+        };
+        db::insert_event(
+            &mut *tx,
+            handle.server_id,
+            "online",
+            message,
+            Some(hub.instance_id()),
+        )
+        .await
+        .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
+    hub.register(handle.clone());
+    for id in failed {
+        hub.announce(id, NoticeKind::Finished).await;
+    }
+    let assignment = hub.mesh_assignment(handle.server_id).await;
+    let welcome = envelope(
+        "",
+        Payload::Welcome(pb::Welcome {
+            protocol_version: kubeify_proto::PROTOCOL_VERSION.min(hello.protocol_version.max(1)),
+            heartbeat_interval: Some(commands::proto_duration(hub.config().heartbeat_interval)),
+            instance_id: hub.instance_id().to_string(),
+            control_endpoints: hub.control_endpoints(),
+            server_id: handle.server_id.to_string(),
+            mesh: assignment.as_ref().map(|a| a.proto.clone()),
+        }),
+    );
+    handle
+        .outbound
+        .send(Ok(welcome))
+        .await
+        .map_err(|_| Status::unavailable("stream closed"))?;
+    if let Some(a) = &assignment {
+        hub.mesh_mark_pushed(handle, a.revision);
+    }
+    Ok(Opened { reattached })
+}
+
+async fn run(
+    hub: AgentHub,
+    handle: SessionHandle,
+    mut inbound: Streaming<pb::Envelope>,
+    opened: Opened,
+) {
+    for record in opened.reattached {
+        let rx = handle.attach(record.id.to_string());
+        let (h, hb) = (handle.clone(), hub.clone());
+        tokio::spawn(async move { hb.relay(h, record, rx).await });
+    }
+    hub.deliver_pending().await;
+    let collector = tokio::spawn(collect(hub.clone(), handle.clone()));
+
+    let interval = hub.config().heartbeat_interval;
+    let silence_limit = interval * 3 + Duration::from_secs(2);
+    let mut beat = tokio::time::interval(interval);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut seq: u64 = 0;
+    let mut last_heard = tokio::time::Instant::now();
+    let mut last_touch = tokio::time::Instant::now();
+    let reason: String = loop {
+        tokio::select! {
+            () = handle.closed.cancelled() => break "closed by the control plane".into(),
+            () = hub.stop.cancelled() => {
+                handle.close("the control-plane instance is shutting down");
+                break "shutting down".into();
+            }
+            _ = beat.tick() => {
+                if last_heard.elapsed() > silence_limit {
+                    handle.close("no heartbeat from the agent");
+                    break "heartbeat timeout".into();
+                }
+                seq += 1;
+                let env = envelope("", Payload::Heartbeat(pb::Heartbeat { sequence: seq, running_commands: 0 }));
+                if handle.outbound.send(Ok(env)).await.is_err() {
+                    break "stream closed".into();
+                }
+            }
+            msg = inbound.message() => match msg {
+                Ok(Some(env)) => {
+                    last_heard = tokio::time::Instant::now();
+                    let request_id = env.request_id;
+                    match env.payload {
+                        Some(Payload::Heartbeat(_)) => {
+                            // Persist at most every heartbeat interval.
+                            if last_touch.elapsed() >= interval / 2 {
+                                last_touch = tokio::time::Instant::now();
+                                match db::touch_session(hub.pool(), handle.server_id, handle.session_id).await {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        handle.close("superseded by a newer stream");
+                                        break "superseded".into();
+                                    }
+                                    Err(e) => tracing::warn!(error = %e, "cannot record heartbeat"),
+                                }
+                            }
+                        }
+                        Some(Payload::Progress(p)) => handle.route(&request_id, Frame::Progress(p)),
+                        Some(Payload::LogChunk(c)) => handle.route(&request_id, Frame::Log(c)),
+                        Some(Payload::CommandResult(r)) => {
+                            handle.route(&request_id, Frame::Result(Box::new(r)));
+                        }
+                        Some(Payload::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
+                        _ => tracing::debug!("ignoring an unexpected frame from the agent"),
+                    }
+                }
+                Ok(None) => break "the agent closed the stream".into(),
+                Err(status) => break format!("stream error: {}", status.message()),
+            },
+        }
+    };
+    collector.abort();
+    hub.unregister(&handle);
+    handle.disconnect_all();
+    // End the response stream with the recorded status.
+    let status = handle
+        .close_status
+        .lock()
+        .ok()
+        .and_then(|mut s| s.take())
+        .unwrap_or_else(|| Status::unavailable("session ended"));
+    let _ = handle.outbound.try_send(Err(status));
+    match db::close_session(hub.pool(), handle.server_id, handle.session_id).await {
+        Ok(true) => {
+            let _ = db::insert_event(
+                hub.pool(),
+                handle.server_id,
+                "offline",
+                &format!("disconnected: {reason}"),
+                Some(hub.instance_id()),
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "cannot record the end of an agent session"),
+    }
+    tracing::info!(server = %handle.server_id, %reason, "agent disconnected");
+}
+
+/// Samples metrics every `agent.metrics_interval` and host facts every
+/// `agent.facts_interval` (and both right away).
+async fn collect(hub: AgentHub, handle: SessionHandle) {
+    let cfg = hub.config().clone();
+    let docker_every =
+        (Duration::from_secs(900).as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
+    let facts_every = (cfg.facts_interval.as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
+    let mut tick = tokio::time::interval(cfg.metrics_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n: u64 = 0;
+    loop {
+        tick.tick().await;
+        if n.is_multiple_of(facts_every)
+            && let Err(e) = refresh_facts(&hub, &handle).await
+        {
+            tracing::debug!(server = %handle.server_id, error = %e, "host facts unavailable");
+        }
+        let cmd = AgentCommand::Metrics {
+            include_docker_disk: n.is_multiple_of(docker_every),
+        };
+        match handle.request(&cmd, Duration::from_secs(60)).await {
+            Ok(r) => {
+                if let Some(pb::command_result::Output::Metrics(m)) = r.output {
+                    let sample =
+                        facts::sample_from(handle.server_id, &m, time::OffsetDateTime::now_utc());
+                    if let Err(e) = db::insert_metrics(hub.pool(), &sample).await {
+                        tracing::warn!(error = %e, "cannot store a metrics sample");
+                    }
+                }
+            }
+            Err(CommandError::Disconnected) => return,
+            Err(e) => {
+                tracing::debug!(server = %handle.server_id, error = %e, "metrics unavailable")
+            }
+        }
+        hub.mesh_collect(&handle, n).await;
+        n = n.wrapping_add(1);
+    }
+}
+
+/// Asks the agent for host facts and stores them.
+pub async fn refresh_facts(
+    hub: &AgentHub,
+    handle: &SessionHandle,
+) -> Result<HostFactsView, CommandError> {
+    let r = handle
+        .request(&AgentCommand::HostFacts, Duration::from_secs(60))
+        .await?;
+    let Some(pb::command_result::Output::HostFacts(f)) = r.output else {
+        return Err(CommandError::Protocol(format!(
+            "host_facts returned {}",
+            r.error_message
+        )));
+    };
+    let view = HostFactsView::from(&f);
+    let json = serde_json::to_value(&view).map_err(|e| CommandError::Protocol(e.to_string()))?;
+    db::set_facts(hub.pool(), handle.server_id, &json)
+        .await
+        .map_err(|e: DbError| CommandError::Db(e))?;
+    Ok(view)
+}

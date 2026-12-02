@@ -327,7 +327,7 @@ impl Template {
             } => (
                 "A new sign-in method was added to your account".to_owned(),
                 Body {
-                    heading: "New passkey or two-factor method added",
+                    heading: "New sign-in method added",
                     paragraphs: vec![
                         format!("Hi {name}, {factor} was added to your account at {when}."),
                         "It can now be used to sign in. If this was not you, remove it and change your password right away.".to_owned(),

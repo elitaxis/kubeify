@@ -200,6 +200,11 @@ pub fn is_secret_key(key: &str) -> bool {
     if k == "id" || k.ends_with("_id") || k.ends_with("_ids") {
         return false;
     }
+    // Counts of revoked credentials (`sessions_revoked`, `tokens_revoked`)
+    // are what an audit reader needs to see.
+    if k.ends_with("_revoked") {
+        return false;
+    }
     SECRET_KEY_MARKERS.iter().any(|m| k.contains(m))
 }
 
@@ -259,6 +264,8 @@ mod tests {
             "role",
             "token_id",
             "session_id",
+            "sessions_revoked",
+            "tokens_revoked",
         ] {
             assert!(!is_secret_key(k), "{k}");
         }

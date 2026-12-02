@@ -168,6 +168,12 @@ fn print_report(r: &Report, note: Option<&str>) {
                     t.sha256_fingerprint
                 ));
             }
+            let join_port = s.join_port.unwrap_or(443);
+            if join_port != 0 {
+                out.push_str(&format!(
+                    "  Join port:   {join_port}/tcp (agent endpoints)\n"
+                ));
+            }
         }
         None => out.push_str(note.unwrap_or("Kubeify install state not found")),
     }
@@ -180,6 +186,21 @@ fn print_report(r: &Report, note: Option<&str>) {
             "{:<10} {:<18} {:<12} {:<10} {:<20} {}\n",
             row.component, row.container, row.state, row.health, row.image, row.version
         ));
+    }
+    let agent = crate::agent::AgentLayout::default();
+    if agent.is_present() {
+        match crate::agent::status(&agent) {
+            Some(a) => out.push_str(&format!(
+                "\nAgent: {} (server {}{})\n",
+                a.state,
+                a.server_id,
+                a.last_error
+                    .filter(|_| a.state != "connected")
+                    .map(|e| format!(", last error: {e}"))
+                    .unwrap_or_default()
+            )),
+            None => out.push_str("\nAgent: installed, no status yet (kubeify-agent status)\n"),
+        }
     }
     out.push_str(if r.healthy {
         "\nAll components are running."

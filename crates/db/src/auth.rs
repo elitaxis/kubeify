@@ -1254,6 +1254,89 @@ pub async fn update_managed_membership<'e>(
     Ok(n == 1)
 }
 
+/// Most groups stored per identity, and the longest group name kept.
+const MAX_GROUPS: usize = 500;
+const MAX_GROUP_LEN: usize = 255;
+
+/// Records the groups the provider reported for `user`'s identity at
+/// `provider` (at sign-in).
+pub async fn set_identity_groups<'e>(
+    e: impl PgExecutor<'e>,
+    user: UserId,
+    provider: AuthProviderId,
+    groups: &[String],
+) -> Result<(), DbError> {
+    let groups: Vec<String> = groups
+        .iter()
+        .take(MAX_GROUPS)
+        .map(|g| clip(g, MAX_GROUP_LEN))
+        .collect();
+    sqlx::query!(
+        "UPDATE user_identities SET groups = $3 WHERE user_id = $1 AND provider_id = $2",
+        user as UserId,
+        provider as AuthProviderId,
+        &groups,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// A membership maintained by a provider's group mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedMembership {
+    /// Membership.
+    pub id: MembershipId,
+    /// Member.
+    pub user_id: UserId,
+    /// Member's email (audit label).
+    pub email: String,
+    /// Org.
+    pub org_id: OrgId,
+    /// Current role.
+    pub role_id: RoleId,
+    /// Managing provider.
+    pub provider_id: AuthProviderId,
+    /// Groups the provider reported at the member's last sign-in (empty if
+    /// unknown or no identity remains).
+    pub groups: Vec<String>,
+}
+
+/// Every membership managed by `provider`, locked for update.
+pub async fn lock_managed_memberships(
+    conn: &mut PgConnection,
+    provider: AuthProviderId,
+) -> Result<Vec<ManagedMembership>, DbError> {
+    Ok(sqlx::query_as!(
+        ManagedMembership,
+        r#"SELECT m.id AS "id: MembershipId", m.user_id AS "user_id: UserId", u.email,
+                  m.org_id AS "org_id: OrgId", m.role_id AS "role_id: RoleId",
+                  m.managed_by_provider AS "provider_id!: AuthProviderId",
+                  COALESCE(i.groups, '{}') AS "groups!"
+           FROM memberships m
+           JOIN users u ON u.id = m.user_id
+           LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider
+           WHERE m.managed_by_provider = $1
+           ORDER BY m.created_at, m.id
+           FOR UPDATE OF m"#,
+        provider as AuthProviderId,
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// IDs of every provider that manages at least one membership.
+pub async fn providers_with_managed_memberships<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<AuthProviderId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT managed_by_provider AS "id!: AuthProviderId" FROM memberships
+           WHERE managed_by_provider IS NOT NULL"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 // -------------------------------------------------------------- API tokens
 
 /// An API token (without its secret).
@@ -1395,6 +1478,22 @@ pub async fn revoke_api_token<'e>(
     )
     .fetch_optional(e)
     .await?)
+}
+
+/// Revokes every live (unrevoked, unexpired) API token of `user`; returns
+/// how many were revoked. Expired tokens are left as they are.
+pub async fn revoke_user_api_tokens<'e>(
+    e: impl PgExecutor<'e>,
+    user: UserId,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE api_tokens SET revoked_at = now()
+           WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()"#,
+        user as UserId,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }
 
 // ------------------------------------------------------- single-use tokens

@@ -149,7 +149,7 @@ target and a field-level diff with secrets redacted. Read it with
 - export: `.../audit/export?format=ndjson|csv` (same filters) streams every
   matching entry; the export itself is audited.
 
-## Route overview (Phase 1)
+## Route overview (Phase 1–2)
 
 | Area | Routes |
 |---|---|
@@ -168,6 +168,9 @@ target and a field-level diff with secrets redacted. Read it with
 | OAuth/OIDC (public) | `POST /auth/oauth/{slug}/start`, `GET /auth/oauth/{slug}/callback` |
 | Account | `GET/PATCH /me`, `POST /me/email/verification`, `POST /me/password`, `POST/DELETE /me/totp`, `POST /me/totp/confirm`, `POST /me/recovery-codes`, `GET/POST /me/passkeys`, `POST /me/passkeys/options`, `PATCH/DELETE /me/passkeys/{id}`, `GET /me/identities`, `DELETE /me/identities/{id}`, `GET /me/sessions`, `DELETE /me/sessions/{id}`, `POST /me/sessions/revoke-all`, `GET/POST /me/tokens`, `DELETE /me/tokens/{id}`, `POST /me/invites/accept` |
 | Sign-in administration | `GET/PATCH /instance/auth`, `GET/POST /instance/auth/providers`, `GET/PATCH/DELETE /instance/auth/providers/{id}` |
+| Servers (Phase 2) | `GET /servers[?include_removed=true]`, `GET/PATCH/DELETE /servers/{id}`, `GET /servers/{id}/metrics[?since=&limit=]`, `GET /servers/{id}/events[?limit=]`, `POST /servers/{id}/ping` |
+| Join tokens (Phase 2) | `GET/POST /join-tokens`, `DELETE /join-tokens/{id}` |
+| Mesh and firewall (Phase 2b) | `GET/PATCH /mesh`, `GET /servers/{id}/mesh`, `POST /servers/{id}/mesh/rotate`, `GET /servers/{id}/firewall` |
 
 All under `/api/v1`; the OpenAPI document has the schemas. Notes:
 
@@ -182,6 +185,15 @@ All under `/api/v1`; the OpenAPI document has the schemas. Notes:
   errors as `503 unavailable`.
 - Routes that store secrets answer `503` when no master key is configured
   (`secrets.master_key_file`).
+- **Servers** (Phase 2): reads need `instance:servers` or an org-level
+  `server:read` (every built-in org role has it; the pool is shared by all
+  orgs for now); changes need `instance:servers`. `POST /join-tokens`
+  returns the token (`secret`, `kbj1_...`) and the one-line `command` once
+  (`201`); the list never contains secrets. Removing a server takes
+  `{"confirm": "<server name>"}` and revokes its certificate immediately.
+  `POST /servers/{id}/ping` is a round trip through the command framework
+  (`503` when the agent does not answer; not audited). Join-token routes
+  answer `503` when the agent subsystem is disabled (no master key).
 
 ## Frontend integration
 
@@ -274,8 +286,12 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
      and link from account settings),
      `account_disabled`, `registration_closed`.
 3. Linking from account settings: same start call with `mode: "link"` (needs
-   the session) and `return_to: "/account/security"`; the callback returns
-   to `return_to?linked=<slug>` or `return_to?error=identity_in_use|...`.
+   the session and re-authentication: add `current_password` or
+   `totp_code`, or `{}` within 10 minutes of signing in; `403 reason:
+   reauthentication_required` → prompt and retry) and `return_to:
+   "/account/security"`; only the same session can complete it. The
+   callback returns to `return_to?linked=<slug>` (the session was rotated:
+   new cookies) or `return_to?error=identity_in_use|oauth_invalid_state|...`.
 
 **Sign out**: `POST /auth/logout` → `204`, cookies cleared.
 
@@ -296,7 +312,8 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   password}` → `200 {status: "password_reset"}`, then sign in. Tokens are
   in the URL fragment: read `location.hash`, never send it in a query.
 - `POST /auth/password/forgot {email}` and `POST /auth/email/resend
-  {email}` → always `202`.
+  {email}` → always `202` (mail is throttled per address and per network;
+  the answer never changes). A reset revokes the user's API tokens.
 - Invites: `/invite#token=kbi_...` → signed in: `POST /me/invites/accept
   {token}`; signed out: sign up with `invite_token` (or sign in, then
   accept).
@@ -328,14 +345,32 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 - Linked identities: `GET /me/identities`, `DELETE /me/identities/{id}`.
 - Sessions: `GET /me/sessions` (`current` marks this browser),
   `DELETE /me/sessions/{id}`, `POST /me/sessions/revoke-all
-  {keep_current: true}`.
+  {keep_current: true, revoke_tokens?: false}` → `{revoked,
+  tokens_revoked}` (the dashboard's "sign out everywhere" offers
+  `revoke_tokens`, checked).
 - API tokens: `GET /me/tokens`; `POST /me/tokens {name, permissions: [...],
-  instance_permissions?: [...], expires_in_days}` → `201 {token, ...}`
-  (show `token` once); `DELETE /me/tokens/{id}`. While the instance requires
+  instance_permissions?: [...], expires_in_days, current_password? |
+  totp_code?}` → `201 {token, ...}` (show `token` once; re-authentication
+  as for TOTP; offer only `GET /me/permissions` → `held_anywhere`, others
+  get `422` with code `permission_not_held`); `DELETE /me/tokens/{id}`. While the instance requires
   2FA, the tokens of a user without TOTP or a passkey are refused with
   `403 reason: two_factor_setup_required` until they enroll.
 - Leaving an org (`DELETE /memberships/{own id}`) needs the browser session
-  (`403 reason: session_required` with an API token).
+  (`403 reason: session_required` with an API token). `GET
+  /orgs/{id}/members` always includes the caller's own memberships, so
+  "Leave" is offered to everyone; the last owner gets `409`.
+
+### Organizations
+
+- `GET /orgs` lists the orgs the caller is a member of (instance admins
+  included: D4). Instance admins list every org with `GET /instance/orgs`
+  (metadata only) and choose the default org (where group mappings apply)
+  with `PUT /instance/default-org {org_id}`.
+- `DELETE /orgs/{id} {confirm, new_default_org_id?}`: the default org is
+  refused with `409 reason: default_org` unless `new_default_org_id` names
+  its successor (instance admins).
+- Custom roles: `PUT /roles/{id}` never changes the key (omit it or repeat
+  it; a different one is `422 key_immutable`).
 
 ### Instance settings (instance admins)
 
@@ -356,6 +391,48 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   links to an existing one automatically. The response shows `redirect_uri` to register at the
   provider and `client_secret_set` (the secret is never returned; omit it
   on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`.
+
+### Servers screen (Phase 2)
+
+- List: `GET /servers` → `status` (`pending` = enrolled, never connected;
+  `online`; `offline`), `is_control_plane`, `labels`, `facts` (OS, kernel,
+  CPU, memory, disk, Docker state/version, containerd, time sync, uptime),
+  `metrics` (latest sample: CPU %, load, memory, disk, Docker disk usage
+  when measured), `cert_not_after`, `last_seen_at`, `connected_since`,
+  `connected_to` (control-plane instance). Poll it (e.g. every 10 s);
+  heartbeats are not pushed over WebSocket yet.
+- Add server: `POST /join-tokens {server_name?, labels?, ttl_seconds?,
+  join_address?}` → show `command` once with a copy button, the expiry
+  (`expires_at`) and the CA fingerprint (`ca_fingerprint`) the agent will
+  pin. Then poll the list until a server with that name appears.
+- Server page: `GET /servers/{id}`, history `GET /servers/{id}/metrics`
+  (oldest first, default last 24 h), timeline `GET /servers/{id}/events`
+  (newest first: `enrolled`, `online`, `offline`, `cert_renewed`,
+  `cert_expiring`, `removed`), "Test connection" `POST /servers/{id}/ping`
+  (`round_trip_ms`, `relayed_by`), rename/labels `PATCH /servers/{id}
+  {name?, labels?}`, remove `DELETE /servers/{id} {"confirm": name}`
+  (explain: the agent stops, workloads are not touched, run `kubeify
+  uninstall` on the server to remove the agent files).
+- Tokens: `GET /join-tokens` (`state`: `active`, `used`, `expired`,
+  `revoked`), revoke `DELETE /join-tokens/{id}` (`409` once used/revoked).
+
+### Mesh and firewall (Phase 2b)
+
+All need `instance:servers`; changes are audited.
+
+| Route | Purpose |
+|---|---|
+| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port`, `rotation_interval_secs`, `revision`, `control_endpoints`, `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
+| `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
+| `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes) and the raw `report`. Agents report every metrics interval. |
+| `POST /servers/{id}/mesh/rotate` | `202`: rotate the server's WireGuard key at the next leader tick (staged, no dropped tunnels). `409` for a non-WireGuard server. Audited as `server.mesh_rotate`. |
+| `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`; `reported_at`. Reported every five metrics intervals. |
+
+UI notes: show per server the overlay IP, a peer table with handshake age
+(stale > 3 minutes is a problem) and a "relay" badge, `in_sync`, and the
+firewall state with a drift warning; instance settings get a Mesh section
+(CIDR read-only once locked, rotation interval, Tailscale key as a
+write-only field).
 
 ### Reason codes
 

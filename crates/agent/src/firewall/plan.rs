@@ -1,0 +1,643 @@
+//! Firewall policy → concrete rules (pure; unit-tested).
+//!
+//! Policy (spec §1, decision D7):
+//!
+//! - inbound is dropped unless it is: loopback, established/related,
+//!   ICMP/ICMPv6, DHCP replies, SSH (every detected port — never lock the
+//!   admin out), the public TCP/UDP ports (Traefik 80/443, the bootstrap
+//!   and join ports, ports the user explicitly publishes), anything on the
+//!   mesh interface, traffic from Docker bridges to the host, and the
+//!   WireGuard UDP port **only from known peer addresses** (or, when some
+//!   peer has no known address, open with a rate limit);
+//! - **Docker coexistence**: Docker-published container ports are DNATed in
+//!   `prerouting` and never traverse `input`, so a `forward` chain (priority
+//!   before Docker's own chains; a drop in any base chain is final) drops
+//!   DNATed connections from outside the host whose original destination
+//!   port is not public. Docker's own tables and chains are never touched.
+//!
+//! Backends: `nftables` (one dedicated `inet kubeify` table, replaced
+//! atomically; other tables untouched), `ufw` (when it is the active
+//! manager: `ufw allow ... comment 'kubeify: ...'`, plus the `forward`
+//! table for Docker), `firewalld` (when running: ports and rich rules via
+//! `firewall-cmd --permanent`, the mesh interface in the `trusted` zone,
+//! plus the `forward` table).
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+/// Name of Kubeify's nftables table (family `inet`).
+pub const TABLE: &str = "kubeify";
+/// Rate limit of the WireGuard port when it has to stay open.
+pub const WG_OPEN_RATE: &str = "200/second burst 400 packets";
+
+/// Firewall front end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// A dedicated `inet kubeify` table.
+    Nftables,
+    /// ufw is active.
+    Ufw,
+    /// firewalld is running.
+    Firewalld,
+}
+
+impl Backend {
+    /// Stable name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nftables => "nftables",
+            Self::Ufw => "ufw",
+            Self::Firewalld => "firewalld",
+        }
+    }
+
+    /// Parses a name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "nftables" | "nft" => Some(Self::Nftables),
+            "ufw" => Some(Self::Ufw),
+            "firewalld" => Some(Self::Firewalld),
+            _ => None,
+        }
+    }
+}
+
+/// What the mesh contributes to the policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshInputs {
+    /// Mesh interface (`kubeify0`, `tailscale0`).
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// WireGuard UDP port (built-in mesh only).
+    #[serde(default)]
+    pub wg_port: Option<u16>,
+    /// Peers' public addresses.
+    #[serde(default)]
+    pub wg_sources: Vec<IpAddr>,
+    /// Some peer has no known address: open the port, rate limited.
+    #[serde(default)]
+    pub wg_open: bool,
+}
+
+/// The complete policy for one host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// SSH ports (never empty: 22 when nothing was detected).
+    pub ssh_ports: BTreeSet<u16>,
+    /// Public TCP ports.
+    pub public_tcp: BTreeSet<u16>,
+    /// Public UDP ports.
+    pub public_udp: BTreeSet<u16>,
+    /// Mesh.
+    pub mesh: MeshInputs,
+}
+
+fn ports(p: &BTreeSet<u16>) -> String {
+    p.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn split_sources(s: &[IpAddr]) -> (Vec<String>, Vec<String>) {
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    for ip in s {
+        match ip {
+            IpAddr::V4(a) => v4.insert(a.to_string()),
+            IpAddr::V6(a) => v6.insert(a.to_string()),
+        };
+    }
+    (v4.into_iter().collect(), v6.into_iter().collect())
+}
+
+fn safe_ifname(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 15
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl Policy {
+    /// Normalizes: SSH never empty, ports non-zero, interface name safe.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.ssh_ports.remove(&0);
+        if self.ssh_ports.is_empty() {
+            self.ssh_ports.insert(22);
+        }
+        self.public_tcp.remove(&0);
+        self.public_udp.remove(&0);
+        if self
+            .mesh
+            .interface
+            .as_deref()
+            .is_some_and(|i| !safe_ifname(i))
+        {
+            self.mesh.interface = None;
+        }
+        self.mesh.wg_port = self.mesh.wg_port.filter(|p| *p != 0);
+        self.mesh.wg_sources.sort();
+        self.mesh.wg_sources.dedup();
+        self
+    }
+
+    /// TCP ports allowed for Docker-published (DNATed) connections.
+    fn forward_tcp(&self) -> BTreeSet<u16> {
+        self.public_tcp.clone()
+    }
+
+    /// The `forward` chain (Docker-published ports), shared by every backend.
+    fn forward_chain(&self, out: &mut String) {
+        let _ = writeln!(out, "\tchain forward {{");
+        let _ = writeln!(
+            out,
+            "\t\ttype filter hook forward priority filter - 5; policy accept;"
+        );
+        let _ = writeln!(out, "\t\tct state established,related accept");
+        if let Some(i) = &self.mesh.interface {
+            let _ = writeln!(out, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
+        }
+        let _ = writeln!(
+            out,
+            "\t\tiifname \"docker0\" accept comment \"kubeify: from containers\""
+        );
+        let _ = writeln!(
+            out,
+            "\t\tiifname \"br-*\" accept comment \"kubeify: from containers\""
+        );
+        let tcp = self.forward_tcp();
+        if !tcp.is_empty() {
+            let _ = writeln!(
+                out,
+                "\t\tct status dnat meta l4proto tcp ct original proto-dst {{ {} }} accept comment \"kubeify: public ports\"",
+                ports(&tcp)
+            );
+        }
+        if !self.public_udp.is_empty() {
+            let _ = writeln!(
+                out,
+                "\t\tct status dnat meta l4proto udp ct original proto-dst {{ {} }} accept comment \"kubeify: public ports\"",
+                ports(&self.public_udp)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "\t\tct status dnat counter drop comment \"kubeify: Docker-published port not in the policy\""
+        );
+        let _ = writeln!(out, "\t}}");
+    }
+
+    /// The full `inet kubeify` table (nftables backend).
+    #[must_use]
+    pub fn nft_table(&self) -> String {
+        let (v4, v6) = split_sources(&self.mesh.wg_sources);
+        let mut o = String::new();
+        let _ = writeln!(o, "table inet {TABLE} {{");
+        if self.mesh.wg_port.is_some() {
+            for (name, ty, elems) in [
+                ("wg_peers4", "ipv4_addr", &v4),
+                ("wg_peers6", "ipv6_addr", &v6),
+            ] {
+                let _ = writeln!(o, "\tset {name} {{");
+                let _ = writeln!(o, "\t\ttype {ty}");
+                if !elems.is_empty() {
+                    let _ = writeln!(o, "\t\telements = {{ {} }}", elems.join(", "));
+                }
+                let _ = writeln!(o, "\t}}");
+            }
+        }
+        let _ = writeln!(o, "\tchain input {{");
+        let _ = writeln!(
+            o,
+            "\t\ttype filter hook input priority filter - 5; policy drop;"
+        );
+        let _ = writeln!(o, "\t\tiifname \"lo\" accept");
+        let _ = writeln!(o, "\t\tct state established,related accept");
+        let _ = writeln!(o, "\t\tct state invalid drop");
+        let _ = writeln!(o, "\t\tmeta l4proto icmp accept");
+        let _ = writeln!(o, "\t\tmeta l4proto ipv6-icmp accept");
+        let _ = writeln!(
+            o,
+            "\t\tudp sport 67 udp dport 68 accept comment \"kubeify: DHCP\""
+        );
+        let _ = writeln!(
+            o,
+            "\t\tudp sport 547 udp dport 546 accept comment \"kubeify: DHCPv6\""
+        );
+        let _ = writeln!(
+            o,
+            "\t\ttcp dport {{ {} }} accept comment \"kubeify: ssh\"",
+            ports(&self.ssh_ports)
+        );
+        if let Some(i) = &self.mesh.interface {
+            let _ = writeln!(o, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
+        }
+        let _ = writeln!(
+            o,
+            "\t\tiifname \"docker0\" accept comment \"kubeify: containers to host\""
+        );
+        let _ = writeln!(
+            o,
+            "\t\tiifname \"br-*\" accept comment \"kubeify: containers to host\""
+        );
+        if !self.public_tcp.is_empty() {
+            let _ = writeln!(
+                o,
+                "\t\ttcp dport {{ {} }} accept comment \"kubeify: public\"",
+                ports(&self.public_tcp)
+            );
+        }
+        if !self.public_udp.is_empty() {
+            let _ = writeln!(
+                o,
+                "\t\tudp dport {{ {} }} accept comment \"kubeify: public\"",
+                ports(&self.public_udp)
+            );
+        }
+        if let Some(port) = self.mesh.wg_port {
+            let _ = writeln!(
+                o,
+                "\t\tudp dport {port} ip saddr @wg_peers4 accept comment \"kubeify: wireguard from known peers\""
+            );
+            let _ = writeln!(
+                o,
+                "\t\tudp dport {port} ip6 saddr @wg_peers6 accept comment \"kubeify: wireguard from known peers\""
+            );
+            if self.mesh.wg_open {
+                let _ = writeln!(
+                    o,
+                    "\t\tudp dport {port} limit rate {WG_OPEN_RATE} accept comment \"kubeify: wireguard (peer without a known address)\""
+                );
+            }
+        }
+        let _ = writeln!(o, "\t}}");
+        self.forward_chain(&mut o);
+        let _ = writeln!(o, "}}");
+        o
+    }
+
+    /// The `forward`-only table (ufw / firewalld backends).
+    #[must_use]
+    pub fn nft_forward_table(&self) -> String {
+        let mut o = String::new();
+        let _ = writeln!(o, "table inet {TABLE} {{");
+        self.forward_chain(&mut o);
+        let _ = writeln!(o, "}}");
+        o
+    }
+
+    /// The nft script that atomically replaces Kubeify's table.
+    #[must_use]
+    pub fn nft_script(table: &str) -> String {
+        format!("table inet {TABLE}\ndelete table inet {TABLE}\n{table}")
+    }
+
+    /// ufw rules (arguments after `ufw`).
+    #[must_use]
+    pub fn ufw_rules(&self) -> Vec<Vec<String>> {
+        let mut r: Vec<Vec<String>> = Vec::new();
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        for p in &self.ssh_ports {
+            r.push(s(&[
+                "allow",
+                &format!("{p}/tcp"),
+                "comment",
+                "kubeify: ssh",
+            ]));
+        }
+        for p in &self.public_tcp {
+            r.push(s(&[
+                "allow",
+                &format!("{p}/tcp"),
+                "comment",
+                "kubeify: public",
+            ]));
+        }
+        for p in &self.public_udp {
+            r.push(s(&[
+                "allow",
+                &format!("{p}/udp"),
+                "comment",
+                "kubeify: public",
+            ]));
+        }
+        if let Some(i) = &self.mesh.interface {
+            r.push(s(&["allow", "in", "on", i, "comment", "kubeify: mesh"]));
+        }
+        if let Some(port) = self.mesh.wg_port {
+            if self.mesh.wg_open {
+                r.push(s(&[
+                    "limit",
+                    &format!("{port}/udp"),
+                    "comment",
+                    "kubeify: wireguard (peer without a known address)",
+                ]));
+            } else {
+                for src in &self.mesh.wg_sources {
+                    r.push(s(&[
+                        "allow",
+                        "proto",
+                        "udp",
+                        "from",
+                        &src.to_string(),
+                        "to",
+                        "any",
+                        "port",
+                        &port.to_string(),
+                        "comment",
+                        "kubeify: wireguard peer",
+                    ]));
+                }
+            }
+        }
+        r
+    }
+
+    /// firewalld changes (arguments after `firewall-cmd --permanent`).
+    #[must_use]
+    pub fn firewalld_rules(&self) -> Vec<Vec<String>> {
+        let mut r = Vec::new();
+        for p in &self.ssh_ports {
+            r.push(vec![format!("--add-port={p}/tcp")]);
+        }
+        for p in &self.public_tcp {
+            r.push(vec![format!("--add-port={p}/tcp")]);
+        }
+        for p in &self.public_udp {
+            r.push(vec![format!("--add-port={p}/udp")]);
+        }
+        if let Some(i) = &self.mesh.interface {
+            r.push(vec![
+                "--zone=trusted".into(),
+                format!("--add-interface={i}"),
+            ]);
+        }
+        if let Some(port) = self.mesh.wg_port {
+            if self.mesh.wg_open {
+                r.push(vec![format!("--add-port={port}/udp")]);
+            } else {
+                for src in &self.mesh.wg_sources {
+                    let fam = if src.is_ipv4() { "ipv4" } else { "ipv6" };
+                    r.push(vec![format!(
+                        "--add-rich-rule=rule family=\"{fam}\" source address=\"{src}\" port port=\"{port}\" protocol=\"udp\" accept"
+                    )]);
+                }
+            }
+        }
+        r
+    }
+
+    /// The rule set as shown to the admin (and reported to the control
+    /// plane) for `backend`.
+    #[must_use]
+    pub fn describe(&self, backend: Backend) -> String {
+        match backend {
+            Backend::Nftables => self.nft_table(),
+            Backend::Ufw => {
+                let mut o = String::new();
+                for r in self.ufw_rules() {
+                    let _ = writeln!(o, "ufw {}", shell_join(&r));
+                }
+                o.push_str(&self.nft_forward_table());
+                o
+            }
+            Backend::Firewalld => {
+                let mut o = String::new();
+                for r in self.firewalld_rules() {
+                    let _ = writeln!(o, "firewall-cmd --permanent {}", shell_join(&r));
+                }
+                o.push_str("firewall-cmd --reload\n");
+                o.push_str(&self.nft_forward_table());
+                o
+            }
+        }
+    }
+}
+
+/// Quotes arguments for display.
+#[must_use]
+pub fn shell_join(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=,".contains(c))
+            {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ------------------------------------------------------------ SSH ports
+
+/// `sshd -T` output: `port N` lines.
+#[must_use]
+pub fn ssh_ports_from_sshd_t(text: &str) -> BTreeSet<u16> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "port").then(|| w.next()?.parse().ok())?
+        })
+        .collect()
+}
+
+/// `sshd_config`: `Port N` lines (comments ignored) and `ListenAddress
+/// host:port`.
+#[must_use]
+pub fn ssh_ports_from_config(text: &str) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    for l in text.lines() {
+        let l = l.split('#').next().unwrap_or("").trim();
+        let mut w = l.split_whitespace();
+        match w.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("port") => {
+                if let Some(p) = w.next().and_then(|p| p.parse().ok()) {
+                    out.insert(p);
+                }
+            }
+            Some("listenaddress") => {
+                if let Some(a) = w.next()
+                    && let Some((_, p)) = a.rsplit_once(':')
+                    && !a.ends_with(']')
+                    && let Ok(p) = p.parse()
+                {
+                    out.insert(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `ss -Hltnp`: ports of listening sockets owned by `sshd`.
+#[must_use]
+pub fn ssh_ports_from_ss(text: &str) -> BTreeSet<u16> {
+    text.lines()
+        .filter(|l| l.contains("\"sshd") || l.contains("\"sshd-session"))
+        .filter_map(|l| {
+            let local = l.split_whitespace().nth(3)?;
+            local.rsplit_once(':')?.1.parse().ok()
+        })
+        .collect()
+}
+
+/// The server port of `SSH_CONNECTION` (`client cport server sport`).
+#[must_use]
+pub fn ssh_port_from_connection(v: &str) -> Option<u16> {
+    v.split_whitespace().nth(3)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        Policy {
+            ssh_ports: [22, 2222].into(),
+            public_tcp: [80, 443, 8443].into(),
+            public_udp: BTreeSet::new(),
+            mesh: MeshInputs {
+                interface: Some("kubeify0".into()),
+                wg_port: Some(51820),
+                wg_sources: vec![
+                    "203.0.113.5".parse().unwrap(),
+                    "2a01:4f8::5".parse().unwrap(),
+                    "203.0.113.5".parse().unwrap(),
+                ],
+                wg_open: false,
+            },
+        }
+        .normalized()
+    }
+
+    #[test]
+    fn nft_table_enforces_the_policy() {
+        let t = policy().nft_table();
+        assert!(t.starts_with("table inet kubeify {"));
+        assert!(t.contains("type filter hook input priority filter - 5; policy drop;"));
+        assert!(t.contains("ct state established,related accept"));
+        assert!(t.contains("tcp dport { 22, 2222 } accept comment \"kubeify: ssh\""));
+        assert!(t.contains("tcp dport { 80, 443, 8443 } accept comment \"kubeify: public\""));
+        assert!(t.contains("iifname \"kubeify0\" accept"));
+        assert!(t.contains("elements = { 203.0.113.5 }"));
+        assert!(t.contains("elements = { 2a01:4f8::5 }"));
+        assert!(t.contains("udp dport 51820 ip saddr @wg_peers4 accept"));
+        assert!(!t.contains("limit rate"), "closed to unknown sources");
+        // SSH is allowed before anything can drop it.
+        let ssh = t.find("kubeify: ssh").unwrap();
+        assert!(ssh < t.find("chain forward").unwrap());
+        // Docker coexistence: DNATed connections limited to public ports,
+        // in a forward chain that runs before Docker's (priority filter - 5).
+        assert!(t.contains("type filter hook forward priority filter - 5; policy accept;"));
+        assert!(t.contains(
+            "ct status dnat meta l4proto tcp ct original proto-dst { 80, 443, 8443 } accept"
+        ));
+        assert!(t.contains("ct status dnat counter drop"));
+        let script = Policy::nft_script(&t);
+        assert!(script.starts_with("table inet kubeify\ndelete table inet kubeify\n"));
+        // Docker's own tables are never referenced.
+        assert!(!t.contains("DOCKER") && !t.contains("table ip "));
+    }
+
+    #[test]
+    fn open_wireguard_port_is_rate_limited() {
+        let mut p = policy();
+        p.mesh.wg_open = true;
+        p.mesh.wg_sources.clear();
+        let t = p.nft_table();
+        assert!(t.contains(&format!("udp dport 51820 limit rate {WG_OPEN_RATE} accept")));
+        assert!(!t.contains("elements"));
+        let u = p.ufw_rules();
+        assert!(u.iter().any(|r| r[0] == "limit" && r[1] == "51820/udp"));
+    }
+
+    #[test]
+    fn ssh_is_never_empty_and_names_are_safe() {
+        let p = Policy {
+            mesh: MeshInputs {
+                interface: Some("bad\"name".into()),
+                ..MeshInputs::default()
+            },
+            ..Policy::default()
+        }
+        .normalized();
+        assert_eq!(p.ssh_ports, [22].into());
+        assert!(p.mesh.interface.is_none());
+        let t = p.nft_table();
+        assert!(!t.contains("wg_peers"));
+        assert!(!t.contains("bad"));
+    }
+
+    #[test]
+    fn ufw_and_firewalld_rules() {
+        let p = policy();
+        let u = p.ufw_rules();
+        assert!(u.contains(&vec![
+            "allow".to_owned(),
+            "2222/tcp".to_owned(),
+            "comment".to_owned(),
+            "kubeify: ssh".to_owned()
+        ]));
+        assert!(
+            u.iter()
+                .any(|r| r.join(" ") == "allow in on kubeify0 comment kubeify: mesh")
+        );
+        assert!(u.iter().any(|r| {
+            r.join(" ")
+                .starts_with("allow proto udp from 203.0.113.5 to any port 51820")
+        }));
+        let f = p.firewalld_rules();
+        assert!(f.contains(&vec!["--add-port=443/tcp".to_owned()]));
+        assert!(f.contains(&vec![
+            "--zone=trusted".to_owned(),
+            "--add-interface=kubeify0".to_owned()
+        ]));
+        assert!(
+            f.iter()
+                .any(|r| r[0].contains("source address=\"2a01:4f8::5\"")
+                    && r[0].contains("family=\"ipv6\""))
+        );
+        let d = p.describe(Backend::Ufw);
+        assert!(d.contains("ufw allow 22/tcp comment 'kubeify: ssh'"));
+        assert!(d.contains("chain forward"));
+        assert!(!d.contains("chain input"));
+        assert!(
+            p.describe(Backend::Firewalld)
+                .contains("firewall-cmd --reload")
+        );
+    }
+
+    #[test]
+    fn ssh_port_detection() {
+        assert_eq!(
+            ssh_ports_from_sshd_t("port 22\nport 2222\naddressfamily any\n"),
+            [22, 2222].into()
+        );
+        assert_eq!(
+            ssh_ports_from_config(
+                "# Port 99\nPort 2200 # custom\n  port 2201\nListenAddress 0.0.0.0:2202\nListenAddress [::1]\n"
+            ),
+            [2200, 2201, 2202].into()
+        );
+        let ss = "LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n\
+                  LISTEN 0 128 [::]:2222 [::]:* users:((\"sshd\",pid=1,fd=4))\n\
+                  LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=2,fd=5))\n";
+        assert_eq!(ssh_ports_from_ss(ss), [22, 2222].into());
+        assert_eq!(
+            ssh_port_from_connection("198.51.100.9 51122 203.0.113.7 2222"),
+            Some(2222)
+        );
+        assert_eq!(ssh_port_from_connection("garbage"), None);
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE server_certificates SET revoked_at = now() WHERE server_id = $1 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "912250ad6ac4bfeae6a9783c8da5c282a64720f07f3439b9dca63c1174ea7b01"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET progress_percent = $2, progress_message = $3\n           WHERE id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f86f88536a0bf0d0fff83accb5c3eb00d77ca5f97295b9a9b6d76ee64fe4c73"
+}

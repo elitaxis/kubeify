@@ -15,8 +15,10 @@ pub mod instance;
 pub mod jobs;
 pub mod me;
 pub mod members;
+pub mod mesh;
 pub mod orgs;
 pub mod projects;
+pub mod servers;
 pub mod system;
 
 use std::sync::OnceLock;
@@ -42,8 +44,8 @@ use crate::state::AppState;
             requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token \
             (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, \
             sign-in, sign-up, recovery).\n\n\
-            Endpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit` and \
-            `instance` require an authenticated caller (`401 unauthenticated` otherwise); every \
+            Endpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, \
+            `instance` and `servers` require an authenticated caller (`401 unauthenticated` otherwise); every \
             permission check goes through one policy function and fails with \
             `403 permission_denied` naming the missing permission, or `404` when the caller \
             may not know the object exists. Every mutation is recorded in the audit log.\n\n\
@@ -61,10 +63,17 @@ use crate::state::AppState;
         (name = "members", description = "Role assignments, custom roles and invites."),
         (name = "audit", description = "The append-only audit log: filtered listing and export."),
         (name = "instance", description = "Instance administration (instance admins): settings, mail, encryption keys."),
+        (name = "servers", description = "The server pool: servers enrolled with join tokens, their health (facts, metrics, events), join tokens. Reads need `instance:servers` or an org-level `server:read`; changes need `instance:servers`."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
-    components(schemas(Problem, ErrorCodeSchema, FieldErrorSchema, jobs::JobStreamMessage)),
+    components(schemas(
+        Problem,
+        ErrorCodeSchema,
+        FieldErrorSchema,
+        jobs::JobStreamMessage,
+        audit::ExportFormat
+    )),
 )]
 struct ApiDoc;
 
@@ -142,6 +151,8 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(me::permission_catalog))
         .routes(routes!(orgs::list_orgs, orgs::create_org))
         .routes(routes!(orgs::get_org, orgs::update_org, orgs::delete_org))
+        .routes(routes!(orgs::list_instance_orgs))
+        .routes(routes!(orgs::set_default_org))
         .routes(routes!(projects::list_projects, projects::create_project))
         .routes(routes!(
             projects::get_project,
@@ -181,6 +192,24 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(instance::test_mail))
         .routes(routes!(instance::rotate_keys))
+        .routes(routes!(servers::list_servers))
+        .routes(routes!(
+            servers::get_server,
+            servers::update_server,
+            servers::remove_server
+        ))
+        .routes(routes!(servers::server_metrics))
+        .routes(routes!(servers::server_events))
+        .routes(routes!(servers::ping_server))
+        .routes(routes!(
+            servers::list_join_tokens,
+            servers::create_join_token
+        ))
+        .routes(routes!(servers::revoke_join_token))
+        .routes(routes!(mesh::get_mesh_settings, mesh::update_mesh_settings))
+        .routes(routes!(mesh::get_server_mesh))
+        .routes(routes!(mesh::rotate_server_mesh_key))
+        .routes(routes!(mesh::get_server_firewall))
 }
 
 fn dev_routes() -> OpenApiRouter<AppState> {
@@ -310,6 +339,8 @@ mod tests {
             "/api/v1/instance/mail",
             "/api/v1/instance/mail/test",
             "/api/v1/instance/keys/rotate",
+            "/api/v1/instance/orgs",
+            "/api/v1/instance/default-org",
             "/api/v1/setup",
             "/api/v1/auth/session",
             "/api/v1/auth/providers",
@@ -345,6 +376,13 @@ mod tests {
             "/api/v1/instance/auth",
             "/api/v1/instance/auth/providers",
             "/api/v1/instance/auth/providers/{provider_id}",
+            "/api/v1/servers",
+            "/api/v1/servers/{server_id}",
+            "/api/v1/servers/{server_id}/metrics",
+            "/api/v1/servers/{server_id}/events",
+            "/api/v1/servers/{server_id}/ping",
+            "/api/v1/join-tokens",
+            "/api/v1/join-tokens/{token_id}",
         ] {
             assert!(spec["paths"].get(p).is_some(), "missing {p}");
         }

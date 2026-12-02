@@ -1,9 +1,9 @@
 #!/bin/sh
 # Real-server installer test over SSH, without publishing anything.
 #
-#   deploy/test/remote.sh <ssh-target> <public-host> <server-image> <web-image> <kubeify-binary>
+#   deploy/test/remote.sh <ssh-target> <public-host> <server-image> <web-image> <kubeify-binary> [<kubeify-agent-binary>]
 #   e.g. deploy/test/remote.sh root@test.example test.example kubeify-server:dev kubeify-web:dev \
-#          target/p1/kubeify-x86_64-unknown-linux-musl
+#          target/p1/kubeify-x86_64-unknown-linux-musl target/p1/kubeify-agent-x86_64-unknown-linux-musl
 #
 # The target must be a DISPOSABLE server you may install Kubeify on (it really
 # installs, repairs, uninstalls and purges). From this machine the script:
@@ -19,14 +19,27 @@
 # (same master key, no new setup token), uninstall --purge, and cleanup of
 # everything it created on the server (containers, images, files, and
 # packages the installer added that were not there before).
+#
+# With the agent binary (Phase 2) it also checks that the installer enrolled
+# the server's own agent, completes first-admin setup through the API,
+# creates a join token through the API and joins a second "server": a
+# privileged systemd container on the test server running install.sh join
+# against the public 443 join endpoint. Then: online with facts and metrics,
+# a ping routed through the command framework, removal (the agent is
+# decommissioned and its certificate refused), `kubeify uninstall` on the
+# node, and the agent identity surviving uninstall/reinstall of the control
+# plane.
 set -eu
 
-[ $# -eq 5 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
+[ $# -eq 5 ] || [ $# -eq 6 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
 SSH_TARGET=$1
 PUBLIC_HOST=$2
 SERVER_IMAGE=$3
 WEB_IMAGE=$4
 BIN=$5
+AGENT_BIN=${6:-}
+NODE=kubeify-remote-node
+NODE_IMAGE=mirror.gcr.io/library/debian:13
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK="$ROOT/target/remote-test"
 R=/root/kubeify-remote-test
@@ -44,7 +57,8 @@ cleanup_remote() {
   # shellcheck disable=SC2016 # expanded remotely
   on "R=$R REG=$REG REGISTRY_IMAGE=$REGISTRY_IMAGE sh -s" <<'EOF' || true
 /usr/local/bin/kubeify uninstall --yes --purge >/dev/null 2>&1 || true
-docker rm -f -v kubeify-remote-test-registry >/dev/null 2>&1 || true
+docker rm -f -v kubeify-remote-test-registry kubeify-remote-node >/dev/null 2>&1 || true
+if [ -f "$R/node-image-pulled" ]; then docker rmi mirror.gcr.io/library/debian:13 >/dev/null 2>&1 || true; fi
 for img in $(cat "$R/images-created" 2>/dev/null); do docker rmi "$img" >/dev/null 2>&1 || true; done
 if [ -f "$R/packages-before" ]; then
   added=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort | comm -13 "$R/packages-before" -)
@@ -83,13 +97,14 @@ echo "server image $SERVER_DIGEST, web image $WEB_DIGEST"
 REL="$WORK/mirror/download/v$VERSION"
 mkdir -p "$REL"
 cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
+if [ -n "$AGENT_BIN" ]; then cp "$AGENT_BIN" "$REL/kubeify-agent-x86_64-unknown-linux-musl"; fi
 cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
 (cd "$ROOT" && cargo xtask release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
   --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
   --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
 (cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
   cargo xtask sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
-(cd "$REL" && sha256sum kubeify-x86_64-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
+(cd "$REL" && sha256sum kubeify-*-unknown-linux-musl install.sh manifest.json manifest.json.minisig >SHA256SUMS)
 tar -C "$WORK" -czf - mirror key/minisign.pub | on "tar -C $R -xzf -"
 scp -q "$BIN" "$SSH_TARGET:$R/kubeify"
 
@@ -131,14 +146,88 @@ SERVED=$(echo | openssl s_client -connect "$PUBLIC_HOST:$PORT" -servername "$PUB
 [ "$SERVED" = "$FP" ] || fail "served certificate $SERVED != printed $FP"
 echo "served certificate fingerprint matches: $FP"
 
-say "listening sockets on the server (only 22 and $PORT may be public)"
-on "ss -ltnH" | tee "$WORK/ss.out"
-PUBLIC=$(awk '{print $4}' "$WORK/ss.out" | grep -vE '^(127\.|\[::1\]|\[::ffff:127\.)' | sed 's/.*://' | sort -un | tr '\n' ' ')
-echo "public TCP ports: $PUBLIC"
-for p in $PUBLIC; do
-  case $p in 22 | "$PORT") ;; 5000) fail "the test registry must listen on loopback only" ;; *) fail "unexpected public port $p" ;; esac
-done
+check_ports() {
+  say "listening sockets on the server (only 22, $PORT and the 443 join endpoint may be public)"
+  on "ss -ltnpH" | tee "$WORK/ss.out"
+  PUBLIC=$(awk '{print $4}' "$WORK/ss.out" | grep -vE '^(127\.|\[::1\]|\[::ffff:127\.)' | sed 's/.*://' | sort -un | tr '\n' ' ')
+  echo "public TCP ports: $PUBLIC"
+  for p in $PUBLIC; do
+    case $p in 22 | "$PORT" | 443) ;; 5000) fail "the test registry must listen on loopback only" ;; *) fail "unexpected public port $p" ;; esac
+  done
+}
+check_ports
 on /usr/local/bin/kubeify status
+
+if [ -n "$AGENT_BIN" ]; then
+  BASE="https://$PUBLIC_HOST:$PORT"
+  JAR="$WORK/cookies"
+  api() { # <method> <path> [json] -> body; fails on HTTP errors
+    csrf=$(awk '$6 ~ /kubeify_csrf$/ {print $7}' "$JAR" 2>/dev/null | tail -n 1)
+    curl -fsS --cacert "$WORK/ca.pem" -b "$JAR" -c "$JAR" -X "$1" \
+      -H "Origin: $BASE" -H "X-CSRF-Token: ${csrf:-none}" -H 'Content-Type: application/json' \
+      ${3:+--data "$3"} "$BASE/api/v1$2"
+  }
+  # JSON from stdin through Python (no jq needed on this machine).
+  py() { python3 -c "import json, sys; d = json.load(sys.stdin); $1"; }
+  wait_for() { # <description> <seconds> <command...>
+    what=$1; n=$2; shift 2; i=0
+    until "$@"; do
+      i=$((i + 1)); [ "$i" -lt "$n" ] || fail "timed out waiting for $what"; sleep 1
+    done
+  }
+
+  say "the installer enrolled this server's own agent"
+  on "systemctl is-active kubeify-agent && kubeify-agent status && kubeify-agent self-check"
+  on "stat -c '%a %U %n' /etc/kubeify-agent /etc/kubeify-agent/identity /etc/kubeify-agent/identity/node.key /etc/kubeify-agent/agent.toml"
+  [ "$(on stat -c %a /etc/kubeify-agent/identity/node.key)" = 600 ] || fail "node key must be 0600"
+
+  say "first-admin setup through the API (session cookie + CSRF)"
+  api POST /setup "{\"token\":\"$TOKEN\",\"email\":\"owner@example.com\",\"password\":\"correct horse battery staple 1\",\"display_name\":\"Owner\",\"org_name\":\"Test\"}" >/dev/null
+  cp_online() { api GET /servers | py "sys.exit(0 if len([s for s in d if s['is_control_plane'] and s['status'] == 'online' and s['facts'] and s['metrics']]) == 1 else 1)"; }
+  wait_for "the control-plane server online with facts and metrics" 90 cp_online
+  api GET /servers | py "[print(s['name'], s['status'], 'control-plane' if s['is_control_plane'] else '-', '|', s['facts']['os']['pretty_name'], s['facts']['os']['kernel'], '| docker', s['facts']['docker']['version'], '| cpu %', s['metrics']['cpu_percent'], '| mem', s['facts']['memory_total_bytes'], '| cert until', s['cert_not_after']) for s in d]"
+  CP_ID=$(api GET /servers | py "print([s['id'] for s in d if s['is_control_plane']][0])")
+
+  say "join token through the API and a second server (privileged systemd container on the test server)"
+  api POST /join-tokens '{"server_name":"node-2","labels":{"role":"builder"}}' >"$WORK/join.json"
+  py "print('expires_at', d['expires_at'], '| ca', d['ca_fingerprint'], '| join', d['join_address']); print(d['command'].replace(d['secret'], 'kbj1_[redacted]'))" <"$WORK/join.json"
+  NODE_TOKEN=$(py "print(d['secret'])" <"$WORK/join.json")
+  py "print(d['command'])" <"$WORK/join.json" | grep -q "join --token '$NODE_TOKEN' --server '$PUBLIC_HOST:443'" \
+    || fail "the join command does not carry the token and the 443 join address"
+  on "{ docker image inspect $NODE_IMAGE >/dev/null 2>&1 || { docker pull -q $NODE_IMAGE >/dev/null && touch $R/node-image-pulled; }; } && docker run -d --name $NODE --privileged --cgroupns=host \
+    -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock $NODE_IMAGE \
+    sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv curl ca-certificates >/dev/null && exec /sbin/init' >/dev/null"
+  wait_for "systemd in the node container" 180 on "docker exec $NODE test -d /run/systemd/system"
+  on "docker cp $R/mirror $NODE:/mirror && docker cp $R/key $NODE:/key"
+  # Exactly the dashboard's command, with the release source pointed at the test mirror.
+  on "docker exec -e KUBEIFY_DOWNLOAD_URL=file:///mirror -e KUBEIFY_NO_COSIGN=1 $NODE \
+    sh /mirror/download/v$VERSION/install.sh --version $VERSION join --token '$NODE_TOKEN' \
+    --server '$PUBLIC_HOST:443' --dev-trust-key /key/minisign.pub" | tee "$WORK/join.out"
+  grep -q "joined Kubeify as node-2" "$WORK/join.out" || fail "join did not report success"
+  node_online() { api GET /servers | py "sys.exit(0 if len([s for s in d if s['name'] == 'node-2' and s['status'] == 'online' and s['facts']]) == 1 else 1)"; }
+  wait_for "node-2 online" 60 node_online
+  NODE_ID=$(api GET /servers | py "print([s['id'] for s in d if s['name'] == 'node-2'][0])")
+  api GET "/servers/$NODE_ID" | py "print(d['name'], d['status'], d['labels'], '| from', d['enrolled_from'], '|', d['facts']['os']['pretty_name'], '| docker', d['facts']['docker']['state'])"
+  api POST "/servers/$NODE_ID/ping" '{}' | py "print('ping', d)"
+  api GET "/servers/$CP_ID/events" | py "[print(e['at'], e['kind'], '-', e['message']) for e in d]"
+  on "docker exec $NODE sh -c 'systemctl is-active kubeify-agent && kubeify-agent status && stat -c \"%a %n\" /etc/kubeify-agent/identity/node.key'"
+  # Re-running join on a joined server changes nothing.
+  on "docker exec -e KUBEIFY_DOWNLOAD_URL=file:///mirror $NODE kubeify join --token '$NODE_TOKEN' --dev-trust-key /key/minisign.pub" | grep -q "Nothing to do" \
+    || fail "a second join was not a no-op"
+  check_ports
+
+  say "removing node-2 revokes it: the agent is decommissioned and stays stopped"
+  api DELETE "/servers/$NODE_ID" '{"confirm":"node-2"}' >/dev/null
+  wait_for "the node agent to stop" 30 on "docker exec $NODE sh -c '! systemctl is-active --quiet kubeify-agent'"
+  on "docker exec $NODE kubeify-agent status" | tee "$WORK/node-status.out"
+  grep -q "Decommissioned" "$WORK/node-status.out" || fail "the node agent was not decommissioned"
+  on "docker exec $NODE test ! -e /etc/kubeify-agent/identity/node.key" || fail "the node identity was not deleted"
+  on "docker exec $NODE kubeify uninstall --yes" | tail -n 3
+  on "docker exec $NODE sh -c 'test ! -e /usr/local/bin/kubeify-agent && test ! -e /etc/kubeify-agent && test ! -e /etc/systemd/system/kubeify-agent.service'" \
+    || fail "kubeify uninstall left agent files on the node"
+  on "docker rm -f $NODE >/dev/null"
+  api GET '/instance/audit?limit=100' | py "[print(e['action']) for e in d['items']]" | sort | uniq -c | grep -E 'server\.' || fail "no server audit events"
+fi
 
 say "re-run is a no-op"
 on "env $ENV /usr/local/bin/kubeify install $FLAGS --yes" | tee "$WORK/again.out"
@@ -149,6 +238,11 @@ on "/usr/local/bin/kubeify uninstall --yes"
 on "docker volume inspect kubeify-postgres-data >/dev/null && test -f /etc/kubeify/secrets/master-key" || fail "data removed without --purge"
 on "env $ENV /usr/local/bin/kubeify install $FLAGS --yes" | tee "$WORK/reinstall.out"
 grep -q "kubeify_setup_" "$WORK/reinstall.out" && fail "reinstall printed a new setup token"
+if [ -n "$AGENT_BIN" ]; then
+  say "the control-plane host's agent kept its identity across uninstall/reinstall"
+  same_cp() { api GET /servers | CP_ID=$CP_ID py "import os; c = [s for s in d if s['is_control_plane']]; sys.exit(0 if len(c) == 1 and c[0]['id'] == os.environ['CP_ID'] and c[0]['status'] == 'online' else 1)"; }
+  wait_for "the same control-plane server online again" 60 same_cp
+fi
 [ "$(on sha256sum /etc/kubeify/secrets/master-key)" = "$MK1" ] || fail "master key changed on reinstall"
 curl -fsS --cacert "$WORK/ca.pem" "https://$PUBLIC_HOST:$PORT/api/v1/ready" >/dev/null || fail "not ready after reinstall"
 

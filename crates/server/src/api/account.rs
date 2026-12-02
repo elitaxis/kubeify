@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
-use kubeify_core::authz::{InstancePermission, Permission};
+use kubeify_core::authz::{InstancePermission, Permission, PermissionSet};
 use kubeify_core::validate::DisplayName;
 use kubeify_core::{
     ApiTokenId, Error as CoreError, ErrorCode, IdentityId, PasskeyId, SecretString, SessionId,
@@ -1145,16 +1145,23 @@ pub struct RevokeAllRequest {
     /// Keep this session (default true).
     #[serde(default)]
     pub keep_current: Option<bool>,
+    /// Also revoke every live API token (default false; the dashboard
+    /// offers it checked).
+    #[serde(default)]
+    pub revoke_tokens: Option<bool>,
 }
 
-/// How many sessions were ended.
+/// How many sessions (and API tokens) were ended.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RevokedCount {
     /// Sessions revoked.
     pub revoked: u64,
+    /// API tokens revoked (`0` unless `revoke_tokens` was set).
+    pub tokens_revoked: u64,
 }
 
-/// Signs out every session (optionally keeping this one).
+/// Signs out every session (optionally keeping this one), and optionally
+/// revokes every API token too.
 #[utoipa::path(
     post, path = "/api/v1/me/sessions/revoke-all", tag = "account", operation_id = "revokeAllSessions",
     request_body = RevokeAllRequest,
@@ -1175,12 +1182,23 @@ pub async fn revoke_all_sessions(
         "sign_out_everywhere",
     )
     .await?;
+    let tokens_revoked = if req.revoke_tokens.unwrap_or(false) {
+        db::revoke_user_api_tokens(m.conn(), user.id).await?
+    } else {
+        0
+    };
     m.commit(
-        AuditEntry::new("auth.sessions_revoke_all", user_target(&user))
-            .metadata(json!({"revoked": revoked, "kept_current": keep})),
+        AuditEntry::new("auth.sessions_revoke_all", user_target(&user)).metadata(json!({
+            "revoked": revoked,
+            "kept_current": keep,
+            "tokens_revoked": tokens_revoked,
+        })),
     )
     .await?;
-    let body = Json(RevokedCount { revoked });
+    let body = Json(RevokedCount {
+        revoked,
+        tokens_revoked,
+    });
     Ok(if keep {
         body.into_response()
     } else {
@@ -1275,6 +1293,14 @@ pub struct CreateTokenRequest {
     pub instance_permissions: Vec<String>,
     /// Lifetime in days (1–365).
     pub expires_in_days: u32,
+    /// Re-authentication: the current password (not needed within 10
+    /// minutes of signing in).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub current_password: Option<SecretString>,
+    /// Re-authentication: a current TOTP code.
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 /// A new token: `token` is shown once.
@@ -1287,22 +1313,46 @@ pub struct CreatedToken {
     pub details: ApiTokenView,
 }
 
-/// Creates a scoped, expiring API token (shown once). The user is
-/// notified by email.
+/// Creates a scoped, expiring API token (shown once). Needs
+/// re-authentication (current password or TOTP code, or a sign-in within
+/// the last 10 minutes), and only permissions the caller holds somewhere
+/// (org permissions) or as an instance admin. The user is notified by
+/// email.
 #[utoipa::path(
     post, path = "/api/v1/me/tokens", tag = "account", operation_id = "createApiToken",
     request_body = CreateTokenRequest,
     responses(
         (status = 201, description = "Created.", body = CreatedToken),
-        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Re-authentication failed or required.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input (including `permission_not_held`).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn create_token(
     State(state): State<AppState>,
-    SessionCaller { caller, .. }: SessionCaller,
+    SessionCaller { caller, session }: SessionCaller,
     ApiJson(req): ApiJson<CreateTokenRequest>,
 ) -> Result<Response, ApiError> {
     let user = me(&state, &caller).await?;
+    // A token outlives the session: minting one is a credential change.
+    login::reauthenticate(
+        &state,
+        &user,
+        &session,
+        &Reauth {
+            current_password: req.current_password.clone(),
+            totp_code: req.totp_code.clone(),
+        },
+        &caller.meta,
+    )
+    .await?;
+    // No escalation: a token may only carry org permissions the user holds
+    // in at least one grant (it is further intersected with the user's
+    // grants at every check).
+    let held = caller
+        .actor
+        .grants()
+        .iter()
+        .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions));
     let mut fields = Fields::default();
     let name = req.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
@@ -1315,6 +1365,14 @@ pub async fn create_token(
     let mut perms: Vec<String> = Vec::new();
     for (i, p) in req.permissions.iter().enumerate() {
         match p.parse::<Permission>() {
+            Ok(p) if !held.contains(p) => fields.push(
+                &format!("permissions/{i}"),
+                "permission_not_held",
+                format!(
+                    "you do not hold '{}' in any organization, project or environment",
+                    p.as_str()
+                ),
+            ),
             Ok(p) if !perms.iter().any(|x| x == p.as_str()) => perms.push(p.as_str().to_owned()),
             Ok(_) => {}
             Err(_) => fields.push(

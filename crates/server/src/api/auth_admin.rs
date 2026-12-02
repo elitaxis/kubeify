@@ -488,20 +488,35 @@ pub async fn update_provider(
         .ok_or_else(|| CoreError::internal(std::io::Error::other("provider vanished")))?;
     let after = provider_view(&state, &saved)
         .ok_or_else(|| CoreError::internal(std::io::Error::other("bad provider kind")))?;
-    m.commit(
+    // Disabling the provider or changing its group rules takes effect on
+    // the memberships it manages now, not at each member's next sign-in.
+    let (mapping, reason) = if next.enabled {
+        (
+            oauth::MappingState::Active(kind, &settings),
+            "mapping_changed",
+        )
+    } else {
+        (oauth::MappingState::Gone, "provider_disabled")
+    };
+    let synced =
+        oauth::reconcile_managed_memberships(m.conn(), current.id, &next.slug, mapping, reason)
+            .await?;
+    let mut entries = vec![
         AuditEntry::new(
             "instance.auth_provider_update",
             AuditTarget::instance("auth_provider", Some(current.id.to_string()), &next.slug),
         )
         .diff(before.as_ref(), Some(&after))
-        .metadata(serde_json::json!({"rekeyed": rekeyed})),
-    )
-    .await?;
+        .metadata(serde_json::json!({"rekeyed": rekeyed, "memberships_synced": synced.len()})),
+    ];
+    entries.extend(synced);
+    m.commit_many(entries).await?;
     Ok(Json(after))
 }
 
-/// Deletes a sign-in provider and unlinks every identity linked through
-/// it. Type the provider's slug to confirm.
+/// Deletes a sign-in provider, unlinks every identity linked through it
+/// and removes the memberships its group mapping created. Type the
+/// provider's slug to confirm.
 #[utoipa::path(
     delete, path = "/api/v1/instance/auth/providers/{provider_id}", tag = "instance", operation_id = "deleteAuthProvider",
     params(("provider_id" = Uuid, Path, description = "Provider.")),
@@ -522,11 +537,26 @@ pub async fn delete_provider(
     let current = load(&state, id).await?;
     check_confirm(&req.confirm, &current.slug)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    db::delete_provider(m.conn(), current.id).await?;
-    m.commit(AuditEntry::new(
-        "instance.auth_provider_delete",
-        AuditTarget::instance("auth_provider", Some(current.id.to_string()), &current.slug),
-    ))
+    // In the same transaction: grants that only the mapping justified must
+    // not outlive it (the foreign key alone would turn them into manual
+    // memberships).
+    let removed = oauth::reconcile_managed_memberships(
+        m.conn(),
+        current.id,
+        &current.slug,
+        oauth::MappingState::Gone,
+        "provider_deleted",
+    )
     .await?;
+    db::delete_provider(m.conn(), current.id).await?;
+    let mut entries = vec![
+        AuditEntry::new(
+            "instance.auth_provider_delete",
+            AuditTarget::instance("auth_provider", Some(current.id.to_string()), &current.slug),
+        )
+        .metadata(serde_json::json!({"memberships_removed": removed.len()})),
+    ];
+    entries.extend(removed);
+    m.commit_many(entries).await?;
     Ok(StatusCode::NO_CONTENT)
 }

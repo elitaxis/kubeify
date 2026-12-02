@@ -18,6 +18,10 @@
 //! - [`secrets`]: envelope encryption (master key → data keys → secrets).
 //! - [`mail`]: mail providers (SMTP, Resend), templates and the send job.
 //! - [`tenancy`]: first-owner bootstrap, invite acceptance, purges.
+//! - [`ca`]: the internal Kubeify CA (root, intermediate, node and listener
+//!   certificates).
+//! - [`agents`]: enrollment, the agent mTLS control channel, command
+//!   routing across instances, server health.
 
 // Panic isolation (CatchPanicLayer for HTTP handlers, per-task isolation in
 // the job worker) needs unwinding; with `panic = "abort"` one panicking
@@ -29,10 +33,12 @@ compile_error!(
 );
 
 pub mod actor;
+pub mod agents;
 pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod build_info;
+pub mod ca;
 pub mod config;
 pub mod error;
 pub mod events;

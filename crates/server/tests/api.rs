@@ -787,10 +787,15 @@ async fn websocket_rejects_cross_origin_handshakes() {
         req
     };
 
+    // Same host and port as the request but plain HTTP: the Host header
+    // carries no scheme, so this is not the (HTTPS) dashboard's origin.
+    let http_host_origin = format!("http://{}", s.local_addr());
     for bad in [
         "https://evil.example",
         "null",
         "https://panel.example.com:8443",
+        "http://panel.example.com",
+        http_host_origin.as_str(),
     ] {
         match tokio_tungstenite::connect_async(with_origin(Some(bad))).await {
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
@@ -799,11 +804,11 @@ async fn websocket_rejects_cross_origin_handshakes() {
             other => panic!("{bad}: expected HTTP 403, got {other:?}"),
         }
     }
-    let host_origin = format!("http://{}", s.local_addr());
+    let https_host_origin = format!("https://{}", s.local_addr());
     for good in [
         None,
         Some("https://panel.example.com"),
-        Some(host_origin.as_str()),
+        Some(https_host_origin.as_str()),
     ] {
         let (mut ws, _) = tokio_tungstenite::connect_async(with_origin(good))
             .await
@@ -811,6 +816,31 @@ async fn websocket_rejects_cross_origin_handshakes() {
         let first = ws.next().await.unwrap().unwrap();
         assert!(first.is_text(), "{good:?}");
     }
+    s.shutdown().await;
+
+    // Plain-HTTP development setups (`auth.insecure_cookies`) accept the
+    // http same-origin.
+    let s = start(
+        &db,
+        &[
+            (
+                "KUBEIFY_SERVER_PUBLIC_BASE_URL",
+                "https://panel.example.com",
+            ),
+            ("KUBEIFY_AUTH_INSECURE_COOKIES", "true"),
+        ],
+    )
+    .await;
+    let id = enqueue(&s, json!({"steps": 1, "step_ms": 0})).await;
+    let mut req = format!("ws://{}/api/v1/jobs/{id}/events", s.local_addr())
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "origin",
+        format!("http://{}", s.local_addr()).parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert!(ws.next().await.unwrap().unwrap().is_text());
     s.shutdown().await;
 }
 
