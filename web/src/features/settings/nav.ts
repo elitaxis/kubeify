@@ -30,6 +30,7 @@ export const instanceSettings: SubnavGroup = {
     { href: "/settings/instance" as Route, label: "Sign-in and registration", keywords: ["registration", "2fa", "two-factor", "passkeys"] },
     { href: "/settings/instance/providers" as Route, label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
     { href: "/settings/instance/orgs" as Route, label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
+    { href: "/settings/instance/network" as Route, label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
     { href: "/settings/instance/mail" as Route, label: "Mail", keywords: ["smtp", "resend", "email"] },
     { href: "/settings/instance/keys" as Route, label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
     { href: "/settings/instance/audit" as Route, label: "Instance audit log", keywords: ["history", "events"] },

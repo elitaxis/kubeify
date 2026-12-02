@@ -119,6 +119,10 @@
   min-width: 0;
 }
 
+.blocks > * {
+  min-width: 0;
+}
+
 .usage {
   display: grid;
   border-top: 1px solid var(--color-border);
@@ -206,4 +210,11 @@
   .usageRow {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.peer {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }

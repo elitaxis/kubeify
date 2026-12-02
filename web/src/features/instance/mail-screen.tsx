@@ -20,7 +20,7 @@ import type { MailProviderKind, MailSettingsView, SmtpSecurity } from "@/lib/api
 import { setCached, useApi } from "@/lib/data"
 import { useSignedInUser } from "@/lib/session"
 import styles from "@/features/shared/screens.module.css"
-import instanceStyles from "./instance.module.css"
+import { WriteOnly } from "./write-only"
 
 const trail = [{ label: "Settings", href: "/settings" as Route }]
 
@@ -34,21 +34,6 @@ export function MailScreen() {
         </RequireInstanceAdmin>
       </SettingsBody>
     </>
-  )
-}
-
-function WriteOnly({ label, isSet, editing, onEdit, children }: { label: string; isSet: boolean; editing: boolean; onEdit: () => void; children: React.ReactNode }) {
-  if (editing || !isSet) return <>{children}</>
-  return (
-    <div className={instanceStyles.secret}>
-      <span className={instanceStyles.secretLabel}>{label}</span>
-      <span className={instanceStyles.secretValue}>
-        <Status tone="success" label="Set" />
-        <Button size="sm" onClick={onEdit}>
-          Replace
-        </Button>
-      </span>
-    </div>
   )
 }
 

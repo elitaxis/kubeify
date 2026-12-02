@@ -60,3 +60,18 @@
     grid-column: 1;
   }
 }
+
+.interval {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+}
+
+.interval > :first-child {
+  width: 10rem;
+}
+
+.interval > :last-child {
+  align-self: flex-end;
+}

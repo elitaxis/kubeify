@@ -16,13 +16,12 @@ import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { PingResult, Server, ServerEvent, ServerMetrics } from "@/lib/api/types"
+import type { PingResult, RotationRequested, Server, ServerEvent, ServerFirewall, ServerMesh, ServerMetrics } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi, useNow, usePolling } from "@/lib/data"
 import shared from "@/features/shared/screens.module.css"
 import { MANAGE_REASON, useServerAccess } from "./access"
 import { labelsFromText } from "./add-server-dialog"
 import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } from "./model"
-import type { ServerFirewall, ServerMesh } from "./network"
 import { UpdatedAgo } from "./parts"
 import { ServerOverview } from "./server-overview"
 import styles from "./servers.module.css"
@@ -189,6 +188,15 @@ function OverviewTab({ server, canManage, now }: { server: Server; canManage: bo
       mesh={meshKey ? mesh : undefined}
       firewall={firewallKey ? firewall : undefined}
       onPing={live ? () => api.post<PingResult>(`/servers/${server.id}/ping`) : undefined}
+      onRotateKey={
+        meshKey
+          ? async () => {
+              await api.post<RotationRequested>(`/servers/${server.id}/mesh/rotate`)
+              notify.success(`Key rotation requested for ${server.name}`)
+              await mesh.reload()
+            }
+          : undefined
+      }
     />
   )
 }

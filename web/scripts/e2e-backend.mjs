@@ -120,6 +120,8 @@ export async function start() {
     KUBEIFY_LOG_FORMAT: "pretty",
     KUBEIFY_LOG_LEVEL: "info",
     KUBEIFY_TELEMETRY_METRICS: "false",
+    // The installer defaults to the built-in WireGuard mesh; recorded on first start.
+    KUBEIFY_AGENT_MESH_PROVIDER: "wireguard",
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })
   child.unref()

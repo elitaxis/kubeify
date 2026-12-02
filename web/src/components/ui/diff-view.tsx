@@ -11,8 +11,8 @@ interface DiffLine {
 
 // Longest-common-subsequence line diff; config files here are short, so O(n·m) is fine.
 export function diffLines(before: string, after: string): DiffLine[] {
-  const a = before.split("\n")
-  const b = after.split("\n")
+  const a = before === "" ? [] : before.split("\n")
+  const b = after === "" ? [] : after.split("\n")
   const table: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0))
   for (let i = a.length - 1; i >= 0; i--) {
     for (let j = b.length - 1; j >= 0; j--) {
