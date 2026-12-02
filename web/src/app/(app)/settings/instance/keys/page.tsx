@@ -1,5 +1,5 @@
 import type { Metadata } from "next"
-import { KeysScreen } from "@/features/instance/mail-screen"
+import { KeysScreen } from "@/features/instance/keys-screen"
 
 export const metadata: Metadata = { title: "Encryption keys" }
 

@@ -20,12 +20,12 @@ import type { CreatedInvite, Invite, ItemList, Membership, ProjectDetail, Role }
 import { invalidate, useApi } from "@/lib/data"
 import { formatRelative, plural } from "@/lib/format"
 import { useSignedInUser } from "@/lib/session"
-import { useWorkspace } from "@/lib/workspace"
+import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "@/features/shared/screens.module.css"
 import { ScopeLabel, scopeSortKey } from "./scope"
 import { SettingsBody } from "./settings-body"
 
-type Dialog = { kind: "invite" } | { kind: "role"; membership: Membership } | { kind: "remove"; membership: Membership } | null
+type MemberDialog = { kind: "role"; membership: Membership } | { kind: "remove"; membership: Membership } | null
 
 const skippedReasons: Record<string, string> = {
   "mail is not configured": "Mail isn’t set up on this instance, so the invite wasn’t emailed.",
@@ -33,64 +33,17 @@ const skippedReasons: Record<string, string> = {
 }
 
 export function MembersScreen() {
-  const me = useSignedInUser()
   const { org, permissions } = useWorkspace()
   const orgId = org?.id
   const members = useApi<ItemList<Membership>>(orgId ? `/orgs/${orgId}/members` : null)
   const canManage = permissions.can("member:manage")
   const invites = useApi<ItemList<Invite>>(orgId && canManage ? `/orgs/${orgId}/invites` : null)
   const roles = useApi<ItemList<Role>>(orgId ? `/orgs/${orgId}/roles` : null)
-  const [dialog, setDialog] = useState<Dialog>(null)
+  const [inviting, setInviting] = useState(false)
 
   const pending = (invites.data?.items ?? []).filter((invite) => invite.status === "pending")
   const roleName = (id: string) => roles.data?.items.find((role) => role.id === id)?.name ?? "Role"
   const people = new Set((members.data?.items ?? []).map((item) => item.user.id)).size
-
-  const columns = useMemo<Column<Membership>[]>(
-    () => [
-      {
-        key: "member",
-        header: "Member",
-        cell: (row) => (
-          <StackedCell
-            primary={
-              <>
-                {row.user.display_name || row.user.email}
-                {row.user.id === me.id ? <span className={styles.faint}> (you)</span> : null}
-              </>
-            }
-            secondary={row.user.email}
-          />
-        ),
-        sortValue: (row) => row.user.display_name || row.user.email,
-      },
-      { key: "role", header: "Role", cell: (row) => row.role_name, sortValue: (row) => row.role_name },
-      { key: "scope", header: "Scope", cell: (row) => <ScopeLabel scope={row.scope} />, sortValue: (row) => scopeSortKey(row.scope), muted: true, hideOnNarrow: true },
-      {
-        key: "status",
-        header: "Status",
-        cell: (row) => (row.user.status === "active" ? <Status tone="success" label="Active" /> : <Status tone="idle" label={row.user.status === "disabled" ? "Disabled" : row.user.status} />),
-        hideOnNarrow: true,
-      },
-      {
-        key: "actions",
-        header: "",
-        align: "end",
-        width: "3rem",
-        cell: (row) =>
-          canManage ? (
-            <ActionMenu
-              label={`Actions for ${row.user.email}`}
-              items={[
-                { id: "role", label: "Change role", onSelect: () => setDialog({ kind: "role", membership: row }) },
-                { id: "remove", label: row.user.id === me.id ? "Leave" : "Remove", danger: true, separated: true, onSelect: () => setDialog({ kind: "remove", membership: row }) },
-              ]}
-            />
-          ) : null,
-      },
-    ],
-    [canManage, me.id],
-  )
 
   const inviteColumns: Column<Invite>[] = [
     { key: "email", header: "Email", cell: (row) => row.email, sortValue: (row) => row.email },
@@ -137,7 +90,7 @@ export function MembersScreen() {
         }
         actions={
           canManage ? (
-            <Button variant="primary" onClick={() => setDialog({ kind: "invite" })}>
+            <Button variant="primary" onClick={() => setInviting(true)}>
               <UserPlus aria-hidden="true" />
               Invite member
             </Button>
@@ -147,16 +100,9 @@ export function MembersScreen() {
       <SettingsBody>
         {members.error ? (
           <LoadError error={members.error} onRetry={() => members.reload()} what="members" />
-        ) : (
-          <DataTable
-            label="Members"
-            columns={columns}
-            rows={members.data?.items ?? []}
-            rowKey={(row) => row.id}
-            loading={!members.data}
-            defaultSort={{ key: "member", direction: "ascending" }}
-          />
-        )}
+        ) : orgId ? (
+          <MembershipTable label="Members" orgId={orgId} memberships={members.data?.items} roles={roles.data?.items ?? []} />
+        ) : null}
         {canManage ? (
           <Section id="invites" title="Pending invites" description={pending.length ? String(pending.length) : undefined}>
             {invites.error ? (
@@ -168,40 +114,131 @@ export function MembersScreen() {
         ) : null}
       </SettingsBody>
       {orgId ? (
-        <>
-          <InviteDialog
-            orgId={orgId}
-            roles={roles.data?.items ?? []}
-            canGrantOwner={permissions.can("owner:manage")}
-            open={dialog?.kind === "invite"}
-            onOpenChange={(open) => setDialog(open ? { kind: "invite" } : null)}
-            onCreated={() => invites.reload()}
+        <InviteDialog
+          orgId={orgId}
+          roles={roles.data?.items ?? []}
+          canGrantOwner={permissions.can("owner:manage")}
+          open={inviting}
+          onOpenChange={setInviting}
+          onCreated={() => invites.reload()}
+        />
+      ) : null}
+    </>
+  )
+}
+
+// Who can act on a row depends on the row's scope: a project admin manages that project's members,
+// and everyone can leave (the server still enforces the last-owner rule).
+function MemberActions({ orgId, membership, onSelect }: { orgId: string; membership: Membership; onSelect: (dialog: MemberDialog) => void }) {
+  const me = useSignedInUser()
+  const perms = usePermissions({ orgId, projectId: membership.scope.project_id, environmentId: membership.scope.environment_id })
+  const self = membership.user.id === me.id
+  const canManage = perms.can("member:manage")
+  const items = [
+    ...(canManage ? [{ id: "role", label: "Change role", onSelect: () => onSelect({ kind: "role", membership }) }] : []),
+    ...(canManage || self
+      ? [{ id: "remove", label: self ? leaveLabel(membership) : "Remove", danger: true, separated: canManage, onSelect: () => onSelect({ kind: "remove", membership }) }]
+      : []),
+  ]
+  if (items.length === 0) return null
+  return <ActionMenu label={`Actions for ${membership.user.email}`} items={items} />
+}
+
+function leaveLabel(membership: Membership): string {
+  return membership.scope.type === "org" ? "Leave organization" : membership.scope.type === "project" ? "Leave project" : "Leave environment"
+}
+
+// Memberships with per-row actions; used by Settings → Members and by each project page.
+export function MembershipTable({
+  label,
+  orgId,
+  memberships,
+  roles,
+  empty,
+}: {
+  label: string
+  orgId: string
+  memberships: Membership[] | undefined
+  roles: readonly Role[]
+  empty?: string
+}) {
+  const me = useSignedInUser()
+  const [dialog, setDialog] = useState<MemberDialog>(null)
+  const orgPermissions = usePermissions({ orgId })
+  const columns = useMemo<Column<Membership>[]>(
+    () => [
+      {
+        key: "member",
+        header: "Member",
+        cell: (row) => (
+          <StackedCell
+            primary={
+              <>
+                {row.user.display_name || row.user.email}
+                {row.user.id === me.id ? <span className={styles.faint}> (you)</span> : null}
+              </>
+            }
+            secondary={row.user.email}
           />
-          <ChangeRoleDialog
-            membership={dialog?.kind === "role" ? dialog.membership : null}
-            roles={roles.data?.items ?? []}
-            canGrantOwner={permissions.can("owner:manage")}
-            onClose={() => setDialog(null)}
-            onChanged={() => invalidate(`/orgs/${orgId}/members`, "/me/permissions")}
-          />
-          {dialog?.kind === "remove" ? (
-            <DestructiveConfirm
-              trigger={false}
-              open
-              onOpenChange={(open) => (open ? undefined : setDialog(null))}
-              resourceName={dialog.membership.user.email}
-              resourceKind="member’s email"
-              actionLabel={dialog.membership.user.id === me.id ? "Leave" : "Remove member"}
-              description="They can be invited again later."
-              consequences={[`${dialog.membership.role_name} at ${dialog.membership.scope.type === "org" ? "the organization" : `this ${dialog.membership.scope.type}`} is taken away right away.`, "Their API tokens lose the access this role gave them."]}
-              onConfirm={async () => {
-                await api.delete(`/memberships/${dialog.membership.id}`)
-                notify.success(`Removed ${dialog.membership.user.email}`)
-                await invalidate(`/orgs/${orgId}/members`, "/me/permissions", "/orgs")
-              }}
-            />
-          ) : null}
-        </>
+        ),
+        sortValue: (row) => row.user.display_name || row.user.email,
+      },
+      { key: "role", header: "Role", cell: (row) => row.role_name, sortValue: (row) => row.role_name },
+      { key: "scope", header: "Scope", cell: (row) => <ScopeLabel scope={row.scope} />, sortValue: (row) => scopeSortKey(row.scope), muted: true, hideOnNarrow: true },
+      {
+        key: "status",
+        header: "Status",
+        cell: (row) => (row.user.status === "active" ? <Status tone="success" label="Active" /> : <Status tone="idle" label={row.user.status === "disabled" ? "Disabled" : row.user.status} />),
+        hideOnNarrow: true,
+      },
+      {
+        key: "actions",
+        header: "",
+        align: "end",
+        width: "3rem",
+        cell: (row) => <MemberActions orgId={orgId} membership={row} onSelect={setDialog} />,
+      },
+    ],
+    [me.id, orgId],
+  )
+  const self = dialog?.kind === "remove" && dialog.membership.user.id === me.id
+  return (
+    <>
+      <DataTable
+        label={label}
+        columns={columns}
+        rows={memberships ?? []}
+        rowKey={(row) => row.id}
+        loading={!memberships}
+        empty={empty}
+        defaultSort={{ key: "member", direction: "ascending" }}
+      />
+      <ChangeRoleDialog
+        membership={dialog?.kind === "role" ? dialog.membership : null}
+        roles={roles}
+        canGrantOwner={orgPermissions.can("owner:manage")}
+        onClose={() => setDialog(null)}
+        onChanged={() => invalidate(`/orgs/${orgId}/members`, "/me/permissions")}
+      />
+      {dialog?.kind === "remove" ? (
+        <DestructiveConfirm
+          trigger={false}
+          open
+          onOpenChange={(open) => (open ? undefined : setDialog(null))}
+          resourceName={dialog.membership.user.email}
+          resourceKind={self ? "email" : "member’s email"}
+          actionLabel={self ? leaveLabel(dialog.membership) : "Remove member"}
+          description={self ? "Someone with access will have to invite you again." : "They can be invited again later."}
+          consequences={[
+            `${self ? "Your" : "The"} ${dialog.membership.role_name} role at ${dialog.membership.scope.type === "org" ? "the organization" : `this ${dialog.membership.scope.type}`} is taken away right away.`,
+            self ? "Your API tokens lose the access this role gave them." : "Their API tokens lose the access this role gave them.",
+          ]}
+          onConfirm={async () => {
+            await api.delete(`/memberships/${dialog.membership.id}`)
+            notify.success(self ? "You left" : `Removed ${dialog.membership.user.email}`)
+            await invalidate(`/orgs/${orgId}/members`, "/me/permissions", "/orgs", (key) => key.startsWith(`/orgs/${orgId}/projects`))
+          }}
+        />
       ) : null}
     </>
   )
@@ -211,13 +248,15 @@ function roleOptions(roles: readonly Role[], canGrantOwner: boolean) {
   return roles.filter((role) => canGrantOwner || role.key !== "owner").map((role) => ({ value: role.id, label: role.builtin ? role.name : `${role.name} (custom)` }))
 }
 
-function InviteDialog({
+// `project` pins the invite to one project (or one of its environments): the project page uses it.
+export function InviteDialog({
   orgId,
   roles,
   canGrantOwner,
   open,
   onOpenChange,
   onCreated,
+  project: pinned,
 }: {
   orgId: string
   roles: readonly Role[]
@@ -225,12 +264,13 @@ function InviteDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: () => void
+  project?: { id: string; name: string }
 }) {
   const { projects } = useWorkspace()
   const [email, setEmail] = useState("")
   const [roleId, setRoleId] = useState<string | null>(null)
-  const [scope, setScope] = useState<"org" | "project" | "environment">("org")
-  const [projectId, setProjectId] = useState<string | null>(null)
+  const [scope, setScope] = useState<"org" | "project" | "environment">(pinned ? "project" : "org")
+  const [projectId, setProjectId] = useState<string | null>(pinned?.id ?? null)
   const [environmentId, setEnvironmentId] = useState<string | null>(null)
   const [expires, setExpires] = useState("168")
   const [sendEmail, setSendEmail] = useState(true)
@@ -242,8 +282,8 @@ function InviteDialog({
   const reset = () => {
     setEmail("")
     setRoleId(null)
-    setScope("org")
-    setProjectId(null)
+    setScope(pinned ? "project" : "org")
+    setProjectId(pinned?.id ?? null)
     setEnvironmentId(null)
     setExpires("168")
     setSendEmail(true)
@@ -258,7 +298,7 @@ function InviteDialog({
         if (!next) reset()
         onOpenChange(next)
       }}
-      title={created ? "Invite created" : "Invite member"}
+      title={created ? "Invite created" : pinned ? `Invite to ${pinned.name}` : "Invite member"}
       submitLabel="Create invite"
       footer={created ? <DialogDone /> : undefined}
       onSubmit={async () => {
@@ -325,21 +365,22 @@ function InviteDialog({
           aria-label="Access to"
           value={scope}
           onValueChange={(value) => {
-            setScope(value === "project" || value === "environment" ? value : "org")
+            setScope(value === "project" || value === "environment" ? value : pinned ? "project" : "org")
             setEnvironmentId(null)
           }}
           options={[
-            { value: "org", label: "Whole organization" },
-            { value: "project", label: "One project" },
+            ...(pinned ? [] : [{ value: "org", label: "Whole organization" }]),
+            { value: "project", label: pinned ? "This project" : "One project" },
             { value: "environment", label: "One environment" },
           ]}
         />
       </FormField>
       {scope !== "org" ? (
         <div className={styles.split}>
-          <FormField label="Project" error={errors.project_id}>
+          <FormField label="Project" error={errors.project_id} disabled={Boolean(pinned)}>
             <SelectInput
-              options={projects.map((item) => ({ value: item.id, label: item.name }))}
+              options={pinned ? [{ value: pinned.id, label: pinned.name }] : projects.map((item) => ({ value: item.id, label: item.name }))}
+              disabled={Boolean(pinned)}
               value={projectId}
               onValueChange={(value) => {
                 setProjectId(value)

@@ -31,7 +31,7 @@ export function OrgGeneralScreen() {
 
 function OrgSettings({ org }: { org: Org }) {
   const router = useRouter()
-  const { orgs, permissions, projects } = useWorkspace()
+  const { orgs, permissions, projects, instanceAdmin } = useWorkspace()
   const [name, setName] = useState(org.name)
   const [slug, setSlug] = useState(org.slug)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -40,8 +40,16 @@ function OrgSettings({ org }: { org: Org }) {
   const canDelete = permissions.can("org:delete")
   const dirty = name !== org.name || slug !== org.slug
 
-  const deleteBlocked =
-    orgs.length < 2 ? "This is the only organization. An instance needs at least one." : projects.length > 0 ? `Delete its ${plural(projects.length, "project")} first.` : undefined
+  // Sign-in group mappings grant roles in the default org, so it needs a successor first.
+  const deleteBlocked = org.is_default
+    ? instanceAdmin
+      ? "This is the default organization. Make another organization the default first, under Settings → Organizations."
+      : "This is the default organization. Ask an instance admin to make another organization the default first."
+    : orgs.length < 2
+      ? "This is the only organization. An instance needs at least one."
+      : projects.length > 0
+        ? `Delete its ${plural(projects.length, "project")} first.`
+        : undefined
 
   return (
           <div>

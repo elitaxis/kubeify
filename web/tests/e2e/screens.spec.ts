@@ -82,7 +82,7 @@ test.describe("signed out", () => {
 
   test("an OAuth error lands as a plain sentence", async ({ page }) => {
     await page.goto("/login?error=account_exists")
-    await expect(page.getByRole("main").getByText(/An account with this email exists but its email isn’t verified/)).toBeVisible()
+    await expect(page.getByRole("main").getByText(/An account with this email already exists\. Sign in to it another way/)).toBeVisible()
   })
 
   test("an invite link sends signed-out people to sign-up with the invite", async ({ page }) => {

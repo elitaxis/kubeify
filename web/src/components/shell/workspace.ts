@@ -2,6 +2,8 @@ import type { Route } from "next"
 import type { Tone } from "@/components/ui/status"
 
 export interface WorkspaceProject {
+  // Stable identity (names can repeat across renames); falls back to `href`.
+  id?: string
   name: string
   href: Route
   // Only projects that need a look carry a dot, with a label for screen readers.

@@ -3,8 +3,7 @@
 import type { Route } from "next"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { ConfirmDialog, DestructiveConfirm } from "@/components/ui/dialog"
-import { DataTable } from "@/components/ui/data-table"
+import { DestructiveConfirm } from "@/components/ui/dialog"
 import { FormField, NumberField, Segmented, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
@@ -17,7 +16,7 @@ import { SettingsBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { MailProviderKind, MailSettingsView, RotateKeysResponse, SmtpSecurity } from "@/lib/api/types"
+import type { MailProviderKind, MailSettingsView, SmtpSecurity } from "@/lib/api/types"
 import { setCached, useApi } from "@/lib/data"
 import { useSignedInUser } from "@/lib/session"
 import styles from "@/features/shared/screens.module.css"
@@ -230,58 +229,5 @@ function MailForm({ data, reload }: { data: MailSettingsView; reload: () => Prom
         </Section>
       ) : null}
     </div>
-  )
-}
-
-export function KeysScreen() {
-  const [confirming, setConfirming] = useState(false)
-  const [result, setResult] = useState<RotateKeysResponse | null>(null)
-  return (
-    <>
-      <PageHeader title="Encryption keys" trail={trail} />
-      <SettingsBody>
-        <RequireInstanceAdmin>
-          <Section id="rotate" title="Rotate data keys" description="Stored secrets are encrypted with data keys, which are wrapped by the master key." layout="aside">
-            <div className={instanceStyles.result}>
-              <p className={styles.muted}>Rotating creates new data keys for new writes. Existing secrets stay readable; nothing goes offline.</p>
-              <div>
-                <Button onClick={() => setConfirming(true)}>Rotate keys</Button>
-              </div>
-              {result ? (
-                <DataTable
-                  label="Rotated keys"
-                  dense
-                  rows={result.rotated}
-                  rowKey={(row) => `${row.owner}-${row.version}`}
-                  columns={[
-                    { key: "owner", header: "Key", cell: (row) => row.owner, mono: true },
-                    { key: "version", header: "New version", cell: (row) => row.version, align: "end" },
-                  ]}
-                  empty="No keys needed rotating."
-                />
-              ) : null}
-            </div>
-          </Section>
-          <Section id="master-key" title="Master key" description="Lives on the server, never in the database." layout="aside">
-            <p className={styles.muted}>
-              To replace it, point <span className="mono">secrets.master_key_file</span> at the new key on the host and list the old one in{" "}
-              <span className="mono">secrets.previous_master_key_files</span>.
-            </p>
-          </Section>
-          <ConfirmDialog
-            open={confirming}
-            onOpenChange={setConfirming}
-            title="Rotate data keys?"
-            description="New secrets will use the new keys. Existing secrets keep working. This is recorded in the audit log."
-            confirmLabel="Rotate keys"
-            onConfirm={async () => {
-              const response = await api.post<RotateKeysResponse>("/instance/keys/rotate")
-              setResult(response)
-              notify.success(response.rotated.length === 1 ? "Rotated 1 key" : `Rotated ${response.rotated.length} keys`)
-            }}
-          />
-        </RequireInstanceAdmin>
-      </SettingsBody>
-    </>
   )
 }

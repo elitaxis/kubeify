@@ -34,8 +34,11 @@ const reasonMessages: Record<string, string> = {
   oauth_failed: "The provider didn’t complete the sign-in. Try again.",
   provider_unavailable: "That sign-in provider isn’t available right now.",
   email_missing: "The provider didn’t share an email address.",
+  // Also sent when the provider's emails are only assumed verified, so it never claims why.
   account_exists:
-    "An account with this email exists but its email isn’t verified. Sign in another way, then link this provider in your account.",
+    "An account with this email already exists. Sign in to it another way, then link this provider from your account’s security settings.",
+  default_org:
+    "This is the default organization. Choose another default organization before deleting it.",
   account_disabled: "This account is disabled.",
 }
 

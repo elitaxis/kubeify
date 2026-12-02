@@ -17,6 +17,7 @@ export const orgSettings: SubnavGroup = {
   label: "Organization",
   items: [
     { href: "/settings/org" as Route, label: "General", keywords: ["organization", "name", "slug", "delete"] },
+    // Project- and environment-scoped roles are managed on each project's page.
     { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users"], permission: "member:read" },
     { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
     { href: "/settings/audit" as Route, label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
@@ -28,6 +29,7 @@ export const instanceSettings: SubnavGroup = {
   items: [
     { href: "/settings/instance" as Route, label: "Sign-in and registration", keywords: ["registration", "2fa", "two-factor", "passkeys"] },
     { href: "/settings/instance/providers" as Route, label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
+    { href: "/settings/instance/orgs" as Route, label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
     { href: "/settings/instance/mail" as Route, label: "Mail", keywords: ["smtp", "resend", "email"] },
     { href: "/settings/instance/keys" as Route, label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
     { href: "/settings/instance/audit" as Route, label: "Instance audit log", keywords: ["history", "events"] },

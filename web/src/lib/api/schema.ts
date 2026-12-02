@@ -15,7 +15,8 @@ export interface paths {
         put?: never;
         /**
          * Re-sends the verification email. Always `202` (never reveals whether
-         *     the account exists).
+         *     the account exists). At most 5 per address and 30 per client network
+         *     per hour; requests beyond that are answered the same but send nothing.
          */
         post: operations["resendVerification"];
         delete?: never;
@@ -150,7 +151,9 @@ export interface paths {
         /**
          * Starts sign-in (or linking) with a provider. Sets a short-lived
          *     browser-binding cookie; the browser must then navigate to
-         *     `authorize_url`.
+         *     `authorize_url`. Linking adds a sign-in method, so it needs a session
+         *     and re-authentication (current password or TOTP code, or a sign-in
+         *     within the last 10 minutes), and only that session can complete it.
          */
         post: operations["oauthStart"];
         delete?: never;
@@ -205,7 +208,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Emails a password reset link. Always `202`. */
+        /**
+         * Emails a password reset link. Always `202`. At most 5 per address and
+         *     30 per client network per hour; requests beyond that are answered the
+         *     same but send nothing.
+         */
         post: operations["forgotPassword"];
         delete?: never;
         options?: never;
@@ -223,9 +230,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Sets a new password with a reset token. Signs the user out everywhere
-         *     and clears their sign-in lockout; they then sign in normally (second
-         *     factor included).
+         * Sets a new password with a reset token. Signs the user out everywhere,
+         *     revokes their live API tokens and clears their sign-in lockout; they
+         *     then sign in normally (second factor included).
          */
         post: operations["resetPassword"];
         delete?: never;
@@ -456,14 +463,36 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Deletes a sign-in provider and unlinks every identity linked through
-         *     it. Type the provider's slug to confirm.
+         * Deletes a sign-in provider, unlinks every identity linked through it
+         *     and removes the memberships its group mapping created. Type the
+         *     provider's slug to confirm.
          */
         delete: operations["deleteAuthProvider"];
         options?: never;
         head?: never;
         /** Changes a sign-in provider. */
         patch: operations["updateAuthProvider"];
+        trace?: never;
+    };
+    "/api/v1/instance/default-org": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Makes an organization the default one (`instance:orgs`): the org that
+         *     OIDC group → role mappings apply to. Memberships a mapping created in
+         *     the previous default org are removed.
+         */
+        put: operations["setDefaultOrg"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/instance/keys/rotate": {
@@ -527,6 +556,26 @@ export interface paths {
          *     message).
          */
         post: operations["sendTestMail"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/orgs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists every organization of the instance with its basic metadata
+         *     (`instance:orgs`). Grants no access to the orgs themselves.
+         */
+        get: operations["listInstanceOrgs"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -631,6 +680,44 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/join-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists recent join tokens (newest first, at most 100; `instance:servers`). */
+        get: operations["listJoinTokens"];
+        put?: never;
+        /**
+         * Creates a single-use join token and returns it with the exact command to
+         *     run on the new server (`instance:servers`).
+         */
+        post: operations["createJoinToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/join-tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revokes an unused join token (`instance:servers`). */
+        delete: operations["revokeJoinToken"];
         options?: never;
         head?: never;
         patch?: never;
@@ -865,7 +952,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Signs out every session (optionally keeping this one). */
+        /**
+         * Signs out every session (optionally keeping this one), and optionally
+         *     revokes every API token too.
+         */
         post: operations["revokeAllSessions"];
         delete?: never;
         options?: never;
@@ -901,8 +991,11 @@ export interface paths {
         get: operations["listApiTokens"];
         put?: never;
         /**
-         * Creates a scoped, expiring API token (shown once). The user is
-         *     notified by email.
+         * Creates a scoped, expiring API token (shown once). Needs
+         *     re-authentication (current password or TOTP code, or a sign-in within
+         *     the last 10 minutes), and only permissions the caller holds somewhere
+         *     (org permissions) or as an instance admin. The user is notified by
+         *     email.
          */
         post: operations["createApiToken"];
         delete?: never;
@@ -1018,7 +1111,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Lists the caller's organizations (instance admins see all). */
+        /**
+         * Lists the organizations the caller is a member of (at any scope).
+         *     Being an instance admin grants nothing inside orgs (decision D4), so
+         *     instance admins see only their own memberships here too; the instance
+         *     directory is `GET /instance/orgs`.
+         */
         get: operations["listOrgs"];
         put?: never;
         /**
@@ -1046,7 +1144,8 @@ export interface paths {
         /**
          * Deletes an organization and everything in it (`org:delete`, owners
          *     only). Requires typing the org's slug. Refused while it still has live
-         *     projects and for the last remaining org.
+         *     projects, for the last remaining org, and for the default org unless
+         *     `new_default_org_id` names its successor (`409`, `reason: default_org`).
          */
         delete: operations["deleteOrg"];
         options?: never;
@@ -1287,8 +1386,9 @@ export interface paths {
         /** Fetches a role (built-in: anyone; custom: members of its org). */
         get: operations["getRole"];
         /**
-         * Replaces a custom role (`role:manage`; only permissions you hold). The
-         *     change applies to everyone holding the role.
+         * Replaces a custom role's name, description and permissions
+         *     (`role:manage`; only permissions you hold). The change applies to
+         *     everyone holding the role. The key never changes.
          */
         put: operations["updateRole"];
         post?: never;
@@ -1297,6 +1397,103 @@ export interface paths {
          *     pending invites use it.
          */
         delete: operations["deleteRole"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the server pool (control-plane hosts first). */
+        get: operations["listServers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads one server. */
+        get: operations["getServer"];
+        put?: never;
+        post?: never;
+        /**
+         * Removes a server from the pool (`instance:servers`): its certificate is
+         *     revoked immediately (rejected at the next TLS handshake on every
+         *     control-plane instance), a connected agent is told to delete its
+         *     identity and stop. Type the server's name to confirm. Workloads on the
+         *     server are not touched.
+         */
+        delete: operations["removeServer"];
+        options?: never;
+        head?: never;
+        /** Renames a server or replaces its labels (`instance:servers`). */
+        patch: operations["updateServer"];
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent lifecycle events of a server (newest first). */
+        get: operations["listServerEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Health history of a server (oldest first). */
+        get: operations["getServerMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/ping": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Round trip to the server's agent through whichever control-plane
+         *     instance holds its connection (pool readers; not audited: changes
+         *     nothing).
+         */
+        post: operations["pingServer"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1661,6 +1858,25 @@ export interface components {
              */
             send_email?: boolean;
         };
+        /** @description A new join token. */
+        CreateJoinTokenRequest: {
+            /**
+             * @description Join endpoint the new server dials (`host[:port]`; default
+             *     `agent.join_address`).
+             */
+            join_address?: string | null;
+            /** @description Labels for the server, e.g. `{"role": "builder"}`. */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description Name for the server (default: its host name). */
+            server_name?: string | null;
+            /**
+             * Format: int32
+             * @description Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).
+             */
+            ttl_seconds?: number | null;
+        };
         /** @description Create an organization. */
         CreateOrgRequest: {
             /** @description Display name (1–100 characters). */
@@ -1705,6 +1921,12 @@ export interface components {
         /** @description Create an API token. */
         CreateTokenRequest: {
             /**
+             * Format: password
+             * @description Re-authentication: the current password (not needed within 10
+             *     minutes of signing in).
+             */
+            current_password?: string | null;
+            /**
              * Format: int32
              * @description Lifetime in days (1–365).
              */
@@ -1715,6 +1937,8 @@ export interface components {
             name: string;
             /** @description Org permission strings (see `GET /permissions`). */
             permissions?: string[];
+            /** @description Re-authentication: a current TOTP code. */
+            totp_code?: string | null;
         };
         /** @description A newly created invite. `token` and `accept_url` are shown only once. */
         CreatedInvite: {
@@ -1732,10 +1956,39 @@ export interface components {
             /** @description The single-use token (`kbi_...`). Never shown again. */
             token: string;
         };
+        /**
+         * @description The created token. `token` and `command` contain the secret and are
+         *     shown only once.
+         */
+        CreatedJoinToken: components["schemas"]["JoinToken"] & {
+            /** @description The one-line command to run on the new server as root. */
+            command: string;
+            /** @description The token (`kbj1_...`). Shown once. */
+            secret: string;
+        };
         /** @description A new token: `token` is shown once. */
         CreatedToken: components["schemas"]["ApiTokenView"] & {
             /** @description Send as `Authorization: Bearer <token>`. Shown only now. */
             token: string;
+        };
+        /** @description Choose the default organization. */
+        DefaultOrgRequest: {
+            /**
+             * Format: uuid
+             * @description The org that becomes the default.
+             */
+            org_id: string;
+        };
+        /** @description Delete an organization. */
+        DeleteOrgRequest: {
+            /** @description Must equal the org's slug. */
+            confirm: string;
+            /**
+             * Format: uuid
+             * @description Deleting the default org: the org that becomes the default instead
+             *     (needs `instance:orgs`).
+             */
+            new_default_org_id?: string | null;
         };
         /** @description Request to enqueue a demo job. */
         DemoJobRequest: {
@@ -1756,6 +2009,43 @@ export interface components {
              */
             steps: number;
         };
+        /** @description Docker Engine facts. */
+        DockerFactsView: {
+            /** @description API version. */
+            api_version: string;
+            /** @description containerd version. */
+            containerd_version: string;
+            /**
+             * Format: int32
+             * @description Running containers.
+             */
+            containers_running: number;
+            /**
+             * Format: int32
+             * @description All containers.
+             */
+            containers_total: number;
+            /** @description Why it is not running (no secrets). */
+            error: string;
+            /**
+             * Format: int32
+             * @description Images.
+             */
+            images: number;
+            /** @description Data root. */
+            root_dir: string;
+            /** @description State. */
+            state: components["schemas"]["DockerState"];
+            /** @description Storage driver. */
+            storage_driver: string;
+            /** @description Engine version. */
+            version: string;
+        };
+        /**
+         * @description Docker Engine state.
+         * @enum {string}
+         */
+        DockerState: "running" | "not_responding" | "not_installed" | "unknown";
         /** @description An email address. */
         EmailRequest: {
             /** @description Email. */
@@ -1825,6 +2115,11 @@ export interface components {
          * @enum {string}
          */
         ErrorCode: "invalid_input" | "not_found" | "already_exists" | "conflict" | "unauthenticated" | "permission_denied" | "policy_violation" | "precondition_failed" | "rate_limited" | "cancelled" | "timeout" | "unavailable" | "internal";
+        /**
+         * @description Export format.
+         * @enum {string}
+         */
+        ExportFormat: "ndjson" | "csv";
         /** @description OpenAPI schema of [`FieldError`]. */
         FieldError: {
             /** @description Stable machine code of the failure. */
@@ -1857,6 +2152,53 @@ export interface components {
              * @example ok
              */
             status: string;
+        };
+        /** @description Host facts collected by the agent (`host_facts` command). */
+        HostFactsView: {
+            /** @description Agent version. */
+            agent_version: string;
+            /**
+             * Format: int32
+             * @description Logical CPUs.
+             */
+            cpu_cores: number;
+            /** @description CPU model. */
+            cpu_model: string;
+            /**
+             * Format: int64
+             * @description Root filesystem free space at collection time.
+             */
+            disk_available_bytes: number;
+            /**
+             * Format: int64
+             * @description Root filesystem size.
+             */
+            disk_total_bytes: number;
+            /** @description Docker Engine. */
+            docker: components["schemas"]["DockerFactsView"];
+            /** @description Host name. */
+            hostname: string;
+            /**
+             * Format: int64
+             * @description Available memory at collection time.
+             */
+            memory_available_bytes: number;
+            /**
+             * Format: int64
+             * @description Memory.
+             */
+            memory_total_bytes: number;
+            /** @description OS and kernel. */
+            os: components["schemas"]["OsFacts"];
+            /** @description Clock synchronisation. */
+            time_sync: components["schemas"]["TimeSyncState"];
+            /** @description Time service (e.g. `systemd-timesyncd`). */
+            time_sync_service: string;
+            /**
+             * Format: int64
+             * @description Seconds since boot.
+             */
+            uptime_seconds: number;
         };
         /** @description A linked identity. */
         IdentityView: {
@@ -2081,6 +2423,61 @@ export interface components {
             /** @enum {string} */
             type: "progress";
         };
+        /** @description A join token (never the secret). */
+        JoinToken: {
+            /** @description CA fingerprint the agent pins (`AB:CD:...`). */
+            ca_fingerprint: string;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Creator.
+             */
+            created_by?: string | null;
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Join endpoint embedded in the token. */
+            join_address: string;
+            /** @description Labels the server will get. */
+            labels: {
+                [key: string]: string;
+            };
+            /**
+             * Format: date-time
+             * @description When it was revoked.
+             */
+            revoked_at?: string | null;
+            /** @description Name the server will get (else its host name). */
+            server_name?: string | null;
+            /** @description State. */
+            state: components["schemas"]["JoinTokenState"];
+            /**
+             * Format: date-time
+             * @description When it was used.
+             */
+            used_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The server it enrolled.
+             */
+            used_by_server_id?: string | null;
+        };
+        /**
+         * @description Where a join token stands.
+         * @enum {string}
+         */
+        JoinTokenState: "active" | "used" | "expired" | "revoked";
         /** @description Sign in with email and password. */
         LoginRequest: {
             /** @description Email. */
@@ -2154,6 +2551,54 @@ export interface components {
             /** @description Memberships at scopes where the caller has `member:read`. */
             items: components["schemas"]["Membership"][];
         };
+        /** @description One health sample. */
+        MetricsView: {
+            /**
+             * Format: date-time
+             * @description Sample time.
+             */
+            at: string;
+            /**
+             * Format: float
+             * @description CPU utilisation, 0–100.
+             */
+            cpu_percent: number;
+            /**
+             * Format: int64
+             * @description Root filesystem free.
+             */
+            disk_available_bytes: number;
+            /**
+             * Format: int64
+             * @description Root filesystem size.
+             */
+            disk_total_bytes: number;
+            /**
+             * Format: int64
+             * @description Docker data (images, containers, volumes, build cache), when measured.
+             */
+            docker_disk_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description What a Docker prune could reclaim, when measured.
+             */
+            docker_reclaimable_bytes?: number | null;
+            /**
+             * Format: float
+             * @description 1-minute load average.
+             */
+            load_1: number;
+            /**
+             * Format: int64
+             * @description Memory available.
+             */
+            memory_available_bytes: number;
+            /**
+             * Format: int64
+             * @description Memory total.
+             */
+            memory_total_bytes: number;
+        };
         /**
          * @description A second factor the user can use.
          * @enum {string}
@@ -2180,6 +2625,12 @@ export interface components {
         };
         /** @description The caller's effective permissions. */
         MyPermissions: {
+            /**
+             * @description Org permissions the user holds in at least one org, project or
+             *     environment (whatever the scope asked for): the most an API token
+             *     they create may carry.
+             */
+            held_anywhere: string[];
             /** @description Whether the caller is an instance admin. */
             instance_admin: boolean;
             /** @description Effective instance permissions (after API token scopes). */
@@ -2199,11 +2650,19 @@ export interface components {
         };
         /** @description Start an OAuth/OIDC flow. */
         OAuthStartRequest: {
+            /**
+             * Format: password
+             * @description `link` only — re-authentication: the current password (not needed
+             *     within 10 minutes of signing in).
+             */
+            current_password?: string | null;
             /** @description Invite token for sign-up through the provider. */
             invite_token?: string | null;
             mode?: components["schemas"]["FlowMode"] | null;
             /** @description In-app path to return to (`/...`); default `/`. */
             return_to?: string | null;
+            /** @description `link` only — re-authentication: a current TOTP code. */
+            totp_code?: string | null;
         };
         /** @description Where to send the browser. */
         OAuthStartResponse: {
@@ -2234,10 +2693,28 @@ export interface components {
              */
             updated_at: string;
         };
-        /** @description Response of `GET /orgs`. */
+        /** @description Response of `GET /orgs` and `GET /instance/orgs`. */
         OrgList: {
-            /** @description Orgs the caller belongs to (instance admins: every org). */
+            /** @description The organizations. */
             items: components["schemas"]["Org"][];
+        };
+        /** @description Operating system. */
+        OsFacts: {
+            /** @description `x86_64` or `aarch64`. */
+            arch: string;
+            /**
+             * Format: int32
+             * @description cgroup version (1 or 2; 0 = unknown).
+             */
+            cgroup_version: number;
+            /** @description os-release `ID` (e.g. `debian`). */
+            id: string;
+            /** @description Kernel release. */
+            kernel: string;
+            /** @description os-release `PRETTY_NAME`. */
+            pretty_name: string;
+            /** @description os-release `VERSION_ID` (e.g. `13`). */
+            version: string;
         };
         /** @description WebAuthn options for the browser. */
         PasskeyOptions: {
@@ -2301,6 +2778,19 @@ export interface components {
             name: string;
             /** @description Only the Owner role can hold it. */
             owner_only: boolean;
+        };
+        /** @description Result of a round trip to the agent. */
+        PingResult: {
+            /**
+             * Format: uuid
+             * @description Control-plane instance that relayed it.
+             */
+            relayed_by?: string | null;
+            /**
+             * Format: int64
+             * @description Round-trip time through the control plane in milliseconds.
+             */
+            round_trip_ms: number;
         };
         /** @description RFC 9457 problem details (wire format). */
         Problem: {
@@ -2554,14 +3044,24 @@ export interface components {
         RevokeAllRequest: {
             /** @description Keep this session (default true). */
             keep_current?: boolean | null;
+            /**
+             * @description Also revoke every live API token (default false; the dashboard
+             *     offers it checked).
+             */
+            revoke_tokens?: boolean | null;
         };
-        /** @description How many sessions were ended. */
+        /** @description How many sessions (and API tokens) were ended. */
         RevokedCount: {
             /**
              * Format: int64
              * @description Sessions revoked.
              */
             revoked: number;
+            /**
+             * Format: int64
+             * @description API tokens revoked (`0` unless `revoke_tokens` was set).
+             */
+            tokens_revoked: number;
         };
         /** @description A role. */
         Role: {
@@ -2597,7 +3097,8 @@ export interface components {
             description?: string;
             /**
              * @description Key (slug); derived from the name when omitted. Built-in keys are
-             *     reserved.
+             *     reserved. Fixed once the role exists: on update it may be omitted
+             *     or repeated, but not changed (`422 key_immutable`).
              */
             key?: string | null;
             /** @description Display name. */
@@ -2665,6 +3166,98 @@ export interface components {
          * @enum {string}
          */
         SecretVisibilityDto: "masked" | "revealed";
+        /** @description A managed server. */
+        Server: {
+            /** @description Agent version. */
+            agent_version: string;
+            /** @description CPU architecture. */
+            arch: string;
+            /**
+             * Format: date-time
+             * @description Expiry of the agent's current certificate.
+             */
+            cert_not_after?: string | null;
+            /**
+             * Format: date-time
+             * @description Since when the current connection is open.
+             */
+            connected_since?: string | null;
+            /**
+             * Format: uuid
+             * @description Control-plane instance holding the connection.
+             */
+            connected_to?: string | null;
+            /**
+             * Format: date-time
+             * @description Enrollment time.
+             */
+            enrolled_at: string;
+            /** @description Address it enrolled from. */
+            enrolled_from: string;
+            facts?: components["schemas"]["HostFactsView"] | null;
+            /**
+             * Format: date-time
+             * @description When the facts were collected.
+             */
+            facts_at?: string | null;
+            /** @description Host name reported by the agent. */
+            hostname: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Whether the control plane runs on this server. */
+            is_control_plane: boolean;
+            /** @description Labels (`role=builder`). */
+            labels: {
+                [key: string]: string;
+            };
+            /**
+             * Format: date-time
+             * @description Last heartbeat.
+             */
+            last_seen_at?: string | null;
+            metrics?: components["schemas"]["MetricsView"] | null;
+            /** @description Display name (unique in the pool). */
+            name: string;
+            /** @description OS ID (os-release). */
+            os_id: string;
+            /** @description OS version. */
+            os_version: string;
+            /**
+             * Format: date-time
+             * @description Removal time.
+             */
+            removed_at?: string | null;
+            /** @description State. */
+            status: components["schemas"]["ServerState"];
+        };
+        /** @description A server lifecycle event. */
+        ServerEventView: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /**
+             * Format: int64
+             * @description Sequence ID.
+             */
+            id: number;
+            /**
+             * @description `enrolled`, `online`, `offline`, `cert_renewed`, `cert_expiring`,
+             *     `removed`, `decommissioned`.
+             */
+            kind: string;
+            /** @description Plain-language detail. */
+            message: string;
+        };
+        /**
+         * @description Server state.
+         * @enum {string}
+         */
+        ServerState: "pending" | "online" | "offline" | "removed";
         /** @description A signed-in session. */
         SessionInfo: {
             /** @description How the user signed in (`password`, `totp`, `passkey`, `oauth:<slug>`, ...). */
@@ -2878,6 +3471,11 @@ export interface components {
             /** @description Always `sent` (failures are problem responses). */
             status: string;
         };
+        /**
+         * @description Clock synchronisation.
+         * @enum {string}
+         */
+        TimeSyncState: "synchronized" | "not_synchronized" | "unknown";
         /** @description A single-use token from an emailed link. */
         TokenRequest: {
             /**
@@ -2992,6 +3590,15 @@ export interface components {
             /** @description URL key (changes the redirect URI). */
             slug?: string | null;
         };
+        /** @description Change a server's name or labels (omitted fields unchanged). */
+        UpdateServerRequest: {
+            /** @description Replaces all labels. */
+            labels?: {
+                [key: string]: string;
+            } | null;
+            /** @description New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool). */
+            name?: string | null;
+        };
         /** @description Build information. */
         VersionResponse: {
             /**
@@ -3009,8 +3616,6 @@ export interface components {
              */
             version: string;
         };
-        /** @enum {string} */
-        ExportFormat: "ndjson" | "csv";
     };
     responses: never;
     parameters: never;
@@ -3038,22 +3643,30 @@ export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
 export type SchemaConfirmRequest = components['schemas']['ConfirmRequest'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
 export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
+export type SchemaCreateJoinTokenRequest = components['schemas']['CreateJoinTokenRequest'];
 export type SchemaCreateOrgRequest = components['schemas']['CreateOrgRequest'];
 export type SchemaCreateProjectRequest = components['schemas']['CreateProjectRequest'];
 export type SchemaCreateProviderRequest = components['schemas']['CreateProviderRequest'];
 export type SchemaCreateTokenRequest = components['schemas']['CreateTokenRequest'];
 export type SchemaCreatedInvite = components['schemas']['CreatedInvite'];
+export type SchemaCreatedJoinToken = components['schemas']['CreatedJoinToken'];
 export type SchemaCreatedToken = components['schemas']['CreatedToken'];
+export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
+export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
+export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
+export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
 export type SchemaEnvironment = components['schemas']['Environment'];
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
+export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaFieldError = components['schemas']['FieldError'];
 export type SchemaFlowMode = components['schemas']['FlowMode'];
 export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
+export type SchemaHostFactsView = components['schemas']['HostFactsView'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
@@ -3063,12 +3676,15 @@ export type SchemaInviteStatus = components['schemas']['InviteStatus'];
 export type SchemaJob = components['schemas']['Job'];
 export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
+export type SchemaJoinToken = components['schemas']['JoinToken'];
+export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
 export type SchemaMemberUser = components['schemas']['MemberUser'];
 export type SchemaMembership = components['schemas']['Membership'];
 export type SchemaMembershipList = components['schemas']['MembershipList'];
+export type SchemaMetricsView = components['schemas']['MetricsView'];
 export type SchemaMfaMethod = components['schemas']['MfaMethod'];
 export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
 export type SchemaMfaRequest = components['schemas']['MfaRequest'];
@@ -3077,11 +3693,13 @@ export type SchemaOAuthStartRequest = components['schemas']['OAuthStartRequest']
 export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse'];
 export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
+export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
 export type SchemaPasskeyVerifyRequest = components['schemas']['PasskeyVerifyRequest'];
 export type SchemaPasskeyView = components['schemas']['PasskeyView'];
 export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog'];
 export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
+export type SchemaPingResult = components['schemas']['PingResult'];
 export type SchemaProblem = components['schemas']['Problem'];
 export type SchemaProject = components['schemas']['Project'];
 export type SchemaProjectDetail = components['schemas']['ProjectDetail'];
@@ -3113,6 +3731,9 @@ export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
 export type SchemaScopeType = components['schemas']['ScopeType'];
 export type SchemaScopeView = components['schemas']['ScopeView'];
 export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
+export type SchemaServer = components['schemas']['Server'];
+export type SchemaServerEventView = components['schemas']['ServerEventView'];
+export type SchemaServerState = components['schemas']['ServerState'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
 export type SchemaSessionView = components['schemas']['SessionView'];
@@ -3127,6 +3748,7 @@ export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
+export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
 export type SchemaTotpConfirmRequest = components['schemas']['TotpConfirmRequest'];
 export type SchemaTotpEnrollment = components['schemas']['TotpEnrollment'];
@@ -3138,8 +3760,8 @@ export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateI
 export type SchemaUpdateOrgRequest = components['schemas']['UpdateOrgRequest'];
 export type SchemaUpdateProjectRequest = components['schemas']['UpdateProjectRequest'];
 export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderRequest'];
+export type SchemaUpdateServerRequest = components['schemas']['UpdateServerRequest'];
 export type SchemaVersionResponse = components['schemas']['VersionResponse'];
-export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type $defs = Record<string, never>;
 export interface operations {
     resendVerification: {
@@ -3416,6 +4038,15 @@ export interface operations {
             };
             /** @description `link` without a session. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `link`: re-authentication failed or required. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4294,6 +4925,48 @@ export interface operations {
             };
         };
     };
+    setDefaultOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DefaultOrgRequest"];
+            };
+        };
+        responses: {
+            /** @description The new default org. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Org"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such org. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     rotateDataKeys: {
         parameters: {
             query?: never;
@@ -4508,6 +5181,35 @@ export interface operations {
             };
             /** @description The provider rejected or could not be reached. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listInstanceOrgs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every organization. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4766,6 +5468,125 @@ export interface operations {
             };
             /** @description Malformed job ID. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listJoinTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tokens (secrets are never returned). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JoinToken"][];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createJoinToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateJoinTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. The secret is shown only now. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedJoinToken"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Agent endpoints are disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeJoinToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Join token ID. */
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown token. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already used or revoked. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5397,7 +6218,16 @@ export interface operations {
                     "application/json": components["schemas"]["CreatedToken"];
                 };
             };
-            /** @description Invalid input. */
+            /** @description Re-authentication failed or required. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (including `permission_not_held`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -5801,7 +6631,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ConfirmRequest"];
+                "application/json": components["schemas"]["DeleteOrgRequest"];
             };
         };
         responses: {
@@ -5821,7 +6651,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Projects remain, or it is the only org. */
+            /** @description Projects remain, it is the only org, or it is the default org (`reason: default_org`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6743,7 +7573,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Built-in role, or key taken. */
+            /** @description Built-in role. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6752,7 +7582,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Invalid input. */
+            /** @description Invalid input (`key_immutable` when the key differs). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -6793,6 +7623,280 @@ export interface operations {
             };
             /** @description Built-in or still in use. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listServers: {
+        parameters: {
+            query?: {
+                /** @description Include removed servers. */
+                include_removed?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Servers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"][];
+                };
+            };
+            /** @description Missing `server:read` / `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Unknown server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    removeServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or already removed. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match the name. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateServerRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listServerEvents: {
+        parameters: {
+            query?: {
+                /** @description Most events (newest first; default 50, max 500). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerEventView"][];
+                };
+            };
+            /** @description Unknown server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerMetrics: {
+        parameters: {
+            query?: {
+                /** @description Start (RFC 3339; default: 24 hours ago). */
+                since?: string;
+                /** @description Most samples (the latest ones; default 1440, max 10000). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Samples. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetricsView"][];
+                };
+            };
+            /** @description Unknown server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    pingServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The agent answered. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PingResult"];
+                };
+            };
+            /** @description Unknown server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The agent did not answer (offline). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -13,7 +13,8 @@ test.describe("phone", () => {
     await open.click()
     const drawer = page.getByRole("dialog", { name: "Navigation" })
     await expect(drawer).toBeVisible()
-    await expect(drawer.getByRole("navigation", { name: "Main" }).getByRole("link")).toHaveText([
+    // Top-level links only: projects other tests create are nested under Projects.
+    await expect(drawer.getByRole("navigation", { name: "Main" }).locator(":scope > ul > li > a")).toHaveText([
       "Projects",
       "Servers",
       "Backups",

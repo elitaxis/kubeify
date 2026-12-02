@@ -1,6 +1,18 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import { owner, unique } from "./support/backend"
 import { review, settledPage } from "./support/ui"
+
+// Creating a token needs a recent sign-in; past 10 minutes the dashboard asks for the password first.
+async function createConfirmingIfAsked(page: Page, submit: () => Promise<void>) {
+  await submit()
+  const prompt = page.getByRole("dialog", { name: "Confirm it’s you" })
+  const created = page.getByRole("heading", { name: "Token created" })
+  await expect(prompt.or(created)).toBeVisible()
+  if (await prompt.isVisible()) {
+    await prompt.getByLabel("Password").fill(owner.password)
+    await prompt.getByRole("button", { name: "Continue" }).click()
+  }
+}
 
 test("create an API token: shown once, then listed and revocable", async ({ page }) => {
   const name = unique("ci-deploy")
@@ -13,8 +25,10 @@ test("create an API token: shown once, then listed and revocable", async ({ page
   await expect(dialog.getByRole("alert")).toHaveText("Pick at least one scope.")
   await dialog.getByLabel("project:read").check()
   await dialog.getByLabel("deploy:create").check()
+  // Only permissions the owner holds are offered (owner-only ones never are).
+  await expect(dialog.getByLabel("org:delete")).toHaveCount(0)
   await review(page, "token-create")
-  await dialog.getByRole("button", { name: "Create token" }).click()
+  await createConfirmingIfAsked(page, () => dialog.getByRole("button", { name: "Create token" }).click())
 
   await expect(dialog.getByRole("heading", { name: "Token created" })).toBeVisible()
   await expect(dialog.getByText("Copy it now. You won’t see it again.")).toBeVisible()

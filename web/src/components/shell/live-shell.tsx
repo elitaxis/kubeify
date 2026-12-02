@@ -94,6 +94,7 @@ export function LiveShell({ children }: { children: ReactNode }) {
       currentOrgId: org?.id,
       onSelectOrg: selectOrg,
       projects: projects.map((project) => ({
+        id: project.id,
         name: project.name,
         href: `/projects/${project.id}` as Route,
         paths: [`/projects/${project.id}`],

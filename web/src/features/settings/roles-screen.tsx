@@ -135,6 +135,9 @@ export function RoleScreen({ roleId }: { roleId: string | null }) {
   return <RoleForm key={formKey} role={role.data ?? null} grantable={grantable} canManage={canManage} orgId={org?.id ?? null} />
 }
 
+// Fields that show their own error under the input.
+const inputFields = new Set(["name", "key", "description"])
+
 function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; grantable: PermissionInfo[]; canManage: boolean; orgId: string | null }) {
   const router = useRouter()
   const creating = role === null
@@ -169,7 +172,9 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
     } catch (caught) {
       const byField = fieldErrors(caught)
       setErrors(byField)
-      setError(Object.keys(byField).length === 0 || byField.permissions ? (byField.permissions ?? errorMessage(caught)) : null)
+      // Errors for fields without an input here (permissions/3, or anything new) go in the block above the list.
+      const unplaced = Object.entries(byField).find(([field]) => !inputFields.has(field))?.[1]
+      setError(Object.keys(byField).length === 0 ? errorMessage(caught) : (byField.permissions ?? unplaced ?? null))
     } finally {
       setSaving(false)
     }
@@ -211,8 +216,12 @@ function RoleForm({ role, grantable, canManage, orgId }: { role: Role | null; gr
                 <TextInput name="role-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} autoFocus={creating} />
               </FormField>
               {creating ? (
-                <FormField label="Key" description="A stable identifier for the API. Leave empty to derive it from the name." error={errors.key}>
+                <FormField label="Key" description="A stable identifier for the API. Leave empty to derive it from the name. It can’t be changed later." error={errors.key}>
                   <TextInput name="role-key" mono spellCheck={false} autoCapitalize="off" value={key} onValueChange={(value: string) => setKey(value)} />
+                </FormField>
+              ) : roleData ? (
+                <FormField label="Key" description="Set when the role was created; audit events and the API refer to the role by it." error={errors.key} disabled>
+                  <TextInput name="role-key" mono value={roleData.key} readOnly disabled />
                 </FormField>
               ) : null}
               <FormField label="Description" error={errors.description} disabled={!editable}>

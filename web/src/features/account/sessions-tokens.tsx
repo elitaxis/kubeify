@@ -8,7 +8,7 @@ import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { ConfirmDialog, DestructiveConfirm, DialogDone, TaskDialog } from "@/components/ui/dialog"
 import { Tag } from "@/components/ui/environment-band"
 import { EmptyState } from "@/components/ui/empty-state"
-import { FormField, SelectInput, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, SelectInput, TextInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
@@ -19,11 +19,12 @@ import { AccountBody } from "@/features/settings/settings-body"
 import { LoadError } from "@/features/shared/load-error"
 import { api } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { ApiTokenView, CreatedToken, PermissionCatalog, SessionInfo } from "@/lib/api/types"
+import type { ApiTokenView, CreatedToken, MyPermissions, PermissionCatalog, SessionInfo } from "@/lib/api/types"
 import { useApi } from "@/lib/data"
 import { describeUserAgent, formatDate, formatRelative, plural } from "@/lib/format"
 import { useSession, useSignedInUser } from "@/lib/session"
 import screen from "@/features/shared/screens.module.css"
+import { ReauthCancelled, useReauth } from "./reauth"
 
 const accountTrail = [{ label: "Account", href: "/account" as const }]
 
@@ -40,6 +41,7 @@ export function SessionsScreen() {
   const sessions = useApi<SessionInfo[]>("/me/sessions")
   const { signOut } = useSession()
   const [confirm, setConfirm] = useState<"others" | "all" | null>(null)
+  const [revokeTokens, setRevokeTokens] = useState(true)
   const list = sessions.data ?? []
   const others = list.filter((item) => !item.current).length
 
@@ -110,9 +112,15 @@ export function SessionsScreen() {
         ) : (
           <DataTable label="Sessions" columns={columns} rows={list} rowKey={(row) => row.id} loading={!sessions.data} defaultSort={{ key: "device", direction: "ascending" }} />
         )}
-        <Section id="everywhere" title="Sign out everywhere" description="Ends every session, including this one." layout="aside">
+        <Section id="everywhere" title="Sign out everywhere" description="Ends every session, including this one, and can revoke your API tokens too." layout="aside">
           <div>
-            <Button variant="danger-secondary" onClick={() => setConfirm("all")}>
+            <Button
+              variant="danger-secondary"
+              onClick={() => {
+                setRevokeTokens(true)
+                setConfirm("all")
+              }}
+            >
               Sign out everywhere
             </Button>
           </div>
@@ -123,11 +131,18 @@ export function SessionsScreen() {
         onOpenChange={(open) => (open ? undefined : setConfirm(null))}
         tone="danger"
         title={confirm === "all" ? "Sign out everywhere?" : "Sign out other sessions?"}
-        description={confirm === "all" ? "Every browser, including this one, has to sign in again. API tokens keep working." : `${plural(others, "other session")} will have to sign in again. This browser stays signed in.`}
+        description={
+          confirm === "all"
+            ? "Every browser, including this one, has to sign in again."
+            : `${plural(others, "other session")} will have to sign in again. This browser stays signed in. API tokens keep working.`
+        }
         confirmLabel={confirm === "all" ? "Sign out everywhere" : "Sign out others"}
         onConfirm={async () => {
           const all = confirm === "all"
-          const result = await api.post<{ revoked: number }>("/me/sessions/revoke-all", { keep_current: !all })
+          const result = await api.post<{ revoked: number; tokens_revoked: number }>("/me/sessions/revoke-all", {
+            keep_current: !all,
+            revoke_tokens: all && revokeTokens,
+          })
           if (all) {
             await signOut().catch(() => undefined)
             return
@@ -135,7 +150,16 @@ export function SessionsScreen() {
           notify.success(result.revoked === 1 ? "Signed out 1 session" : `Signed out ${result.revoked} sessions`)
           await sessions.reload()
         }}
-      />
+      >
+        {confirm === "all" ? (
+          <CheckboxField
+            label="Also revoke all API tokens"
+            description="Scripts and the CLI using them get 401 Unauthorized. Recommended if you think someone else had access."
+            checked={revokeTokens}
+            onCheckedChange={setRevokeTokens}
+          />
+        ) : null}
+      </ConfirmDialog>
     </>
   )
 }
@@ -237,7 +261,12 @@ const expiries = [
 
 function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => void }) {
   const user = useSignedInUser()
+  const reauth = useReauth()
   const catalog = useApi<PermissionCatalog>(open ? "/permissions" : null)
+  // A token never carries more than its user holds somewhere, so only those are offered.
+  const mine = useApi<MyPermissions>(open ? "/me/permissions" : null)
+  const held = useMemo(() => new Set(mine.data?.held_anywhere ?? []), [mine.data])
+  const grantable = useMemo(() => (catalog.data?.permissions ?? []).filter((item) => !item.owner_only && held.has(item.name)), [catalog.data, held])
   const [name, setName] = useState("")
   const [days, setDays] = useState("30")
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -261,82 +290,95 @@ function CreateTokenDialog({ open, onOpenChange, onCreated }: { open: boolean; o
   const token = created as (CreatedToken & { token?: string }) | null
 
   return (
-    <TaskDialog
-      size="lg"
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) reset()
-        onOpenChange(next)
-      }}
-      title={token ? "Token created" : "Create API token"}
-      description={token ? undefined : "It acts as you, limited to these scopes and never more than you hold."}
-      submitLabel="Create token"
-      footer={token ? <DialogDone /> : undefined}
-      onSubmit={async () => {
-        setErrors({})
-        if (selected.size === 0 && instance.size === 0) {
-          setErrors({ permissions: "Pick at least one scope." })
-          return false
-        }
-        try {
-          const result = await api.post<CreatedToken>("/me/tokens", {
-            name: name.trim(),
-            permissions: [...selected].sort(),
-            instance_permissions: [...instance].sort(),
-            expires_in_days: Number(days),
-          })
-          setCreated(result)
-          onCreated()
-          return false
-        } catch (caught) {
-          const byField = fieldErrors(caught)
-          setErrors(byField)
-          if (Object.keys(byField).length > 0) return false
-          throw caught
-        }
-      }}
-    >
-      {token ? (
-        <>
-          <Notice tone="warning" title="Copy it now. You won’t see it again." />
-          <FormField label={token.name}>
-            <Copyable variant="block" label="API token" value={token.token ?? ""} />
-          </FormField>
-          <p className={screen.note}>
-            Use it as <span className="mono">Authorization: Bearer …</span>. It expires {formatDate(token.expires_at)}.
-          </p>
-        </>
-      ) : (
-        <>
-          <div className={screen.split}>
-            <FormField label="Name" error={errors.name}>
-              <TextInput name="token-name" required placeholder="ci-deploy" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
+    <>
+      <TaskDialog
+        size="lg"
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) reset()
+          onOpenChange(next)
+        }}
+        title={token ? "Token created" : "Create API token"}
+        description={token ? undefined : "It acts as you, limited to these scopes and never more than you hold."}
+        submitLabel="Create token"
+        footer={token ? <DialogDone /> : undefined}
+        onSubmit={async () => {
+          setErrors({})
+          if (selected.size === 0 && instance.size === 0) {
+            setErrors({ permissions: "Pick at least one scope." })
+            return false
+          }
+          try {
+            // Minting a token is a credential change: the server may ask to confirm it's you.
+            const result = await reauth.run((proof) =>
+              api.post<CreatedToken>("/me/tokens", {
+                name: name.trim(),
+                permissions: [...selected].sort(),
+                instance_permissions: [...instance].sort(),
+                expires_in_days: Number(days),
+                ...proof,
+              }),
+            )
+            setCreated(result)
+            onCreated()
+            return false
+          } catch (caught) {
+            if (caught instanceof ReauthCancelled) return false
+            const byField = fieldErrors(caught)
+            for (const [key, message] of Object.entries(byField)) {
+              if (key.startsWith("permissions/")) byField.permissions ??= message
+            }
+            setErrors(byField)
+            if (Object.keys(byField).length > 0) return false
+            throw caught
+          }
+        }}
+      >
+        {token ? (
+          <>
+            <Notice tone="warning" title="Copy it now. You won’t see it again." />
+            <FormField label={token.name}>
+              <Copyable variant="block" label="API token" value={token.token ?? ""} />
             </FormField>
-            <FormField label="Expires after" error={errors.expires_in_days}>
-              <SelectInput options={expiries} value={days} onValueChange={(value) => setDays(value ?? "30")} name="token-expiry" />
-            </FormField>
-          </div>
-          <div>
-            <p className={screen.legend}>Scopes</p>
-            {errors.permissions ? (
-              <p className={screen.errorBlock} role="alert">
-                {errors.permissions}
-              </p>
-            ) : null}
-            {catalog.error ? (
-              <LoadError error={catalog.error} onRetry={() => catalog.reload()} what="permissions" />
-            ) : (
-              <PermissionChecklist permissions={(catalog.data?.permissions ?? []).filter((item) => !item.owner_only)} selected={selected} onChange={setSelected} />
-            )}
-          </div>
-          {user.instance_admin && instancePermissions.length > 0 ? (
-            <div>
-              <p className={screen.legend}>Instance scopes</p>
-              <PermissionChecklist permissions={instancePermissions} selected={instance} onChange={setInstance} />
+            <p className={screen.note}>
+              Use it as <span className="mono">Authorization: Bearer …</span>. It expires {formatDate(token.expires_at)}.
+            </p>
+          </>
+        ) : (
+          <>
+            <div className={screen.split}>
+              <FormField label="Name" error={errors.name}>
+                <TextInput name="token-name" required placeholder="ci-deploy" value={name} onValueChange={(value: string) => setName(value)} autoFocus />
+              </FormField>
+              <FormField label="Expires after" error={errors.expires_in_days}>
+                <SelectInput options={expiries} value={days} onValueChange={(value) => setDays(value ?? "30")} name="token-expiry" />
+              </FormField>
             </div>
-          ) : null}
-        </>
-      )}
-    </TaskDialog>
+            <div>
+              <p className={screen.legend}>Scopes</p>
+              {errors.permissions ? (
+                <p className={screen.errorBlock} role="alert">
+                  {errors.permissions}
+                </p>
+              ) : null}
+              {catalog.error || mine.error ? (
+                <LoadError error={catalog.error ?? mine.error} onRetry={() => Promise.all([catalog.reload(), mine.reload()])} what="permissions" />
+              ) : catalog.data && mine.data && grantable.length === 0 ? (
+                <p className={screen.note}>You don’t hold any permissions in an organization yet, so there is nothing to grant.</p>
+              ) : (
+                <PermissionChecklist permissions={grantable} selected={selected} onChange={setSelected} />
+              )}
+            </div>
+            {user.instance_admin && instancePermissions.length > 0 ? (
+              <div>
+                <p className={screen.legend}>Instance scopes</p>
+                <PermissionChecklist permissions={instancePermissions} selected={instance} onChange={setInstance} />
+              </div>
+            ) : null}
+          </>
+        )}
+      </TaskDialog>
+      {reauth.dialog}
+    </>
   )
 }

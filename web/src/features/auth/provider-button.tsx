@@ -31,7 +31,10 @@ export function ProviderIcon({ kind }: { kind: ProviderKind }) {
 }
 
 // Starts an OAuth/OIDC redirect. The provider sends the browser back through the API's callback.
-export async function startOAuth(slug: string, body: { mode: "login" | "link"; return_to: string; invite_token?: string | null }) {
+export async function startOAuth(
+  slug: string,
+  body: { mode: "login" | "link"; return_to: string; invite_token?: string | null; current_password?: string; totp_code?: string },
+) {
   const { authorize_url } = await api.post<{ authorize_url: string }>(`/auth/oauth/${encodeURIComponent(slug)}/start`, body)
   window.location.assign(authorize_url)
   // Keep the button pending while the browser leaves.

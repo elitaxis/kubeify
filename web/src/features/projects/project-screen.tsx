@@ -1,6 +1,6 @@
 "use client"
 
-import { Lock, Plus } from "lucide-react"
+import { Lock, Plus, UserPlus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -18,10 +18,11 @@ import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
-import type { Environment, ItemList, Project, ProjectDetail } from "@/lib/api/types"
+import type { Environment, ItemList, Membership, Project, ProjectDetail, Role } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural, slugify } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
@@ -195,6 +196,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
           />
         </Section>
       ) : null}
+      <ProjectMembers project={project} />
       <ProjectSettings
         key={project.updated_at}
         project={project}
@@ -213,6 +215,61 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         }}
       />
     </>
+  )
+}
+
+// Roles given on this project or one of its environments. Organization-wide roles live in Settings → Members,
+// which project-scoped admins can't open, so this is where they manage their people.
+function ProjectMembers({ project }: { project: Project }) {
+  const perms = usePermissions({ orgId: project.org_id, projectId: project.id })
+  const orgPerms = usePermissions({ orgId: project.org_id })
+  const members = useApi<ItemList<Membership>>(`/orgs/${project.org_id}/members`)
+  const roles = useApi<ItemList<Role>>(`/orgs/${project.org_id}/roles`)
+  const [inviting, setInviting] = useState(false)
+  const rows = useMemo(
+    () => members.data?.items.filter((item) => item.scope.type !== "org" && item.scope.project_id === project.id),
+    [members.data, project.id],
+  )
+  const canManage = perms.can("member:manage")
+  if (!perms.can("member:read") && !rows?.length) return null
+
+  return (
+    <Section
+      id="project-members"
+      title="Members"
+      description={rows?.length ? String(rows.length) : undefined}
+      actions={
+        canManage ? (
+          <Button size="sm" onClick={() => setInviting(true)}>
+            <UserPlus aria-hidden="true" />
+            Invite to project
+          </Button>
+        ) : undefined
+      }
+    >
+      {members.error ? (
+        <LoadError error={members.error} onRetry={() => members.reload()} what="members" />
+      ) : (
+        <MembershipTable
+          label="Project members"
+          orgId={project.org_id}
+          memberships={rows}
+          roles={roles.data?.items ?? []}
+          empty="Nobody has a role on just this project. Organization-wide roles apply here too."
+        />
+      )}
+      {canManage ? (
+        <InviteDialog
+          orgId={project.org_id}
+          roles={roles.data?.items ?? []}
+          canGrantOwner={orgPerms.can("owner:manage")}
+          open={inviting}
+          onOpenChange={setInviting}
+          onCreated={() => undefined}
+          project={{ id: project.id, name: project.name }}
+        />
+      ) : null}
+    </Section>
   )
 }
 
