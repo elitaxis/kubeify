@@ -555,17 +555,42 @@ impl Keyring {
     /// Creates a new active DEK version for `owner`; previous versions keep
     /// decrypting existing data.
     pub async fn rotate_data_key(&self, owner: KeyOwner) -> Result<StoredDataKey, CryptoError> {
-        let master = self.current()?.clone();
         let mut tx = self
             .inner
             .pool
             .begin()
             .await
             .map_err(kubeify_db::DbError::from)?;
-        keys::lock_owner(&mut tx, owner.org()).await?;
-        let stored = self.create_key(&mut tx, &master, owner).await?;
+        let stored = self.rotate_data_key_in(&mut tx, owner).await?;
         tx.commit().await.map_err(kubeify_db::DbError::from)?;
         Ok(stored)
+    }
+
+    /// [`Self::rotate_data_key`] inside the caller's transaction (so the
+    /// rotation commits or rolls back together with its audit entry).
+    pub async fn rotate_data_key_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner: KeyOwner,
+    ) -> Result<StoredDataKey, CryptoError> {
+        let master = self.current()?.clone();
+        keys::lock_owner(&mut *conn, owner.org()).await?;
+        let stored = self.create_key(conn, &master, owner).await?;
+        // The cache holds unwrapped keys by ID and stays valid; drop the
+        // owner's entries anyway so nothing outlives the rotation in memory.
+        self.forget_owner(owner);
+        Ok(stored)
+    }
+
+    /// Evicts every cached (unwrapped) data key of `owner` from memory: on
+    /// org deletion (crypto-shredding: the rows are gone, so must the
+    /// plaintext keys be) and on rotation. They are reloaded from the
+    /// database on demand while they still exist.
+    pub fn forget_owner(&self, owner: KeyOwner) {
+        let org = owner.org();
+        if let Ok(mut c) = self.inner.cache.lock() {
+            c.retain(|_, k| k.owner != org);
+        }
     }
 
     /// Start-up check: every DEK must be unwrappable with a configured master

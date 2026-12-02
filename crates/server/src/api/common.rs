@@ -1,6 +1,6 @@
 //! Views, loaders and validation shared by the tenancy API modules.
 
-use kubeify_core::authz::{Permission, Scope, Target};
+use kubeify_core::authz::{self, Scope, Target};
 use kubeify_core::validate::{DisplayName, Slug};
 use kubeify_core::{EnvironmentId, Error as CoreError, FieldError, OrgId, ProjectId};
 use kubeify_db::DbError;
@@ -333,8 +333,27 @@ pub fn environment_target(e: &Environment) -> Target {
     }
 }
 
-/// Loads a project the caller may see (`project:read`). Soft-deleted
-/// projects are only returned when `deleted` (they are otherwise 404).
+/// `404` unless the caller may know `target` exists ([`authz::visible`]:
+/// a grant on it, above it or inside it). Visibility only; actions are
+/// authorized separately.
+fn ensure_visible(
+    caller: &Caller,
+    target: &Target,
+    kind: &'static str,
+    id: impl ToString,
+) -> Result<(), ApiError> {
+    if authz::visible(&caller.actor, target) {
+        Ok(())
+    } else {
+        Err(not_found(kind, id))
+    }
+}
+
+/// Loads a project the caller may see: holds `project:read` on it, or on
+/// any environment in it (so an environment-scoped member can navigate to
+/// their environment). Soft-deleted projects are only returned when
+/// `deleted` (they are otherwise 404). Handlers authorize every action
+/// separately.
 pub async fn load_project(
     state: &AppState,
     caller: &Caller,
@@ -344,7 +363,7 @@ pub async fn load_project(
     let p = tenancy::get_project(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("project", id))?;
-    caller.ensure_visible(Permission::ProjectRead, &project_target(&p), "project", id)?;
+    ensure_visible(caller, &project_target(&p), "project", id)?;
     if p.deleted_at.is_some() != deleted {
         return Err(not_found("project", id));
     }
@@ -362,12 +381,7 @@ pub async fn load_environment(
     let e = tenancy::get_environment(&state.pool, id)
         .await?
         .ok_or_else(|| not_found("environment", id))?;
-    caller.ensure_visible(
-        Permission::ProjectRead,
-        &environment_target(&e),
-        "environment",
-        id,
-    )?;
+    ensure_visible(caller, &environment_target(&e), "environment", id)?;
     if e.deleted_at.is_some() != deleted {
         return Err(not_found("environment", id));
     }

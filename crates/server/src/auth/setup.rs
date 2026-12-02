@@ -6,7 +6,9 @@
 //! `KUBEIFY_SETUP_TOKEN_HASH_FILE`). The file is read on every setup
 //! request, so `kubeify install --new-setup-token` takes effect at once.
 //!
-//! Setup is available while no org and no Owner exist. Completing it, in
+//! Setup is available until it has completed once (recorded in
+//! `instance_settings.setup_completed_at`) and while no org and no Owner
+//! exist. Completing it, in
 //! one transaction under an advisory lock: creates the user (password,
 //! email unverified), makes them instance admin and Owner of the new
 //! default org (`tenancy::bootstrap_first_owner`), audits it and signs the
@@ -23,6 +25,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
 use crate::state::AppState;
+
+/// Advisory lock serializing org deletions, so two concurrent deletions
+/// cannot both pass the "not the last org" check.
+pub const ORG_COUNT_LOCK: LockKey = LockKey::named("kubeify.org_count");
 
 /// Advisory lock serializing setup attempts.
 pub const LOCK: LockKey = LockKey::named("kubeify.setup");

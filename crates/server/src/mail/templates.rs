@@ -73,6 +73,18 @@ pub enum Template {
         /// Where to review security settings.
         security_url: String,
     },
+    /// Security notice: a sign-in factor (authenticator app or passkey) was
+    /// added to the account.
+    SignInFactorAdded {
+        /// Recipient name.
+        name: String,
+        /// What was added ("an authenticator app", "a passkey named ...").
+        factor: String,
+        /// When.
+        when: String,
+        /// Where to review security settings.
+        security_url: String,
+    },
     /// Security alert: an API token was created.
     ApiTokenCreated {
         /// Recipient name.
@@ -204,6 +216,7 @@ impl Template {
             Self::PasswordReset { .. } => "password_reset",
             Self::NewSignIn { .. } => "new_sign_in",
             Self::TwoFactorDisabled { .. } => "two_factor_disabled",
+            Self::SignInFactorAdded { .. } => "sign_in_factor_added",
             Self::ApiTokenCreated { .. } => "api_token_created",
             Self::BruteForceAlert { .. } => "brute_force_alert",
             Self::Test { .. } => "test",
@@ -301,6 +314,23 @@ impl Template {
                             "Hi {name}, two-factor authentication was turned off for your account at {when}."
                         ),
                         "Your account is now protected by your password alone.".to_owned(),
+                    ],
+                    action: Some(("Review security settings", security_url)),
+                    footer: SECURITY,
+                },
+            ),
+            Self::SignInFactorAdded {
+                name,
+                factor,
+                when,
+                security_url,
+            } => (
+                "A new sign-in method was added to your account".to_owned(),
+                Body {
+                    heading: "New passkey or two-factor method added",
+                    paragraphs: vec![
+                        format!("Hi {name}, {factor} was added to your account at {when}."),
+                        "It can now be used to sign in. If this was not you, remove it and change your password right away.".to_owned(),
                     ],
                     action: Some(("Review security settings", security_url)),
                     footer: SECURITY,
@@ -404,6 +434,12 @@ mod tests {
             },
             Template::TwoFactorDisabled {
                 name: "Ada".into(),
+                when: "now".into(),
+                security_url: "https://k/sec".into(),
+            },
+            Template::SignInFactorAdded {
+                name: "Ada".into(),
+                factor: "a passkey named \"Laptop\"".into(),
                 when: "now".into(),
                 security_url: "https://k/sec".into(),
             },

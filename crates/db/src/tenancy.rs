@@ -1154,6 +1154,25 @@ pub async fn count_org_owners<'e>(e: impl PgExecutor<'e>, org: OrgId) -> Result<
     .await?)
 }
 
+/// Active org-scope owners of `org` other than the membership `except`:
+/// the owners that remain if that membership is removed or demoted.
+pub async fn count_org_owners_except<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+    except: MembershipId,
+) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM memberships m JOIN users u ON u.id = m.user_id
+           WHERE m.org_id = $1 AND m.project_id IS NULL AND m.role_id = $2 AND m.id <> $3
+             AND u.status = 'active' AND u.deleted_at IS NULL"#,
+        org as OrgId,
+        BuiltinRole::Owner.id() as RoleId,
+        except as MembershipId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Orgs in which `user` is the only active org-scope owner (the auth layer
 /// must refuse to disable or delete such a user).
 pub async fn orgs_where_sole_owner<'e>(

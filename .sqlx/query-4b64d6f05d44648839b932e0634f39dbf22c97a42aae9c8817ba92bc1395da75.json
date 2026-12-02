@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (EXISTS (SELECT 1 FROM memberships WHERE role_id = $1)\n                   OR EXISTS (SELECT 1 FROM orgs)\n                   OR EXISTS (SELECT 1 FROM instance_settings\n                              WHERE setup_completed_at IS NOT NULL)) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4b64d6f05d44648839b932e0634f39dbf22c97a42aae9c8817ba92bc1395da75"
+}

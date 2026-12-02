@@ -2,10 +2,18 @@
 //!
 //! ```text
 //!   host :<port> ──▶ traefik ──(edge net)        (only published port)
-//!                      │
+//!                      │            └── server (outbound only: OIDC, mail, ...)
 //!                      └──(internal net, no egress)──▶ server :8080 ──▶ postgres :5432
 //!                                                  └─▶ web    :3000
 //! ```
+//!
+//! The server is also attached to the edge network, without an alias and
+//! without published ports, purely so it can reach the internet (sign-in
+//! providers, Resend/SMTP, an external database, later registries and
+//! nodes). Traefik reaches it only through the internal network (`server`
+//! alias), and requests arriving over the edge network come from an
+//! untrusted address, so they cannot spoof `X-Forwarded-For`. Postgres and
+//! the web app stay internal-only.
 //!
 //! Every object is named `<prefix>-<name>` and labelled with the instance, so
 //! tests can run a throwaway stack beside a real one.
@@ -130,7 +138,7 @@ pub enum DatabaseMode {
     #[default]
     Bundled,
     /// An external server; its URL is in the server secrets directory
-    /// (`database-url`). The server also joins the edge network for egress.
+    /// (`database-url`).
     External,
 }
 
@@ -195,7 +203,7 @@ impl Names {
     pub fn internal_network(&self) -> String {
         format!("{}-internal", self.prefix)
     }
-    /// Edge network (Traefik only).
+    /// Edge network (Traefik, and the server for outbound traffic).
     #[must_use]
     pub fn edge_network(&self) -> String {
         format!("{}-edge", self.prefix)
@@ -326,7 +334,13 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             secrets::SETUP_TOKEN_HASH_PATH
         ),
     ];
-    let mut networks = vec![(n.internal_network(), vec!["server".into()])];
+    // The internal network has no egress; the edge network does. The server
+    // needs it in every mode (OIDC/OAuth providers, Resend, SMTP, an
+    // external database). No alias there, no published ports.
+    let networks = vec![
+        (n.internal_network(), vec!["server".into()]),
+        (n.edge_network(), vec![]),
+    ];
     match cfg.database {
         DatabaseMode::Bundled => env.extend([
             "KUBEIFY_DATABASE_HOST=postgres".to_owned(),
@@ -340,8 +354,6 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             env.push(format!(
                 "KUBEIFY_DATABASE_URL_FILE={SECRETS_MOUNT}/{DATABASE_URL_FILE}"
             ));
-            // The internal network has no egress; the edge network does.
-            networks.push((n.edge_network(), vec![]));
         }
     }
     env.sort();
@@ -569,13 +581,69 @@ pub(crate) mod tests {
                 .iter()
                 .any(|n| n.name == "kubeify-internal" && n.internal)
         );
+        assert!(
+            s.networks
+                .iter()
+                .any(|n| n.name == "kubeify-edge" && !n.internal)
+        );
         for c in &s.containers {
-            if c.component != "traefik" {
-                // (with the bundled database every backend is internal-only)
-                assert_eq!(c.networks.len(), 1, "{}", c.name);
-                assert_eq!(c.networks[0].0, "kubeify-internal");
+            let nets: Vec<&str> = c.networks.iter().map(|(n, _)| n.as_str()).collect();
+            match c.component.as_str() {
+                // Postgres and the dashboard never leave the internal network.
+                "postgres" | "web" => assert_eq!(nets, ["kubeify-internal"], "{}", c.name),
+                "traefik" => assert_eq!(nets, ["kubeify-edge", "kubeify-internal"]),
+                "server" => {
+                    // Reachable by Traefik only through the internal
+                    // network ("server" alias)...
+                    assert_eq!(
+                        c.networks[0],
+                        ("kubeify-internal".to_owned(), vec!["server".to_owned()])
+                    );
+                    // ...and on the edge network only for egress: no alias,
+                    // no published ports.
+                    assert_eq!(c.networks[1], ("kubeify-edge".to_owned(), vec![]));
+                    assert!(c.ports.is_empty());
+                }
+                other => panic!("unexpected component {other}"),
             }
         }
+    }
+
+    #[test]
+    fn server_has_egress_with_the_bundled_database_too() {
+        // Sign-in providers, Resend and SMTP must be reachable in the
+        // default install (bundled Postgres).
+        let cfg = config("k");
+        assert_eq!(cfg.database, DatabaseMode::Bundled);
+        let s = build(&cfg, &images());
+        let egress: Vec<&str> = s
+            .networks
+            .iter()
+            .filter(|n| !n.internal)
+            .map(|n| n.name.as_str())
+            .collect();
+        let server = s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        assert!(
+            server
+                .networks
+                .iter()
+                .any(|(n, _)| egress.contains(&n.as_str()))
+        );
+        let postgres = s
+            .containers
+            .iter()
+            .find(|c| c.component == "postgres")
+            .unwrap();
+        assert!(
+            !postgres
+                .networks
+                .iter()
+                .any(|(n, _)| egress.contains(&n.as_str()))
+        );
     }
 
     #[test]
@@ -675,6 +743,7 @@ pub(crate) mod tests {
                 .any(|e| e.starts_with("KUBEIFY_DATABASE_HOST="))
         );
         assert_eq!(server.networks.len(), 2, "egress through the edge network");
+        assert_eq!(server.networks[1].0, "k-edge");
         assert!(server.ports.is_empty());
     }
 

@@ -140,16 +140,28 @@ pub async fn list_instance_admins<'e>(
         .collect())
 }
 
-/// Whether any org-scope Owner exists anywhere (first-admin setup is then
-/// permanently unavailable).
+/// Whether first-admin setup is permanently unavailable: it completed
+/// once (recorded in `instance_settings`), or any org or Owner exists.
 pub async fn any_owner_exists<'e>(e: impl PgExecutor<'e>) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT (EXISTS (SELECT 1 FROM memberships WHERE role_id = $1)
-                   OR EXISTS (SELECT 1 FROM orgs)) AS "exists!""#,
+                   OR EXISTS (SELECT 1 FROM orgs)
+                   OR EXISTS (SELECT 1 FROM instance_settings
+                              WHERE setup_completed_at IS NOT NULL)) AS "exists!""#,
         BuiltinRole::Owner.id() as RoleId,
     )
     .fetch_one(e)
     .await?)
+}
+
+/// Records that first-admin setup completed (never cleared).
+pub async fn mark_setup_completed<'e>(e: impl PgExecutor<'e>) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE instance_settings SET setup_completed_at = now() WHERE setup_completed_at IS NULL"
+    )
+    .execute(e)
+    .await?;
+    Ok(())
 }
 
 // --------------------------------------------------------------- passwords
@@ -292,6 +304,24 @@ pub async fn lookup_session<'e>(
         token_hash,
     )
     .fetch_optional(e)
+    .await?)
+}
+
+/// Whether the instance requires two-factor authentication and `user` has
+/// neither a confirmed TOTP nor a passkey (their API tokens then stop
+/// working until they enroll).
+pub async fn two_factor_setup_required<'e>(
+    e: impl PgExecutor<'e>,
+    user: UserId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT ((SELECT require_two_factor FROM auth_settings)
+                   AND NOT EXISTS (SELECT 1 FROM totp_credentials t
+                                   WHERE t.user_id = $1 AND t.confirmed_at IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = $1)) AS "required!""#,
+        user as UserId,
+    )
+    .fetch_one(e)
     .await?)
 }
 
@@ -1498,6 +1528,89 @@ pub async fn lock_key<'e>(
         "UPDATE auth_throttle SET locked_until = $2 WHERE key = $1",
         clip(key, 200),
         until
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// A throttle counter, read under a row lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThrottleRow {
+    /// Failures in the current window.
+    pub failures: i32,
+    /// Last failure (or creation of the row).
+    pub last_failure_at: OffsetDateTime,
+    /// Active or past lock.
+    pub locked_until: Option<OffsetDateTime>,
+}
+
+/// Locks the counter row of `key` for the rest of the transaction,
+/// creating an empty one first if needed. Concurrent attempts on the same
+/// key therefore see each other's reservations (see
+/// `kubeify_server::auth::throttle`).
+pub async fn lock_throttle(conn: &mut PgConnection, key: &str) -> Result<ThrottleRow, DbError> {
+    let key = clip(key, 200);
+    sqlx::query!(
+        "INSERT INTO auth_throttle (key, failures) VALUES ($1, 0) ON CONFLICT (key) DO NOTHING",
+        key,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(sqlx::query_as!(
+        ThrottleRow,
+        r#"SELECT failures, last_failure_at, locked_until FROM auth_throttle
+           WHERE key = $1 FOR UPDATE"#,
+        key,
+    )
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Stores the counter of `key` (after [`lock_throttle`] in the same
+/// transaction). `restart` starts a new window.
+pub async fn set_throttle(
+    conn: &mut PgConnection,
+    key: &str,
+    failures: i32,
+    restart: bool,
+    locked_until: Option<OffsetDateTime>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE auth_throttle SET
+               failures = $2,
+               first_failure_at = CASE WHEN $3 THEN now() ELSE first_failure_at END,
+               last_failure_at = now(),
+               locked_until = $4
+           WHERE key = $1"#,
+        clip(key, 200),
+        failures,
+        restart,
+        locked_until,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Takes back one reserved attempt of `key`: decrements the counter and
+/// lifts the lock `reserved_lock` if that reservation set it (and nothing
+/// replaced it since), restoring `previous_lock`.
+pub async fn release_throttle<'e>(
+    e: impl PgExecutor<'e>,
+    key: &str,
+    reserved_lock: Option<OffsetDateTime>,
+    previous_lock: Option<OffsetDateTime>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE auth_throttle SET
+               failures = GREATEST(failures - 1, 0),
+               locked_until = CASE WHEN $2::timestamptz IS NOT NULL AND locked_until = $2
+                                   THEN $3 ELSE locked_until END
+           WHERE key = $1"#,
+        clip(key, 200),
+        reserved_lock,
+        previous_lock,
     )
     .execute(e)
     .await?;

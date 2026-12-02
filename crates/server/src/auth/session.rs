@@ -174,6 +174,19 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
             Ok(None) => return invalid(),
             Err(e) => return ApiError::from(e).into_response(),
         };
+        // Mandatory 2FA applies to API tokens too: a user who has not
+        // enrolled cannot use the API by token until they do.
+        match db::two_factor_setup_required(&state.pool, row.user_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return reject(
+                    ErrorCode::PermissionDenied,
+                    "This Kubeify instance requires two-factor authentication. The token's owner must set up an authenticator app or a passkey before the token can be used.",
+                    "two_factor_setup_required",
+                );
+            }
+            Err(e) => return ApiError::from(e).into_response(),
+        }
         if let Err(e) = db::api_token_used(&state.pool, row.id, ip).await {
             tracing::warn!(error = %e, "cannot record API token use");
         }
@@ -275,6 +288,8 @@ impl FromRequestParts<AppState> for SessionCaller {
 pub struct IssuedSession {
     /// Session ID.
     pub id: SessionId,
+    /// The signed-in user.
+    pub user_id: UserId,
     /// The cookie token.
     pub token: SecretString,
     /// The CSRF token.
@@ -394,6 +409,7 @@ pub async fn start(
     }
     Ok(IssuedSession {
         id,
+        user_id: user.id,
         csrf_token: cookies::csrf_token(token.expose()),
         token,
         expires_at,
@@ -411,6 +427,7 @@ pub async fn rotate(
     db::rotate_session(&mut *conn, session.id, &hash).await?;
     Ok(IssuedSession {
         id: session.id,
+        user_id: session.user_id,
         csrf_token: cookies::csrf_token(token.expose()),
         token,
         expires_at: session.expires_at,

@@ -27,7 +27,8 @@ use crate::state::AppState;
 #[serde(rename_all = "snake_case")]
 #[schema(as = RegistrationMode)]
 pub enum RegistrationModeDto {
-    /// No sign-ups (default). Existing users can still accept invites.
+    /// No public sign-up (default). A valid invite still lets the invited
+    /// person create an account for the invited address.
     Disabled,
     /// New accounts only through a valid invite.
     InviteOnly,
@@ -670,11 +671,13 @@ pub async fn rotate_keys(
             owners.push(KeyOwner::Org(org));
         }
     }
+    // Every new version and the audit entry commit together (or not at all).
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
     let mut rotated = Vec::new();
     for owner in owners {
         let k = state
             .keyring
-            .rotate_data_key(owner)
+            .rotate_data_key_in(m.conn(), owner)
             .await
             .map_err(CoreError::from)?;
         rotated.push(RotatedKey {
@@ -684,9 +687,7 @@ pub async fn rotate_keys(
             version: k.version,
         });
     }
-    Mutation::begin(&state.pool, &caller)
-        .await?
-        .commit(
+    m.commit(
             AuditEntry::new("instance.keys_rotate", AuditTarget::instance("data_keys", None, "data keys"))
                 .metadata(serde_json::json!({
                     "rotated": rotated.iter().map(|r| serde_json::json!({"owner": r.owner, "version": r.version})).collect::<Vec<_>>()

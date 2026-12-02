@@ -121,6 +121,25 @@ impl Scope {
         }
     }
 
+    /// Whether this scope lies at or below `target` (the target is an
+    /// ancestor of, or equal to, this scope): a grant here is "inside" the
+    /// target.
+    #[must_use]
+    pub fn is_within(&self, target: &Target) -> bool {
+        if self.org_id() != target.org_id() {
+            return false;
+        }
+        match target {
+            Target::Org { .. } => true,
+            Target::Project { project_id, .. } => self.project_id() == Some(*project_id),
+            Target::Environment { environment_id, .. } => {
+                self.environment_id() == Some(*environment_id)
+            }
+            // Resources have no role scope of their own.
+            Target::Resource { .. } => false,
+        }
+    }
+
     /// Whether a grant at this scope applies to `target` (the target is this
     /// scope or below it).
     #[must_use]
@@ -579,6 +598,32 @@ pub fn authorize(actor: &Actor, permission: Permission, target: &Target) -> Resu
     })
 }
 
+/// **Visibility, not permission**: may `actor` know that `target` exists
+/// and navigate through it? True when a grant that includes
+/// `project:read` either applies to the target (inherited from above) or
+/// lies inside it (a project or environment grant below the target), so a
+/// member granted one environment can see its project and org to reach
+/// it. It never allows acting on the target: every action, and reading
+/// anything beyond existence and name, still goes through [`authorize`].
+/// For API tokens the token's scopes must include `project:read`.
+#[must_use]
+pub fn visible(actor: &Actor, target: &Target) -> bool {
+    match &actor.principal {
+        Principal::System => true,
+        Principal::Identity(identity) => {
+            if let Identity::ApiToken { scopes, .. } = identity
+                && !scopes.permissions.contains(Permission::ProjectRead)
+            {
+                return false;
+            }
+            actor.grants.iter().any(|g| {
+                g.permissions.contains(Permission::ProjectRead)
+                    && (g.scope.contains(target) || g.scope.is_within(target))
+            })
+        }
+    }
+}
+
 /// The policy check for install-wide permissions (instance admins only).
 pub fn authorize_instance(actor: &Actor, permission: InstancePermission) -> Result<(), Denied> {
     if actor.instance_permissions().contains(permission) {
@@ -668,10 +713,11 @@ pub fn authorize_role_definition(
 
 /// The last-owner rule: an org-scope Owner grant may only be removed or
 /// downgraded if another active org-scope owner remains.
-/// `org_owner_count` counts active users holding Owner at org scope
-/// *before* the change.
-pub fn ensure_owner_remains(org_owner_count: usize) -> Result<(), RoleChangeError> {
-    if org_owner_count <= 1 {
+/// `remaining_active_owners` counts the active users that still hold Owner
+/// at org scope *after* the change (excluding the grant being removed or
+/// downgraded).
+pub fn ensure_owner_remains(remaining_active_owners: usize) -> Result<(), RoleChangeError> {
+    if remaining_active_owners == 0 {
         Err(RoleChangeError::LastOwner)
     } else {
         Ok(())

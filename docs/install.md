@@ -213,13 +213,19 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | Container | Image (pinned by digest) | Network | Published port |
 |---|---|---|---|
 | `kubeify-postgres` | `postgres:16-alpine` (not with `--database-url`) | `kubeify-internal` | none |
-| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` | `kubeify-internal` (+ `kubeify-edge` for egress with `--database-url`) | none |
+| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` | `kubeify-internal` + `kubeify-edge` (outbound only) | none |
 | `kubeify-web` | `ghcr.io/elitaxis/kubeify-web` | `kubeify-internal` | none |
 | `kubeify-traefik` | `traefik:v3` | `kubeify-edge` + `kubeify-internal` | `--port` (default 8443/tcp) |
 
 - `kubeify-internal` is a Docker `internal` network with no route to the
   internet. The API and Postgres are reachable only from Kubeify's own
   containers (decisions D7 and D8).
+- The server is also attached to `kubeify-edge` so it can make **outbound**
+  connections: sign-in providers (OIDC/OAuth), Resend or an SMTP server,
+  an external database. It publishes nothing and has no alias there;
+  Traefik reaches it only over `kubeify-internal`. Postgres and the web app
+  have no outbound access. If you filter egress on the host, allow the
+  server to reach your identity provider and mail service.
 - Traefik is the only container that publishes a port. It serves the dashboard
   and `/api` on the same HTTPS origin. Its routes are files written by the
   installer; it gets **no Docker socket**.
@@ -309,13 +315,36 @@ prerequisites it installed (Docker, wireguard-tools, time sync) or an external
 database. With data kept (including the master key), a later
 `kubeify install` picks up the same database.
 
+## Account recovery
+
+If the owner (or any user) is locked out — lost password, lost
+authenticator, account disabled — run on the control-plane host, as root:
+
+```sh
+sudo kubeify admin list-admins                     # who the instance admins are
+sudo kubeify admin reset --email owner@example.com # prints a reset link
+sudo kubeify admin reset --email owner@example.com --disable-2fa --remove-passkeys
+```
+
+`kubeify admin reset` runs `kubeify-server admin reset --json` inside the
+`kubeify-server` container (through the Docker API) and prints a
+**single-use password reset link, valid for 1 hour** (or the bare token when
+no dashboard URL is known). It also signs the account out everywhere (keep
+sessions with `--keep-sessions`), clears its sign-in lockout, re-enables a
+disabled account and re-enables password sign-in if it was turned off.
+`--disable-2fa` removes the authenticator app and recovery codes;
+`--remove-passkeys` removes every passkey. `--json` prints the raw result.
+The action is audited as `system` (`auth.admin_reset`). The link is a
+credential: hand it only to the account's owner. The server container must
+be running (`kubeify status`).
+
+Before setup has completed (no owner yet), use
+`kubeify install --new-setup-token` instead.
+
 ## Not available yet
 
 - `kubeify join --token … --server …` (adding servers) arrives with the next
   phase; today it exits with an explanation.
-- `kubeify admin reset` (owner recovery) needs the account database and
-  arrives with sign-in. Before an owner exists, use
-  `kubeify install --new-setup-token`.
 
 ## Mirrors and air-gapped installs
 

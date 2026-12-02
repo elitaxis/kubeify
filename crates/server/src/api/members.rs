@@ -628,9 +628,9 @@ pub async fn change_member_role(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     tenancy::lock_org(m.conn(), org).await?;
     if is_org_owner(&membership) && new.id != BuiltinRole::Owner.id() {
-        let owners =
-            usize::try_from(tenancy::count_org_owners(&mut *m.conn(), org).await?).unwrap_or(0);
-        ensure_owner_remains(owners).map_err(CoreError::from)?;
+        let remaining =
+            tenancy::count_org_owners_except(&mut *m.conn(), org, membership.id).await?;
+        ensure_owner_remains(usize::try_from(remaining).unwrap_or(0)).map_err(CoreError::from)?;
     }
     tenancy::update_membership_role(m.conn(), membership.id, new.id).await?;
     let updated = tenancy::get_membership(&mut *m.conn(), membership.id)
@@ -658,9 +658,10 @@ pub async fn change_member_role(
     Ok(Json(view))
 }
 
-/// Removes a membership. Members may always remove their own (leave);
-/// otherwise `member:manage` and holding the role's permissions (Owner:
-/// `owner:manage`). An org always keeps at least one owner.
+/// Removes a membership. Members may always remove their own (leave) from a
+/// signed-in browser session (not with an API token); otherwise
+/// `member:manage` and holding the role's permissions (Owner:
+/// `owner:manage`). An org always keeps at least one active owner.
 #[utoipa::path(
     delete, path = "/api/v1/memberships/{membership_id}", tag = "members", operation_id = "removeMember",
     params(("membership_id" = Uuid, Path, description = "Membership ID")),
@@ -679,6 +680,17 @@ pub async fn remove_member(
         load_membership(&state, &caller, MembershipId::from_uuid(membership_id)).await?;
     let org = membership.scope.org_id();
     let leaving = caller.user_id() == Some(membership.user_id);
+    if leaving && caller.actor.token_id().is_some() {
+        // Leaving cannot be undone by the user; a leaked token must not be
+        // able to do it (same rule as other account changes).
+        return Err(crate::auth::with_reason(
+            ApiError::new(
+                kubeify_core::ErrorCode::PermissionDenied,
+                "Leaving an organization needs a signed-in browser session, not an API token.",
+            ),
+            "session_required",
+        ));
+    }
     if !leaving {
         let role = load_role_for(&state, org, membership.role_id).await?;
         authorize_role_assignment(
@@ -691,10 +703,13 @@ pub async fn remove_member(
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     tenancy::lock_org(m.conn(), org).await?;
+    // Counts the *active* owners that remain: a disabled owner's
+    // membership can go while another active owner exists, and the org
+    // never ends up with zero active owners.
     if is_org_owner(&membership) {
-        let owners =
-            usize::try_from(tenancy::count_org_owners(&mut *m.conn(), org).await?).unwrap_or(0);
-        ensure_owner_remains(owners).map_err(CoreError::from)?;
+        let remaining =
+            tenancy::count_org_owners_except(&mut *m.conn(), org, membership.id).await?;
+        ensure_owner_remains(usize::try_from(remaining).unwrap_or(0)).map_err(CoreError::from)?;
     }
     tenancy::delete_membership(&mut *m.conn(), membership.id).await?;
     m.commit(
@@ -1008,7 +1023,9 @@ fn human_hours(h: u32) -> String {
     }
 }
 
-/// Revokes a pending invite (`member:manage` at its scope).
+/// Revokes a pending invite: `member:manage` at its scope and holding every
+/// permission of the invited role (the same rule as granting or changing
+/// that role; Owner invites need `owner:manage`).
 #[utoipa::path(
     delete, path = "/api/v1/invites/{invite_id}", tag = "members", operation_id = "revokeInvite",
     params(("invite_id" = Uuid, Path, description = "Invite ID")),
@@ -1030,7 +1047,14 @@ pub async fn revoke_invite(
         .ok_or_else(|| not_found("invite", id))?;
     let target = invite.scope.as_target();
     caller.ensure_visible(Permission::MemberRead, &target, "invite", id)?;
-    caller.authorize(Permission::MemberManage, &target)?;
+    let role = load_role_for(&state, invite.scope.org_id(), invite.role_id).await?;
+    authorize_role_assignment(
+        &caller.actor,
+        &invite.scope,
+        &role_ref(&role),
+        role.permissions,
+    )
+    .map_err(CoreError::from)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if !tenancy::revoke_invite(m.conn(), id, caller.user_id()).await? {
         return Err(

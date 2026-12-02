@@ -27,7 +27,7 @@ fn main() -> ExitCode {
             Command::Install(args) => commands::install::run(&cli, args).await,
             Command::Preflight(args) => commands::preflight::run(&cli, args).await,
             Command::Join(_) => Ok(commands::stubs::join()),
-            Command::Admin(args) => Ok(commands::stubs::admin(args)),
+            Command::Admin(args) => commands::admin::run(&cli, args).await,
             Command::Uninstall(args) => commands::uninstall::run(&cli, args).await,
             Command::Status(args) => commands::status::run(&cli, args).await,
             Command::Version => Ok(commands::version::run()),

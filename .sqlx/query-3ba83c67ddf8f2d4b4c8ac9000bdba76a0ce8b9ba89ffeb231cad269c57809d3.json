@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ((SELECT require_two_factor FROM auth_settings)\n                   AND NOT EXISTS (SELECT 1 FROM totp_credentials t\n                                   WHERE t.user_id = $1 AND t.confirmed_at IS NOT NULL)\n                   AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = $1)) AS \"required!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "required!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3ba83c67ddf8f2d4b4c8ac9000bdba76a0ce8b9ba89ffeb231cad269c57809d3"
+}

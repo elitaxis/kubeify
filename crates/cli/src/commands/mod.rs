@@ -1,5 +1,6 @@
 //! Subcommands. Each module exposes `run`.
 
+pub mod admin;
 pub mod install;
 pub mod preflight;
 pub mod status;

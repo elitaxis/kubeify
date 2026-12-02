@@ -249,6 +249,17 @@ pub struct ContainerInfo {
     pub health: Health,
 }
 
+/// Output of a command run inside a container ([`DockerApi::exec`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Exit code (`-1` if the Engine did not report one).
+    pub exit_code: i64,
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+}
+
 /// The Engine operations the installer uses.
 #[async_trait]
 pub trait DockerApi: Send + Sync {
@@ -284,6 +295,9 @@ pub trait DockerApi: Send + Sync {
     async fn remove_container(&self, name: &str) -> DResult<()>;
     /// Last `lines` lines of a container's output.
     async fn logs_tail(&self, name: &str, lines: u32) -> DResult<String>;
+    /// Runs `argv` inside a running container (as the container's user,
+    /// with its environment) and collects its output.
+    async fn exec(&self, container: &str, argv: &[String]) -> DResult<ExecOutput>;
 }
 
 /// [`DockerApi`] over the local Docker Engine socket.
@@ -751,6 +765,53 @@ impl DockerApi for Engine {
                 Err(e) => return Err(DockerError::api(format!("logs {name}"), e)),
             }
         }
+        Ok(out)
+    }
+
+    async fn exec(&self, container: &str, argv: &[String]) -> DResult<ExecOutput> {
+        use bollard::container::LogOutput;
+        use bollard::exec::{CreateExecOptions, StartExecResults};
+        let op = || format!("exec in {container}");
+        let created = self
+            .docker
+            .create_exec(
+                container,
+                CreateExecOptions {
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    attach_stdin: Some(false),
+                    tty: Some(false),
+                    cmd: Some(argv.to_vec()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| DockerError::api(op(), e))?;
+        let mut out = ExecOutput::default();
+        if let StartExecResults::Attached { mut output, .. } = self
+            .docker
+            .start_exec(&created.id, None)
+            .await
+            .map_err(|e| DockerError::api(op(), e))?
+        {
+            while let Some(chunk) = output.next().await {
+                match chunk.map_err(|e| DockerError::api(op(), e))? {
+                    LogOutput::StdOut { message } => {
+                        out.stdout.push_str(&String::from_utf8_lossy(&message));
+                    }
+                    LogOutput::StdErr { message } => {
+                        out.stderr.push_str(&String::from_utf8_lossy(&message));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let inspected = self
+            .docker
+            .inspect_exec(&created.id)
+            .await
+            .map_err(|e| DockerError::api(op(), e))?;
+        out.exit_code = inspected.exit_code.unwrap_or(-1);
         Ok(out)
     }
 }

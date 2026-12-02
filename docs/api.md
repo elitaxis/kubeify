@@ -105,11 +105,19 @@ method `405`, oversized body `413`):
   `docs/security.md` for the permission list and role matrix):
   - no role anywhere in the org: `404 not_found` for the org and everything
     in it (other tenants' IDs can't be probed);
+  - **visibility** is separate from permissions: a member may see (and
+    open) every object their grants apply to *or lie inside*, so someone
+    granted one environment sees its org and project (name, and only the
+    environments they hold) and can navigate to it; objects outside that
+    are `404`. Seeing an object never permits acting on it: every action is
+    still checked (`403` naming the permission);
   - member without the permission: `403 permission_denied`, `detail`
     names it (e.g. `requires 'project:create'`);
   - granting more than you hold, or touching owners without
-    `owner:manage`: `403`;
-  - removing or demoting the last owner: `409 conflict`.
+    `owner:manage`: `403` (also for revoking an invite: you must hold every
+    permission of the invited role);
+  - removing or demoting the last *active* owner: `409 conflict` (a
+    disabled owner's grant can be removed while an active owner remains).
 - `GET /api/v1/me/permissions?org_id=&project_id=&environment_id=` returns
   the caller's effective permissions at that scope (inheritance and API
   token scopes applied), the instance permissions, and whether secrets are
@@ -234,7 +242,9 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
      method: "passkey", credential: <credential.toJSON()>}`.
    → `200 signed_in`; wrong code `401 reason: invalid_code` (the same
    `mfa_token` can be retried up to 5 times); expired/used token
-   `401 reason: challenge_invalid` → restart at step 1.
+   `401 reason: challenge_invalid` → restart at step 1; `429 reason:
+   locked` once wrong second factors reach the lockout (a correct password
+   does not reset it).
 
 **Passkey only** (no email typed)
 
@@ -259,7 +269,9 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
    - `/login?error=<reason>`: `oauth_denied`, `oauth_invalid_state`,
      `oauth_failed`, `provider_unavailable`, `email_missing`,
      `email_not_verified`, `account_exists` (an account with this email
-     exists but its email isn't verified: sign in another way and link),
+     exists and cannot be linked automatically — its email isn't verified,
+     or the provider only *assumes* verified emails: sign in another way
+     and link from account settings),
      `account_disabled`, `registration_closed`.
 3. Linking from account settings: same start call with `mode: "link"` (needs
    the session) and `return_to: "/account/security"`; the callback returns
@@ -270,9 +282,14 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
 ### Sign-up, verification, reset
 
 - `POST /auth/signup {email, password, display_name, invite_token?}` →
-  `201 signed_in` (invite accepted, or open registration without mail), or
-  `202 {status: "verification_required"}` (also for an existing email);
-  `403 reason: registration_closed`; `412 reason: mail_not_configured`.
+  always `202`, never signed in, and the same answer whether or not the
+  email is already registered: `{status: "verification_required"}` (a link
+  was mailed: show "check your email") or `{status: "sign_in"}` (the
+  account is ready: continue with `POST /auth/login`). Which one depends
+  only on the instance (mail configured or not) and on the invite. A valid
+  invite addressed to the email allows sign-up in every registration mode,
+  including `disabled`. Errors: `403 reason: registration_closed`; `412
+  reason: mail_not_configured`.
 - Email links: `/verify-email#token=kbv_...` → `POST /auth/email/verify
   {token}` → `200 {status: "verified"}` or `412 reason: token_invalid`.
   `/reset-password#token=kbr_...` → `POST /auth/password/reset {token,
@@ -290,17 +307,20 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   passkeys, recovery_codes_remaining, required}`, `identities`.
 - Password: `POST /me/password {current_password, new_password}` → `200
   {status, csrf_token}` (other sessions signed out; this one rotated).
-- TOTP: `POST /me/totp` → `{secret, otpauth_uri}` (render the URI as a QR
-  code; show `secret` for manual entry) → `POST /me/totp/confirm {code}` →
-  `{recovery_codes, csrf_token}` (show once, offer download). Disable:
+- TOTP: `POST /me/totp {current_password | totp_code | {}}` (re-authentication:
+  `{}` only within 10 minutes of signing in) → `{secret, otpauth_uri}`
+  (render the URI as a QR code; show `secret` for manual entry) →
+  `POST /me/totp/confirm {code}` → `{recovery_codes, csrf_token}` (show
+  once, offer download); a security notice is mailed. Disable:
   `DELETE /me/totp {current_password | totp_code}`; new codes:
   `POST /me/recovery-codes {current_password | totp_code}`. Within 10
   minutes of signing in, `{}` is enough.
-- Passkeys: `POST /me/passkeys/options` → `{challenge_token, options}` →
+- Passkeys: `POST /me/passkeys/options {current_password | totp_code | {}}`
+  (re-authentication as for TOTP) → `{challenge_token, options}` →
   `navigator.credentials.create(PublicKeyCredential.
   parseCreationOptionsFromJSON(options.publicKey))` → `POST /me/passkeys
   {challenge_token, name, credential: credential.toJSON()}` → `201
-  {passkey, csrf_token}`. `GET /me/passkeys`, `PATCH /me/passkeys/{id}
+  {passkey, csrf_token}` (a security notice is mailed). `GET /me/passkeys`, `PATCH /me/passkeys/{id}
   {name}`, `DELETE /me/passkeys/{id} {current_password | totp_code | {}}`.
 - Re-authentication errors: `403 reason: reauthentication_required` (ask
   for the password or a code) / `reauthentication_failed`. Removal
@@ -311,7 +331,11 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   {keep_current: true}`.
 - API tokens: `GET /me/tokens`; `POST /me/tokens {name, permissions: [...],
   instance_permissions?: [...], expires_in_days}` → `201 {token, ...}`
-  (show `token` once); `DELETE /me/tokens/{id}`.
+  (show `token` once); `DELETE /me/tokens/{id}`. While the instance requires
+  2FA, the tokens of a user without TOTP or a passkey are refused with
+  `403 reason: two_factor_setup_required` until they enroll.
+- Leaving an org (`DELETE /memberships/{own id}`) needs the browser session
+  (`403 reason: session_required` with an API token).
 
 ### Instance settings (instance admins)
 
@@ -327,7 +351,9 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   `issuer_url`, `github` optional `base_url` (Enterprise), `microsoft`
   needs `tenant`; OIDC kinds accept `scopes`, `claims {email,
   email_verified, name, groups}`, `assume_email_verified`, `group_roles
-  [{group, role}]`. The response shows `redirect_uri` to register at the
+  [{group, role}]` (`role` up to `admin`; `owner` is refused with `422`).
+  A provider with `assume_email_verified` creates new accounts but never
+  links to an existing one automatically. The response shows `redirect_uri` to register at the
   provider and `client_secret_set` (the secret is never returned; omit it
   on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`.
 

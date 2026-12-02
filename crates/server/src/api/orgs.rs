@@ -227,6 +227,15 @@ pub async fn delete_org(
     caller.authorize(Permission::OrgDelete, &Target::Org { org_id: org.id })?;
     check_confirm(&req.confirm, &org.slug)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // One instance-wide lock: per-org row locks alone would let two
+    // concurrent deletions of the last two orgs both see a count of 2.
+    let lock = crate::auth::setup::ORG_COUNT_LOCK;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(lock.namespace)
+        .bind(lock.id)
+        .execute(&mut *m.conn())
+        .await
+        .map_err(kubeify_db::DbError::from)?;
     tenancy::lock_org(m.conn(), org.id).await?;
     if tenancy::count_orgs(&mut *m.conn()).await? <= 1 {
         return Err(CoreError::Conflict(
@@ -254,5 +263,9 @@ pub async fn delete_org(
         .diff::<_, ()>(Some(&before), None),
     )
     .await?;
+    // Its data keys are gone from the database; drop them from memory too.
+    state
+        .keyring
+        .forget_owner(crate::secrets::KeyOwner::Org(org.id));
     Ok(StatusCode::NO_CONTENT)
 }

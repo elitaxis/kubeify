@@ -1313,35 +1313,50 @@ async fn sign_up_respects_the_registration_policy_and_verification() {
         .expect(201);
     let invite_token = invite["token"].as_str().unwrap().to_owned();
     let invited = env.browser();
-    // `disabled` means no new accounts at all, invite or not (existing
-    // users can still accept invites).
-    let r = invited
-        .post(
-            "/api/v1/auth/signup",
-            signup("invited@example.com", Some(&invite_token)),
-        )
-        .await;
-    assert_eq!(r.expect(403)["reason"], "registration_closed");
-    set_registration(&owner, "invite_only", &[]).await;
     // The invite is bound to its email.
-    invited
+    let r = invited
         .post(
             "/api/v1/auth/signup",
             signup("someone-else@example.com", Some(&invite_token)),
         )
-        .await
-        .expect(403);
+        .await;
+    assert_eq!(r.expect(403)["reason"], "registration_closed");
+    // A valid invite allows an account for the invited address even while
+    // public registration is disabled (the default). Sign-up never signs
+    // in: the answer is the same for new and existing addresses.
     let r = invited
         .post(
             "/api/v1/auth/signup",
             signup("invited@example.com", Some(&invite_token)),
         )
         .await;
-    assert_eq!(r.expect(201)["status"], "signed_in");
+    assert_eq!(r.expect(202)["status"], "sign_in");
+    assert!(invited.cookie(SESSION_COOKIE).is_none());
+    assert_eq!(
+        login(&invited, "invited@example.com", "another fine password")
+            .await
+            .expect(200)["status"],
+        "signed_in"
+    );
     invited
         .get(&format!("/api/v1/orgs/{org_id}"))
         .await
         .expect(200);
+    // The invite was used up.
+    let r = env
+        .browser()
+        .post(
+            "/api/v1/auth/signup",
+            signup("invited2@example.com", Some(&invite_token)),
+        )
+        .await;
+    assert_eq!(r.expect(403)["reason"], "registration_closed");
+    set_registration(&owner, "invite_only", &[]).await;
+    let r = env
+        .browser()
+        .post("/api/v1/auth/signup", signup("x@example.com", None))
+        .await;
+    assert_eq!(r.expect(403)["reason"], "registration_closed");
 
     // Email-domain mode without mail: refused (can't verify the address).
     set_registration(&owner, "email_domain", &["example.net"]).await;
@@ -1613,5 +1628,568 @@ async fn auth_routes_have_a_stricter_rate_limit() {
     // Other routes keep the general limit.
     b.get("/api/v1/auth/session").await.expect(200);
     b.get("/api/v1/version").await.expect(200);
+    env.server.shutdown().await;
+}
+
+// ------------------------------------------------- security review fixes
+
+async fn enroll_totp(owner: &Browser) -> String {
+    let enroll = owner.post("/api/v1/me/totp", json!({})).await.expect(200);
+    let secret = enroll["secret"].as_str().unwrap().to_owned();
+    owner
+        .post(
+            "/api/v1/me/totp/confirm",
+            json!({"code": totp_code(&secret, 0)}),
+        )
+        .await
+        .expect(200);
+    secret
+}
+
+async fn throttle_failures(db: &TestDatabase, key_prefix: &str) -> Vec<i32> {
+    sqlx::query_scalar("SELECT failures FROM auth_throttle WHERE key LIKE $1 || '%'")
+        .bind(key_prefix)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// A correct password must not reset the failures that wrong second
+/// factors added: alternating password + wrong codes locks the account and
+/// raises the brute-force alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_success_does_not_reset_second_factor_failures() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[("KUBEIFY_AUTH_LOCKOUT_THRESHOLD", "3")]).await;
+    let owner = setup_owner(&env).await;
+    let smtp = MockSmtp::start().await;
+    configure_mail(&owner, &smtp).await;
+    let secret = enroll_totp(&owner).await;
+
+    let attacker = env.browser();
+    for _ in 0..3 {
+        let first = login(&attacker, OWNER_EMAIL, OWNER_PASSWORD)
+            .await
+            .expect(200);
+        assert_eq!(first["status"], "mfa_required");
+        attacker
+            .post(
+                "/api/v1/auth/login/mfa",
+                json!({"mfa_token": first["mfa_token"], "method": "totp", "code": "000000"}),
+            )
+            .await
+            .expect(401);
+    }
+    // Locked, even with the right password.
+    let locked = login(&attacker, OWNER_EMAIL, OWNER_PASSWORD).await;
+    assert_eq!(locked.expect(429)["reason"], "locked");
+    let actions = audit_actions(&db).await;
+    assert!(
+        actions
+            .iter()
+            .any(|(a, _)| a == "auth.brute_force_detected"),
+        "{actions:?}"
+    );
+    // (after the "new sign-in method" notice of the enrollment)
+    let mails = smtp.wait_for(2).await;
+    assert!(
+        mails
+            .iter()
+            .any(|m| m.data.contains("Repeated failed sign-ins")),
+        "no alert: {mails:?}"
+    );
+    // The separate second-factor counter holds too: even with the account
+    // counter cleared (as a password reset does), the code step stays
+    // locked, whatever the code.
+    assert_eq!(throttle_failures(&db, "mfa:").await, [3]);
+    sqlx::query("DELETE FROM auth_throttle WHERE key LIKE 'acct:%'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let first = login(&attacker, OWNER_EMAIL, OWNER_PASSWORD)
+        .await
+        .expect(200);
+    let r = attacker
+        .post(
+            "/api/v1/auth/login/mfa",
+            json!({"mfa_token": first["mfa_token"], "method": "totp", "code": totp_code(&secret, 1)}),
+        )
+        .await;
+    assert_eq!(r.expect(429)["reason"], "locked");
+
+    // An admin reset clears both; a full sign-in then clears the counters.
+    kubeify_server::auth::recovery::admin_reset(
+        &db.pool,
+        &env.config,
+        &kubeify_server::auth::recovery::ResetOptions {
+            email: OWNER_EMAIL.to_owned(),
+            keep_sessions: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b = env.browser();
+    let first = login(&b, OWNER_EMAIL, OWNER_PASSWORD).await.expect(200);
+    b.post(
+        "/api/v1/auth/login/mfa",
+        json!({"mfa_token": first["mfa_token"], "method": "totp", "code": "000000"}),
+    )
+    .await
+    .expect(401);
+    b.post(
+        "/api/v1/auth/login/mfa",
+        json!({"mfa_token": first["mfa_token"], "method": "totp", "code": totp_code(&secret, 1)}),
+    )
+    .await
+    .expect(200);
+    assert!(throttle_failures(&db, "acct:").await.is_empty());
+    assert!(throttle_failures(&db, "mfa:").await.is_empty());
+    env.server.shutdown().await;
+}
+
+/// Concurrent guesses cannot all pass the lockout check before any of them
+/// is recorded: attempts are reserved before the password is verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_guesses_are_limited_by_the_lockout() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(
+        &db,
+        &[
+            ("KUBEIFY_AUTH_LOCKOUT_THRESHOLD", "3"),
+            ("KUBEIFY_DATABASE_MAX_CONNECTIONS", "30"),
+        ],
+    )
+    .await;
+    setup_owner(&env).await;
+    let b = env.browser();
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let b = b.clone();
+            tokio::spawn(async move {
+                login(&b, OWNER_EMAIL, "wrong password here")
+                    .await
+                    .status
+                    .as_u16()
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.unwrap());
+    }
+    let verified = statuses.iter().filter(|s| **s == 401).count();
+    let locked = statuses.iter().filter(|s| **s == 429).count();
+    assert_eq!(verified + locked, 16, "{statuses:?}");
+    assert!(
+        verified <= 3,
+        "{verified} guesses were checked: {statuses:?}"
+    );
+    assert_eq!(
+        login(&b, OWNER_EMAIL, OWNER_PASSWORD).await.expect(429)["reason"],
+        "locked"
+    );
+    env.server.shutdown().await;
+}
+
+async fn create_oidc_provider(
+    owner: &Browser,
+    idp: &MockIdp,
+    slug: &str,
+    settings: Value,
+) -> Value {
+    let mut settings = settings;
+    settings["issuer_url"] = json!(format!("{}/.well-known/openid-configuration", idp.base));
+    owner
+        .post(
+            "/api/v1/instance/auth/providers",
+            json!({
+                "kind": "oidc",
+                "slug": slug,
+                "name": slug,
+                "client_id": "kubeify-client",
+                "client_secret": "s3cret-value",
+                "settings": settings,
+            }),
+        )
+        .await
+        .expect(201)
+}
+
+/// A provider sign-in clears the lockout of the account that signed in,
+/// never of the address the provider claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_sign_in_does_not_clear_another_accounts_lockout() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[("KUBEIFY_AUTH_LOCKOUT_THRESHOLD", "3")]).await;
+    let owner = setup_owner(&env).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    create_oidc_provider(&owner, &idp, "sso", json!({})).await;
+    set_registration(&owner, "open", &[]).await;
+    let claims = |sub: &str, email: &str| json!({"sub": sub, "email": email, "email_verified": true, "name": "Mallory"});
+    // The attacker's own account, through their identity.
+    let r = oauth_round(
+        &env.browser(),
+        &idp,
+        "sso",
+        json!({}),
+        claims("s-mallory", "mallory@example.com"),
+    )
+    .await;
+    assert_eq!(r.location(), "/");
+    // The victim is locked out after password guessing.
+    let anon = env.browser();
+    for _ in 0..3 {
+        login(&anon, OWNER_EMAIL, "wrong password here")
+            .await
+            .expect(401);
+    }
+    login(&anon, OWNER_EMAIL, OWNER_PASSWORD).await.expect(429);
+    // The attacker's identity now claims the victim's address: it still
+    // signs in the attacker's account, and must not unlock the victim.
+    let m = env.browser();
+    let r = oauth_round(&m, &idp, "sso", json!({}), claims("s-mallory", OWNER_EMAIL)).await;
+    assert_eq!(r.location(), "/");
+    assert_eq!(
+        m.get("/api/v1/me").await.expect(200)["user"]["email"],
+        "mallory@example.com"
+    );
+    assert_eq!(
+        login(&anon, OWNER_EMAIL, OWNER_PASSWORD).await.expect(429)["reason"],
+        "locked"
+    );
+    env.server.shutdown().await;
+}
+
+/// `assume_email_verified` providers may create accounts but never link to
+/// an existing one, and group mappings cannot grant Owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assumed_verified_providers_never_take_over_accounts() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    // Owner group mappings are refused.
+    let r = owner
+        .post(
+            "/api/v1/instance/auth/providers",
+            json!({
+                "kind": "oidc", "slug": "corp", "name": "Corp", "client_id": "kubeify-client",
+                "client_secret": "s3cret-value",
+                "settings": {
+                    "issuer_url": format!("{}/.well-known/openid-configuration", idp.base),
+                    "assume_email_verified": true,
+                    "group_roles": [{"group": "root", "role": "owner"}],
+                },
+            }),
+        )
+        .await;
+    let body = r.expect(422);
+    assert!(
+        body.to_string().contains("settings/group_roles/0/role"),
+        "{body}"
+    );
+    create_oidc_provider(
+        &owner,
+        &idp,
+        "corp",
+        json!({"assume_email_verified": true, "group_roles": [{"group": "root", "role": "admin"}]}),
+    )
+    .await;
+    set_registration(&owner, "open", &[]).await;
+    sqlx::query("UPDATE users SET email_verified_at = now() WHERE email = $1")
+        .bind(OWNER_EMAIL)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The IdP (controlled by whoever runs it) asserts the owner's address:
+    // no automatic link, whatever groups it claims.
+    let b = env.browser();
+    let r = oauth_round(
+        &b,
+        &idp,
+        "corp",
+        json!({}),
+        json!({"sub": "s-evil", "email": OWNER_EMAIL, "groups": ["root"]}),
+    )
+    .await;
+    assert_eq!(r.location(), "/login?error=account_exists");
+    assert!(b.cookie(SESSION_COOKIE).is_none());
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM user_identities")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, 0);
+    // New accounts are still fine.
+    let c = env.browser();
+    let r = oauth_round(
+        &c,
+        &idp,
+        "corp",
+        json!({}),
+        json!({"sub": "s-new", "email": "new@example.com", "groups": ["root"]}),
+    )
+    .await;
+    assert_eq!(r.location(), "/");
+    assert_eq!(
+        c.get("/api/v1/me").await.expect(200)["user"]["email"],
+        "new@example.com"
+    );
+    // The owner can still link the identity deliberately from a session.
+    let r = oauth_round(
+        &owner,
+        &idp,
+        "corp",
+        json!({"mode": "link", "return_to": "/account/security"}),
+        json!({"sub": "s-owner", "email": OWNER_EMAIL}),
+    )
+    .await;
+    assert_eq!(r.location(), "/account/security?linked=corp");
+    env.server.shutdown().await;
+}
+
+async fn age_sessions(db: &TestDatabase) {
+    sqlx::query("UPDATE sessions SET created_at = now() - interval '1 hour'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// Adding a sign-in factor needs recent re-authentication and mails a
+/// security notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_a_sign_in_factor_needs_reauthentication() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let smtp = MockSmtp::start().await;
+    configure_mail(&owner, &smtp).await;
+    // A session that signed in an hour ago (e.g. a stolen cookie).
+    age_sessions(&db).await;
+    let r = owner.post("/api/v1/me/totp", json!({})).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_required");
+    let r = owner
+        .post(
+            "/api/v1/me/totp",
+            json!({"current_password": "not my password"}),
+        )
+        .await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_failed");
+    let r = owner.post("/api/v1/me/passkeys/options", json!({})).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_required");
+
+    let enroll = owner
+        .post(
+            "/api/v1/me/totp",
+            json!({"current_password": OWNER_PASSWORD}),
+        )
+        .await
+        .expect(200);
+    let secret = enroll["secret"].as_str().unwrap().to_owned();
+    owner
+        .post(
+            "/api/v1/me/totp/confirm",
+            json!({"code": totp_code(&secret, 0)}),
+        )
+        .await
+        .expect(200);
+    let mails = smtp.wait_for(1).await;
+    assert!(
+        mails
+            .iter()
+            .any(|m| m.data.contains("A new sign-in method was added")),
+        "no notice: {mails:?}"
+    );
+
+    // Passkeys: re-authenticate (here with an authenticator code), register,
+    // get a notice.
+    age_sessions(&db).await;
+    let opts = owner
+        .post(
+            "/api/v1/me/passkeys/options",
+            json!({"totp_code": totp_code(&secret, 1)}),
+        )
+        .await
+        .expect(200);
+    let mut key = SoftPasskey::new(PUBLIC_URL, "kubeify.test");
+    let credential = key.register(&opts["options"]);
+    let before = smtp.received().len();
+    owner
+        .post(
+            "/api/v1/me/passkeys",
+            json!({"challenge_token": opts["challenge_token"], "name": "Laptop", "credential": credential}),
+        )
+        .await
+        .expect(201);
+    let mails = smtp.wait_for(before + 1).await;
+    assert!(
+        mails[before..]
+            .iter()
+            .any(|m| m.data.contains("A new sign-in method was added")),
+        "no notice: {mails:?}"
+    );
+    env.server.shutdown().await;
+}
+
+/// Sign-up answers the same for new and existing addresses in every mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_up_does_not_reveal_existing_accounts() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let signup = |email: &str| json!({"email": email, "password": "another fine password", "display_name": "X"});
+    let compare = |a: &common::auth::Reply, b: &common::auth::Reply| {
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.body, b.body);
+        assert!(a.set_cookies().is_empty() && b.set_cookies().is_empty());
+    };
+    // Open, no mail: the account is usable at once, but sign-up never signs
+    // in, so an existing address looks the same.
+    set_registration(&owner, "open", &[]).await;
+    let new = env
+        .browser()
+        .post("/api/v1/auth/signup", signup("fresh@example.com"))
+        .await;
+    let existing = env
+        .browser()
+        .post("/api/v1/auth/signup", signup(OWNER_EMAIL))
+        .await;
+    assert_eq!(new.status, 202);
+    assert_eq!(new.body["status"], "sign_in");
+    compare(&new, &existing);
+    login(&env.browser(), "fresh@example.com", "another fine password")
+        .await
+        .expect(200);
+    // With mail: verification for both.
+    let smtp = MockSmtp::start().await;
+    configure_mail(&owner, &smtp).await;
+    let new = env
+        .browser()
+        .post("/api/v1/auth/signup", signup("fresh2@example.com"))
+        .await;
+    let existing = env
+        .browser()
+        .post("/api/v1/auth/signup", signup(OWNER_EMAIL))
+        .await;
+    assert_eq!(new.body["status"], "verification_required");
+    compare(&new, &existing);
+    // Email-domain mode.
+    set_registration(&owner, "email_domain", &["example.com"]).await;
+    let new = env
+        .browser()
+        .post("/api/v1/auth/signup", signup("fresh3@example.com"))
+        .await;
+    let existing = env
+        .browser()
+        .post("/api/v1/auth/signup", signup(OWNER_EMAIL))
+        .await;
+    compare(&new, &existing);
+    env.server.shutdown().await;
+}
+
+/// Mandatory 2FA also stops API tokens of users who have not enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mandatory_two_factor_blocks_api_tokens_until_enrolled() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let created = owner
+        .post(
+            "/api/v1/me/tokens",
+            json!({"name": "ci", "permissions": ["org:read"], "expires_in_days": 30}),
+        )
+        .await
+        .expect(201);
+    let api = owner.with_bearer(created["token"].as_str().unwrap());
+    api.get("/api/v1/orgs").await.expect(200);
+    owner
+        .patch("/api/v1/instance/auth", json!({"require_two_factor": true}))
+        .await
+        .expect(200);
+    let r = api.get("/api/v1/orgs").await;
+    assert_eq!(r.expect(403)["reason"], "two_factor_setup_required");
+    enroll_totp(&owner).await;
+    api.get("/api/v1/orgs").await.expect(200);
+    env.server.shutdown().await;
+}
+
+/// Setup completion is persisted: it never becomes available again, even
+/// if every org disappears (e.g. after a delete race).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_never_reopens_once_completed() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    setup_owner(&env).await;
+    sqlx::query("DELETE FROM orgs")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(owners, 0);
+    let b = env.browser();
+    assert_eq!(
+        b.get("/api/v1/setup").await.expect(200)["status"],
+        "completed"
+    );
+    let r = b
+        .post(
+            "/api/v1/setup",
+            json!({"token": SETUP_TOKEN, "email": "x@example.com", "password": OWNER_PASSWORD,
+                   "display_name": "X", "org_name": "X"}),
+        )
+        .await;
+    assert_eq!(r.expect(409)["reason"], "setup_completed");
+    env.server.shutdown().await;
+}
+
+/// Leaving an org is a browser-session action, not an API-token one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_an_org_needs_a_browser_session() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db, &[]).await;
+    let owner = setup_owner(&env).await;
+    let org_id = owner.get("/api/v1/orgs").await.expect(200)["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    set_registration(&owner, "open", &[]).await;
+    let member = env.browser();
+    member
+        .post(
+            "/api/v1/auth/signup",
+            json!({"email": "member@example.com", "password": "another fine password", "display_name": "M"}),
+        )
+        .await
+        .expect(202);
+    let me = login(&member, "member@example.com", "another fine password")
+        .await
+        .expect(200);
+    let added = owner
+        .post(
+            &format!("/api/v1/orgs/{org_id}/members"),
+            json!({"user_id": me["user"]["id"], "role_id": kubeify_core::authz::BuiltinRole::Viewer.id().to_string()}),
+        )
+        .await
+        .expect(201);
+    let membership = added["id"].as_str().unwrap().to_owned();
+    let token = member
+        .post(
+            "/api/v1/me/tokens",
+            json!({"name": "ci", "permissions": ["org:read", "member:read"], "expires_in_days": 1}),
+        )
+        .await
+        .expect(201);
+    let api = member.with_bearer(token["token"].as_str().unwrap());
+    let r = api
+        .delete(&format!("/api/v1/memberships/{membership}"), None)
+        .await;
+    assert_eq!(r.expect(403)["reason"], "session_required");
+    member
+        .delete(&format!("/api/v1/memberships/{membership}"), None)
+        .await
+        .expect(204);
     env.server.shutdown().await;
 }

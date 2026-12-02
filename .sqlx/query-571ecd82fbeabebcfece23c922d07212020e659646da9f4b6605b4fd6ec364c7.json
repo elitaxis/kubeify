@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE auth_throttle SET\n               failures = $2,\n               first_failure_at = CASE WHEN $3 THEN now() ELSE first_failure_at END,\n               last_failure_at = now(),\n               locked_until = $4\n           WHERE key = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Bool",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "571ecd82fbeabebcfece23c922d07212020e659646da9f4b6605b4fd6ec364c7"
+}
