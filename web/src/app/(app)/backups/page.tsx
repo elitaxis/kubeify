@@ -7,10 +7,11 @@ export const metadata: Metadata = { title: "Backups" }
 export default function BackupsPage() {
   return (
     <>
-      <PageHeader title="Backups">Scheduled, encrypted copies of your data and of Kubeify itself.</PageHeader>
+      <PageHeader title="Backups" description="Scheduled, encrypted copies of your data and of Kubeify itself, each one test-restored." />
       <EmptyState
         id="backups-empty"
-        title="No backups configured"
+        title="No Backups Configured"
+        seed={5.1}
         steps={[
           "Add a destination: S3-compatible storage, SFTP, or another Kubeify server.",
           "Choose what to back up: databases, volumes, or this Kubeify instance.",

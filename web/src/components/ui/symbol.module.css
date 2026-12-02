@@ -1,0 +1,51 @@
+.symbol {
+  flex: none;
+  width: 0.625rem;
+  height: 0.625rem;
+  overflow: visible;
+  color: var(--symbol-color);
+}
+
+.symbol[data-size="md"] {
+  width: 0.75rem;
+  height: 0.75rem;
+}
+
+.symbol[data-tone="success"] {
+  --symbol-color: var(--color-success);
+}
+
+.symbol[data-tone="warning"] {
+  --symbol-color: var(--color-warning);
+}
+
+.symbol[data-tone="danger"] {
+  --symbol-color: var(--color-danger);
+}
+
+.symbol[data-tone="idle"] {
+  --symbol-color: var(--color-idle);
+}
+
+.symbol[data-tone="progress"],
+.symbol[data-tone="pending"] {
+  --symbol-color: var(--color-accent);
+}
+
+.spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: turn 1.6s linear infinite;
+}
+
+@keyframes turn {
+  to {
+    rotate: 360deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}

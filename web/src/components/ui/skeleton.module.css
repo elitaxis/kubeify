@@ -1,0 +1,24 @@
+.skeleton {
+  display: block;
+  height: 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--color-fill-active);
+  animation: breathe 1.8s var(--ease-in-out) infinite;
+}
+
+.lines {
+  display: grid;
+  gap: var(--space-3);
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}

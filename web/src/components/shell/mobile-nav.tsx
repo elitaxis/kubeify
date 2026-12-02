@@ -10,13 +10,14 @@ import {
 } from "@ui-sdk/react/drawer"
 import { Menu, X } from "lucide-react"
 import { useState } from "react"
-import { buttonStyles } from "@/components/ui/button"
+import { buttonClass } from "@/components/ui/button"
 import { ApiStatus } from "./api-status"
 import { Brand } from "./brand"
 import { SidebarNav } from "./sidebar-nav"
+import { UserArea } from "./user-area"
 import styles from "./shell.module.css"
 
-const iconButton = `${buttonStyles.button} ${buttonStyles.ghost} ${buttonStyles.icon}`
+const iconButton = buttonClass({ variant: "ghost", iconOnly: true })
 
 export function MobileNav() {
   const [open, setOpen] = useState(false)
@@ -36,7 +37,8 @@ export function MobileNav() {
         </div>
         <SidebarNav label="Main" onNavigate={() => setOpen(false)} />
         <div className={styles.sidebarFooter}>
-          <ApiStatus />
+          <ApiStatus className={styles.api} />
+          <UserArea />
         </div>
       </DrawerContent>
     </Drawer>

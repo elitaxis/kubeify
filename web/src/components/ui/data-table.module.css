@@ -1,0 +1,133 @@
+.wrap {
+  position: relative;
+  min-width: 0;
+  overflow: auto;
+  border-top: 1px solid var(--color-border-strong);
+  overscroll-behavior: contain;
+}
+
+.wrap[data-virtual] {
+  max-height: var(--table-height, 32rem);
+}
+
+.table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-base);
+}
+
+.caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 2.25rem;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-align: start;
+  white-space: nowrap;
+}
+
+.th:first-child,
+.td:first-child {
+  padding-left: 0;
+}
+
+.th:last-child,
+.td:last-child {
+  padding-right: 0;
+}
+
+.th[data-align="end"],
+.td[data-align="end"] {
+  text-align: end;
+}
+
+.sort {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0 calc(var(--space-1) * -1);
+  padding: var(--space-1);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sort:hover {
+  color: var(--color-text);
+}
+
+.sort svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.th[aria-sort] .sort {
+  color: var(--color-text);
+}
+
+.td {
+  height: var(--row-height);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.td[data-mono] {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.td[data-muted] {
+  color: var(--color-text-muted);
+}
+
+.cell {
+  display: block;
+  min-width: 0;
+  max-width: var(--cell-max, 28rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row:hover .td {
+  background: color-mix(in srgb, var(--color-fill-hover) 55%, transparent);
+}
+
+.spacer td {
+  padding: 0;
+  border: 0;
+}
+
+.emptyCell {
+  padding: var(--space-8) 0;
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-top: var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}

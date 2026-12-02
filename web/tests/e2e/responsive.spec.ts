@@ -38,7 +38,19 @@ test.describe("phone", () => {
   })
 
   test("nothing scrolls sideways", async ({ page }) => {
-    for (const path of ["/projects", "/servers", "/backups", "/settings"]) {
+    for (const path of [
+      "/projects",
+      "/servers",
+      "/backups",
+      "/settings",
+      "/_gallery",
+      "/_gallery/screens/setup",
+      "/_gallery/screens/sign-in",
+      "/_gallery/screens/project",
+      "/_gallery/screens/app",
+      "/_gallery/screens/deploy-log",
+      "/_gallery/screens/server",
+    ]) {
       await page.goto(path)
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
       expect(overflow, path).toBeLessThanOrEqual(0)

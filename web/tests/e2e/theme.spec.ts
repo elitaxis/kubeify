@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { THEME_KEY, hydrated, themeBackgrounds, useSavedTheme } from "./helpers"
+import { THEME_KEY, hydrated, themeBackgrounds, themeColors, useSavedTheme } from "./helpers"
 
 const bodyBackground = (page: import("@playwright/test").Page) =>
   page.evaluate(() => getComputedStyle(document.body).backgroundColor)
@@ -54,7 +54,7 @@ test.describe("no flash of the wrong theme", () => {
       const metas = await page.locator('meta[name="theme-color"]').evaluateAll((els) =>
         els.map((el) => el.getAttribute("content")),
       )
-      expect(new Set(metas)).toEqual(new Set([saved === "dark" ? "#131518" : "#fafaf9"]))
+      expect(new Set(metas)).toEqual(new Set([themeColors[saved]]))
     })
   }
 

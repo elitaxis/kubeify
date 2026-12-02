@@ -4,18 +4,30 @@ import { Button as BaseButton } from "@ui-sdk/react/button"
 import type { ComponentProps } from "react"
 import styles from "./button.module.css"
 
-type Variant = "primary" | "secondary" | "ghost"
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger"
+export type ButtonSize = "sm" | "md"
 
-export interface ButtonProps extends ComponentProps<typeof BaseButton> {
-  variant?: Variant
+export interface ButtonProps extends Omit<ComponentProps<typeof BaseButton>, "className"> {
+  className?: string
+  variant?: ButtonVariant
+  size?: ButtonSize
   iconOnly?: boolean
 }
 
-export function Button({ variant = "secondary", iconOnly = false, className, ...props }: ButtonProps) {
-  const classes = [styles.button, styles[variant], iconOnly ? styles.icon : undefined, className]
+export function buttonClass({
+  variant = "secondary",
+  size = "md",
+  iconOnly = false,
+  className,
+}: { variant?: ButtonVariant; size?: ButtonSize; iconOnly?: boolean; className?: string | undefined } = {}) {
+  return [styles.button, styles[variant], size === "sm" ? styles.sm : undefined, iconOnly ? styles.icon : undefined, className]
     .filter(Boolean)
     .join(" ")
-  return <BaseButton {...props} className={classes} />
+}
+
+// One primary per view: the action the screen exists for. Everything else is secondary or ghost.
+export function Button({ variant = "secondary", size = "md", iconOnly = false, className, ...props }: ButtonProps) {
+  return <BaseButton {...props} className={buttonClass({ variant, size, iconOnly, className })} />
 }
 
 export const buttonStyles = styles

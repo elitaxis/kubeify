@@ -1,9 +1,11 @@
 .button {
+  position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  height: 2.25rem;
+  height: var(--control-height);
   padding: 0 var(--space-4);
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -27,6 +29,17 @@
   height: 1rem;
 }
 
+.sm {
+  height: 1.75rem;
+  padding: 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.sm svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
 .primary {
   background: var(--color-accent);
   color: var(--color-accent-text);
@@ -36,6 +49,15 @@
   background: var(--color-accent-hover);
 }
 
+.danger {
+  background: var(--color-danger);
+  color: var(--color-danger-text);
+}
+
+.danger:hover:not([data-disabled]) {
+  background: var(--color-danger-hover);
+}
+
 .secondary {
   border-color: var(--color-border-strong);
   background: var(--color-surface);
@@ -43,6 +65,7 @@
 }
 
 .secondary:hover:not([data-disabled]) {
+  border-color: var(--color-text-muted);
   background: var(--color-fill-hover);
 }
 
@@ -61,15 +84,24 @@
 }
 
 .icon {
-  width: 2.25rem;
+  width: var(--control-height);
   padding: 0;
 }
 
-.button[data-disabled] {
+.sm.icon {
+  width: 1.75rem;
+}
+
+.button[data-disabled],
+.button[aria-disabled="true"] {
   border-color: var(--color-border);
   background: var(--color-bg-sunken);
   color: var(--color-text-muted);
   cursor: not-allowed;
+}
+
+.button[data-pending] {
+  cursor: progress;
 }
 
 .button:focus-visible {

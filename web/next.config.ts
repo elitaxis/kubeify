@@ -4,6 +4,9 @@ import type { NextConfig } from "next"
 
 const apiUrl = process.env.KUBEIFY_API_URL ?? "http://127.0.0.1:8080"
 const isDev = process.env.NODE_ENV === "development"
+// The design gallery (/_gallery) is built only in development or with KUBEIFY_GALLERY=1.
+// Its routes use the .gallery.tsx extension, so release builds never see them as pages.
+const galleryEnabled = isDev || process.env.KUBEIFY_GALLERY === "1"
 
 /** Build ID used when neither KUBEIFY_BUILD_ID nor git is available. */
 const DEV_BUILD_ID = "kubeify-dev"
@@ -40,6 +43,7 @@ function buildId(): string {
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
+  pageExtensions: galleryEnabled ? ["tsx", "ts", "gallery.tsx"] : ["tsx", "ts"],
   reactStrictMode: true,
   typedRoutes: true,
   allowedDevOrigins: ["127.0.0.1", "localhost"],

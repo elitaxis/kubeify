@@ -15,9 +15,10 @@ export default defineConfig({
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } } }],
   webServer: {
-    command: process.env.E2E_SKIP_BUILD ? "node scripts/serve.mjs" : "pnpm build && node scripts/serve.mjs",
+    // The suite also covers the design gallery, which only exists in builds made with KUBEIFY_GALLERY=1.
+    command: process.env.E2E_SKIP_BUILD ? "node scripts/serve.mjs" : "KUBEIFY_GALLERY=1 pnpm build && node scripts/serve.mjs",
     url: `${baseURL}/projects`,
-    env: { PORT: String(port), HOSTNAME: "127.0.0.1", NEXT_TELEMETRY_DISABLED: "1" },
+    env: { PORT: String(port), HOSTNAME: "127.0.0.1", NEXT_TELEMETRY_DISABLED: "1", KUBEIFY_GALLERY: "1" },
     reuseExistingServer: !process.env.CI,
     timeout: 180_000,
   },
