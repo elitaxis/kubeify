@@ -149,6 +149,32 @@ pub async fn update_settings(
     bump_revision(conn).await
 }
 
+/// Sets the WireGuard UDP port and bumps the revision (with `NOTIFY`).
+/// Only while no node has applied an address
+/// ([`applied_address_count`]).
+pub async fn set_listen_port(conn: &mut PgConnection, port: i32) -> Result<i64, DbError> {
+    sqlx::query!(
+        "UPDATE mesh_settings SET listen_port = $1, updated_at = now()",
+        port
+    )
+    .execute(&mut *conn)
+    .await?;
+    bump_revision(conn).await
+}
+
+/// Number of (non-removed) servers whose agent reported an applied mesh
+/// address.
+pub async fn applied_address_count<'e>(e: impl PgExecutor<'e>) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM server_network_status n
+           JOIN servers s ON s.id = n.server_id
+           WHERE s.removed_at IS NULL
+             AND COALESCE(n.mesh_status->>'overlay_address', '') <> ''"#
+    )
+    .fetch_one(e)
+    .await?)
+}
+
 /// Increments the revision and notifies every instance (delivered at
 /// commit). Returns the new revision.
 pub async fn bump_revision(conn: &mut PgConnection) -> Result<i64, DbError> {
@@ -377,6 +403,51 @@ pub async fn network_status<'e>(
     )
     .fetch_optional(e)
     .await?)
+}
+
+/// What a control-plane server's agent last reported about its mesh
+/// interface (`server_network_status.mesh_status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlaneReport {
+    /// Server.
+    pub server_id: ServerId,
+    /// Reported overlay address (CIDR notation; empty = none).
+    pub overlay_address: String,
+    /// Reported mesh error (empty = working).
+    pub error: String,
+}
+
+/// The latest mesh report of every (non-removed) control-plane server
+/// that sent one.
+pub async fn control_plane_reports<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<ControlPlaneReport>, DbError> {
+    Ok(sqlx::query_as!(
+        ControlPlaneReport,
+        r#"SELECT s.id AS "server_id: ServerId",
+                  COALESCE(n.mesh_status->>'overlay_address', '') AS "overlay_address!",
+                  COALESCE(n.mesh_status->>'error', '') AS "error!"
+           FROM servers s
+           JOIN server_network_status n ON n.server_id = s.id
+           WHERE s.is_control_plane AND s.removed_at IS NULL AND n.mesh_status IS NOT NULL
+           ORDER BY s.id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Whether a (non-removed) server is a control-plane host.
+pub async fn is_control_plane<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT is_control_plane FROM servers WHERE id = $1 AND removed_at IS NULL",
+        server as ServerId,
+    )
+    .fetch_optional(e)
+    .await?
+    .unwrap_or(false))
 }
 
 /// Applied revision of every server that reported one.

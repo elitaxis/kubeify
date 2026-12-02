@@ -92,7 +92,7 @@ impl Stages {
 }
 
 /// Base labels of a workload's objects.
-fn base_labels(w: &pb::Workload) -> HashMap<String, String> {
+pub(crate) fn base_labels(w: &pb::Workload) -> HashMap<String, String> {
     HashMap::from([
         (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
         (naming::LABEL_ORG.to_owned(), w.org_id.clone()),
@@ -107,6 +107,12 @@ fn base_labels(w: &pb::Workload) -> HashMap<String, String> {
             w.resource_slug.clone(),
         ),
     ])
+    .into_iter()
+    .chain(
+        (!w.component.is_empty())
+            .then(|| (naming::LABEL_COMPONENT.to_owned(), w.component.clone())),
+    )
+    .collect()
 }
 
 fn generation() -> String {
@@ -118,7 +124,11 @@ fn generation() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-async fn existing(docker: &Docker, resource: &str) -> Result<Vec<Existing>, RuntimeError> {
+async fn existing(
+    docker: &Docker,
+    resource: &str,
+    component: &str,
+) -> Result<Vec<Existing>, RuntimeError> {
     let list = super::list_managed(
         docker,
         &[
@@ -129,6 +139,15 @@ async fn existing(docker: &Docker, resource: &str) -> Result<Vec<Existing>, Runt
     .await?;
     Ok(list
         .into_iter()
+        // Compose services are rolled out one at a time: only this
+        // component's replicas (none for single-workload resources).
+        .filter(|c| {
+            c.labels
+                .as_ref()
+                .and_then(|l| l.get(naming::LABEL_COMPONENT))
+                .map_or("", String::as_str)
+                == component
+        })
         .map(|c| {
             let labels = c.labels.clone().unwrap_or_default();
             Existing {
@@ -154,7 +173,7 @@ async fn existing(docker: &Docker, resource: &str) -> Result<Vec<Existing>, Runt
 /// Writes file mounts for a container under the agent's state directory
 /// (directory 0700, files with their own mode and owner) and returns the
 /// bind mounts.
-fn write_files(
+pub(crate) fn write_files(
     files_dir: &Path,
     container: &str,
     w: &pb::Workload,
@@ -236,7 +255,7 @@ fn secs_ns(s: u32) -> i64 {
 
 /// The container definition of a replica (or, with `hook`, a one-off hook
 /// container running `hook` instead of the workload's command).
-fn container_body(
+pub(crate) fn container_body(
     w: &pb::Workload,
     name: &str,
     replica: u32,
@@ -357,6 +376,10 @@ fn container_body(
             }),
             mounts: Some(all_mounts),
             privileged: Some(w.privileged),
+            cap_add: (!w.cap_add.is_empty()).then(|| w.cap_add.clone()),
+            cap_drop: (!w.cap_drop.is_empty()).then(|| w.cap_drop.clone()),
+            readonly_rootfs: w.read_only.then_some(true),
+            init: w.init.then_some(true),
             network_mode,
             log_config: Some(HostConfigLogConfig {
                 typ: Some("json-file".into()),
@@ -395,6 +418,13 @@ async fn create_and_start(
         .map_err(|e| {
             RuntimeError::docker("container_create_failed", &format!("creating {name}"), &e)
         })?;
+    // A compose service also joins its stack's network (as itself; the
+    // service name is added at the traffic switch).
+    if !w.host_network {
+        for n in &w.extra_networks {
+            super::connect(docker, &n.name, name, Some(vec![name.to_owned()])).await?;
+        }
+    }
     docker
         .start_container(
             name,
@@ -435,7 +465,11 @@ async fn run_hook(
         let hex: Vec<char> = w.deployment_id.chars().filter(|c| *c != '-').collect();
         hex[hex.len().saturating_sub(8)..].iter().collect()
     };
-    let name = format!("{}-{short}-{}", w.resource_slug, which.replace('_', ""));
+    let name = format!(
+        "{}-{short}-{}",
+        naming::workload_prefix(&w.resource_slug, &w.component),
+        which.replace('_', "")
+    );
     // A leftover from an interrupted attempt.
     discard(docker, rt, std::slice::from_ref(&name), 1).await;
     create_and_start(docker, rt, w, &name, 0, "hook", Some(hook)).await?;
@@ -483,13 +517,19 @@ async fn join_aliases(
         let mut aliases = w.aliases.clone();
         aliases.push(c.clone());
         super::connect(docker, &w.network, c, Some(aliases)).await?;
+        for n in &w.extra_networks {
+            super::disconnect(docker, &n.name, c).await?;
+            let mut aliases = n.aliases.clone();
+            aliases.push(c.clone());
+            super::connect(docker, &n.name, c, Some(aliases)).await?;
+        }
     }
     Ok(())
 }
 
 fn routes(w: &pb::Workload, backends: Vec<String>) -> ResourceRoutes {
     ResourceRoutes {
-        resource_id: w.resource_id.clone(),
+        resource_id: naming::route_key(&w.resource_id, &w.component),
         network: w.network.clone(),
         ports: w
             .ports
@@ -542,6 +582,12 @@ pub async fn rollout(
                 .map(|a| a.password.clone())
                 .filter(|p| !p.is_empty()),
         )
+        .chain(
+            cmd.registry_auth
+                .as_ref()
+                .map(|a| a.registry_token.clone())
+                .filter(|p| !p.is_empty()),
+        )
         .collect();
     let report = Masked {
         inner: report,
@@ -568,8 +614,15 @@ pub async fn rollout(
         let mut labels = base_labels(w);
         labels.remove(naming::LABEL_RESOURCE);
         labels.remove(naming::LABEL_RESOURCE_SLUG);
-        if let Err(e) = super::ensure_network(&docker, &w.network, labels).await {
+        if let Err(e) = super::ensure_network(&docker, &w.network, labels.clone()).await {
             return Err(fail(e, true, stages));
+        }
+        for n in &w.extra_networks {
+            let mut labels = labels.clone();
+            labels.insert(naming::LABEL_RESOURCE.to_owned(), w.resource_id.clone());
+            if let Err(e) = super::ensure_network(&docker, &n.name, labels).await {
+                return Err(fail(e, true, stages));
+            }
         }
     }
     for v in &w.volumes {
@@ -594,14 +647,18 @@ pub async fn rollout(
     // Pull.
     stage(&report, 10, "pull", &format!("pulling {}", w.image));
     stages.begin("pull");
-    if let Err(e) = super::pull(&docker, &w.image, cmd.registry_auth.as_ref(), &report).await {
+    // Scaling a compose service that was removed to zero pulls nothing.
+    if w.replicas > 0
+        && let Err(e) =
+            super::pull_trusted(rt, &docker, &w.image, cmd.registry_auth.as_ref(), &report).await
+    {
         stages.end(false, &e.message);
         return Err(fail(e, true, stages));
     }
     stages.end(true, "");
 
     // What exists.
-    let current = match existing(&docker, &w.resource_id).await {
+    let current = match existing(&docker, &w.resource_id, &w.component).await {
         Ok(c) => c,
         Err(e) => return Err(fail(e, true, stages)),
     };
@@ -656,9 +713,10 @@ pub async fn rollout(
     {
         return Err(fail(e, old_running, stages));
     }
-    if w.host_network && needed > 0 {
+    if (w.host_network || w.stop_first) && needed > 0 {
         // One host-network replica: the old one has to go first (it holds
-        // the host ports).
+        // the host ports). Databases (`stop_first`) never run two server
+        // processes on one data volume.
         for c in &old {
             let _ = super::stop_and_remove(&docker, &c.name, w.stop_grace_seconds).await;
             remove_files(&rt.files_dir(), &c.name);
@@ -674,7 +732,11 @@ pub async fn rollout(
     stages.begin("start");
     for i in 0..needed {
         let idx = first_index + u32::try_from(i).unwrap_or(0);
-        let name = naming::replica_container(&w.resource_slug, &gen_id, idx);
+        let name = naming::replica_container(
+            &naming::workload_prefix(&w.resource_slug, &w.component),
+            &gen_id,
+            idx,
+        );
         if let Err(e) = create_and_start(&docker, rt, w, &name, idx, &gen_id, None).await {
             new_names.push(name);
             stages.end(false, &e.message);
@@ -757,7 +819,10 @@ pub async fn rollout(
     stages.begin("switch");
     let mut serving: Vec<String> = keep.iter().map(|c| c.name.clone()).collect();
     serving.extend(new_names.iter().cloned());
-    let previous_routes = edge::load(&rt.edge_dir(), &w.resource_id);
+    let previous_routes = edge::load(
+        &rt.edge_dir(),
+        &naming::route_key(&w.resource_id, &w.component),
+    );
     let switched = async {
         join_aliases(&docker, w, &new_names).await?;
         if !w.host_network {

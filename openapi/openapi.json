@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Kubeify API",
-    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments` and `variables` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\nEndpoints tagged `jobs` and `dev` are unauthenticated and only served when `server.dev_endpoints` is enabled.",
     "contact": {
       "name": "The Kubeify Authors"
     },
@@ -673,6 +673,499 @@
         }
       }
     },
+    "/api/v1/cron-jobs/{cron_job_id}": {
+      "get": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "A scheduled job (`resource:read`).",
+        "operationId": "getCronJob",
+        "parameters": [
+          {
+            "name": "cron_job_id",
+            "in": "path",
+            "description": "Cron job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronJobView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such job (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Deletes a scheduled job and its history (`resource:update`; audited).\nA running run keeps running until it ends.",
+        "operationId": "deleteCronJob",
+        "parameters": [
+          {
+            "name": "cron_job_id",
+            "in": "path",
+            "description": "Cron job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "description": "No such job (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Changes a scheduled job (`resource:update`; audited). A new schedule or\ntime zone recomputes the next run.",
+        "operationId": "updateCronJob",
+        "parameters": [
+          {
+            "name": "cron_job_id",
+            "in": "path",
+            "description": "Cron job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CronJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronJobView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cron-jobs/{cron_job_id}/run": {
+      "post": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Runs a job now (`resource:operate`; audited). The concurrency policy\napplies.",
+        "operationId": "runCronJob",
+        "parameters": [
+          {
+            "name": "cron_job_id",
+            "in": "path",
+            "description": "Cron job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronRunView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such job (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cron-jobs/{cron_job_id}/runs": {
+      "get": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Run history of a job (`resource:read`).",
+        "operationId": "listCronRuns",
+        "parameters": [
+          {
+            "name": "cron_job_id",
+            "in": "path",
+            "description": "Cron job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–100, default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronRunList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cron-runs/{run_id}": {
+      "get": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "A run (`resource:read`).",
+        "operationId": "getCronRun",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "Run ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronRunView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cron-runs/{run_id}/cancel": {
+      "post": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Cancels a queued or running run (`resource:operate`; audited): its\ncontainer is stopped.",
+        "operationId": "cancelCronRun",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "Run ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled (or already finished).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronRunView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cron-runs/{run_id}/logs": {
+      "get": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Output of a run (`log:read`; at most 1 MiB is kept per run).",
+        "operationId": "getCronRunLogs",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "Run ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Output.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronRunLogs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/databases/catalogue": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "The database engines and versions Kubeify can create (any signed-in\nuser).",
+        "operationId": "databaseCatalogue",
+        "responses": {
+          "200": {
+            "description": "Engines and versions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Catalogue"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/databases/{resource_id}": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "A database (`resource:read`; password masked).",
+        "operationId": "getDatabase",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Database (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The database.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such database (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/databases/{resource_id}/connection/reveal": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "The database with its password and connection strings in clear\n(`env:read_secret`; audited as a secret read).",
+        "operationId": "revealDatabaseConnection",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Database (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revealed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing env:read_secret.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/databases/{resource_id}/exposure": {
+      "put": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port.",
+        "operationId": "setDatabaseExposure",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Database (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExposureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (deploying).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExposureResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing permissions.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A deployment is in progress or the port is taken.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Missing confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/deployments/{deployment_id}": {
       "get": {
         "tags": [
@@ -1155,6 +1648,247 @@
           },
           "422": {
             "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/build-settings": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Build settings of an environment (`project:read`).",
+        "operationId": "getEnvironmentBuildSettings",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentBuildSettings"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Changes an environment's build settings (`settings:manage`: allowing\nbuilds on production servers is a deploy control).",
+        "operationId": "setEnvironmentBuildSettings",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnvironmentBuildSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentBuildSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/compose/validate": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Parses and checks a compose file without saving anything\n(`resource:create` on the environment): the strict key allowlist, the\nruntime policy and every field. Variables of the environment are not\ninterpolated here (references are listed in `unknown_variables`).",
+        "operationId": "validateCompose",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComposeValidateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The result (also when invalid).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComposeValidation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/databases": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Databases of an environment the caller can see (`resource:read`\neach; passwords masked).",
+        "operationId": "listDatabases",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Databases.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Creates a database (`resource:create`): generated credentials stored as\nencrypted variables of the resource, a private data volume, a health\ncheck, never public. Deploys it unless `deploy` is false.",
+        "operationId": "createDatabase",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDatabaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created (and deploying).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:create.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken or no server available.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (unknown version, ...).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2228,7 +2962,7 @@
             }
           },
           "409": {
-            "description": "Slug in use.",
+            "description": "Slug in use, or the stored settings are unreadable (`settings_unreadable`: delete and configure it again).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2555,6 +3289,86 @@
         }
       }
     },
+    "/api/v1/instance/operations": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Operations settings (instance admins: `instance:settings`).",
+        "operationId": "getOperationsSettings",
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationsSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:settings.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Changes the operations settings (`instance:settings`; audited).",
+        "operationId": "setOperationsSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperationsSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationsSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:settings.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Out of range.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/orgs": {
       "get": {
         "tags": [
@@ -2569,6 +3383,167 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OrgList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/registry": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "The managed registry (`instance:servers`).",
+        "operationId": "getManagedRegistry",
+        "responses": {
+          "200": {
+            "description": "The managed registry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedRegistryView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Changes where the managed registry runs (`instance:servers`). It\nstarts (or moves) with the next build or `POST /instance/registry/ensure`.",
+        "operationId": "setManagedRegistry",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedRegistryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedRegistryView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/registry/ensure": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Starts (or checks) the managed registry now (`instance:servers`).",
+        "operationId": "ensureManagedRegistry",
+        "responses": {
+          "200": {
+            "description": "Running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedRegistryView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot run (no server, no mesh address, agent unreachable).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/registry/gc": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Dry run of registry garbage collection (`instance:servers`).",
+        "operationId": "planRegistryGc",
+        "responses": {
+          "200": {
+            "description": "The plan.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryGcPlan"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Runs registry garbage collection now (`instance:servers`): deletes\nimages no current, in-flight or kept release uses.",
+        "operationId": "runRegistryGc",
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuedJob"
                 }
               }
             }
@@ -2655,6 +3630,68 @@
           },
           "422": {
             "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/terminal-sessions": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Host-shell sessions (`instance:audit`).",
+        "operationId": "listHostShellSessions",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "Only sessions in this resource.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Sessions created before this time (RFC 3339; paging).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sessions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TerminalSessions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:audit.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4827,6 +5864,112 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/git-host-keys": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Lists the org's recorded Git host keys (`provider:manage`).",
+        "operationId": "listGitHostKeys",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostKeyList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/git-host-keys/forget": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Forgets a Git host's recorded SSH keys (`provider:manage`; type the\nhost). The next build or check records whatever the host presents —\nonly do this when the host's key change is expected.",
+        "operationId": "forgetGitHostKeys",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForgetHostKeysRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Forgotten; remaining keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostKeyList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/invites": {
       "get": {
         "tags": [
@@ -5177,6 +6320,110 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/registry": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "The org's registry for built images (`provider:manage`).",
+        "operationId": "getOrgRegistry",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRegistryView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Sets the org's registry (`provider:manage`). External credentials are\nencrypted with the org key.",
+        "operationId": "setOrgRegistry",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgRegistryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRegistryView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/roles": {
       "get": {
         "tags": [
@@ -5280,6 +6527,78 @@
           },
           "422": {
             "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/terminal-sessions": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Container terminal sessions of an org (`audit:read`).",
+        "operationId": "listTerminalSessions",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "Only sessions in this resource.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Sessions created before this time (RFC 3339; paging).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sessions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TerminalSessions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing audit:read.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6003,6 +7322,42 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/build-cache/clear": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Clears the resource's build cache on its build servers\n(`resource:update`).",
+        "operationId": "clearBuildCache",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Clearing on every build server that built it."
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/containers": {
       "get": {
         "tags": [
@@ -6035,6 +7390,182 @@
           },
           "404": {
             "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/containers/{container}/actions": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Starts, stops, restarts or removes one container of a resource\n(`resource:operate`; audited). Only Kubeify-managed containers of this\nresource are accepted (the agent checks the labels). Removing needs the\ncontainer's name in `confirm`; a removed replica is replaced at the\nnext deploy, restart or scale.",
+        "operationId": "containerAction",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "container",
+            "in": "path",
+            "description": "Container name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContainerActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContainerActionResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:operate, or not a container of this resource.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource or container.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown action or missing confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/cron-jobs": {
+      "get": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Scheduled jobs of an app (`resource:read`).",
+        "operationId": "listCronJobs",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "App (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Jobs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronJobList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cron"
+        ],
+        "summary": "Creates a scheduled job (`resource:update`; audited). It runs the\ncommand in a one-off container from the app's current release, on the\napp's server, with the app's environment.",
+        "operationId": "createCronJob",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "App (resource) ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CronJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CronJobView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug taken, or the resource is not an app/service.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid schedule, time zone, command, ...",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6287,6 +7818,668 @@
           },
           "404": {
             "description": "No such file.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/git": {
+      "get": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Git status of a resource (`resource:read`): repository, credentials\n(public parts only), recorded host keys.",
+        "operationId": "getResourceGit",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Git status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatusView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/git/check": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Checks that a build server can reach the repository with the stored\ncredentials and resolves the ref (`resource:update`). On first use the\nhost's SSH keys are recorded. Failures are reported in the body\n(`ok: false`, `code`, `message`).",
+        "operationId": "checkResourceGit",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitCheckView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The resource has no Git repository or no server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/git/credentials": {
+      "delete": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Removes the resource's Git credentials (`resource:update`).",
+        "operationId": "deleteGitCredentials",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatusView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/git/deploy-key": {
+      "post": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Generates (or rotates) the resource's ed25519 deploy key\n(`resource:update`). The private key is encrypted with the org key; the\npublic key is returned to add to the Git host.",
+        "operationId": "generateDeployKey",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Generated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployKeyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/git/token": {
+      "put": {
+        "tags": [
+          "builds"
+        ],
+        "summary": "Stores an HTTPS token for the resource's repository\n(`resource:update`; replaces a deploy key).",
+        "operationId": "setGitToken",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HttpsTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatusView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/log-settings": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Log usage and limits of a resource (`log:read`).",
+        "operationId": "getLogSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Usage and limits.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogUsage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Sets a resource's log limits (`resource:update`).",
+        "operationId": "setLogSettings",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogUsage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing resource:update.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Out of range.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/logs": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Searches a resource's stored logs (`log:read`), newest first. Filters\ncombine; `q` is a case-insensitive substring, or with `regex=true` a\nregular expression evaluated in linear time over at most 50 000 rows\nper request (continue with `next_before`). Every query runs with a\n10 s statement timeout.",
+        "operationId": "searchLogs",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text to find (case-insensitive substring; a regular expression with\n`regex=true`, at most 256 characters).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "regex",
+            "in": "query",
+            "description": "Treat `q` as a regular expression (RE2-style syntax, linear time; no\nlook-around or back-references).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "description": "`stdout` or `stderr`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "replica",
+            "in": "query",
+            "description": "Replica index.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "container",
+            "in": "query",
+            "description": "Container name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Minimum level (`debug`, `info`, `warn`, `error`).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Level"
+            }
+          },
+          {
+            "name": "deployment_id",
+            "in": "query",
+            "description": "Release (deployment ID).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "From (RFC 3339, inclusive).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Until (RFC 3339, exclusive).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Cursor from `next_before`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–1000, default 200).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lines, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing log:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid filter or pattern.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/logs/live": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Live logs of a resource over WebSocket (`log:read`; same-origin rules\nas the other streams). Lines arrive about a second after the container\nwrites them (the agent ships in batches), scrubbed of secret values,\nfiltered like the search. Messages are `LogStreamMessage` JSON text\nframes.",
+        "operationId": "liveLogs",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "description": "Lines of history to start with (0–1000, default 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text to find (case-insensitive substring; a regular expression with\n`regex=true`, at most 256 characters).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "regex",
+            "in": "query",
+            "description": "Treat `q` as a regular expression (RE2-style syntax, linear time; no\nlook-around or back-references).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "description": "`stdout` or `stderr`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "replica",
+            "in": "query",
+            "description": "Replica index.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "container",
+            "in": "query",
+            "description": "Container name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Minimum level (`debug`, `info`, `warn`, `error`).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Level"
+            }
+          },
+          {
+            "name": "deployment_id",
+            "in": "query",
+            "description": "Release (deployment ID).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "From (RFC 3339, inclusive).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Until (RFC 3339, exclusive).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Cursor from `next_before`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–1000, default 200).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to WebSocket; messages are `LogStreamMessage` JSON text frames."
+          },
+          "403": {
+            "description": "Cross-origin handshake or missing log:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6893,6 +9086,112 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/terminal": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Opens a terminal in a container of a resource over WebSocket\n(`terminal:open`). Binary frames carry keystrokes (client → server) and\nterminal output (server → client); text frames carry JSON control\nmessages (`TerminalClientMessage`: `resize`, `input`, `close`) and events\n(`TerminalServerMessage`: `opened`, `closed`, `error`). Every session is\naudited (`terminal.open` / `terminal.close` with duration and bytes);\nit closes after 15 minutes without input or 8 hours in total. At most\nfive sessions per user.",
+        "operationId": "openTerminal",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "container",
+            "in": "query",
+            "description": "Container (default: the first running replica).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cols",
+            "in": "query",
+            "description": "Columns (default 80).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "rows",
+            "in": "query",
+            "description": "Rows (default 24).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "shell",
+            "in": "query",
+            "description": "Shell to run, an absolute path such as `/bin/bash` (default: bash\nwhen the image has it, else sh).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to WebSocket (see the operation description for the protocol)."
+          },
+          "403": {
+            "description": "Cross-origin handshake or missing terminal:open.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No running container.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many open sessions.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/resources/{resource_id}/variable-groups": {
       "get": {
         "tags": [
@@ -7337,6 +9636,495 @@
         }
       }
     },
+    "/api/v1/resources/{resource_id}/volumes": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Volumes of a resource the file browser can open (`volume:read`).\nVolumes shared from a `volume` resource are browsed there.",
+        "operationId": "listVolumes",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Volumes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing volume:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/volumes/{volume}/directories": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Creates a directory (and its parents) in a volume (`volume:write`;\naudited).",
+        "operationId": "makeDirectory",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "description": "Volume name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Path relative to the volume root (`\"\"` or `/` = the root). `..` is\nrefused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "Content: return as an attachment (up to 4 MiB) instead of a preview\n(up to 1 MiB, cut).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing volume:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid path.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/volumes/{volume}/files": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Lists a directory of a volume (`volume:read`). Runs in a short-lived\nhelper container that mounts only this volume, read-only; symlinks are\nshown, never followed outside it.",
+        "operationId": "listFiles",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "description": "Volume name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Path relative to the volume root (`\"\"` or `/` = the root). `..` is\nrefused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "Content: return as an attachment (up to 4 MiB) instead of a preview\n(up to 1 MiB, cut).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Listing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileListing"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing volume:read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource or volume.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid path (e.g. `..`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Deletes a file or directory (recursively) in a volume (`volume:write`;\naudited). The volume root cannot be deleted.",
+        "operationId": "deleteFile",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "description": "Volume name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Path relative to the volume root (`\"\"` or `/` = the root). `..` is\nrefused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "Content: return as an attachment (up to 4 MiB) instead of a preview\n(up to 1 MiB, cut).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing volume:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid path.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/volumes/{volume}/files/content": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Reads a file of a volume (`volume:read`): a preview of up to 1 MiB\n(`x-kubeify-truncated: true` when cut), or with `download=true` an\nattachment of up to 4 MiB (larger files: 413).",
+        "operationId": "readFile",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "description": "Volume name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Path relative to the volume root (`\"\"` or `/` = the root). `..` is\nrefused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "Content: return as an attachment (up to 4 MiB) instead of a preview\n(up to 1 MiB, cut).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File content.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such file.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Too large to download through the API.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid path or not a regular file.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Writes (creates or replaces) a file in a volume (`volume:write`;\naudited with its size and SHA-256). The body is the raw content, at\nmost 1 MiB; missing parent directories are created.",
+        "operationId": "writeFile",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "volume",
+            "in": "path",
+            "description": "Volume name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Path relative to the volume root (`\"\"` or `/` = the root). `..` is\nrefused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "Content: return as an attachment (up to 4 MiB) instead of a preview\n(up to 1 MiB, cut).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChange"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing volume:write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 1 MiB.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid path.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/roles/{role_id}": {
       "get": {
         "tags": [
@@ -7718,6 +10506,59 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/containers": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Every Kubeify-managed container on a server with state, restarts and\nCPU/memory, asked from its agent now (pool read: `instance:servers` or\norg-level `server:read`).",
+        "operationId": "listServerContainers",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Containers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerContainers"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No access to the server pool.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server's agent is not reachable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/servers/{server_id}/events": {
       "get": {
         "tags": [
@@ -7817,6 +10658,146 @@
           },
           "404": {
             "description": "Unknown or removed server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/host-shell": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Opens a root login shell on a server's host over WebSocket, with a\nticket issued to this browser session (same protocol as the container\nterminal). Audited like container terminals (instance-level entries).",
+        "operationId": "openHostShell",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "ticket",
+            "in": "query",
+            "description": "Ticket from `POST /servers/{id}/host-shell/tickets`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cols",
+            "in": "query",
+            "description": "Columns (default 80).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "rows",
+            "in": "query",
+            "description": "Rows (default 24).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to WebSocket (same protocol as the container terminal)."
+          },
+          "403": {
+            "description": "Cross-origin handshake, invalid/expired ticket, or not allowed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/servers/{server_id}/host-shell/tickets": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Issues a host-shell ticket (browser sessions only): requires instance\nadmin with `host_shell:open`, host shells enabled for the instance, and\nre-authentication (current password, authenticator code or passkey —\nor a sign-in within the last 10 minutes). The ticket is single-use,\nvalid for one minute, and bound to this browser session.",
+        "operationId": "createHostShellTicket",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reauth"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ticket.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostShellTicket"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed, host shells disabled, or re-authentication failed / required (`reason`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many open sessions.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8279,6 +11260,49 @@
           },
           "429": {
             "description": "Rate limited or locked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/terminal-sessions/{session_id}/recording": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "A session's recording as asciicast v2 (`audit:read` in its org;\n`instance:audit` for host shells). Reading it is audited.",
+        "operationId": "getTerminalRecording",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "description": "Session ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "asciicast v2 (newline-delimited JSON).",
+            "content": {
+              "application/x-asciicast": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session, no recording, or no access.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9366,6 +12390,96 @@
           }
         }
       },
+      "BackupHook": {
+        "type": "object",
+        "description": "How Phase 7 backs a database up: a logical dump run inside the database\ncontainer (`docker exec`), streamed to the backup destinations, and the\nmatching restore. Nothing runs it yet; the API shows it as\n`backup.method` so the UI can explain what a backup will be.",
+        "required": [
+          "method",
+          "dump",
+          "restore",
+          "content_type"
+        ],
+        "properties": {
+          "content_type": {
+            "type": "string",
+            "description": "MIME type of the dump."
+          },
+          "dump": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Program and arguments run in the database container; the dump is\nwritten to stdout. `$VAR` references are expanded by `sh -c` from\nthe container's environment (credentials never leave it)."
+          },
+          "method": {
+            "type": "string",
+            "description": "`pg_dump`, `mysqldump`, `mariadb-dump`, `mongodump`, `redis_rdb`."
+          },
+          "restore": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Restore command reading the dump from stdin."
+          }
+        }
+      },
+      "BackupInfo": {
+        "type": "object",
+        "description": "Backups (Phase 7).",
+        "required": [
+          "available",
+          "hook"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Not configurable yet."
+          },
+          "hook": {
+            "$ref": "#/components/schemas/BackupHook",
+            "description": "What a backup will run."
+          }
+        }
+      },
+      "BuildSettings": {
+        "type": "object",
+        "description": "Where and how a resource builds (spec §5 \"Builds\").",
+        "properties": {
+          "allow_app_server": {
+            "type": "boolean",
+            "description": "Allow building on the resource's own server when no build server is\navailable (off by default: builds never run on a production server\nunless allowed here or by the environment)."
+          },
+          "cache_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Build cache kept per resource and branch on the build server, in MiB\n(0 disables it; oldest branches are evicted first).",
+            "minimum": 0
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the\nbuild server's own platform. Others need QEMU emulation on the build\nserver."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Build server. Omit to use any online server labelled\n`role=builder`."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Longest a build may run, in seconds (60–14400, default 1800).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "BuiltinRoleInfo": {
         "type": "object",
         "description": "A built-in role.",
@@ -9428,6 +12542,83 @@
           "cancelled",
           "requested"
         ]
+      },
+      "Catalogue": {
+        "type": "object",
+        "description": "The curated catalogue.",
+        "required": [
+          "engines"
+        ],
+        "properties": {
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogueEngine"
+            },
+            "description": "Engines."
+          }
+        }
+      },
+      "CatalogueEngine": {
+        "type": "object",
+        "description": "An engine in the catalogue.",
+        "required": [
+          "engine",
+          "label",
+          "port",
+          "versions",
+          "backup_method"
+        ],
+        "properties": {
+          "backup_method": {
+            "type": "string",
+            "description": "How Phase 7 backups will dump it."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/Engine",
+            "description": "Engine."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port.",
+            "minimum": 0
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogueVersion"
+            },
+            "description": "Versions, newest first."
+          }
+        }
+      },
+      "CatalogueVersion": {
+        "type": "object",
+        "description": "A version in the catalogue.",
+        "required": [
+          "version",
+          "image",
+          "default"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "The default."
+          },
+          "image": {
+            "type": "string",
+            "description": "Image, pinned by digest."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version key."
+          }
+        }
       },
       "ChangePasswordRequest": {
         "type": "object",
@@ -9529,6 +12720,252 @@
         },
         "additionalProperties": false
       },
+      "ComposeBuild": {
+        "type": "object",
+        "description": "How a compose service is built from the repository.",
+        "required": [
+          "context",
+          "dockerfile",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "object",
+            "description": "Build arguments (literal values from the compose file).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "Build context (relative to the repository root)."
+          },
+          "dockerfile": {
+            "type": "string",
+            "description": "Dockerfile (relative to the repository root)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target stage."
+          }
+        }
+      },
+      "ComposeServiceSettings": {
+        "type": "object",
+        "description": "Per-service settings of a compose stack that are not in the compose\nfile.",
+        "properties": {
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Domains routed to this service (stored now; routing arrives with\nPhase 5)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ComposeServiceView": {
+        "type": "object",
+        "description": "One service as Kubeify will run it.",
+        "required": [
+          "name",
+          "replicas",
+          "ports",
+          "volumes",
+          "health_check",
+          "depends_on",
+          "environment"
+        ],
+        "properties": {
+          "build": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComposeBuild",
+                "description": "Built from the repository."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Started after these."
+          },
+          "environment": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Environment variable names (values are not echoed)."
+          },
+          "health_check": {
+            "type": "boolean",
+            "description": "Has a health check."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image to pull (services that are not built)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (its host name inside the stack)."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ports: `container[/proto]` or `host:container[/proto]` (published)."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas.",
+            "minimum": 0
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Named volumes mounted."
+          }
+        }
+      },
+      "ComposeSource": {
+        "type": "object",
+        "description": "A Docker Compose stack from a repository or inline.",
+        "properties": {
+          "inline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The compose file itself (instead of a repository file)."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose file path in the repository (default: `compose.yaml`,\n`compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, the\nfirst that exists)."
+          },
+          "repository": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Repository",
+                "description": "Repository holding the compose file (needed for services with\n`build`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "services": {
+            "type": "object",
+            "description": "Per-service settings by service name.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ComposeServiceSettings"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ComposeValidateRequest": {
+        "type": "object",
+        "description": "A compose file to check.",
+        "required": [
+          "compose"
+        ],
+        "properties": {
+          "compose": {
+            "type": "string",
+            "description": "The compose file (YAML, at most 256 KiB)."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its path in the repository (build contexts are relative to its\ndirectory). Omit for inline files."
+          },
+          "repository": {
+            "type": "boolean",
+            "description": "Whether it comes from a repository (services may `build`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ComposeValidation": {
+        "type": "object",
+        "description": "Dry-run result.",
+        "required": [
+          "valid",
+          "services",
+          "volumes",
+          "errors",
+          "unknown_variables"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldErrorView"
+            },
+            "description": "Every problem (field paths under `compose/...`)."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeServiceView"
+            },
+            "description": "Services in start order (when valid)."
+          },
+          "unknown_variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Variables referenced but not defined (interpolated as empty)."
+          },
+          "valid": {
+            "type": "boolean",
+            "description": "No errors."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Named volumes."
+          }
+        }
+      },
+      "Concurrency": {
+        "type": "string",
+        "description": "What to do when a run starts while another run of the same job is\nstill running.",
+        "enum": [
+          "forbid",
+          "allow",
+          "replace"
+        ]
+      },
       "ConfirmRequest": {
         "type": "object",
         "description": "Body of destructive requests: the resource's slug, typed by the user\n(spec §10).",
@@ -9542,6 +12979,112 @@
           }
         },
         "additionalProperties": false
+      },
+      "ConnectionInfo": {
+        "type": "object",
+        "description": "Connection information.",
+        "required": [
+          "host",
+          "port",
+          "user",
+          "database",
+          "password",
+          "url",
+          "reference"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "Database name (empty for Redis/Valkey)."
+          },
+          "host": {
+            "type": "string",
+            "description": "Host other resources of the environment use (the slug)."
+          },
+          "password": {
+            "type": "string",
+            "description": "Password: `****` unless revealed (`env:read_secret`)."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port.",
+            "minimum": 0
+          },
+          "public_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public address and port while exposed."
+          },
+          "public_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Public port while exposed."
+          },
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public connection string while exposed (masked unless revealed)."
+          },
+          "reference": {
+            "type": "string",
+            "description": "How other resources reference it."
+          },
+          "url": {
+            "type": "string",
+            "description": "Internal connection string (password masked unless revealed)."
+          },
+          "user": {
+            "type": "string",
+            "description": "User (empty for Redis/Valkey)."
+          }
+        }
+      },
+      "ContainerActionRequest": {
+        "type": "object",
+        "description": "An action on one container.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`start`, `stop`, `restart` or `remove`."
+          },
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `remove`: the container's name, typed to confirm."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContainerActionResult": {
+        "type": "object",
+        "description": "Result of a container action.",
+        "required": [
+          "container",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "What was done."
+          },
+          "container": {
+            "type": "string",
+            "description": "Container."
+          }
+        }
       },
       "ContainerList": {
         "type": "object",
@@ -9652,6 +13195,51 @@
             "description": "`running`, `exited`, `restarting`, ..."
           }
         }
+      },
+      "CreateDatabaseRequest": {
+        "type": "object",
+        "description": "Create a database.",
+        "required": [
+          "name",
+          "engine"
+        ],
+        "properties": {
+          "deploy": {
+            "type": "boolean",
+            "description": "Deploy right away (default true)."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/Engine",
+            "description": "Engine."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits",
+            "description": "CPU and memory limits."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "placement": {
+            "$ref": "#/components/schemas/Placement",
+            "description": "Placement (default: automatic)."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug (its host name for other resources; derived from the name)."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version from the catalogue (default: the engine's default)."
+          }
+        },
+        "additionalProperties": false
       },
       "CreateEnvironmentRequest": {
         "type": "object",
@@ -10140,6 +13728,437 @@
         ],
         "description": "A new token: `token` is shown once."
       },
+      "CronJobList": {
+        "type": "object",
+        "description": "Jobs of an app.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CronJobView"
+            },
+            "description": "Jobs."
+          }
+        }
+      },
+      "CronJobRequest": {
+        "type": "object",
+        "description": "Create or change a scheduled job (omitted fields keep their value on\nchange).",
+        "properties": {
+          "command": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Program and arguments, e.g. `[\"sh\", \"-c\", \"./cleanup\"]` (required on\ncreate)."
+          },
+          "concurrency": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Concurrency",
+                "description": "`forbid` (default), `allow` or `replace`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Enabled (default true)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name (required on create)."
+          },
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cron expression: 5 fields or `@hourly`, `@daily`, ... (required on\ncreate)."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug (unique per app; derived from the name)."
+          },
+          "starting_deadline_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A run more than this many seconds late is skipped (0–86400, default\n300)."
+          },
+          "timeout_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seconds before the run is stopped (1–3600, default 600)."
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IANA time zone (default `UTC`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CronJobView": {
+        "type": "object",
+        "description": "A scheduled job.",
+        "required": [
+          "id",
+          "resource_id",
+          "slug",
+          "name",
+          "schedule",
+          "timezone",
+          "command",
+          "concurrency",
+          "timeout_seconds",
+          "starting_deadline_seconds",
+          "enabled",
+          "created_at"
+        ],
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Program and arguments."
+          },
+          "concurrency": {
+            "$ref": "#/components/schemas/Concurrency",
+            "description": "Concurrency policy."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Enabled."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_run": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CronRunView",
+                "description": "The latest run."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Next scheduled run."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The app."
+          },
+          "schedule": {
+            "type": "string",
+            "description": "Cron expression (normalized, 5 fields)."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Slug."
+          },
+          "starting_deadline_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A slot later than this is skipped (missed-run policy)."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Timeout in seconds."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA time zone."
+          }
+        }
+      },
+      "CronRunLine": {
+        "type": "object",
+        "description": "One output line.",
+        "required": [
+          "stream",
+          "line"
+        ],
+        "properties": {
+          "line": {
+            "type": "string",
+            "description": "Text."
+          },
+          "stream": {
+            "type": "string",
+            "description": "`stdout`, `stderr`, `system`."
+          }
+        }
+      },
+      "CronRunList": {
+        "type": "object",
+        "description": "Runs of a job.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CronRunView"
+            },
+            "description": "Newest first (the last 100 are kept)."
+          }
+        }
+      },
+      "CronRunLogs": {
+        "type": "object",
+        "description": "Output of a run.",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CronRunLine"
+            },
+            "description": "Lines (stdout/stderr of the job, `system` lines from Kubeify), secret\nvalues masked."
+          }
+        }
+      },
+      "CronRunView": {
+        "type": "object",
+        "description": "A run.",
+        "required": [
+          "id",
+          "cron_job_id",
+          "slot_at",
+          "trigger",
+          "state",
+          "message",
+          "missed"
+        ],
+        "properties": {
+          "cron_job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Job."
+          },
+          "deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Release it ran."
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Duration in milliseconds."
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Exit status."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Finished."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image."
+          },
+          "message": {
+            "type": "string",
+            "description": "Why it was skipped or failed."
+          },
+          "missed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Scheduled runs missed before it (missed-run policy)."
+          },
+          "slot_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The slot (manual runs: when it was requested)."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Started."
+          },
+          "state": {
+            "type": "string",
+            "description": "`queued`, `running`, `succeeded`, `failed`, `timed_out`, `skipped`,\n`cancelled`."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "`schedule` or `manual`."
+          }
+        }
+      },
+      "DatabaseList": {
+        "type": "object",
+        "description": "Databases of an environment.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DatabaseView"
+            },
+            "description": "Databases."
+          }
+        }
+      },
+      "DatabaseView": {
+        "type": "object",
+        "description": "A database.",
+        "required": [
+          "id",
+          "environment_id",
+          "name",
+          "slug",
+          "engine",
+          "version",
+          "image",
+          "public",
+          "connection",
+          "backup",
+          "created_at"
+        ],
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/BackupInfo",
+            "description": "Backups."
+          },
+          "connection": {
+            "$ref": "#/components/schemas/ConnectionInfo",
+            "description": "Connection information."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/Engine",
+            "description": "Engine."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource ID (use the resource endpoints to deploy, restart, stop,\nstart, delete, see logs and containers)."
+          },
+          "image": {
+            "type": "string",
+            "description": "Image."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "public": {
+            "type": "boolean",
+            "description": "Published on the server's public address."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Slug (its host name on the environment network)."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Status (`running`, `degraded`, `stopped`, `failed`) when reported."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version."
+          }
+        }
+      },
       "DefaultOrgRequest": {
         "type": "object",
         "description": "Choose the default organization.",
@@ -10211,6 +14230,29 @@
         },
         "additionalProperties": false
       },
+      "DeployKeyView": {
+        "type": "object",
+        "description": "A generated deploy key.",
+        "required": [
+          "public_key",
+          "fingerprint",
+          "replaced"
+        ],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "description": "`SHA256:...`."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "Public key (OpenSSH): add it to the repository's deploy keys with\nread access. The private key never leaves Kubeify unencrypted."
+          },
+          "replaced": {
+            "type": "boolean",
+            "description": "An earlier key (or token) was replaced: remove the old public key\nfrom the Git host."
+          }
+        }
+      },
       "DeployPreview": {
         "type": "object",
         "description": "What a deploy would change.",
@@ -10224,6 +14266,13 @@
             "type": "boolean",
             "description": "Whether deploying would change anything (besides re-resolving the\nimage tag)."
           },
+          "commit_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the commit could not be resolved now (no build server, auth,\nhost key, ...); the diff then has no `commit`."
+          },
           "config_hash": {
             "type": "string",
             "description": "Hash of the configuration a deploy would use now."
@@ -10236,7 +14285,7 @@
             "description": "Hash of the current release (if any)."
           },
           "diff": {
-            "description": "Field-level diff (variable values only with `env:read`; secret\nvalues never)."
+            "description": "Field-level diff (variable values only with `env:read`; secret\nvalues never). Git sources include `commit` (`before` → `after`,\nthe commit the ref points to now)."
           }
         }
       },
@@ -10253,6 +14302,7 @@
           "state",
           "stages",
           "release_id",
+          "built_images",
           "config_hash",
           "replicas",
           "current",
@@ -10261,6 +14311,28 @@
           "created_at"
         ],
         "properties": {
+          "build_server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server the images were built on."
+          },
+          "built_images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Images the build pushed (pinned references)."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit built (Git sources; pinned when the build fetched it)."
+          },
           "config_hash": {
             "type": "string",
             "description": "SHA-256 of the configuration snapshot."
@@ -10326,7 +14398,7 @@
               "string",
               "null"
             ],
-            "description": "Image pinned by digest (set once resolved)."
+            "description": "Image pinned by digest (set once resolved or built)."
           },
           "job_id": {
             "type": [
@@ -10387,6 +14459,13 @@
             ],
             "format": "uuid",
             "description": "The deployment whose snapshot was reused (redeploy, rollback)."
+          },
+          "source_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source type (`image`, `dockerfile`, `git`, `compose`)."
           },
           "stages": {
             "type": "array",
@@ -10567,6 +14646,45 @@
           "unknown"
         ]
       },
+      "DockerfileSource": {
+        "type": "object",
+        "description": "Build a Dockerfile from a repository.",
+        "required": [
+          "repository"
+        ],
+        "properties": {
+          "build_args": {
+            "type": "object",
+            "description": "Build arguments (non-secret; non-secret build variables are added\nautomatically, secret ones become BuildKit secrets).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "Build context path in the repository (default `.`)."
+          },
+          "dockerfile": {
+            "type": "string",
+            "description": "Dockerfile path in the repository (default `Dockerfile`)."
+          },
+          "repository": {
+            "$ref": "#/components/schemas/Repository",
+            "description": "The repository."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target stage."
+          }
+        },
+        "additionalProperties": false
+      },
       "EmailRequest": {
         "type": "object",
         "description": "An email address.",
@@ -10580,6 +14698,18 @@
           }
         },
         "additionalProperties": false
+      },
+      "Engine": {
+        "type": "string",
+        "description": "A database engine.",
+        "enum": [
+          "postgres",
+          "mysql",
+          "mariadb",
+          "mongodb",
+          "redis",
+          "valkey"
+        ]
       },
       "EnqueueResponse": {
         "type": "object",
@@ -10669,6 +14799,20 @@
           }
         }
       },
+      "EnvironmentBuildSettings": {
+        "type": "object",
+        "description": "Build settings of an environment.",
+        "required": [
+          "builds_on_app_servers"
+        ],
+        "properties": {
+          "builds_on_app_servers": {
+            "type": "boolean",
+            "description": "Allow builds of this environment's resources on their own (app)\nservers when no build server is available. Off by default."
+          }
+        },
+        "additionalProperties": false
+      },
       "EnvironmentList": {
         "type": "object",
         "description": "A list of environments.",
@@ -10730,6 +14874,62 @@
           }
         }
       },
+      "ExposureRequest": {
+        "type": "object",
+        "description": "Change public exposure.",
+        "required": [
+          "public"
+        ],
+        "properties": {
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "To publish: the database's slug, typed to confirm."
+          },
+          "host_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Host port (default: one from the server's port range).",
+            "minimum": 0
+          },
+          "public": {
+            "type": "boolean",
+            "description": "Publish on the server's public address."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExposureResult": {
+        "type": "object",
+        "description": "Result of an exposure change.",
+        "required": [
+          "database",
+          "deployment_id"
+        ],
+        "properties": {
+          "database": {
+            "$ref": "#/components/schemas/DatabaseView",
+            "description": "The database."
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The deployment applying it."
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shown when public."
+          }
+        }
+      },
       "FieldError": {
         "type": "object",
         "description": "OpenAPI schema of [`FieldError`].",
@@ -10753,6 +14953,49 @@
           }
         }
       },
+      "FieldErrorView": {
+        "type": "object",
+        "description": "A validation error.",
+        "required": [
+          "field",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable code."
+          },
+          "field": {
+            "type": "string",
+            "description": "Field path."
+          },
+          "message": {
+            "type": "string",
+            "description": "Message."
+          }
+        }
+      },
+      "FileChange": {
+        "type": "object",
+        "description": "Result of a file change.",
+        "required": [
+          "path",
+          "size"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes written (writes).",
+            "minimum": 0
+          }
+        }
+      },
       "FileContent": {
         "type": "object",
         "description": "File content supplied with a create/update.",
@@ -10771,6 +15014,82 @@
           }
         },
         "additionalProperties": false
+      },
+      "FileEntry": {
+        "type": "object",
+        "description": "An entry in a directory.",
+        "required": [
+          "name",
+          "kind",
+          "size",
+          "mode",
+          "target"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`file`, `dir`, `symlink`, `other`."
+          },
+          "mode": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Permission bits.",
+            "minimum": 0
+          },
+          "modified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Modified."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size in bytes.",
+            "minimum": 0
+          },
+          "target": {
+            "type": "string",
+            "description": "Symlink target (never followed)."
+          }
+        }
+      },
+      "FileListing": {
+        "type": "object",
+        "description": "A listing.",
+        "required": [
+          "path",
+          "kind",
+          "entries",
+          "truncated"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            },
+            "description": "Entries (directories; a file lists itself)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`dir`, `file`, `symlink`, `other` or `missing`."
+          },
+          "path": {
+            "type": "string",
+            "description": "Normalized path."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More than 1000 entries: the list is cut."
+          }
+        }
       },
       "FileMount": {
         "type": "object",
@@ -10896,6 +15215,227 @@
         "enum": [
           "login",
           "link"
+        ]
+      },
+      "ForgetHostKeysRequest": {
+        "type": "object",
+        "description": "Which host's keys to forget.",
+        "required": [
+          "host",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "description": "Type the host name to confirm."
+          },
+          "host": {
+            "type": "string",
+            "description": "Host."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port (default 22).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "GitCheckView": {
+        "type": "object",
+        "description": "Result of a connection check.",
+        "required": [
+          "ok",
+          "host_key_fingerprints",
+          "host_keys_recorded"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failure code: `no_build_server`, `build_server_unavailable`,\n`build_on_app_server_not_allowed`, `git_auth_failed`,\n`git_host_key_changed`, `git_ref_not_found`, `git_unreachable`,\n`git_repository_not_found`, `git_fetch_failed`, ..."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit the ref points to now."
+          },
+          "host_key_fingerprints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host keys the host presented (`SHA256:...`), when scanned."
+          },
+          "host_keys_recorded": {
+            "type": "boolean",
+            "description": "The host keys were recorded by this check (first use)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What happened, in plain language."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "The build server reached the repository."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The build server that checked."
+          }
+        }
+      },
+      "GitCredentialsView": {
+        "type": "object",
+        "description": "A resource's Git credentials (the secret part is never returned).",
+        "required": [
+          "kind",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`SHA256:...` of the deploy key."
+          },
+          "https_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTPS user name."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`deploy_key` or `https_token`."
+          },
+          "public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The deploy key's public key: add it to the Git host (read access)."
+          }
+        }
+      },
+      "GitSource": {
+        "type": "object",
+        "description": "A generic Git URL built with its Dockerfile.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "build_args": {
+            "type": "object",
+            "description": "Build arguments.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "Build context (default `.`)."
+          },
+          "dockerfile": {
+            "type": "string",
+            "description": "Dockerfile path (default `Dockerfile`)."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit SHA (default `main`)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target stage."
+          },
+          "url": {
+            "type": "string",
+            "description": "URL (`ssh://`, `user@host:path` or `https://`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GitStatusView": {
+        "type": "object",
+        "description": "Git status of a resource.",
+        "required": [
+          "host_key_state",
+          "host_keys"
+        ],
+        "properties": {
+          "credentials": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitCredentialsView",
+                "description": "Credentials."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to do next, in plain language (e.g. \"Add the deploy key to the\nrepository\")."
+          },
+          "host_key_state": {
+            "type": "string",
+            "description": "`not_applicable` (HTTPS or no repository), `not_recorded` (recorded\non the first build or check), `recorded`."
+          },
+          "host_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostKeyView"
+            },
+            "description": "Recorded host keys of the repository's host."
+          },
+          "repository": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RepositoryView",
+                "description": "The repository (none for images and inline compose files)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "GitTransport": {
+        "type": "string",
+        "description": "How a Git URL is reached.",
+        "enum": [
+          "ssh",
+          "https"
         ]
       },
       "GroupList": {
@@ -11093,6 +15633,65 @@
           }
         }
       },
+      "HostKeyList": {
+        "type": "object",
+        "description": "Recorded Git host keys of an org.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostKeyView"
+            },
+            "description": "Keys."
+          }
+        }
+      },
+      "HostKeyView": {
+        "type": "object",
+        "description": "A recorded SSH host key.",
+        "required": [
+          "host",
+          "port",
+          "key_type",
+          "fingerprint",
+          "first_seen_at"
+        ],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "description": "`SHA256:...`."
+          },
+          "first_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Recorded (first use)."
+          },
+          "host": {
+            "type": "string",
+            "description": "Host."
+          },
+          "key_type": {
+            "type": "string",
+            "description": "Key type."
+          },
+          "last_verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last successful fetch with it."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port."
+          }
+        }
+      },
       "HostMount": {
         "type": "object",
         "description": "A host directory or file bind-mounted into the container. Blocked by the\ndefault runtime policy (`block_host_path_mounts`).",
@@ -11112,6 +15711,52 @@
           "read_only": {
             "type": "boolean",
             "description": "Mount read-only."
+          }
+        },
+        "additionalProperties": false
+      },
+      "HostShellTicket": {
+        "type": "object",
+        "description": "A single-use ticket for opening a host shell.",
+        "required": [
+          "ticket",
+          "expires_at",
+          "session_id"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Expiry."
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The terminal session it opens."
+          },
+          "ticket": {
+            "type": "string",
+            "description": "Pass as `ticket` to the WebSocket within a minute."
+          }
+        }
+      },
+      "HttpsTokenRequest": {
+        "type": "object",
+        "description": "An HTTPS token for a repository.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The token (stored encrypted, never returned)."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User name sent with it (default `x-access-token`, which most hosts\naccept with a token)."
           }
         },
         "additionalProperties": false
@@ -11664,6 +16309,17 @@
           "revoked"
         ]
       },
+      "Level": {
+        "type": "string",
+        "description": "Log levels (stored as `SMALLINT`).",
+        "enum": [
+          "unknown",
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ]
+      },
       "Limits": {
         "type": "object",
         "description": "CPU and memory limits.",
@@ -11738,6 +16394,72 @@
             "type": "integer",
             "format": "int32",
             "description": "Pass as `after` for more."
+          }
+        }
+      },
+      "LogSettings": {
+        "type": "object",
+        "description": "Log limits of a resource.",
+        "properties": {
+          "max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Size cap in bytes (1 MiB–1 TiB; `null`: the instance default)."
+          },
+          "retention_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days to keep (1–90; `null`: the instance default; never longer than\nthe instance retention)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogUsage": {
+        "type": "object",
+        "description": "Log usage and limits of a resource.",
+        "required": [
+          "settings",
+          "effective_retention_days",
+          "effective_max_bytes",
+          "bytes",
+          "lines",
+          "dropped"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes stored."
+          },
+          "dropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lines dropped by the agent (rate limits, buffer overflow)."
+          },
+          "effective_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Effective size cap."
+          },
+          "effective_retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Effective retention."
+          },
+          "lines": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lines stored."
+          },
+          "settings": {
+            "$ref": "#/components/schemas/LogSettings",
+            "description": "The resource's own limits (`null` = instance default)."
           }
         }
       },
@@ -11822,6 +16544,121 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "ManagedRegistryRequest": {
+        "type": "object",
+        "description": "Managed registry placement.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable it."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Port on the mesh address (default 8447).",
+            "minimum": 0
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server to run it on (`null`: the control-plane host). Moving it does\nnot move stored images; redeploys rebuild."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ManagedRegistryView": {
+        "type": "object",
+        "description": "The managed registry.",
+        "required": [
+          "enabled",
+          "port"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it serves now (mesh address only)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Builds push to it unless an org uses an external registry."
+          },
+          "ensured_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last successful start/check."
+          },
+          "gc_finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last garbage collection."
+          },
+          "gc_result": {
+            "description": "Its result (`deleted_tags`, `selected`, `output` or `error`)."
+          },
+          "gc_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Garbage collection running since."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last error."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port on the server's mesh address."
+          },
+          "running_on": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Server it runs on now."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Chosen server (`null`: the control-plane host)."
+          },
+          "tls_not_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Certificate expiry (internal CA; renewed 30 days ahead)."
           }
         }
       },
@@ -12086,7 +16923,7 @@
           },
           "control_endpoint_public": {
             "type": "boolean",
-            "description": "The control endpoint is still public: agents reach it through the\njoin address on 443 because no control-plane host has a mesh\naddress yet (or there is no mesh). A bootstrap fallback until the\nmesh is up (`docs/decisions.md`, D7 note)."
+            "description": "The control endpoint is still public: agents reach it through the\njoin address on 443 because no control-plane host's agent has\nreported its mesh working yet (an allocated but never-applied\naddress does not count), or there is no mesh. A bootstrap fallback\nuntil the mesh is up (`docs/decisions.md`, D7 note)."
           },
           "control_endpoints": {
             "type": "array",
@@ -12411,6 +17248,43 @@
           }
         }
       },
+      "OperationsSettings": {
+        "type": "object",
+        "description": "Instance operations settings.",
+        "required": [
+          "host_shell_enabled",
+          "terminal_recording",
+          "terminal_recording_retention_days",
+          "log_retention_days",
+          "log_max_bytes_per_resource"
+        ],
+        "properties": {
+          "host_shell_enabled": {
+            "type": "boolean",
+            "description": "Host shells may be opened (instance admins with `host_shell:open`)."
+          },
+          "log_max_bytes_per_resource": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Default size cap of a resource's stored logs in bytes (1 MiB–1 TiB)."
+          },
+          "log_retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Days container logs are kept (1–90)."
+          },
+          "terminal_recording": {
+            "type": "boolean",
+            "description": "Record terminal sessions (off by default; encrypted)."
+          },
+          "terminal_recording_retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Days recordings are kept (1–3650)."
+          }
+        },
+        "additionalProperties": false
+      },
       "Org": {
         "type": "object",
         "description": "An organization.",
@@ -12465,6 +17339,73 @@
               "$ref": "#/components/schemas/Org"
             },
             "description": "The organizations."
+          }
+        }
+      },
+      "OrgRegistryRequest": {
+        "type": "object",
+        "description": "Choose the org's registry.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "external_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External password or token (omit to keep the stored one)."
+          },
+          "external_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External registry `host[:port][/namespace]`."
+          },
+          "external_username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External user."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`managed` or `external`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "OrgRegistryView": {
+        "type": "object",
+        "description": "An org's registry for built images.",
+        "required": [
+          "mode",
+          "has_password"
+        ],
+        "properties": {
+          "external_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External registry `host[:port][/namespace]`."
+          },
+          "external_username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External user."
+          },
+          "has_password": {
+            "type": "boolean",
+            "description": "Whether an external password is stored (never returned)."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`managed` (Kubeify's registry on the mesh) or `external`."
           }
         }
       },
@@ -13192,8 +18133,15 @@
             "description": "ID."
           },
           "kind": {
-            "$ref": "#/components/schemas/ProviderKind",
-            "description": "Kind."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderKind",
+                "description": "Kind; `null` when the stored kind is unknown to this release\n(`settings_unreadable` is then true)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": "string",
@@ -13212,7 +18160,7 @@
           },
           "settings_unreadable": {
             "type": "boolean",
-            "description": "The stored settings could not be read (written by another version,\nor damaged): the provider cannot be used or edited, and its group\nmapping is never applied. Delete it and configure it again."
+            "description": "The stored settings (or kind) could not be read (written by another\nversion, or damaged): the provider cannot be used or edited (`PATCH`\nanswers 409 `settings_unreadable`), is not offered on the sign-in\npage, and its group mapping is never applied. Delete it and\nconfigure it again."
           },
           "slug": {
             "type": "string",
@@ -13311,6 +18259,20 @@
           }
         },
         "additionalProperties": false
+      },
+      "QueuedJob": {
+        "type": "object",
+        "description": "A queued job.",
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Job ID (progress at `/jobs/{id}` in development, and in the registry\nview's `gc_*` fields)."
+          }
+        }
       },
       "ReadyChecks": {
         "type": "object",
@@ -13485,6 +18447,22 @@
         },
         "additionalProperties": false
       },
+      "RegistryGcPlan": {
+        "type": "object",
+        "description": "What registry garbage collection would delete now.",
+        "required": [
+          "delete"
+        ],
+        "properties": {
+          "delete": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`repository:tag` to delete."
+          }
+        }
+      },
       "RegistryView": {
         "type": "object",
         "description": "Registry credentials as shown (never the password).",
@@ -13517,6 +18495,93 @@
         },
         "additionalProperties": false
       },
+      "Repository": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Any Git URL: `ssh://`/`user@host:path` with the resource's deploy\nkey, or `https://` with an optional token.",
+            "required": [
+              "url",
+              "type"
+            ],
+            "properties": {
+              "ref": {
+                "type": "string",
+                "description": "Branch, tag or commit SHA (default `main`). Deploys pin the\ncommit SHA it points to."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "git"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "URL."
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ReservedSource",
+                "description": "**Reserved** (Phase 4): a repository of a GitHub App installation."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "github"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "**Reserved** (Phase 4): a repository of a GitHub App installation."
+          }
+        ],
+        "description": "A repository the build service fetches."
+      },
+      "RepositoryView": {
+        "type": "object",
+        "description": "The repository a resource builds from.",
+        "required": [
+          "url",
+          "ref",
+          "transport",
+          "host",
+          "port"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port.",
+            "minimum": 0
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit."
+          },
+          "transport": {
+            "$ref": "#/components/schemas/GitTransport",
+            "description": "`ssh` (deploy key) or `https` (token)."
+          },
+          "url": {
+            "type": "string",
+            "description": "Git URL."
+          }
+        }
+      },
       "ResendInput": {
         "type": "object",
         "description": "Resend input.",
@@ -13534,9 +18599,9 @@
       },
       "ReservedSource": {
         "type": "object",
-        "description": "Fields of a source type that is not deployable yet (kept opaque so the\nbuild service can define them).",
+        "description": "Fields of a source type that is not deployable yet (kept opaque until\nthe phase that defines them).",
         "additionalProperties": {
-          "description": "Source-specific settings (defined by the build service)."
+          "description": "Source-specific settings (defined by a later phase)."
         }
       },
       "ResetPasswordRequest": {
@@ -13835,6 +18900,10 @@
         "type": "object",
         "description": "The configuration of a resource.",
         "properties": {
+          "build": {
+            "$ref": "#/components/schemas/BuildSettings",
+            "description": "Where and how builds run (sources other than `image`)."
+          },
           "command": {
             "type": [
               "array",
@@ -14608,6 +19677,115 @@
           }
         }
       },
+      "ServerContainerView": {
+        "type": "object",
+        "description": "A container on a server.",
+        "required": [
+          "name",
+          "id",
+          "role",
+          "state",
+          "health",
+          "restart_count",
+          "cpu_percent",
+          "memory_bytes",
+          "memory_limit_bytes",
+          "image",
+          "replica"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "CPU (percent of one core × cores)."
+          },
+          "health": {
+            "type": "string",
+            "description": "`healthy`, `unhealthy`, `starting`, `none`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Short ID."
+          },
+          "image": {
+            "type": "string",
+            "description": "Image."
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory in use.",
+            "minimum": 0
+          },
+          "memory_limit_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory limit.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "replica": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replica index.",
+            "minimum": 0
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Resource (when the caller can see it)."
+          },
+          "resource_slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its slug (when visible)."
+          },
+          "restart_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Restarts.",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string",
+            "description": "`replica`, `hook`, `job`, `files`, `edge`, `probe`, `build`, ..."
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `exited`, ..."
+          }
+        }
+      },
+      "ServerContainers": {
+        "type": "object",
+        "description": "Containers of a server.",
+        "required": [
+          "items",
+          "sampled_at"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerContainerView"
+            },
+            "description": "Containers (resources the caller cannot see are omitted unless the\ncaller manages the server pool)."
+          },
+          "sampled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Sampled at."
+          }
+        }
+      },
       "ServerEventView": {
         "type": "object",
         "description": "A server lifecycle event.",
@@ -15352,8 +20530,8 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ReservedSource",
-                "description": "**Reserved** (build service): build a Dockerfile from a repository."
+                "$ref": "#/components/schemas/DockerfileSource",
+                "description": "Build a Dockerfile from a repository (any path, build args, target\nstage; secret build variables become BuildKit secrets)."
               },
               {
                 "type": "object",
@@ -15370,13 +20548,13 @@
                 }
               }
             ],
-            "description": "**Reserved** (build service): build a Dockerfile from a repository."
+            "description": "Build a Dockerfile from a repository (any path, build args, target\nstage; secret build variables become BuildKit secrets)."
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ReservedSource",
-                "description": "**Reserved** (build service): a Docker Compose stack."
+                "$ref": "#/components/schemas/ComposeSource",
+                "description": "A Docker Compose stack: every service becomes a sub-workload of the\nresource."
               },
               {
                 "type": "object",
@@ -15393,13 +20571,13 @@
                 }
               }
             ],
-            "description": "**Reserved** (build service): a Docker Compose stack."
+            "description": "A Docker Compose stack: every service becomes a sub-workload of the\nresource."
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ReservedSource",
-                "description": "**Reserved** (build service): a generic Git URL with a deploy key."
+                "$ref": "#/components/schemas/GitSource",
+                "description": "A generic Git URL built with its Dockerfile (shorthand for\n`dockerfile` with a `git` repository)."
               },
               {
                 "type": "object",
@@ -15416,7 +20594,7 @@
                 }
               }
             ],
-            "description": "**Reserved** (build service): a generic Git URL with a deploy key."
+            "description": "A generic Git URL built with its Dockerfile (shorthand for\n`dockerfile` with a `git` repository)."
           }
         ],
         "description": "Where a resource's image comes from (spec §5 \"Sources\")."
@@ -15496,6 +20674,141 @@
               "type": "string"
             },
             "description": "ACL tags nodes advertise."
+          }
+        }
+      },
+      "TerminalSessionView": {
+        "type": "object",
+        "description": "A terminal session.",
+        "required": [
+          "id",
+          "kind",
+          "server_id",
+          "user_label",
+          "state",
+          "duration_seconds",
+          "bytes_in",
+          "bytes_out",
+          "recorded"
+        ],
+        "properties": {
+          "bytes_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes typed."
+          },
+          "bytes_out": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of output."
+          },
+          "close_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it closed."
+          },
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Container."
+          },
+          "duration_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Duration in seconds (so far, while open)."
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Closed."
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Exit status."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client address."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`container` or `host_shell`."
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "A recording is available."
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Resource (container terminals)."
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Opened."
+          },
+          "state": {
+            "type": "string",
+            "description": "`open` or `closed`."
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who."
+          },
+          "user_label": {
+            "type": "string",
+            "description": "Who (email at the time)."
+          }
+        }
+      },
+      "TerminalSessions": {
+        "type": "object",
+        "description": "Terminal sessions.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TerminalSessionView"
+            },
+            "description": "Newest first."
           }
         }
       },
@@ -16439,6 +21752,27 @@
           }
         }
       },
+      "VolumeList": {
+        "type": "object",
+        "description": "Volumes of a resource.",
+        "required": [
+          "items",
+          "writable"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeView"
+            },
+            "description": "Volumes the file browser can open."
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "The caller may change files (`volume:write`)."
+          }
+        }
+      },
       "VolumeMount": {
         "type": "object",
         "description": "A named volume mounted into the container.",
@@ -16465,6 +21799,29 @@
           }
         },
         "additionalProperties": false
+      },
+      "VolumeView": {
+        "type": "object",
+        "description": "A volume of a resource.",
+        "required": [
+          "name",
+          "docker_name",
+          "mount_path"
+        ],
+        "properties": {
+          "docker_name": {
+            "type": "string",
+            "description": "Docker volume."
+          },
+          "mount_path": {
+            "type": "string",
+            "description": "Where it is mounted in the resource's containers (empty for a\n`volume` resource)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name to use in the file API (the volume's name in the spec, or the\nvolume resource's slug)."
+          }
+        }
       }
     }
   },
@@ -16520,6 +21877,22 @@
     {
       "name": "variables",
       "description": "Environment variables of environments, resources and shared groups: references, build/runtime flags, secrets (encrypted, masked, audited reveals), `.env` import/export, change history."
+    },
+    {
+      "name": "builds",
+      "description": "Builds: Git deploy keys and HTTPS tokens, pinned SSH host keys (trust on first use), connection checks, compose validation (dry run), environment build settings, build cache, the Kubeify-managed registry and per-org external registries."
+    },
+    {
+      "name": "operations",
+      "description": "Operations (authenticated): container logs (search and live tail over WebSocket), terminals into containers and host shells (WebSocket), terminal session history and recordings, container lists and actions, the volume file browser, operations settings. WebSocket protocols: see `docs/api.md`."
+    },
+    {
+      "name": "databases",
+      "description": "One-click databases (authenticated): Postgres, MySQL, MariaDB, MongoDB, Redis, Valkey — generated credentials, connection strings (masked unless `env:read_secret`), public exposure (off by default). A database is a resource of kind `database`: deploy, restart, stop, logs and delete through the resource endpoints."
+    },
+    {
+      "name": "cron",
+      "description": "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."
     },
     {
       "name": "jobs",

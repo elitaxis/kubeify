@@ -16,6 +16,7 @@ use crate::reconcile;
 use crate::stack::{self, DEFAULT_PREFIX, Layout, Names};
 use crate::state::{self, DatabaseState};
 use crate::ui;
+use crate::workloads;
 
 /// Runs `kubeify uninstall`.
 pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
@@ -46,6 +47,8 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
         }
         Err(e) => return Err(e),
     };
+    // Apps, databases, jobs and helpers the agent ran here.
+    purge_workloads(engine.client(), args).await?;
     let st = state::load(&layout).ok().flatten();
     let prefix = st
         .as_ref()
@@ -68,6 +71,80 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
         }
     }
     result
+}
+
+/// Kubeify-managed workloads (`kubeify.managed=true`): listed; with
+/// `--purge` removed after asking (containers and networks), volumes only
+/// after a separate confirmation `--yes` never gives (or
+/// `--delete-workload-volumes`). Without `--purge` they are kept.
+async fn purge_workloads(d: &dyn workloads::WorkloadDocker, args: &UninstallArgs) -> Result<()> {
+    let inv = workloads::inventory(d, &[]).await?;
+    if inv.is_empty() {
+        return Ok(());
+    }
+    if !args.purge {
+        ui::out(&format!(
+            "Kubeify-managed workloads on this server are kept running: {} container(s), {} \
+             network(s), {} volume(s). `kubeify uninstall --purge` lists and removes them \
+             (asking first).",
+            inv.containers.len(),
+            inv.networks.len(),
+            inv.volumes.len()
+        ));
+        return Ok(());
+    }
+    let mut summary = String::from(
+        "Kubeify-managed workloads on this server (apps, databases, scheduled jobs, the edge \
+         router and helpers). This removes:\n",
+    );
+    summary.push_str(&inv.describe());
+    if !inv.volumes.is_empty() {
+        summary.push_str(
+            "Workload volumes (application and database data), kept unless you confirm \
+             separately:\n",
+        );
+        for v in &inv.volumes {
+            summary.push_str(&format!("  * volume {v}\n"));
+        }
+    }
+    summary.push_str(
+        "Containers, networks and volumes without the kubeify.managed label are not touched.",
+    );
+    ui::out(&summary);
+    let answer = if args.yes {
+        Answer::AssumeYes
+    } else {
+        Answer::Interactive
+    };
+    if !prompt::confirm(answer, "Remove these workload containers and networks?")? {
+        ui::out("Keeping the workloads.");
+        return Ok(());
+    }
+    let volumes = !inv.volumes.is_empty()
+        && (args.delete_workload_volumes
+            || prompt::confirm_destructive(&format!(
+                "Also DELETE the {} workload volume(s) listed above (application and database \
+                 data)? This cannot be undone.",
+                inv.volumes.len()
+            ))?);
+    let removed = workloads::purge(d, &inv, volumes).await?;
+    for c in &removed.containers {
+        ui::detail(&format!("removed workload container {c}"));
+    }
+    for n in &removed.networks {
+        ui::detail(&format!("removed workload network {n}"));
+    }
+    for v in &removed.volumes {
+        ui::detail(&format!("deleted workload volume {v}"));
+    }
+    if !volumes && !inv.volumes.is_empty() {
+        ui::out(&format!(
+            "Workload volumes were kept ({}). Delete them later with `docker volume rm` or \
+             `kubeify uninstall --purge --delete-workload-volumes`.",
+            inv.volumes.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Removes the agent if present (asking first unless `--yes`). Returns
@@ -283,6 +360,51 @@ mod tests {
     use crate::stack::tests::{config, images};
 
     #[tokio::test]
+    async fn workloads_are_kept_without_purge_and_their_data_without_confirmation() {
+        let f = crate::workloads::tests::fake_host();
+        let keep = UninstallArgs {
+            yes: true,
+            purge: false,
+            delete_workload_volumes: false,
+        };
+        purge_workloads(&f, &keep).await.unwrap();
+        assert_eq!(f.containers.lock().unwrap().len(), 4, "nothing removed");
+        let purge = UninstallArgs {
+            yes: true,
+            purge: true,
+            delete_workload_volumes: false,
+        };
+        purge_workloads(&f, &purge).await.unwrap();
+        let left: Vec<String> = f
+            .containers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.0.clone())
+            .collect();
+        assert_eq!(left, vec!["kubeify-server", "my-own-nginx"]);
+        assert_eq!(
+            f.volumes.lock().unwrap().len(),
+            2,
+            "--yes never deletes data"
+        );
+        let all = UninstallArgs {
+            yes: true,
+            purge: true,
+            delete_workload_volumes: true,
+        };
+        purge_workloads(&f, &all).await.unwrap();
+        let vols: Vec<String> = f
+            .volumes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v.0.clone())
+            .collect();
+        assert_eq!(vols, vec!["my-data"]);
+    }
+
+    #[tokio::test]
     async fn yes_without_purge_keeps_data() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path());
@@ -302,6 +424,7 @@ mod tests {
         let args = UninstallArgs {
             yes: true,
             purge: false,
+            delete_workload_volumes: false,
         };
         let _ = uninstall(&d, &layout, "kubeify", &args, firewall_note(false, false))
             .await
@@ -318,6 +441,7 @@ mod tests {
         let args = UninstallArgs {
             yes: true,
             purge: true,
+            delete_workload_volumes: false,
         };
         let _ = uninstall(&d, &layout, "kubeify", &args, firewall_note(true, true))
             .await

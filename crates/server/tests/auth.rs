@@ -1024,6 +1024,51 @@ async fn github_oauth_sign_up_with_verified_email() {
         )
         .await;
     assert_eq!(r.expect(409)["reason"], "last_sign_in_method");
+
+    // Two factors (the identity and a passkey) removed at the same time:
+    // both pass the early check, but the re-check under the user's lock
+    // lets only one through, so a way to sign in always remains.
+    let user_id: uuid::Uuid = me["user"]["id"].as_str().unwrap().parse().unwrap();
+    let passkey_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO passkeys (id, user_id, credential_id, credential, name) \
+         VALUES ($1, $2, '\\x01020304', '{}', 'Laptop')",
+    )
+    .bind(passkey_id)
+    .bind(user_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let ident = ids[0]["id"].as_str().unwrap().to_owned();
+    let unlink_path = format!("/api/v1/me/identities/{ident}");
+    let passkey_path = format!("/api/v1/me/passkeys/{passkey_id}");
+    let unlink = b.delete(&unlink_path, None);
+    let remove = b.delete(&passkey_path, Some(json!({})));
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        blocker.commit().await.unwrap();
+    };
+    let (u, p, ()) = tokio::join!(unlink, remove, release);
+    let statuses = [u.status.as_u16(), p.status.as_u16()];
+    assert!(
+        statuses.contains(&409) && statuses.iter().any(|s| *s == 200 || *s == 204),
+        "{statuses:?}"
+    );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM passkeys WHERE user_id = $1) \
+              + (SELECT count(*) FROM user_identities WHERE user_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 1, "one way to sign in remains");
     env.server.shutdown().await;
 }
 

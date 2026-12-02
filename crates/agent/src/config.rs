@@ -106,6 +106,11 @@ pub struct AgentConfig {
     /// Path of the Docker Engine socket.
     #[serde(default = "default_docker_socket")]
     pub docker_socket: String,
+    /// Where the Docker Engine reads per-registry CA certificates (the
+    /// managed registry's CA is written there). Default
+    /// `/etc/docker/certs.d`.
+    #[serde(default)]
+    pub docker_certs_dir: Option<String>,
     /// Mesh endpoint to advertise first (`ip:port`, e.g. a public address
     /// the host cannot see because of 1:1 NAT).
     #[serde(default)]
@@ -215,6 +220,7 @@ mod tests {
             control_server_name: default_control_name(),
             ca_fingerprint: "AB".into(),
             docker_socket: default_docker_socket(),
+            docker_certs_dir: None,
             mesh_endpoint: Some("203.0.113.9:51820".into()),
             mesh_listen_port: None,
             firewall: crate::firewall::Settings {

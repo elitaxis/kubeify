@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM server_network_status n\n           JOIN servers s ON s.id = n.server_id\n           WHERE s.removed_at IS NULL\n             AND COALESCE(n.mesh_status->>'overlay_address', '') <> ''",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "eddf998852a5cb79cf4596583c0fdaf13a0f76d28705c3372cd605ddd4fabddf"
+}

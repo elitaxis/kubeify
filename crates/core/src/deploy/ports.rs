@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 /// the Kubernetes API, the bootstrap/enrollment/control/relay ports, the
 /// kubelet, WireGuard and Swarm.
 pub const RESERVED_HOST_PORTS: &[u16] = &[
-    22, 53, 80, 443, 2375, 2376, 2377, 5432, 6443, 7946, 8443, 8444, 8445, 8446, 10250, 51820,
+    22, 53, 80, 443, 2375, 2376, 2377, 5432, 6443, 7946, 8443, 8444, 8445, 8446, 8447, 10250, 51820,
 ];
 
 /// Default per-server range for assigned host ports.
@@ -87,7 +87,7 @@ mod tests {
             Err(PortAllocError::Exhausted(20000, 20002))
         );
         // Reserved ports inside a range are skipped.
-        assert_eq!(pick(8443, 8447, &BTreeSet::new()), Ok(8447));
+        assert_eq!(pick(8443, 8448, &BTreeSet::new()), Ok(8448));
         assert_eq!(
             check_explicit(20000, &taken),
             Err(PortAllocError::Taken(20000))

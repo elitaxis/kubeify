@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM deployments WHERE state IN ('queued', 'building', 'pushing')\n                          AND build_server_id IS NOT NULL) AS \"busy!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "busy!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2583e6f8fa2419a5ac5a3e6b6de155477bdfbe6d02512d559bb78643ddfd15df"
+}

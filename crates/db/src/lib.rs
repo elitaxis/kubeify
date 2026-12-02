@@ -16,6 +16,8 @@
 //!   control-plane instances, agent commands, health history and events.
 //! - [`deploy`]: resources, file mounts, variables and shared groups,
 //!   deployments and their logs, host port allocations.
+//! - [`builds`]: Git credentials, pinned SSH host keys, build results,
+//!   compose port allocations, the managed registry, org registry settings.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
 //!
 //! All queries are compile-time checked (`sqlx::query!`). Offline query data
@@ -23,6 +25,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod builds;
 pub mod deploy;
 pub mod error;
 pub mod keys;
@@ -31,6 +34,7 @@ pub mod lock;
 pub mod mail;
 pub mod mesh;
 pub mod migrate;
+pub mod ops;
 pub mod pool;
 pub mod queue;
 pub mod servers;

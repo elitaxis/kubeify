@@ -1,8 +1,12 @@
 //! Docker-mode deployments: the pure parts (no I/O).
 //!
-//! - [`spec`]: resource kinds, sources (`image` now; `dockerfile`,
-//!   `compose`, `git` reserved for the build service), the workload spec and
-//!   its validation.
+//! - [`spec`]: resource kinds, sources (`image`, `dockerfile`, `git`,
+//!   `compose`), the workload spec and its validation.
+//! - [`build`]: Git URLs and refs, SSH host keys (trust on first use),
+//!   build settings and build server choice, log scrubbing, registry
+//!   garbage collection.
+//! - [`compose`]: Docker Compose stacks parsed into per-service workloads
+//!   with a strict allowlist and the runtime policy check.
 //! - [`vars`]: environment variables — reference syntax
 //!   (`${{ NAME }}`, `${{ environment.NAME }}`, `${{ shared.GROUP.NAME }}`,
 //!   `${{ RESOURCE.NAME }}`), layering, resolution with cycle detection and
@@ -15,6 +19,8 @@
 //! - [`naming`]: Docker object names and labels shared by the control plane
 //!   and the agent.
 
+pub mod build;
+pub mod compose;
 pub mod dotenv;
 pub mod naming;
 pub mod placement;

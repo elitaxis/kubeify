@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM log_usage WHERE resource_id = $1 AND day < $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Date"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a6135068aa87c76179c0b8444aac169b580a366b9954900b7bc911f5389f43fd"
+}

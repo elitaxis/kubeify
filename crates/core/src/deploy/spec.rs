@@ -7,17 +7,22 @@
 //! in it: registry credentials and secret file contents are stored
 //! encrypted next to it, environment variables in their own tables.
 //!
-//! Sources: only [`Source::Image`] is deployable in this release. The
-//! `dockerfile`, `compose` and `git` variants are reserved for the build
-//! service; their fields are opaque until then and validation rejects them
-//! with `source_not_supported`.
+//! Sources: [`Source::Image`] (prebuilt image), [`Source::Dockerfile`]
+//! and [`Source::Git`] (BuildKit build of a Git repository),
+//! [`Source::Compose`] (a multi-service stack from a repository or inline).
+//! Repositories are reached over SSH with a Kubeify-generated deploy key or
+//! over HTTPS with an optional token; [`Repository::Github`] is the
+//! reserved slot for GitHub App repositories (Phase 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::build::{
+    BuildSettings, GitUrl, check_git_ref, check_repo_path, valid_arg_name, valid_target,
+};
 use crate::error::FieldError;
-use crate::validate::{EnvVarName, ImageRef, Port, Slug};
+use crate::validate::{DomainName, DomainPolicy, EnvVarName, ImageRef, Port, Slug};
 
 /// Most replicas per resource (Docker mode: all on one server, D11).
 pub const MAX_REPLICAS: u32 = 50;
@@ -104,22 +109,160 @@ pub enum Source {
         /// `nginx@sha256:...`.
         image: String,
     },
-    /// **Reserved** (build service): build a Dockerfile from a repository.
-    Dockerfile(ReservedSource),
-    /// **Reserved** (build service): a Docker Compose stack.
-    Compose(ReservedSource),
-    /// **Reserved** (build service): a generic Git URL with a deploy key.
-    Git(ReservedSource),
+    /// Build a Dockerfile from a repository (any path, build args, target
+    /// stage; secret build variables become BuildKit secrets).
+    Dockerfile(DockerfileSource),
+    /// A Docker Compose stack: every service becomes a sub-workload of the
+    /// resource.
+    Compose(ComposeSource),
+    /// A generic Git URL built with its Dockerfile (shorthand for
+    /// `dockerfile` with a `git` repository).
+    Git(GitSource),
 }
 
-/// Fields of a source type that is not deployable yet (kept opaque so the
-/// build service can define them).
+/// A repository the build service fetches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Repository {
+    /// Any Git URL: `ssh://`/`user@host:path` with the resource's deploy
+    /// key, or `https://` with an optional token.
+    Git {
+        /// URL.
+        url: String,
+        /// Branch, tag or commit SHA (default `main`). Deploys pin the
+        /// commit SHA it points to.
+        #[serde(rename = "ref", default = "default_ref")]
+        git_ref: String,
+    },
+    /// **Reserved** (Phase 4): a repository of a GitHub App installation.
+    Github(ReservedSource),
+}
+
+fn default_ref() -> String {
+    "main".to_owned()
+}
+fn default_dockerfile() -> String {
+    "Dockerfile".to_owned()
+}
+fn default_context() -> String {
+    ".".to_owned()
+}
+
+/// Build a Dockerfile from a repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileSource {
+    /// The repository.
+    pub repository: Repository,
+    /// Dockerfile path in the repository (default `Dockerfile`).
+    #[serde(default = "default_dockerfile")]
+    pub dockerfile: String,
+    /// Build context path in the repository (default `.`).
+    #[serde(default = "default_context")]
+    pub context: String,
+    /// Build arguments (non-secret; non-secret build variables are added
+    /// automatically, secret ones become BuildKit secrets).
+    #[serde(default)]
+    pub build_args: BTreeMap<String, String>,
+    /// Target stage.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// A generic Git URL built with its Dockerfile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GitSource {
+    /// URL (`ssh://`, `user@host:path` or `https://`).
+    pub url: String,
+    /// Branch, tag or commit SHA (default `main`).
+    #[serde(rename = "ref", default = "default_ref")]
+    pub git_ref: String,
+    /// Dockerfile path (default `Dockerfile`).
+    #[serde(default = "default_dockerfile")]
+    pub dockerfile: String,
+    /// Build context (default `.`).
+    #[serde(default = "default_context")]
+    pub context: String,
+    /// Build arguments.
+    #[serde(default)]
+    pub build_args: BTreeMap<String, String>,
+    /// Target stage.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// Per-service settings of a compose stack that are not in the compose
+/// file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComposeServiceSettings {
+    /// Domains routed to this service (stored now; routing arrives with
+    /// Phase 5).
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+/// A Docker Compose stack from a repository or inline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComposeSource {
+    /// Repository holding the compose file (needed for services with
+    /// `build`).
+    #[serde(default)]
+    pub repository: Option<Repository>,
+    /// Compose file path in the repository (default: `compose.yaml`,
+    /// `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, the
+    /// first that exists).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The compose file itself (instead of a repository file).
+    #[serde(default)]
+    pub inline: Option<String>,
+    /// Per-service settings by service name.
+    #[serde(default)]
+    pub services: BTreeMap<String, ComposeServiceSettings>,
+}
+
+/// Compose file names tried in order when `path` is not set.
+pub const COMPOSE_FILE_NAMES: &[&str] = &[
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+];
+
+/// Fields of a source type that is not deployable yet (kept opaque until
+/// the phase that defines them).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ReservedSource {
-    /// Source-specific settings (defined by the build service).
+    /// Source-specific settings (defined by a later phase).
     #[serde(flatten)]
     pub settings: BTreeMap<String, serde_json::Value>,
+}
+
+/// What a build needs from a source: the repository and the Dockerfile
+/// build (Dockerfile and Git sources; compose services build per service).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerfileBuild<'a> {
+    /// Git URL.
+    pub url: &'a str,
+    /// Ref.
+    pub git_ref: &'a str,
+    /// Dockerfile path.
+    pub dockerfile: &'a str,
+    /// Context path.
+    pub context: &'a str,
+    /// Build args.
+    pub build_args: &'a BTreeMap<String, String>,
+    /// Target.
+    pub target: Option<&'a str>,
 }
 
 impl Source {
@@ -134,10 +277,56 @@ impl Source {
         }
     }
 
-    /// Whether deploying this source needs a build (and push) stage.
+    /// Whether deploying this source involves the build service (fetching
+    /// a repository and/or building images).
     #[must_use]
     pub const fn needs_build(&self) -> bool {
         !matches!(self, Self::Image { .. })
+    }
+
+    /// The Git repository (URL, ref) the source fetches, if any.
+    #[must_use]
+    pub fn git(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Git(g) => Some((&g.url, &g.git_ref)),
+            Self::Dockerfile(DockerfileSource {
+                repository: Repository::Git { url, git_ref },
+                ..
+            })
+            | Self::Compose(ComposeSource {
+                repository: Some(Repository::Git { url, git_ref }),
+                ..
+            }) => Some((url, git_ref)),
+            _ => None,
+        }
+    }
+
+    /// The single-image Dockerfile build of `dockerfile` and `git`
+    /// sources.
+    #[must_use]
+    pub fn dockerfile_build(&self) -> Option<DockerfileBuild<'_>> {
+        match self {
+            Self::Git(g) => Some(DockerfileBuild {
+                url: &g.url,
+                git_ref: &g.git_ref,
+                dockerfile: &g.dockerfile,
+                context: &g.context,
+                build_args: &g.build_args,
+                target: g.target.as_deref(),
+            }),
+            Self::Dockerfile(d) => match &d.repository {
+                Repository::Git { url, git_ref } => Some(DockerfileBuild {
+                    url,
+                    git_ref,
+                    dockerfile: &d.dockerfile,
+                    context: &d.context,
+                    build_args: &d.build_args,
+                    target: d.target.as_deref(),
+                }),
+                Repository::Github(_) => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -465,6 +654,9 @@ pub struct ResourceSpec {
     /// Host path mounts (blocked by the default runtime policy).
     #[serde(default)]
     pub host_mounts: Vec<HostMount>,
+    /// Where and how builds run (sources other than `image`).
+    #[serde(default)]
+    pub build: BuildSettings,
 }
 
 const fn default_replicas() -> u32 {
@@ -505,6 +697,7 @@ impl Default for ResourceSpec {
             privileged: false,
             host_network: false,
             host_mounts: Vec::new(),
+            build: BuildSettings::default(),
         }
     }
 }
@@ -835,14 +1028,104 @@ impl ResourceSpec {
                     );
                 }
             }
-            (Some(other), _) => p.push(
-                "source/type",
-                "source_not_supported",
-                format!(
-                    "'{}' sources arrive with the build service; use an image for now",
-                    other.type_name()
-                ),
+            (Some(Source::Git(g)), _) => {
+                check_git(p, "source", &g.url, &g.git_ref);
+                check_dockerfile_fields(
+                    p,
+                    &g.dockerfile,
+                    &g.context,
+                    &g.build_args,
+                    g.target.as_deref(),
+                );
+            }
+            (Some(Source::Dockerfile(d)), _) => {
+                check_repository(p, "source/repository", &d.repository);
+                check_dockerfile_fields(
+                    p,
+                    &d.dockerfile,
+                    &d.context,
+                    &d.build_args,
+                    d.target.as_deref(),
+                );
+            }
+            (Some(Source::Compose(c)), _) => self.check_compose(c, p),
+        }
+        if self.source.as_ref().is_some_and(Source::needs_build) {
+            self.build.check(p);
+        }
+    }
+
+    fn check_compose(&self, c: &ComposeSource, p: &mut Problems) {
+        if let Some(r) = &c.repository {
+            check_repository(p, "source/repository", r);
+        }
+        match (&c.repository, &c.inline) {
+            (Some(_), Some(_)) => p.push(
+                "source/inline",
+                "compose_source_ambiguous",
+                "use either a repository file or an inline compose file, not both",
             ),
+            (None, None) => p.push(
+                "source/inline",
+                "required",
+                "give the compose file inline or a repository that holds it",
+            ),
+            (None, Some(text)) => {
+                if text.len() > super::compose::MAX_COMPOSE_BYTES {
+                    p.push("source/inline", "too_large", "at most 256 KiB");
+                }
+            }
+            (Some(_), None) => {}
+        }
+        if let Some(path) = &c.path {
+            if c.repository.is_none() {
+                p.push("source/path", "not_allowed", "a path needs a repository");
+            }
+            if let Err(m) = check_repo_path(path) {
+                p.push("source/path", "repo_path_invalid", m);
+            }
+        }
+        if c.services.len() > super::compose::MAX_SERVICES {
+            p.push("source/services", "too_many", "too many services");
+        }
+        for (name, s) in &c.services {
+            if s.domains.len() > 32 {
+                p.push(
+                    &format!("source/services/{name}/domains"),
+                    "too_many",
+                    "at most 32 domains",
+                );
+            }
+            for (i, d) in s.domains.iter().enumerate() {
+                if let Err(e) = DomainName::parse(d, DomainPolicy::HOSTNAME) {
+                    p.push(
+                        &format!("source/services/{name}/domains/{i}"),
+                        crate::error::ValidationFailure::code(&e),
+                        e.to_string(),
+                    );
+                }
+            }
+        }
+        // A compose resource's own runtime fields do not apply: each
+        // service brings its own.
+        let d = Self::default();
+        if self.command.is_some()
+            || self.entrypoint.is_some()
+            || !self.ports.is_empty()
+            || self.health_check.is_some()
+            || !self.volumes.is_empty()
+            || self.pre_deploy.is_some()
+            || self.post_deploy.is_some()
+            || self.privileged
+            || self.host_network
+            || !self.host_mounts.is_empty()
+            || self.replicas != d.replicas
+        {
+            p.push(
+                "",
+                "compose_spec_fields",
+                "a compose resource takes its command, ports, volumes, health checks and replicas from the compose file",
+            );
         }
     }
 
@@ -979,6 +1262,73 @@ impl ResourceSpec {
     }
 }
 
+fn check_git(p: &mut Problems, prefix: &str, url: &str, git_ref: &str) {
+    if let Err(e) = GitUrl::parse(url) {
+        p.push(&format!("{prefix}/url"), e.code(), e.to_string());
+    }
+    if let Err(m) = check_git_ref(git_ref) {
+        p.push(&format!("{prefix}/ref"), "git_ref_invalid", m);
+    }
+}
+
+fn check_repository(p: &mut Problems, prefix: &str, r: &Repository) {
+    match r {
+        Repository::Git { url, git_ref } => check_git(p, prefix, url, git_ref),
+        Repository::Github(_) => p.push(
+            &format!("{prefix}/type"),
+            "source_not_supported",
+            "GitHub App repositories arrive with the GitHub integration; use a git URL for now",
+        ),
+    }
+}
+
+fn check_dockerfile_fields(
+    p: &mut Problems,
+    dockerfile: &str,
+    context: &str,
+    args: &BTreeMap<String, String>,
+    target: Option<&str>,
+) {
+    if let Err(m) = check_repo_path(dockerfile) {
+        p.push("source/dockerfile", "repo_path_invalid", m);
+    }
+    if let Err(m) = check_repo_path(context) {
+        p.push("source/context", "repo_path_invalid", m);
+    }
+    if args.len() > 128 {
+        p.push(
+            "source/build_args",
+            "too_many",
+            "at most 128 build arguments",
+        );
+    }
+    for (k, v) in args {
+        if !valid_arg_name(k) {
+            p.push(
+                &format!("source/build_args/{k}"),
+                "build_arg_invalid",
+                "letters, digits and '_', not starting with a digit",
+            );
+        }
+        if v.len() > 8192 || v.contains('\0') {
+            p.push(
+                &format!("source/build_args/{k}"),
+                "build_arg_invalid",
+                "at most 8192 bytes, no NUL",
+            );
+        }
+    }
+    if let Some(t) = target
+        && !valid_target(t)
+    {
+        p.push(
+            "source/target",
+            "build_target_invalid",
+            "a stage name (letters, digits, '_', '.', '-')",
+        );
+    }
+}
+
 fn check_health(p: &mut Problems, h: &HealthCheck) {
     match &h.probe {
         Probe::Http { port, path } => {
@@ -1074,9 +1424,59 @@ mod tests {
                 "",
             ),
             (
-                serde_json::json!({"source": {"type": "dockerfile", "path": "Dockerfile"}}),
-                "spec/source/type",
+                serde_json::json!({"source": {"type": "dockerfile", "repository": {"type": "github", "repo": "a/b"}}}),
+                "spec/source/repository/type",
                 "source_not_supported",
+            ),
+            (
+                serde_json::json!({"source": {"type": "git", "url": "http://example.com/r.git"}}),
+                "spec/source/url",
+                "git_url_transport",
+            ),
+            (
+                serde_json::json!({"source": {"type": "git", "url": "git@example.com:a/b.git", "ref": "a..b"}}),
+                "spec/source/ref",
+                "git_ref_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "dockerfile", "repository": {"type": "git", "url": "git@h.example:a/b"}, "dockerfile": "../Dockerfile"}}),
+                "spec/source/dockerfile",
+                "repo_path_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "git", "url": "git@h.example:a/b", "build_args": {"1X": "y"}}}),
+                "spec/source/build_args/1X",
+                "build_arg_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "git", "url": "git@h.example:a/b", "target": "-x"}}),
+                "spec/source/target",
+                "build_target_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "git", "url": "git@h.example:a/b"}, "build": {"timeout_seconds": 5}}),
+                "spec/build/timeout_seconds",
+                "out_of_range",
+            ),
+            (
+                serde_json::json!({"source": {"type": "compose"}}),
+                "spec/source/inline",
+                "required",
+            ),
+            (
+                serde_json::json!({"source": {"type": "compose", "inline": "services: {}", "repository": {"type": "git", "url": "git@h.example:a/b"}}}),
+                "spec/source/inline",
+                "compose_source_ambiguous",
+            ),
+            (
+                serde_json::json!({"source": {"type": "compose", "inline": "services: {}"}, "ports": [{"container_port": 80}]}),
+                "spec",
+                "compose_spec_fields",
+            ),
+            (
+                serde_json::json!({"source": {"type": "compose", "inline": "x", "services": {"web": {"domains": ["not a domain"]}}}}),
+                "spec/source/services/web/domains/0",
+                "",
             ),
             (
                 serde_json::json!({"source": {"type": "image", "image": "nginx"}, "replicas": 51}),
@@ -1193,6 +1593,27 @@ mod tests {
         assert_eq!(s.files[0].effective_mode(), 0o400);
         assert_eq!(s.files[1].effective_mode(), 0o444);
         assert!(!Source::Image { image: "x".into() }.needs_build());
+        let g = app(serde_json::json!({"source": {"type": "git", "url": "git@h.example:a/b.git"}}));
+        assert!(g.validate(ResourceKind::App, "spec").is_empty());
+        let src = g.source.unwrap();
+        assert!(src.needs_build());
+        assert_eq!(src.git(), Some(("git@h.example:a/b.git", "main")));
+        let b = src.dockerfile_build().unwrap();
+        assert_eq!((b.dockerfile, b.context), ("Dockerfile", "."));
+        let d = app(serde_json::json!({"source": {"type": "dockerfile",
+            "repository": {"type": "git", "url": "https://git.example.com/a/b.git", "ref": "v1"},
+            "dockerfile": "docker/Dockerfile", "context": "app", "build_args": {"A": "1"}, "target": "prod"},
+            "build": {"platforms": ["linux/amd64", "linux/arm64"], "allow_app_server": true}}));
+        assert!(d.validate(ResourceKind::App, "spec").is_empty());
+        assert_eq!(
+            d.source.as_ref().unwrap().git(),
+            Some(("https://git.example.com/a/b.git", "v1"))
+        );
+        let c = app(
+            serde_json::json!({"source": {"type": "compose", "inline": "services: {}",
+            "services": {"web": {"domains": ["app.example.com"]}}}}),
+        );
+        assert!(c.validate(ResourceKind::App, "spec").is_empty());
         assert_eq!(ResourceKind::parse("cron"), Some(ResourceKind::Cron));
         assert!(!ResourceKind::Cron.is_available());
     }

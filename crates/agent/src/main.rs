@@ -98,8 +98,15 @@ enum NetworkCommand {
     /// assignment (run at boot by kubeify-network.service, before Docker).
     Up,
     /// Remove the mesh interface and restore the firewall to its state
-    /// before Kubeify (uninstall).
-    Down,
+    /// before Kubeify (uninstall). Each part runs and is reported on its
+    /// own; the exit code is non-zero if either failed.
+    Down {
+        /// JSON output: `{"mesh": {"ok", "actions", "error"},
+        /// "firewall": {"ok", "result", "error"}}` (`result`: `restored`,
+        /// `nothing` or `failed`).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -405,27 +412,42 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        NetworkCommand::Down => {
-            let mut ok = true;
-            match mesh.down().await {
-                Ok(done) => {
-                    for d in done {
-                        println!("{d}");
+        NetworkCommand::Down { json } => {
+            let mesh_r = mesh.down().await;
+            let fw_r = fw.revert(firewall::RevertMode::All).await;
+            let ok = mesh_r.is_ok() && fw_r.is_ok();
+            if json {
+                let (actions, mesh_err) = match &mesh_r {
+                    Ok(done) => (done.clone(), None),
+                    Err(e) => (Vec::new(), Some(e.to_string())),
+                };
+                let (result, fw_err) = match &fw_r {
+                    Ok(firewall::Reverted::Removed) => ("restored", None),
+                    Ok(_) => ("nothing", None),
+                    Err(e) => ("failed", Some(e.to_string())),
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "mesh": {"ok": mesh_r.is_ok(), "actions": actions, "error": mesh_err},
+                        "firewall": {"ok": fw_r.is_ok(), "result": result, "error": fw_err},
+                    })
+                );
+            } else {
+                match &mesh_r {
+                    Ok(done) => {
+                        for d in done {
+                            println!("{d}");
+                        }
                     }
+                    Err(e) => eprintln!("kubeify-agent network down: {e}"),
                 }
-                Err(e) => {
-                    eprintln!("kubeify-agent network down: {e}");
-                    ok = false;
-                }
-            }
-            match fw.revert(firewall::RevertMode::All).await {
-                Ok(firewall::Reverted::Removed) => {
-                    println!("firewall restored to its state before Kubeify");
-                }
-                Ok(_) => println!("firewall: nothing to restore"),
-                Err(e) => {
-                    eprintln!("kubeify-agent network down: {e}");
-                    ok = false;
+                match &fw_r {
+                    Ok(firewall::Reverted::Removed) => {
+                        println!("firewall restored to its state before Kubeify");
+                    }
+                    Ok(_) => println!("firewall: nothing to restore"),
+                    Err(e) => eprintln!("kubeify-agent network down: {e}"),
                 }
             }
             if ok {
@@ -515,24 +537,16 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
             };
             let after =
                 (confirm_within > 0).then(|| std::time::Duration::from_secs(confirm_within));
+            // Persist "managed" before applying (keeping the SSH ports
+            // confirmed so far), so the running agent keeps the policy
+            // current and retries if this apply fails. An unconfirmed apply
+            // that fails is still rolled back (and unmanaged) by its revert
+            // timer.
+            if let Err(e) = fw.persist_settings(&settings) {
+                eprintln!("kubeify-agent firewall apply: cannot save agent.toml: {e}");
+            }
             match fw.apply(&plan, after).await {
                 Ok(token) => {
-                    // Persist "managed" so the running agent keeps it current
-                    // (keeping the SSH ports confirmed so far, which the
-                    // apply may just have extended).
-                    if let Ok(mut c) = kubeify_agent::config::AgentConfig::load(paths) {
-                        let mut confirmed = c.firewall.confirmed_ssh_ports.clone();
-                        confirmed.extend(settings.confirmed_ssh_ports.iter().copied());
-                        confirmed.sort_unstable();
-                        confirmed.dedup();
-                        c.firewall = firewall::Settings {
-                            confirmed_ssh_ports: confirmed,
-                            ..settings
-                        };
-                        if let Err(e) = c.save(paths) {
-                            eprintln!("kubeify-agent firewall apply: cannot save agent.toml: {e}");
-                        }
-                    }
                     println!("# backend: {}", plan.backend.as_str());
                     for n in &plan.notes {
                         println!("# note: {n}");

@@ -950,3 +950,513 @@ async fn control_endpoints_follow_the_control_plane_and_relay_needs_the_current_
     }
     s.shutdown().await;
 }
+
+/// A control-plane host with an allocated mesh address is only advertised
+/// as the control endpoint once its agent reports the mesh working on that
+/// address; until then (or when it reports an error) agents keep the
+/// public route and `control_endpoint_public` stays true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_endpoint_needs_a_reported_working_mesh() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let s = server(&db, &ports).await;
+    let api = Api::new(&s, Some(&owner));
+    let a = join(&api, &s, &ports, "cp-1", "203.0.113.20").await;
+    // The agent goes away for good: the address stays allocated, but
+    // nothing reports a working interface.
+    a.stop.cancel();
+    let h = hub(&s).clone();
+    wait_for("agent offline", Duration::from_secs(15), || {
+        let h = h.clone();
+        async move { !h.is_connected_here(a.id) }
+    })
+    .await;
+    sqlx::query("DELETE FROM server_network_status WHERE server_id = $1")
+        .bind(a.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET is_control_plane = true WHERE id = $1")
+        .bind(a.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    {
+        let mut conn = db.pool.acquire().await.unwrap();
+        mesh_db::bump_revision(&mut conn).await.unwrap();
+    }
+    let members = mesh_db::members(&db.pool, "wireguard").await.unwrap();
+    let addr = members
+        .iter()
+        .find(|m| m.server_id == a.id)
+        .and_then(|m| m.mesh["overlay_ip"].as_str().map(str::to_owned))
+        .expect("allocated");
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], true, "{st}");
+    assert_eq!(st["control_endpoints"], json!([]), "{st}");
+    assert!(hub(&s).mesh().control_endpoints().is_empty());
+
+    // A report on another address, or with an error, does not count.
+    let report = |overlay: &str, error: &str| kubeify_proto::agent::v1::MeshStatus {
+        provider: "wireguard".into(),
+        interface: INTERFACE.into(),
+        overlay_address: overlay.into(),
+        applied_revision: 1,
+        error: error.into(),
+        ..Default::default()
+    };
+    hub(&s)
+        .record_mesh_status(
+            a.id,
+            &report(&format!("{addr}/17"), "cannot create kubeify0"),
+        )
+        .await;
+    hub(&s)
+        .record_mesh_status(a.id, &report("10.213.128.250/17", ""))
+        .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], true, "{st}");
+
+    // The agent reports the mesh up on its address: advertised, and the
+    // revision moved so every instance pushes the new endpoints.
+    let before = st["revision"].as_i64().unwrap();
+    hub(&s)
+        .record_mesh_status(a.id, &report(&format!("{addr}/17"), ""))
+        .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], false, "{st}");
+    assert_eq!(
+        st["control_endpoints"],
+        json!([format!("{addr}:8445")]),
+        "{st}"
+    );
+    assert!(st["revision"].as_i64().unwrap() > before, "{st}");
+    assert_eq!(
+        hub(&s).control_endpoints().first().cloned(),
+        Some(format!("{addr}:8445"))
+    );
+
+    // It breaks again: no longer advertised.
+    hub(&s)
+        .record_mesh_status(a.id, &report(&format!("{addr}/17"), "interface down"))
+        .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], true, "{st}");
+
+    // Flapping between a few errors records each one once.
+    for e in [
+        "error one",
+        "error two",
+        "error one",
+        "error two",
+        "error one",
+    ] {
+        hub(&s)
+            .record_mesh_status(a.id, &report(&format!("{addr}/17"), e))
+            .await;
+    }
+    let mesh_errors: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM server_events WHERE server_id = $1 AND kind = 'mesh_error' \
+         ORDER BY id",
+    )
+    .bind(a.id.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    for e in [
+        "error one",
+        "error two",
+        "interface down",
+        "cannot create kubeify0",
+    ] {
+        assert_eq!(
+            mesh_errors.iter().filter(|m| m.ends_with(e)).count(),
+            1,
+            "{e}: {mesh_errors:?}"
+        );
+    }
+    s.shutdown().await;
+}
+
+/// Tailscale: a host that left the tailnet on `network down` (uninstall
+/// with its data and identity kept) cannot rejoin while the control plane
+/// still records its old address; the installer's re-key
+/// (`kubeify-server agent mesh-rekey`) lets it receive the auth key once
+/// more and record its new address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tailscale_host_rejoins_after_uninstall_and_rekey() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_file = key_dir.path().join("ts.key");
+    std::fs::write(&key_file, "tskey-auth-test-0123456789").unwrap();
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+            ("KUBEIFY_AGENT_MESH_PROVIDER", "tailscale"),
+            (
+                "KUBEIFY_AGENT_MESH_TAILSCALE_AUTH_KEY_FILE",
+                key_file.to_str().unwrap(),
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let created = expect(
+        &api.post("/api/v1/join-tokens", json!({"server_name": "cp-ts"}))
+            .await,
+        201,
+    );
+    let token = created["secret"].as_str().unwrap().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let start = |fake: Arc<FakeTailscale>| {
+        let p = p.clone();
+        let wgd = Arc::new(WireguardDriver::new(
+            &p,
+            Arc::new(FakeWg::with_host_addresses(vec![])),
+            None,
+            None,
+            51820,
+        ));
+        let ts = Arc::new(TailscaleDriver::new(&p, fake));
+        Arc::new(MeshManager::new(&p, wgd, ts, None))
+    };
+    let fake1 = Arc::new(FakeTailscale {
+        assign: "100.64.0.7".to_owned(),
+        ..FakeTailscale::default()
+    });
+    let mesh = start(fake1.clone());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, mesh.as_ref(), false)
+        .await
+        .unwrap();
+    let id: ServerId = enrolled.server_id.parse().unwrap();
+    let stop = CancellationToken::new();
+    let m: Arc<dyn MeshAgent> = mesh;
+    tokio::spawn(control::run(p.clone(), m, None, timing(), stop.clone()));
+    let stored = || {
+        let pool = db.pool.clone();
+        async move {
+            mesh_db::members(&pool, "tailscale")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.server_id == id)
+                .map(|m| m.mesh)
+                .unwrap()
+        }
+    };
+    wait_for("address recorded", Duration::from_secs(20), || async {
+        stored().await["address"] == "100.64.0.7"
+    })
+    .await;
+
+    // `kubeify uninstall` (data kept): the agent stops, `network down`
+    // logs the host out of the tailnet Kubeify joined.
+    stop.cancel();
+    let h = hub(&s).clone();
+    wait_for("agent offline", Duration::from_secs(15), || {
+        let h = h.clone();
+        async move { !h.is_connected_here(id) }
+    })
+    .await;
+    let down = TailscaleDriver::new(&p, fake1.clone());
+    assert!(down.down().await.unwrap());
+    assert!(kubeify_agent::mesh::tailscale::left_marker(&p).exists());
+
+    // Reinstalled with the same identity: without a re-key the control
+    // plane neither sends the key again nor would accept a new address.
+    let a = hub(&s).mesh_assignment(id).await.unwrap();
+    assert!(
+        !a.proto
+            .provider_data
+            .contains_key(kubeify_core::mesh::keys::TS_AUTH_KEY)
+    );
+    // The installer re-keys (what `kubeify-server agent mesh-rekey` runs).
+    {
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(
+            kubeify_server::agents::mesh::tailscale::rekey_node(&mut tx, id)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    }
+    let fake2 = Arc::new(FakeTailscale {
+        assign: "100.64.0.8".to_owned(),
+        ..FakeTailscale::default()
+    });
+    let stop2 = CancellationToken::new();
+    let m: Arc<dyn MeshAgent> = start(fake2.clone());
+    tokio::spawn(control::run(p.clone(), m, None, timing(), stop2.clone()));
+    wait_for(
+        "rejoined with a new address",
+        Duration::from_secs(30),
+        || async { stored().await["address"] == "100.64.0.8" },
+    )
+    .await;
+    assert_eq!(fake2.calls.lock().unwrap().len(), 1, "tailscale up once");
+    assert!(!kubeify_agent::mesh::tailscale::left_marker(&p).exists());
+
+    // Atomicity: inside an outer transaction (enrollment builds the
+    // assignment in its transaction), delivering the auth key is a
+    // savepoint, so rolling the outer transaction back also undoes the
+    // delivery record, its event and its audit entry.
+    let count = |q: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(q)
+                .bind(id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let events_q =
+        "SELECT count(*) FROM server_events WHERE server_id = $1 AND kind = 'mesh_auth_key_sent'";
+    let audit_q = "SELECT count(*) FROM audit_log WHERE action = 'server.mesh_auth_key_send' AND target_id = $1::text";
+    let (events, audits, before) = (count(events_q).await, count(audit_q).await, stored().await);
+    {
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(
+            kubeify_server::agents::mesh::tailscale::rekey_node(&mut tx, id)
+                .await
+                .unwrap()
+        );
+        let a = hub(&s)
+            .mesh()
+            .assignment(&mut tx, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            a.proto
+                .provider_data
+                .contains_key(kubeify_core::mesh::keys::TS_AUTH_KEY),
+            "delivered inside the transaction"
+        );
+        // Still inside the outer transaction (not committed by the inner one).
+        let in_tx: bool = sqlx::query_scalar("SELECT txid_current_if_assigned() IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(in_tx);
+        tx.rollback().await.unwrap();
+    }
+    assert_eq!(stored().await, before, "the delivery was rolled back");
+    assert_eq!(count(events_q).await, events);
+    assert_eq!(count(audit_q).await, audits);
+    stop2.cancel();
+    s.shutdown().await;
+}
+
+/// `agent.mesh.listen_port` (`--mesh-port`) given after the mesh settings
+/// were recorded is applied while no node has applied an address (with a
+/// revision bump), and refused loudly afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mesh_port_follows_the_config_until_a_node_has_an_address() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let key = common::master_key();
+    let config = |port: &str| {
+        let env: std::collections::BTreeMap<String, String> = [
+            ("KUBEIFY_DATABASE_URL", db.url.as_str()),
+            ("KUBEIFY_SECRETS_MASTER_KEY", key.as_str()),
+            ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "https://kubeify.test"),
+            ("KUBEIFY_AGENT_MESH_PROVIDER", "wireguard"),
+            ("KUBEIFY_AGENT_MESH_LISTEN_PORT", port),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        kubeify_server::config::load_from(None, &env)
+            .expect("config")
+            .config
+    };
+    let open = |port: &'static str| {
+        let cfg = config(port);
+        let pool = db.pool.clone();
+        async move {
+            let keyring =
+                kubeify_server::secrets::Keyring::from_config(pool.clone(), &cfg.secrets).unwrap();
+            kubeify_server::agents::mesh::from_config(&pool, &cfg, &keyring, None).await
+        }
+    };
+    open("51820").await.unwrap();
+    let before = mesh_db::settings(&db.pool).await.unwrap().unwrap();
+    assert_eq!(before.listen_port, 51820);
+    // A re-run with --mesh-port before any node joined: applied.
+    open("51999").await.unwrap();
+    let after = mesh_db::settings(&db.pool).await.unwrap().unwrap();
+    assert_eq!(after.listen_port, 51999);
+    assert!(after.revision > before.revision);
+
+    // A node applies an address on that port.
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    let relay = format!("127.0.0.1:{}", ports.relay);
+    let s = common::start_with_key(
+        &db,
+        &key,
+        &[
+            ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+            ("KUBEIFY_AGENT_RELAY_LISTEN", relay.as_str()),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+            ("KUBEIFY_AGENT_MESH_PROVIDER", "wireguard"),
+            ("KUBEIFY_AGENT_MESH_LISTEN_PORT", "51999"),
+            ("KUBEIFY_AGENT_MESH_ENDPOINT_NETWORKS", "203.0.113.0/25"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let n = join(&api, &s, &ports, "node-1", "203.0.113.30").await;
+    wait_for(
+        "the node reports its address",
+        Duration::from_secs(20),
+        || async { mesh_db::applied_address_count(&db.pool).await.unwrap() > 0 },
+    )
+    .await;
+    n.stop.cancel();
+    s.shutdown().await;
+
+    // Now a different port is refused, with what to do.
+    let err = open("52000").await.unwrap_err().to_string();
+    assert!(
+        err.contains("51999") && err.contains("cannot change"),
+        "{err}"
+    );
+    assert_eq!(
+        mesh_db::settings(&db.pool)
+            .await
+            .unwrap()
+            .unwrap()
+            .listen_port,
+        51999
+    );
+    open("51999").await.unwrap();
+}
+
+/// The last acknowledged certificate may renew again while its successors
+/// are unacknowledged (a lost response), but only a few times: then the
+/// renewal is refused and recorded as a security event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acked_predecessor_cannot_renew_forever() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let s = server(&db, &ports).await;
+    let api = Api::new(&s, Some(&owner));
+    let n = join(&api, &s, &ports, "renewer", "203.0.113.40").await;
+    n.stop.cancel();
+    let control = format!("127.0.0.1:{}", ports.control);
+    // A pristine copy of the identity (its certificate is current and,
+    // once presented to renew, acknowledged).
+    let keep = tempfile::tempdir().unwrap();
+    let pristine = paths(keep.path());
+    std::fs::create_dir_all(pristine.config_dir.join("identity")).unwrap();
+    std::fs::copy(
+        n.paths.config_dir.join("agent.toml"),
+        pristine.config_dir.join("agent.toml"),
+    )
+    .unwrap();
+    for f in ["node.key", "node.crt", "ca.pem"] {
+        std::fs::copy(
+            n.paths.config_dir.join("identity").join(f),
+            pristine.config_dir.join("identity").join(f),
+        )
+        .unwrap();
+    }
+    let attempt = || {
+        let control = control.clone();
+        let pristine = pristine.clone();
+        async move {
+            // Every attempt presents the same (old) certificate, as an
+            // agent whose renewal responses keep getting lost would.
+            let dir = tempfile::tempdir().unwrap();
+            let p = paths(dir.path());
+            std::fs::create_dir_all(p.config_dir.join("identity")).unwrap();
+            std::fs::copy(
+                pristine.config_dir.join("agent.toml"),
+                p.config_dir.join("agent.toml"),
+            )
+            .unwrap();
+            for f in ["node.key", "node.crt", "ca.pem"] {
+                std::fs::copy(
+                    pristine.config_dir.join("identity").join(f),
+                    p.config_dir.join("identity").join(f),
+                )
+                .unwrap();
+            }
+            let id = kubeify_agent::identity::Identity::load(&p).unwrap();
+            let channel = kubeify_agent::tls::connect(
+                &control,
+                kubeify_core::node::CONTROL_SERVER_NAME,
+                kubeify_agent::tls::control_config(&id).unwrap(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let mut client =
+                kubeify_proto::agent::v1::agent_control_client::AgentControlClient::new(channel);
+            control::renew(&mut client, &p, &id).await
+        }
+    };
+    // 1: the current certificate renews (and is acknowledged by that).
+    attempt().await.unwrap();
+    // 2: a lost response, retried with the acknowledged predecessor.
+    attempt().await.unwrap();
+    // A day later the successors are still unacknowledged: the window is
+    // closed (the count bound is covered by the unit test; the per-server
+    // rate limit allows only a burst of three here).
+    sqlx::query(
+        "UPDATE server_certificates SET issued_at = issued_at - interval '25 hours' \
+         WHERE server_id = $1",
+    )
+    .bind(n.id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let err = attempt().await.unwrap_err().to_string();
+    assert!(err.contains("never confirmed"), "{err}");
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM server_events WHERE server_id = $1 AND kind = 'cert_renew_refused'",
+    )
+    .bind(n.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(refused >= 1);
+    s.shutdown().await;
+}

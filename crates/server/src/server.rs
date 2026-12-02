@@ -186,6 +186,7 @@ impl Server {
                 crate::jobs::registry(&metrics, &mail).map_err(ServerError::Worker)?;
             crate::deploy::register(&mut registry, &state, &metrics)
                 .map_err(ServerError::Worker)?;
+            crate::ops::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.shutdown_grace = config.jobs.shutdown_grace;
@@ -224,6 +225,7 @@ impl Server {
             state.clone(),
             background.clone(),
         )));
+        tasks.extend(crate::ops::start(&state, &background));
 
         let app = crate::http::router(state.clone());
         let http = tokio::spawn(

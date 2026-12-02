@@ -300,6 +300,202 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cron-jobs/{cron_job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A scheduled job (`resource:read`). */
+        get: operations["getCronJob"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a scheduled job and its history (`resource:update`; audited).
+         *     A running run keeps running until it ends.
+         */
+        delete: operations["deleteCronJob"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes a scheduled job (`resource:update`; audited). A new schedule or
+         *     time zone recomputes the next run.
+         */
+        patch: operations["updateCronJob"];
+        trace?: never;
+    };
+    "/api/v1/cron-jobs/{cron_job_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Runs a job now (`resource:operate`; audited). The concurrency policy
+         *     applies.
+         */
+        post: operations["runCronJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cron-jobs/{cron_job_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Run history of a job (`resource:read`). */
+        get: operations["listCronRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cron-runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A run (`resource:read`). */
+        get: operations["getCronRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cron-runs/{run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a queued or running run (`resource:operate`; audited): its
+         *     container is stopped.
+         */
+        post: operations["cancelCronRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cron-runs/{run_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Output of a run (`log:read`; at most 1 MiB is kept per run). */
+        get: operations["getCronRunLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/catalogue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The database engines and versions Kubeify can create (any signed-in
+         *     user).
+         */
+        get: operations["databaseCatalogue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{resource_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A database (`resource:read`; password masked). */
+        get: operations["getDatabase"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{resource_id}/connection/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The database with its password and connection strings in clear
+         *     (`env:read_secret`; audited as a secret read).
+         */
+        post: operations["revealDatabaseConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{resource_id}/exposure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Publishes the database on its server's public address (or takes it off
+         *     again) — `resource:update` and `deploy:create`; audited. Off by default.
+         *     Publishing needs the slug in `confirm` and answers with a warning. The
+         *     change redeploys the database (it restarts: stop, then start) and the
+         *     host firewall follows the published port.
+         */
+        put: operations["setDatabaseExposure"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/deployments/{deployment_id}": {
         parameters: {
             query?: never;
@@ -439,6 +635,74 @@ export interface paths {
          *     needs `settings:manage`).
          */
         patch: operations["updateEnvironment"];
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/build-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Build settings of an environment (`project:read`). */
+        get: operations["getEnvironmentBuildSettings"];
+        /**
+         * Changes an environment's build settings (`settings:manage`: allowing
+         *     builds on production servers is a deploy control).
+         */
+        put: operations["setEnvironmentBuildSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/compose/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Parses and checks a compose file without saving anything
+         *     (`resource:create` on the environment): the strict key allowlist, the
+         *     runtime policy and every field. Variables of the environment are not
+         *     interpolated here (references are listed in `unknown_variables`).
+         */
+        post: operations["validateCompose"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/databases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Databases of an environment the caller can see (`resource:read`
+         *     each; passwords masked).
+         */
+        get: operations["listDatabases"];
+        put?: never;
+        /**
+         * Creates a database (`resource:create`): generated credentials stored as
+         *     encrypted variables of the resource, a private data volume, a health
+         *     check, never public. Deploys it unless `deploy` is false.
+         */
+        post: operations["createDatabase"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/environments/{environment_id}/resources": {
@@ -749,6 +1013,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instance/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Operations settings (instance admins: `instance:settings`). */
+        get: operations["getOperationsSettings"];
+        /** Changes the operations settings (`instance:settings`; audited). */
+        put: operations["setOperationsSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/orgs": {
         parameters: {
             query?: never;
@@ -763,6 +1045,65 @@ export interface paths {
         get: operations["listInstanceOrgs"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/registry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The managed registry (`instance:servers`). */
+        get: operations["getManagedRegistry"];
+        /**
+         * Changes where the managed registry runs (`instance:servers`). It
+         *     starts (or moves) with the next build or `POST /instance/registry/ensure`.
+         */
+        put: operations["setManagedRegistry"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/registry/ensure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts (or checks) the managed registry now (`instance:servers`). */
+        post: operations["ensureManagedRegistry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/registry/gc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dry run of registry garbage collection (`instance:servers`). */
+        get: operations["planRegistryGc"];
+        put?: never;
+        /**
+         * Runs registry garbage collection now (`instance:servers`): deletes
+         *     images no current, in-flight or kept release uses.
+         */
+        post: operations["runRegistryGc"];
         delete?: never;
         options?: never;
         head?: never;
@@ -785,6 +1126,23 @@ export interface paths {
         head?: never;
         /** Changes instance settings (`instance:settings`). */
         patch: operations["updateInstanceSettings"];
+        trace?: never;
+    };
+    "/api/v1/instance/terminal-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Host-shell sessions (`instance:audit`). */
+        get: operations["listHostShellSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/invites/{invite_id}": {
@@ -1422,6 +1780,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/git-host-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the org's recorded Git host keys (`provider:manage`). */
+        get: operations["listGitHostKeys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/git-host-keys/forget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Forgets a Git host's recorded SSH keys (`provider:manage`; type the
+         *     host). The next build or check records whatever the host presents —
+         *     only do this when the host's key change is expected.
+         */
+        post: operations["forgetGitHostKeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/invites": {
         parameters: {
             query?: never;
@@ -1491,6 +1887,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/registry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's registry for built images (`provider:manage`). */
+        get: operations["getOrgRegistry"];
+        /**
+         * Sets the org's registry (`provider:manage`). External credentials are
+         *     encrypted with the org key.
+         */
+        put: operations["setOrgRegistry"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/roles": {
         parameters: {
             query?: never;
@@ -1503,6 +1920,23 @@ export interface paths {
         put?: never;
         /** Creates a custom role (`role:manage`; only permissions you hold). */
         post: operations["createRole"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/terminal-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Container terminal sessions of an org (`audit:read`). */
+        get: operations["listTerminalSessions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1654,6 +2088,26 @@ export interface paths {
         patch: operations["updateResource"];
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/build-cache/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clears the resource's build cache on its build servers
+         *     (`resource:update`).
+         */
+        post: operations["clearBuildCache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/containers": {
         parameters: {
             query?: never;
@@ -1668,6 +2122,51 @@ export interface paths {
         get: operations["listResourceContainers"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/containers/{container}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts, stops, restarts or removes one container of a resource
+         *     (`resource:operate`; audited). Only Kubeify-managed containers of this
+         *     resource are accepted (the agent checks the labels). Removing needs the
+         *     container's name in `confirm`; a removed replica is replaced at the
+         *     next deploy, restart or scale.
+         */
+        post: operations["containerAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/cron-jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Scheduled jobs of an app (`resource:read`). */
+        get: operations["listCronJobs"];
+        put?: never;
+        /**
+         * Creates a scheduled job (`resource:update`; audited). It runs the
+         *     command in a one-off container from the app's current release, on the
+         *     app's server, with the app's environment.
+         */
+        post: operations["createCronJob"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1740,6 +2239,170 @@ export interface paths {
         put?: never;
         /** Reveals a secret file's content (`env:read_secret`; audited). */
         post: operations["revealResourceFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/git": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Git status of a resource (`resource:read`): repository, credentials
+         *     (public parts only), recorded host keys.
+         */
+        get: operations["getResourceGit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/git/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks that a build server can reach the repository with the stored
+         *     credentials and resolves the ref (`resource:update`). On first use the
+         *     host's SSH keys are recorded. Failures are reported in the body
+         *     (`ok: false`, `code`, `message`).
+         */
+        post: operations["checkResourceGit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/git/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Removes the resource's Git credentials (`resource:update`). */
+        delete: operations["deleteGitCredentials"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/git/deploy-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generates (or rotates) the resource's ed25519 deploy key
+         *     (`resource:update`). The private key is encrypted with the org key; the
+         *     public key is returned to add to the Git host.
+         */
+        post: operations["generateDeployKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/git/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Stores an HTTPS token for the resource's repository
+         *     (`resource:update`; replaces a deploy key).
+         */
+        put: operations["setGitToken"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/log-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Log usage and limits of a resource (`log:read`). */
+        get: operations["getLogSettings"];
+        /** Sets a resource's log limits (`resource:update`). */
+        put: operations["setLogSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Searches a resource's stored logs (`log:read`), newest first. Filters
+         *     combine; `q` is a case-insensitive substring, or with `regex=true` a
+         *     regular expression evaluated in linear time over at most 50 000 rows
+         *     per request (continue with `next_before`). Every query runs with a
+         *     10 s statement timeout.
+         */
+        get: operations["searchLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/logs/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Live logs of a resource over WebSocket (`log:read`; same-origin rules
+         *     as the other streams). Lines arrive about a second after the container
+         *     writes them (the agent ships in batches), scrubbed of secret values,
+         *     filtered like the search. Messages are `LogStreamMessage` JSON text
+         *     frames.
+         */
+        get: operations["liveLogs"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1896,6 +2559,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/terminal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Opens a terminal in a container of a resource over WebSocket
+         *     (`terminal:open`). Binary frames carry keystrokes (client → server) and
+         *     terminal output (server → client); text frames carry JSON control
+         *     messages (`TerminalClientMessage`: `resize`, `input`, `close`) and events
+         *     (`TerminalServerMessage`: `opened`, `closed`, `error`). Every session is
+         *     audited (`terminal.open` / `terminal.close` with duration and bytes);
+         *     it closes after 15 minutes without input or 8 hours in total. At most
+         *     five sessions per user.
+         */
+        get: operations["openTerminal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/variable-groups": {
         parameters: {
             query?: never;
@@ -2003,6 +2692,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Volumes of a resource the file browser can open (`volume:read`).
+         *     Volumes shared from a `volume` resource are browsed there.
+         */
+        get: operations["listVolumes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/volumes/{volume}/directories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Creates a directory (and its parents) in a volume (`volume:write`;
+         *     audited).
+         */
+        post: operations["makeDirectory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/volumes/{volume}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists a directory of a volume (`volume:read`). Runs in a short-lived
+         *     helper container that mounts only this volume, read-only; symlinks are
+         *     shown, never followed outside it.
+         */
+        get: operations["listFiles"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a file or directory (recursively) in a volume (`volume:write`;
+         *     audited). The volume root cannot be deleted.
+         */
+        delete: operations["deleteFile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/volumes/{volume}/files/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads a file of a volume (`volume:read`): a preview of up to 1 MiB
+         *     (`x-kubeify-truncated: true` when cut), or with `download=true` an
+         *     attachment of up to 4 MiB (larger files: 413).
+         */
+        get: operations["readFile"];
+        /**
+         * Writes (creates or replaces) a file in a volume (`volume:write`;
+         *     audited with its size and SHA-256). The body is the raw content, at
+         *     most 1 MiB; missing parent directories are created.
+         */
+        put: operations["writeFile"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/roles/{role_id}": {
         parameters: {
             query?: never;
@@ -2073,6 +2853,27 @@ export interface paths {
         patch: operations["updateServer"];
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/containers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every Kubeify-managed container on a server with state, restarts and
+         *     CPU/memory, asked from its agent now (pool read: `instance:servers` or
+         *     org-level `server:read`).
+         */
+        get: operations["listServerContainers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/servers/{server_id}/events": {
         parameters: {
             query?: never;
@@ -2104,6 +2905,50 @@ export interface paths {
         get: operations["getServerFirewall"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/host-shell": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Opens a root login shell on a server's host over WebSocket, with a
+         *     ticket issued to this browser session (same protocol as the container
+         *     terminal). Audited like container terminals (instance-level entries).
+         */
+        get: operations["openHostShell"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/host-shell/tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issues a host-shell ticket (browser sessions only): requires instance
+         *     admin with `host_shell:open`, host shells enabled for the instance, and
+         *     re-authentication (current password, authenticator code or passkey —
+         *     or a sign-in within the last 10 minutes). The ticket is single-use,
+         *     valid for one minute, and bound to this browser session.
+         */
+        post: operations["createHostShellTicket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2246,6 +3091,26 @@ export interface paths {
          *     disabled once an owner exists.
          */
         post: operations["completeSetup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminal-sessions/{session_id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A session's recording as asciicast v2 (`audit:read` in its org;
+         *     `instance:audit` for host shells). Reading it is audited.
+         */
+        get: operations["getTerminalRecording"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2608,6 +3473,65 @@ export interface components {
             /** @description WebAuthn relying party ID in use. */
             webauthn_rp_id?: string | null;
         };
+        /**
+         * @description How Phase 7 backs a database up: a logical dump run inside the database
+         *     container (`docker exec`), streamed to the backup destinations, and the
+         *     matching restore. Nothing runs it yet; the API shows it as
+         *     `backup.method` so the UI can explain what a backup will be.
+         */
+        BackupHook: {
+            /** @description MIME type of the dump. */
+            content_type: string;
+            /**
+             * @description Program and arguments run in the database container; the dump is
+             *     written to stdout. `$VAR` references are expanded by `sh -c` from
+             *     the container's environment (credentials never leave it).
+             */
+            dump: string[];
+            /** @description `pg_dump`, `mysqldump`, `mariadb-dump`, `mongodump`, `redis_rdb`. */
+            method: string;
+            /** @description Restore command reading the dump from stdin. */
+            restore: string[];
+        };
+        /** @description Backups (Phase 7). */
+        BackupInfo: {
+            /** @description Not configurable yet. */
+            available: boolean;
+            /** @description What a backup will run. */
+            hook: components["schemas"]["BackupHook"];
+        };
+        /** @description Where and how a resource builds (spec §5 "Builds"). */
+        BuildSettings: {
+            /**
+             * @description Allow building on the resource's own server when no build server is
+             *     available (off by default: builds never run on a production server
+             *     unless allowed here or by the environment).
+             */
+            allow_app_server?: boolean;
+            /**
+             * Format: int32
+             * @description Build cache kept per resource and branch on the build server, in MiB
+             *     (0 disables it; oldest branches are evicted first).
+             */
+            cache_mb?: number;
+            /**
+             * @description Target platforms (`linux/amd64`, `linux/arm64`, ...). Empty: the
+             *     build server's own platform. Others need QEMU emulation on the build
+             *     server.
+             */
+            platforms?: string[];
+            /**
+             * Format: uuid
+             * @description Build server. Omit to use any online server labelled
+             *     `role=builder`.
+             */
+            server_id?: string | null;
+            /**
+             * Format: int32
+             * @description Longest a build may run, in seconds (60–14400, default 1800).
+             */
+            timeout_seconds?: number;
+        };
         /** @description A built-in role. */
         BuiltinRoleInfo: {
             /** @description Description. */
@@ -2636,6 +3560,36 @@ export interface components {
          * @enum {string}
          */
         CancelResult: "cancelled" | "requested";
+        /** @description The curated catalogue. */
+        Catalogue: {
+            /** @description Engines. */
+            engines: components["schemas"]["CatalogueEngine"][];
+        };
+        /** @description An engine in the catalogue. */
+        CatalogueEngine: {
+            /** @description How Phase 7 backups will dump it. */
+            backup_method: string;
+            /** @description Engine. */
+            engine: components["schemas"]["Engine"];
+            /** @description Display name. */
+            label: string;
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+            /** @description Versions, newest first. */
+            versions: components["schemas"]["CatalogueVersion"][];
+        };
+        /** @description A version in the catalogue. */
+        CatalogueVersion: {
+            /** @description The default. */
+            default: boolean;
+            /** @description Image, pinned by digest. */
+            image: string;
+            /** @description Version key. */
+            version: string;
+        };
         /** @description Change (or set) the password. */
         ChangePasswordRequest: {
             /**
@@ -2677,6 +3631,100 @@ export interface components {
             /** @description Display-name claim (default `name`, then `preferred_username`). */
             name?: string | null;
         };
+        /** @description How a compose service is built from the repository. */
+        ComposeBuild: {
+            /** @description Build arguments (literal values from the compose file). */
+            args: {
+                [key: string]: string;
+            };
+            /** @description Build context (relative to the repository root). */
+            context: string;
+            /** @description Dockerfile (relative to the repository root). */
+            dockerfile: string;
+            /** @description Target stage. */
+            target?: string | null;
+        };
+        /**
+         * @description Per-service settings of a compose stack that are not in the compose
+         *     file.
+         */
+        ComposeServiceSettings: {
+            /**
+             * @description Domains routed to this service (stored now; routing arrives with
+             *     Phase 5).
+             */
+            domains?: string[];
+        };
+        /** @description One service as Kubeify will run it. */
+        ComposeServiceView: {
+            build?: components["schemas"]["ComposeBuild"] | null;
+            /** @description Started after these. */
+            depends_on: string[];
+            /** @description Environment variable names (values are not echoed). */
+            environment: string[];
+            /** @description Has a health check. */
+            health_check: boolean;
+            /** @description Image to pull (services that are not built). */
+            image?: string | null;
+            /** @description Name (its host name inside the stack). */
+            name: string;
+            /** @description Ports: `container[/proto]` or `host:container[/proto]` (published). */
+            ports: string[];
+            /**
+             * Format: int32
+             * @description Replicas.
+             */
+            replicas: number;
+            /** @description Named volumes mounted. */
+            volumes: string[];
+        };
+        /** @description A Docker Compose stack from a repository or inline. */
+        ComposeSource: {
+            /** @description The compose file itself (instead of a repository file). */
+            inline?: string | null;
+            /**
+             * @description Compose file path in the repository (default: `compose.yaml`,
+             *     `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, the
+             *     first that exists).
+             */
+            path?: string | null;
+            repository?: components["schemas"]["Repository"] | null;
+            /** @description Per-service settings by service name. */
+            services?: {
+                [key: string]: components["schemas"]["ComposeServiceSettings"];
+            };
+        };
+        /** @description A compose file to check. */
+        ComposeValidateRequest: {
+            /** @description The compose file (YAML, at most 256 KiB). */
+            compose: string;
+            /**
+             * @description Its path in the repository (build contexts are relative to its
+             *     directory). Omit for inline files.
+             */
+            path?: string | null;
+            /** @description Whether it comes from a repository (services may `build`). */
+            repository?: boolean;
+        };
+        /** @description Dry-run result. */
+        ComposeValidation: {
+            /** @description Every problem (field paths under `compose/...`). */
+            errors: components["schemas"]["FieldErrorView"][];
+            /** @description Services in start order (when valid). */
+            services: components["schemas"]["ComposeServiceView"][];
+            /** @description Variables referenced but not defined (interpolated as empty). */
+            unknown_variables: string[];
+            /** @description No errors. */
+            valid: boolean;
+            /** @description Named volumes. */
+            volumes: string[];
+        };
+        /**
+         * @description What to do when a run starts while another run of the same job is
+         *     still running.
+         * @enum {string}
+         */
+        Concurrency: "forbid" | "allow" | "replace";
         /**
          * @description Body of destructive requests: the resource's slug, typed by the user
          *     (spec §10).
@@ -2684,6 +3732,49 @@ export interface components {
         ConfirmRequest: {
             /** @description Must equal the slug of the resource being deleted. */
             confirm: string;
+        };
+        /** @description Connection information. */
+        ConnectionInfo: {
+            /** @description Database name (empty for Redis/Valkey). */
+            database: string;
+            /** @description Host other resources of the environment use (the slug). */
+            host: string;
+            /** @description Password: `****` unless revealed (`env:read_secret`). */
+            password: string;
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+            /** @description Public address and port while exposed. */
+            public_host?: string | null;
+            /**
+             * Format: int32
+             * @description Public port while exposed.
+             */
+            public_port?: number | null;
+            /** @description Public connection string while exposed (masked unless revealed). */
+            public_url?: string | null;
+            /** @description How other resources reference it. */
+            reference: string;
+            /** @description Internal connection string (password masked unless revealed). */
+            url: string;
+            /** @description User (empty for Redis/Valkey). */
+            user: string;
+        };
+        /** @description An action on one container. */
+        ContainerActionRequest: {
+            /** @description `start`, `stop`, `restart` or `remove`. */
+            action: string;
+            /** @description For `remove`: the container's name, typed to confirm. */
+            confirm?: string | null;
+        };
+        /** @description Result of a container action. */
+        ContainerActionResult: {
+            /** @description What was done. */
+            action: string;
+            /** @description Container. */
+            container: string;
         };
         /** @description Live container status of a resource. */
         ContainerList: {
@@ -2740,6 +3831,23 @@ export interface components {
             started_at?: string | null;
             /** @description `running`, `exited`, `restarting`, ... */
             state: string;
+        };
+        /** @description Create a database. */
+        CreateDatabaseRequest: {
+            /** @description Deploy right away (default true). */
+            deploy?: boolean;
+            /** @description Engine. */
+            engine: components["schemas"]["Engine"];
+            /** @description CPU and memory limits. */
+            limits?: components["schemas"]["Limits"];
+            /** @description Display name. */
+            name: string;
+            /** @description Placement (default: automatic). */
+            placement?: components["schemas"]["Placement"];
+            /** @description Slug (its host name for other resources; derived from the name). */
+            slug?: string | null;
+            /** @description Version from the catalogue (default: the engine's default). */
+            version?: string | null;
         };
         /** @description Create an environment. */
         CreateEnvironmentRequest: {
@@ -2949,6 +4057,221 @@ export interface components {
             /** @description Send as `Authorization: Bearer <token>`. Shown only now. */
             token: string;
         };
+        /** @description Jobs of an app. */
+        CronJobList: {
+            /** @description Jobs. */
+            items: components["schemas"]["CronJobView"][];
+        };
+        /**
+         * @description Create or change a scheduled job (omitted fields keep their value on
+         *     change).
+         */
+        CronJobRequest: {
+            /**
+             * @description Program and arguments, e.g. `["sh", "-c", "./cleanup"]` (required on
+             *     create).
+             */
+            command?: string[] | null;
+            concurrency?: components["schemas"]["Concurrency"] | null;
+            /** @description Enabled (default true). */
+            enabled?: boolean | null;
+            /** @description Name (required on create). */
+            name?: string | null;
+            /**
+             * @description Cron expression: 5 fields or `@hourly`, `@daily`, ... (required on
+             *     create).
+             */
+            schedule?: string | null;
+            /** @description Slug (unique per app; derived from the name). */
+            slug?: string | null;
+            /**
+             * Format: int32
+             * @description A run more than this many seconds late is skipped (0–86400, default
+             *     300).
+             */
+            starting_deadline_seconds?: number | null;
+            /**
+             * Format: int32
+             * @description Seconds before the run is stopped (1–3600, default 600).
+             */
+            timeout_seconds?: number | null;
+            /** @description IANA time zone (default `UTC`). */
+            timezone?: string | null;
+        };
+        /** @description A scheduled job. */
+        CronJobView: {
+            /** @description Program and arguments. */
+            command: string[];
+            /** @description Concurrency policy. */
+            concurrency: components["schemas"]["Concurrency"];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Enabled. */
+            enabled: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            last_run?: components["schemas"]["CronRunView"] | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: date-time
+             * @description Next scheduled run.
+             */
+            next_run_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The app.
+             */
+            resource_id: string;
+            /** @description Cron expression (normalized, 5 fields). */
+            schedule: string;
+            /** @description Slug. */
+            slug: string;
+            /**
+             * Format: int32
+             * @description A slot later than this is skipped (missed-run policy).
+             */
+            starting_deadline_seconds: number;
+            /**
+             * Format: int32
+             * @description Timeout in seconds.
+             */
+            timeout_seconds: number;
+            /** @description IANA time zone. */
+            timezone: string;
+        };
+        /** @description One output line. */
+        CronRunLine: {
+            /** @description Text. */
+            line: string;
+            /** @description `stdout`, `stderr`, `system`. */
+            stream: string;
+        };
+        /** @description Runs of a job. */
+        CronRunList: {
+            /** @description Newest first (the last 100 are kept). */
+            items: components["schemas"]["CronRunView"][];
+        };
+        /** @description Output of a run. */
+        CronRunLogs: {
+            /**
+             * @description Lines (stdout/stderr of the job, `system` lines from Kubeify), secret
+             *     values masked.
+             */
+            lines: components["schemas"]["CronRunLine"][];
+        };
+        /** @description A run. */
+        CronRunView: {
+            /**
+             * Format: uuid
+             * @description Job.
+             */
+            cron_job_id: string;
+            /**
+             * Format: uuid
+             * @description Release it ran.
+             */
+            deployment_id?: string | null;
+            /**
+             * Format: int64
+             * @description Duration in milliseconds.
+             */
+            duration_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Exit status.
+             */
+            exit_code?: number | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Image. */
+            image?: string | null;
+            /** @description Why it was skipped or failed. */
+            message: string;
+            /**
+             * Format: int32
+             * @description Scheduled runs missed before it (missed-run policy).
+             */
+            missed: number;
+            /**
+             * Format: date-time
+             * @description The slot (manual runs: when it was requested).
+             */
+            slot_at: string;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `queued`, `running`, `succeeded`, `failed`, `timed_out`, `skipped`,
+             *     `cancelled`.
+             */
+            state: string;
+            /** @description `schedule` or `manual`. */
+            trigger: string;
+        };
+        /** @description Databases of an environment. */
+        DatabaseList: {
+            /** @description Databases. */
+            items: components["schemas"]["DatabaseView"][];
+        };
+        /** @description A database. */
+        DatabaseView: {
+            /** @description Backups. */
+            backup: components["schemas"]["BackupInfo"];
+            /** @description Connection information. */
+            connection: components["schemas"]["ConnectionInfo"];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Engine. */
+            engine: components["schemas"]["Engine"];
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /**
+             * Format: uuid
+             * @description Resource ID (use the resource endpoints to deploy, restart, stop,
+             *     start, delete, see logs and containers).
+             */
+            id: string;
+            /** @description Image. */
+            image: string;
+            /** @description Name. */
+            name: string;
+            /** @description Published on the server's public address. */
+            public: boolean;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id?: string | null;
+            /** @description Slug (its host name on the environment network). */
+            slug: string;
+            /** @description Status (`running`, `degraded`, `stopped`, `failed`) when reported. */
+            status?: string | null;
+            /** @description Version. */
+            version: string;
+        };
         /** @description Choose the default organization. */
         DefaultOrgRequest: {
             /**
@@ -2987,6 +4310,21 @@ export interface components {
              */
             steps: number;
         };
+        /** @description A generated deploy key. */
+        DeployKeyView: {
+            /** @description `SHA256:...`. */
+            fingerprint: string;
+            /**
+             * @description Public key (OpenSSH): add it to the repository's deploy keys with
+             *     read access. The private key never leaves Kubeify unencrypted.
+             */
+            public_key: string;
+            /**
+             * @description An earlier key (or token) was replaced: remove the old public key
+             *     from the Git host.
+             */
+            replaced: boolean;
+        };
         /** @description What a deploy would change. */
         DeployPreview: {
             /**
@@ -2994,18 +4332,33 @@ export interface components {
              *     image tag).
              */
             changed: boolean;
+            /**
+             * @description Why the commit could not be resolved now (no build server, auth,
+             *     host key, ...); the diff then has no `commit`.
+             */
+            commit_error?: string | null;
             /** @description Hash of the configuration a deploy would use now. */
             config_hash: string;
             /** @description Hash of the current release (if any). */
             current_config_hash?: string | null;
             /**
              * @description Field-level diff (variable values only with `env:read`; secret
-             *     values never).
+             *     values never). Git sources include `commit` (`before` → `after`,
+             *     the commit the ref points to now).
              */
             diff: unknown;
         };
         /** @description A deployment. */
         Deployment: {
+            /**
+             * Format: uuid
+             * @description Server the images were built on.
+             */
+            build_server_id?: string | null;
+            /** @description Images the build pushed (pinned references). */
+            built_images: string[];
+            /** @description Commit built (Git sources; pinned when the build fetched it). */
+            commit?: string | null;
             /** @description SHA-256 of the configuration snapshot. */
             config_hash: string;
             /**
@@ -3041,7 +4394,7 @@ export interface components {
             id: string;
             /** @description Image as configured. */
             image?: string | null;
-            /** @description Image pinned by digest (set once resolved). */
+            /** @description Image pinned by digest (set once resolved or built). */
             image_digest?: string | null;
             /**
              * Format: uuid
@@ -3089,6 +4442,8 @@ export interface components {
              * @description The deployment whose snapshot was reused (redeploy, rollback).
              */
             source_deployment_id?: string | null;
+            /** @description Source type (`image`, `dockerfile`, `git`, `compose`). */
+            source_type?: string | null;
             /** @description Stages with timing. */
             stages: components["schemas"]["StageView"][];
             /**
@@ -3179,11 +4534,34 @@ export interface components {
          * @enum {string}
          */
         DockerState: "running" | "not_responding" | "not_installed" | "unknown";
+        /** @description Build a Dockerfile from a repository. */
+        DockerfileSource: {
+            /**
+             * @description Build arguments (non-secret; non-secret build variables are added
+             *     automatically, secret ones become BuildKit secrets).
+             */
+            build_args?: {
+                [key: string]: string;
+            };
+            /** @description Build context path in the repository (default `.`). */
+            context?: string;
+            /** @description Dockerfile path in the repository (default `Dockerfile`). */
+            dockerfile?: string;
+            /** @description The repository. */
+            repository: components["schemas"]["Repository"];
+            /** @description Target stage. */
+            target?: string | null;
+        };
         /** @description An email address. */
         EmailRequest: {
             /** @description Email. */
             email: string;
         };
+        /**
+         * @description A database engine.
+         * @enum {string}
+         */
+        Engine: "postgres" | "mysql" | "mariadb" | "mongodb" | "redis" | "valkey";
         /** @description Response of an enqueue. */
         EnqueueResponse: {
             /** @description Whether the idempotency key matched an existing job. */
@@ -3238,6 +4616,14 @@ export interface components {
              */
             updated_at: string;
         };
+        /** @description Build settings of an environment. */
+        EnvironmentBuildSettings: {
+            /**
+             * @description Allow builds of this environment's resources on their own (app)
+             *     servers when no build server is available. Off by default.
+             */
+            builds_on_app_servers: boolean;
+        };
         /** @description A list of environments. */
         EnvironmentList: {
             /** @description Environments visible to the caller. */
@@ -3260,6 +4646,30 @@ export interface components {
             /** @description Whether secret values are included. */
             secrets_included: boolean;
         };
+        /** @description Change public exposure. */
+        ExposureRequest: {
+            /** @description To publish: the database's slug, typed to confirm. */
+            confirm?: string | null;
+            /**
+             * Format: int32
+             * @description Host port (default: one from the server's port range).
+             */
+            host_port?: number | null;
+            /** @description Publish on the server's public address. */
+            public: boolean;
+        };
+        /** @description Result of an exposure change. */
+        ExposureResult: {
+            /** @description The database. */
+            database: components["schemas"]["DatabaseView"];
+            /**
+             * Format: uuid
+             * @description The deployment applying it.
+             */
+            deployment_id: string;
+            /** @description Shown when public. */
+            warning?: string | null;
+        };
         /** @description OpenAPI schema of [`FieldError`]. */
         FieldError: {
             /** @description Stable machine code of the failure. */
@@ -3269,12 +4679,66 @@ export interface components {
             /** @description Human-readable explanation. */
             message: string;
         };
+        /** @description A validation error. */
+        FieldErrorView: {
+            /** @description Stable code. */
+            code: string;
+            /** @description Field path. */
+            field: string;
+            /** @description Message. */
+            message: string;
+        };
+        /** @description Result of a file change. */
+        FileChange: {
+            /** @description Path. */
+            path: string;
+            /**
+             * Format: int64
+             * @description Bytes written (writes).
+             */
+            size: number;
+        };
         /** @description File content supplied with a create/update. */
         FileContent: {
             /** @description UTF-8 content (at most 512 KiB). */
             content: string;
             /** @description Path (must be listed in `spec.files`). */
             path: string;
+        };
+        /** @description An entry in a directory. */
+        FileEntry: {
+            /** @description `file`, `dir`, `symlink`, `other`. */
+            kind: string;
+            /**
+             * Format: int32
+             * @description Permission bits.
+             */
+            mode: number;
+            /**
+             * Format: date-time
+             * @description Modified.
+             */
+            modified_at?: string | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Size in bytes.
+             */
+            size: number;
+            /** @description Symlink target (never followed). */
+            target: string;
+        };
+        /** @description A listing. */
+        FileListing: {
+            /** @description Entries (directories; a file lists itself). */
+            entries: components["schemas"]["FileEntry"][];
+            /** @description `dir`, `file`, `symlink`, `other` or `missing`. */
+            kind: string;
+            /** @description Normalized path. */
+            path: string;
+            /** @description More than 1000 entries: the list is cut. */
+            truncated: boolean;
         };
         /**
          * @description A file written into the container (content stored separately,
@@ -3344,6 +4808,98 @@ export interface components {
          * @enum {string}
          */
         FlowMode: "login" | "link";
+        /** @description Which host's keys to forget. */
+        ForgetHostKeysRequest: {
+            /** @description Type the host name to confirm. */
+            confirm: string;
+            /** @description Host. */
+            host: string;
+            /**
+             * Format: int32
+             * @description Port (default 22).
+             */
+            port?: number;
+        };
+        /** @description Result of a connection check. */
+        GitCheckView: {
+            /**
+             * @description Failure code: `no_build_server`, `build_server_unavailable`,
+             *     `build_on_app_server_not_allowed`, `git_auth_failed`,
+             *     `git_host_key_changed`, `git_ref_not_found`, `git_unreachable`,
+             *     `git_repository_not_found`, `git_fetch_failed`, ...
+             */
+            code?: string | null;
+            /** @description The commit the ref points to now. */
+            commit?: string | null;
+            /** @description Host keys the host presented (`SHA256:...`), when scanned. */
+            host_key_fingerprints: string[];
+            /** @description The host keys were recorded by this check (first use). */
+            host_keys_recorded: boolean;
+            /** @description What happened, in plain language. */
+            message?: string | null;
+            /** @description The build server reached the repository. */
+            ok: boolean;
+            /**
+             * Format: uuid
+             * @description The build server that checked.
+             */
+            server_id?: string | null;
+        };
+        /** @description A resource's Git credentials (the secret part is never returned). */
+        GitCredentialsView: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description `SHA256:...` of the deploy key. */
+            fingerprint?: string | null;
+            /** @description HTTPS user name. */
+            https_user?: string | null;
+            /** @description `deploy_key` or `https_token`. */
+            kind: string;
+            /** @description The deploy key's public key: add it to the Git host (read access). */
+            public_key?: string | null;
+        };
+        /** @description A generic Git URL built with its Dockerfile. */
+        GitSource: {
+            /** @description Build arguments. */
+            build_args?: {
+                [key: string]: string;
+            };
+            /** @description Build context (default `.`). */
+            context?: string;
+            /** @description Dockerfile path (default `Dockerfile`). */
+            dockerfile?: string;
+            /** @description Branch, tag or commit SHA (default `main`). */
+            ref?: string;
+            /** @description Target stage. */
+            target?: string | null;
+            /** @description URL (`ssh://`, `user@host:path` or `https://`). */
+            url: string;
+        };
+        /** @description Git status of a resource. */
+        GitStatusView: {
+            credentials?: components["schemas"]["GitCredentialsView"] | null;
+            /**
+             * @description What to do next, in plain language (e.g. "Add the deploy key to the
+             *     repository").
+             */
+            hint?: string | null;
+            /**
+             * @description `not_applicable` (HTTPS or no repository), `not_recorded` (recorded
+             *     on the first build or check), `recorded`.
+             */
+            host_key_state: string;
+            /** @description Recorded host keys of the repository's host. */
+            host_keys: components["schemas"]["HostKeyView"][];
+            repository?: components["schemas"]["RepositoryView"] | null;
+        };
+        /**
+         * @description How a Git URL is reached.
+         * @enum {string}
+         */
+        GitTransport: "ssh" | "https";
         /** @description Groups. */
         GroupList: {
             /** @description Org-level first, then by project. */
@@ -3455,6 +5011,35 @@ export interface components {
              */
             uptime_seconds: number;
         };
+        /** @description Recorded Git host keys of an org. */
+        HostKeyList: {
+            /** @description Keys. */
+            items: components["schemas"]["HostKeyView"][];
+        };
+        /** @description A recorded SSH host key. */
+        HostKeyView: {
+            /** @description `SHA256:...`. */
+            fingerprint: string;
+            /**
+             * Format: date-time
+             * @description Recorded (first use).
+             */
+            first_seen_at: string;
+            /** @description Host. */
+            host: string;
+            /** @description Key type. */
+            key_type: string;
+            /**
+             * Format: date-time
+             * @description Last successful fetch with it.
+             */
+            last_verified_at?: string | null;
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+        };
         /**
          * @description A host directory or file bind-mounted into the container. Blocked by the
          *     default runtime policy (`block_host_path_mounts`).
@@ -3466,6 +5051,31 @@ export interface components {
             path: string;
             /** @description Mount read-only. */
             read_only?: boolean;
+        };
+        /** @description A single-use ticket for opening a host shell. */
+        HostShellTicket: {
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description The terminal session it opens.
+             */
+            session_id: string;
+            /** @description Pass as `ticket` to the WebSocket within a minute. */
+            ticket: string;
+        };
+        /** @description An HTTPS token for a repository. */
+        HttpsTokenRequest: {
+            /** @description The token (stored encrypted, never returned). */
+            token: string;
+            /**
+             * @description User name sent with it (default `x-access-token`, which most hosts
+             *     accept with a token).
+             */
+            username?: string | null;
         };
         /** @description A linked identity. */
         IdentityView: {
@@ -3761,6 +5371,11 @@ export interface components {
          * @enum {string}
          */
         JoinTokenState: "active" | "used" | "expired" | "revoked";
+        /**
+         * @description Log levels (stored as `SMALLINT`).
+         * @enum {string}
+         */
+        Level: "unknown" | "debug" | "info" | "warn" | "error";
         /** @description CPU and memory limits. */
         Limits: {
             /**
@@ -3801,6 +5416,50 @@ export interface components {
              */
             next_after: number;
         };
+        /** @description Log limits of a resource. */
+        LogSettings: {
+            /**
+             * Format: int64
+             * @description Size cap in bytes (1 MiB–1 TiB; `null`: the instance default).
+             */
+            max_bytes?: number | null;
+            /**
+             * Format: int32
+             * @description Days to keep (1–90; `null`: the instance default; never longer than
+             *     the instance retention).
+             */
+            retention_days?: number | null;
+        };
+        /** @description Log usage and limits of a resource. */
+        LogUsage: {
+            /**
+             * Format: int64
+             * @description Bytes stored.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Lines dropped by the agent (rate limits, buffer overflow).
+             */
+            dropped: number;
+            /**
+             * Format: int64
+             * @description Effective size cap.
+             */
+            effective_max_bytes: number;
+            /**
+             * Format: int32
+             * @description Effective retention.
+             */
+            effective_retention_days: number;
+            /**
+             * Format: int64
+             * @description Lines stored.
+             */
+            lines: number;
+            /** @description The resource's own limits (`null` = instance default). */
+            settings: components["schemas"]["LogSettings"];
+        };
         /** @description Sign in with email and password. */
         LoginRequest: {
             /** @description Email. */
@@ -3828,6 +5487,68 @@ export interface components {
             /** @description Whether a Resend API key is stored (provider `resend`). */
             resend_api_key_set?: boolean | null;
             smtp?: components["schemas"]["SmtpSettingsView"] | null;
+        };
+        /** @description Managed registry placement. */
+        ManagedRegistryRequest: {
+            /** @description Enable it. */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Port on the mesh address (default 8447).
+             */
+            port?: number | null;
+            /**
+             * Format: uuid
+             * @description Server to run it on (`null`: the control-plane host). Moving it does
+             *     not move stored images; redeploys rebuild.
+             */
+            server_id?: string | null;
+        };
+        /** @description The managed registry. */
+        ManagedRegistryView: {
+            /** @description Where it serves now (mesh address only). */
+            address?: string | null;
+            /** @description Builds push to it unless an org uses an external registry. */
+            enabled: boolean;
+            /**
+             * Format: date-time
+             * @description Last successful start/check.
+             */
+            ensured_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Last garbage collection.
+             */
+            gc_finished_at?: string | null;
+            /** @description Its result (`deleted_tags`, `selected`, `output` or `error`). */
+            gc_result?: unknown;
+            /**
+             * Format: date-time
+             * @description Garbage collection running since.
+             */
+            gc_started_at?: string | null;
+            /** @description Last error. */
+            last_error?: string | null;
+            /**
+             * Format: int32
+             * @description Port on the server's mesh address.
+             */
+            port: number;
+            /**
+             * Format: uuid
+             * @description Server it runs on now.
+             */
+            running_on?: string | null;
+            /**
+             * Format: uuid
+             * @description Chosen server (`null`: the control-plane host).
+             */
+            server_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Certificate expiry (internal CA; renewed 30 days ahead).
+             */
+            tls_not_after?: string | null;
         };
         /** @description The member's user. */
         MemberUser: {
@@ -3949,9 +5670,10 @@ export interface components {
             cidr_locked: boolean;
             /**
              * @description The control endpoint is still public: agents reach it through the
-             *     join address on 443 because no control-plane host has a mesh
-             *     address yet (or there is no mesh). A bootstrap fallback until the
-             *     mesh is up (`docs/decisions.md`, D7 note).
+             *     join address on 443 because no control-plane host's agent has
+             *     reported its mesh working yet (an allocated but never-applied
+             *     address does not count), or there is no mesh. A bootstrap fallback
+             *     until the mesh is up (`docs/decisions.md`, D7 note).
              */
             control_endpoint_public: boolean;
             /** @description Control endpoints agents use (mesh addresses of control-plane nodes). */
@@ -4104,6 +5826,28 @@ export interface components {
             /** @description Set `window.location` to this URL. */
             authorize_url: string;
         };
+        /** @description Instance operations settings. */
+        OperationsSettings: {
+            /** @description Host shells may be opened (instance admins with `host_shell:open`). */
+            host_shell_enabled: boolean;
+            /**
+             * Format: int64
+             * @description Default size cap of a resource's stored logs in bytes (1 MiB–1 TiB).
+             */
+            log_max_bytes_per_resource: number;
+            /**
+             * Format: int32
+             * @description Days container logs are kept (1–90).
+             */
+            log_retention_days: number;
+            /** @description Record terminal sessions (off by default; encrypted). */
+            terminal_recording: boolean;
+            /**
+             * Format: int32
+             * @description Days recordings are kept (1–3650).
+             */
+            terminal_recording_retention_days: number;
+        };
         /** @description An organization. */
         Org: {
             /**
@@ -4136,6 +5880,28 @@ export interface components {
         OrgList: {
             /** @description The organizations. */
             items: components["schemas"]["Org"][];
+        };
+        /** @description Choose the org's registry. */
+        OrgRegistryRequest: {
+            /** @description External password or token (omit to keep the stored one). */
+            external_password?: string | null;
+            /** @description External registry `host[:port][/namespace]`. */
+            external_url?: string | null;
+            /** @description External user. */
+            external_username?: string | null;
+            /** @description `managed` or `external`. */
+            mode: string;
+        };
+        /** @description An org's registry for built images. */
+        OrgRegistryView: {
+            /** @description External registry `host[:port][/namespace]`. */
+            external_url?: string | null;
+            /** @description External user. */
+            external_username?: string | null;
+            /** @description Whether an external password is stored (never returned). */
+            has_password: boolean;
+            /** @description `managed` (Kubeify's registry on the mesh) or `external`. */
+            mode: string;
         };
         /** @description Operating system. */
         OsFacts: {
@@ -4474,8 +6240,7 @@ export interface components {
              * @description ID.
              */
             id: string;
-            /** @description Kind. */
-            kind: components["schemas"]["ProviderKind"];
+            kind: components["schemas"]["ProviderKind"] | null;
             /** @description Button label. */
             name: string;
             /**
@@ -4486,9 +6251,11 @@ export interface components {
             /** @description Kind-specific settings (empty when `settings_unreadable`). */
             settings: components["schemas"]["ProviderSettings"];
             /**
-             * @description The stored settings could not be read (written by another version,
-             *     or damaged): the provider cannot be used or edited, and its group
-             *     mapping is never applied. Delete it and configure it again.
+             * @description The stored settings (or kind) could not be read (written by another
+             *     version, or damaged): the provider cannot be used or edited (`PATCH`
+             *     answers 409 `settings_unreadable`), is not offered on the sign-in
+             *     page, and its group mapping is never applied. Delete it and
+             *     configure it again.
              */
             settings_unreadable: boolean;
             /** @description URL key. */
@@ -4526,6 +6293,15 @@ export interface components {
             provider: components["schemas"]["MailProviderKind"];
             resend?: components["schemas"]["ResendInput"] | null;
             smtp?: components["schemas"]["SmtpInput"] | null;
+        };
+        /** @description A queued job. */
+        QueuedJob: {
+            /**
+             * Format: uuid
+             * @description Job ID (progress at `/jobs/{id}` in development, and in the registry
+             *     view's `gc_*` fields).
+             */
+            job_id: string;
         };
         /** @description Readiness checks. */
         ReadyChecks: {
@@ -4592,6 +6368,11 @@ export interface components {
             /** @description User name. */
             username: string;
         };
+        /** @description What registry garbage collection would delete now. */
+        RegistryGcPlan: {
+            /** @description `repository:tag` to delete. */
+            delete: string[];
+        };
         /** @description Registry credentials as shown (never the password). */
         RegistryView: {
             /** @description Registry host. */
@@ -4604,6 +6385,37 @@ export interface components {
             /** @description New name. */
             name: string;
         };
+        /** @description A repository the build service fetches. */
+        Repository: {
+            /**
+             * @description Branch, tag or commit SHA (default `main`). Deploys pin the
+             *     commit SHA it points to.
+             */
+            ref?: string;
+            /** @enum {string} */
+            type: "git";
+            /** @description URL. */
+            url: string;
+        } | (components["schemas"]["ReservedSource"] & {
+            /** @enum {string} */
+            type: "github";
+        });
+        /** @description The repository a resource builds from. */
+        RepositoryView: {
+            /** @description Host. */
+            host: string;
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+            /** @description Branch, tag or commit. */
+            ref: string;
+            /** @description `ssh` (deploy key) or `https` (token). */
+            transport: components["schemas"]["GitTransport"];
+            /** @description Git URL. */
+            url: string;
+        };
         /** @description Resend input. */
         ResendInput: {
             /**
@@ -4613,8 +6425,8 @@ export interface components {
             api_key?: string | null;
         };
         /**
-         * @description Fields of a source type that is not deployable yet (kept opaque so the
-         *     build service can define them).
+         * @description Fields of a source type that is not deployable yet (kept opaque until
+         *     the phase that defines them).
          */
         ReservedSource: {
             [key: string]: unknown;
@@ -4756,6 +6568,8 @@ export interface components {
         };
         /** @description The configuration of a resource. */
         ResourceSpec: {
+            /** @description Where and how builds run (sources other than `image`). */
+            build?: components["schemas"]["BuildSettings"];
             /** @description Overrides the image's `CMD`. */
             command?: string[] | null;
             /**
@@ -5102,6 +6916,66 @@ export interface components {
             removed_at?: string | null;
             /** @description State. */
             status: components["schemas"]["ServerState"];
+        };
+        /** @description A container on a server. */
+        ServerContainerView: {
+            /**
+             * Format: double
+             * @description CPU (percent of one core × cores).
+             */
+            cpu_percent: number;
+            /** @description `healthy`, `unhealthy`, `starting`, `none`. */
+            health: string;
+            /** @description Short ID. */
+            id: string;
+            /** @description Image. */
+            image: string;
+            /**
+             * Format: int64
+             * @description Memory in use.
+             */
+            memory_bytes: number;
+            /**
+             * Format: int64
+             * @description Memory limit.
+             */
+            memory_limit_bytes: number;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Replica index.
+             */
+            replica: number;
+            /**
+             * Format: uuid
+             * @description Resource (when the caller can see it).
+             */
+            resource_id?: string | null;
+            /** @description Its slug (when visible). */
+            resource_slug?: string | null;
+            /**
+             * Format: int32
+             * @description Restarts.
+             */
+            restart_count: number;
+            /** @description `replica`, `hook`, `job`, `files`, `edge`, `probe`, `build`, ... */
+            role: string;
+            /** @description `running`, `exited`, ... */
+            state: string;
+        };
+        /** @description Containers of a server. */
+        ServerContainers: {
+            /**
+             * @description Containers (resources the caller cannot see are omitted unless the
+             *     caller manages the server pool).
+             */
+            items: components["schemas"]["ServerContainerView"][];
+            /**
+             * Format: date-time
+             * @description Sampled at.
+             */
+            sampled_at: string;
         };
         /** @description A server lifecycle event. */
         ServerEventView: {
@@ -5456,13 +7330,13 @@ export interface components {
             image: string;
             /** @enum {string} */
             type: "image";
-        } | (components["schemas"]["ReservedSource"] & {
+        } | (components["schemas"]["DockerfileSource"] & {
             /** @enum {string} */
             type: "dockerfile";
-        }) | (components["schemas"]["ReservedSource"] & {
+        }) | (components["schemas"]["ComposeSource"] & {
             /** @enum {string} */
             type: "compose";
-        }) | (components["schemas"]["ReservedSource"] & {
+        }) | (components["schemas"]["GitSource"] & {
             /** @enum {string} */
             type: "git";
         });
@@ -5492,6 +7366,78 @@ export interface components {
             login_server?: string | null;
             /** @description ACL tags nodes advertise. */
             tags: string[];
+        };
+        /** @description A terminal session. */
+        TerminalSessionView: {
+            /**
+             * Format: int64
+             * @description Bytes typed.
+             */
+            bytes_in: number;
+            /**
+             * Format: int64
+             * @description Bytes of output.
+             */
+            bytes_out: number;
+            /** @description Why it closed. */
+            close_reason?: string | null;
+            /** @description Container. */
+            container?: string | null;
+            /**
+             * Format: int64
+             * @description Duration in seconds (so far, while open).
+             */
+            duration_seconds: number;
+            /**
+             * Format: date-time
+             * @description Closed.
+             */
+            ended_at?: string | null;
+            /**
+             * Format: int64
+             * @description Exit status.
+             */
+            exit_code?: number | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Client address. */
+            ip?: string | null;
+            /** @description `container` or `host_shell`. */
+            kind: string;
+            /** @description A recording is available. */
+            recorded: boolean;
+            /**
+             * Format: uuid
+             * @description Resource (container terminals).
+             */
+            resource_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /**
+             * Format: date-time
+             * @description Opened.
+             */
+            started_at?: string | null;
+            /** @description `open` or `closed`. */
+            state: string;
+            /**
+             * Format: uuid
+             * @description Who.
+             */
+            user_id?: string | null;
+            /** @description Who (email at the time). */
+            user_label: string;
+        };
+        /** @description Terminal sessions. */
+        TerminalSessions: {
+            /** @description Newest first. */
+            items: components["schemas"]["TerminalSessionView"][];
         };
         /** @description Send a test message. */
         TestMailRequest: {
@@ -5884,6 +7830,13 @@ export interface components {
              */
             version: string;
         };
+        /** @description Volumes of a resource. */
+        VolumeList: {
+            /** @description Volumes the file browser can open. */
+            items: components["schemas"]["VolumeView"][];
+            /** @description The caller may change files (`volume:write`). */
+            writable: boolean;
+        };
         /** @description A named volume mounted into the container. */
         VolumeMount: {
             /**
@@ -5898,6 +7851,21 @@ export interface components {
             read_only?: boolean;
             /** @description Mount a `volume` resource instead of a private volume. */
             shared?: boolean;
+        };
+        /** @description A volume of a resource. */
+        VolumeView: {
+            /** @description Docker volume. */
+            docker_name: string;
+            /**
+             * @description Where it is mounted in the resource's containers (empty for a
+             *     `volume` resource).
+             */
+            mount_path: string;
+            /**
+             * @description Name to use in the file API (the volume's name in the spec, or the
+             *     volume resource's slug).
+             */
+            name: string;
         };
     };
     responses: never;
@@ -5918,16 +7886,33 @@ export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
 export type SchemaAuditTargetView = components['schemas']['AuditTargetView'];
 export type SchemaAuthSettingsView = components['schemas']['AuthSettingsView'];
+export type SchemaBackupHook = components['schemas']['BackupHook'];
+export type SchemaBackupInfo = components['schemas']['BackupInfo'];
+export type SchemaBuildSettings = components['schemas']['BuildSettings'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
 export type SchemaCancelResponse = components['schemas']['CancelResponse'];
 export type SchemaCancelResult = components['schemas']['CancelResult'];
+export type SchemaCatalogue = components['schemas']['Catalogue'];
+export type SchemaCatalogueEngine = components['schemas']['CatalogueEngine'];
+export type SchemaCatalogueVersion = components['schemas']['CatalogueVersion'];
 export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaComposeBuild = components['schemas']['ComposeBuild'];
+export type SchemaComposeServiceSettings = components['schemas']['ComposeServiceSettings'];
+export type SchemaComposeServiceView = components['schemas']['ComposeServiceView'];
+export type SchemaComposeSource = components['schemas']['ComposeSource'];
+export type SchemaComposeValidateRequest = components['schemas']['ComposeValidateRequest'];
+export type SchemaComposeValidation = components['schemas']['ComposeValidation'];
+export type SchemaConcurrency = components['schemas']['Concurrency'];
 export type SchemaConfirmRequest = components['schemas']['ConfirmRequest'];
+export type SchemaConnectionInfo = components['schemas']['ConnectionInfo'];
+export type SchemaContainerActionRequest = components['schemas']['ContainerActionRequest'];
+export type SchemaContainerActionResult = components['schemas']['ContainerActionResult'];
 export type SchemaContainerList = components['schemas']['ContainerList'];
 export type SchemaContainerView = components['schemas']['ContainerView'];
+export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
 export type SchemaCreateGroupRequest = components['schemas']['CreateGroupRequest'];
 export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
@@ -5941,9 +7926,19 @@ export type SchemaCreateVariableRequest = components['schemas']['CreateVariableR
 export type SchemaCreatedInvite = components['schemas']['CreatedInvite'];
 export type SchemaCreatedJoinToken = components['schemas']['CreatedJoinToken'];
 export type SchemaCreatedToken = components['schemas']['CreatedToken'];
+export type SchemaCronJobList = components['schemas']['CronJobList'];
+export type SchemaCronJobRequest = components['schemas']['CronJobRequest'];
+export type SchemaCronJobView = components['schemas']['CronJobView'];
+export type SchemaCronRunLine = components['schemas']['CronRunLine'];
+export type SchemaCronRunList = components['schemas']['CronRunList'];
+export type SchemaCronRunLogs = components['schemas']['CronRunLogs'];
+export type SchemaCronRunView = components['schemas']['CronRunView'];
+export type SchemaDatabaseList = components['schemas']['DatabaseList'];
+export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
+export type SchemaDeployKeyView = components['schemas']['DeployKeyView'];
 export type SchemaDeployPreview = components['schemas']['DeployPreview'];
 export type SchemaDeployment = components['schemas']['Deployment'];
 export type SchemaDeploymentDetail = components['schemas']['DeploymentDetail'];
@@ -5952,26 +7947,45 @@ export type SchemaDeploymentList = components['schemas']['DeploymentList'];
 export type SchemaDeploymentState = components['schemas']['DeploymentState'];
 export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
 export type SchemaDockerState = components['schemas']['DockerState'];
+export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
+export type SchemaEngine = components['schemas']['Engine'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
 export type SchemaEnvironment = components['schemas']['Environment'];
+export type SchemaEnvironmentBuildSettings = components['schemas']['EnvironmentBuildSettings'];
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
+export type SchemaExposureRequest = components['schemas']['ExposureRequest'];
+export type SchemaExposureResult = components['schemas']['ExposureResult'];
 export type SchemaFieldError = components['schemas']['FieldError'];
+export type SchemaFieldErrorView = components['schemas']['FieldErrorView'];
+export type SchemaFileChange = components['schemas']['FileChange'];
 export type SchemaFileContent = components['schemas']['FileContent'];
+export type SchemaFileEntry = components['schemas']['FileEntry'];
+export type SchemaFileListing = components['schemas']['FileListing'];
 export type SchemaFileMount = components['schemas']['FileMount'];
 export type SchemaFileView = components['schemas']['FileView'];
 export type SchemaFirewallReport = components['schemas']['FirewallReport'];
 export type SchemaFlowMode = components['schemas']['FlowMode'];
+export type SchemaForgetHostKeysRequest = components['schemas']['ForgetHostKeysRequest'];
+export type SchemaGitCheckView = components['schemas']['GitCheckView'];
+export type SchemaGitCredentialsView = components['schemas']['GitCredentialsView'];
+export type SchemaGitSource = components['schemas']['GitSource'];
+export type SchemaGitStatusView = components['schemas']['GitStatusView'];
+export type SchemaGitTransport = components['schemas']['GitTransport'];
 export type SchemaGroupList = components['schemas']['GroupList'];
 export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthCheck = components['schemas']['HealthCheck'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
 export type SchemaHook = components['schemas']['Hook'];
 export type SchemaHostFactsView = components['schemas']['HostFactsView'];
+export type SchemaHostKeyList = components['schemas']['HostKeyList'];
+export type SchemaHostKeyView = components['schemas']['HostKeyView'];
 export type SchemaHostMount = components['schemas']['HostMount'];
+export type SchemaHostShellTicket = components['schemas']['HostShellTicket'];
+export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
@@ -5984,12 +7998,17 @@ export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
+export type SchemaLevel = components['schemas']['Level'];
 export type SchemaLimits = components['schemas']['Limits'];
 export type SchemaLogLineView = components['schemas']['LogLineView'];
 export type SchemaLogPage = components['schemas']['LogPage'];
+export type SchemaLogSettings = components['schemas']['LogSettings'];
+export type SchemaLogUsage = components['schemas']['LogUsage'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
+export type SchemaManagedRegistryRequest = components['schemas']['ManagedRegistryRequest'];
+export type SchemaManagedRegistryView = components['schemas']['ManagedRegistryView'];
 export type SchemaMemberUser = components['schemas']['MemberUser'];
 export type SchemaMembership = components['schemas']['Membership'];
 export type SchemaMembershipList = components['schemas']['MembershipList'];
@@ -6003,8 +8022,11 @@ export type SchemaMfaRequest = components['schemas']['MfaRequest'];
 export type SchemaMyPermissions = components['schemas']['MyPermissions'];
 export type SchemaOAuthStartRequest = components['schemas']['OAuthStartRequest'];
 export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse'];
+export type SchemaOperationsSettings = components['schemas']['OperationsSettings'];
 export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
+export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
+export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
 export type SchemaPasskeyProof = components['schemas']['PasskeyProof'];
@@ -6029,6 +8051,7 @@ export type SchemaProviderView = components['schemas']['ProviderView'];
 export type SchemaPublicProvider = components['schemas']['PublicProvider'];
 export type SchemaPublish = components['schemas']['Publish'];
 export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
+export type SchemaQueuedJob = components['schemas']['QueuedJob'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
 export type SchemaReauth = components['schemas']['Reauth'];
@@ -6037,8 +8060,11 @@ export type SchemaRegisterPasskeyRequest = components['schemas']['RegisterPasske
 export type SchemaRegisteredPasskey = components['schemas']['RegisteredPasskey'];
 export type SchemaRegistrationMode = components['schemas']['RegistrationMode'];
 export type SchemaRegistryCredentials = components['schemas']['RegistryCredentials'];
+export type SchemaRegistryGcPlan = components['schemas']['RegistryGcPlan'];
 export type SchemaRegistryView = components['schemas']['RegistryView'];
 export type SchemaRenameRequest = components['schemas']['RenameRequest'];
+export type SchemaRepository = components['schemas']['Repository'];
+export type SchemaRepositoryView = components['schemas']['RepositoryView'];
 export type SchemaResendInput = components['schemas']['ResendInput'];
 export type SchemaReservedSource = components['schemas']['ReservedSource'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
@@ -6072,6 +8098,8 @@ export type SchemaScopeView = components['schemas']['ScopeView'];
 export type SchemaSecretEnvMode = components['schemas']['SecretEnvMode'];
 export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
 export type SchemaServer = components['schemas']['Server'];
+export type SchemaServerContainerView = components['schemas']['ServerContainerView'];
+export type SchemaServerContainers = components['schemas']['ServerContainers'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
@@ -6093,6 +8121,8 @@ export type SchemaSource = components['schemas']['Source'];
 export type SchemaStageView = components['schemas']['StageView'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
+export type SchemaTerminalSessionView = components['schemas']['TerminalSessionView'];
+export type SchemaTerminalSessions = components['schemas']['TerminalSessions'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
@@ -6123,7 +8153,9 @@ export type SchemaVariableList = components['schemas']['VariableList'];
 export type SchemaVariableOwnerView = components['schemas']['VariableOwnerView'];
 export type SchemaVariableWriteResult = components['schemas']['VariableWriteResult'];
 export type SchemaVersionResponse = components['schemas']['VersionResponse'];
+export type SchemaVolumeList = components['schemas']['VolumeList'];
 export type SchemaVolumeMount = components['schemas']['VolumeMount'];
+export type SchemaVolumeView = components['schemas']['VolumeView'];
 export type $defs = Record<string, never>;
 export interface operations {
     resendVerification: {
@@ -6664,6 +8696,369 @@ export interface operations {
             };
         };
     };
+    getCronJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronJobView"];
+                };
+            };
+            /** @description No such job (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCronJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such job (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateCronJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CronJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronJobView"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    runCronJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRunView"];
+                };
+            };
+            /** @description No such job (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listCronRuns: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–100, default 20). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRunList"];
+                };
+            };
+        };
+    };
+    getCronRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRunView"];
+                };
+            };
+        };
+    };
+    cancelCronRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled (or already finished). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRunView"];
+                };
+            };
+        };
+    };
+    getCronRunLogs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Output. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronRunLogs"];
+                };
+            };
+        };
+    };
+    databaseCatalogue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Engines and versions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Catalogue"];
+                };
+            };
+        };
+    };
+    getDatabase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Database (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The database. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description No such database (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revealDatabaseConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Database (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revealed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Missing env:read_secret. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setDatabaseExposure: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Database (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExposureRequest"];
+            };
+        };
+        responses: {
+            /** @description Applied (deploying). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExposureResult"];
+                };
+            };
+            /** @description Missing permissions. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A deployment is in progress or the port is taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing confirmation. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getDeployment: {
         parameters: {
             query?: never;
@@ -7013,6 +9408,178 @@ export interface operations {
                 };
             };
             /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEnvironmentBuildSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentBuildSettings"];
+                };
+            };
+        };
+    };
+    setEnvironmentBuildSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnvironmentBuildSettings"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentBuildSettings"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    validateCompose: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ComposeValidateRequest"];
+            };
+        };
+        responses: {
+            /** @description The result (also when invalid). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComposeValidation"];
+                };
+            };
+            /** @description Missing resource:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDatabases: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Databases. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseList"];
+                };
+            };
+        };
+    };
+    createDatabase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDatabaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Created (and deploying). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Missing resource:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken or no server available. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (unknown version, ...). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -7764,7 +10331,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Slug in use. */
+            /** @description Slug in use, or the stored settings are unreadable (`settings_unreadable`: delete and configure it again). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8058,6 +10625,77 @@ export interface operations {
             };
         };
     };
+    getOperationsSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationsSettings"];
+                };
+            };
+            /** @description Missing instance:settings. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setOperationsSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperationsSettings"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationsSettings"];
+                };
+            };
+            /** @description Missing instance:settings. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listInstanceOrgs: {
         parameters: {
             query?: never;
@@ -8074,6 +10712,155 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OrgList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getManagedRegistry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The managed registry. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedRegistryView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setManagedRegistry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManagedRegistryRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedRegistryView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ensureManagedRegistry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Running. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedRegistryView"];
+                };
+            };
+            /** @description It cannot run (no server, no mesh address, agent unreachable). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planRegistryGc: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegistryGcPlan"];
+                };
+            };
+        };
+    };
+    runRegistryGc: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuedJob"];
                 };
             };
             /** @description Not an instance admin. */
@@ -8149,6 +10936,42 @@ export interface operations {
             };
             /** @description Invalid input. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listHostShellSessions: {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this resource. */
+                resource_id?: string;
+                /** @description Sessions created before this time (RFC 3339; paging). */
+                before?: string;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TerminalSessions"];
+                };
+            };
+            /** @description Missing instance:audit. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9833,6 +12656,83 @@ export interface operations {
             };
         };
     };
+    listGitHostKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Keys. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostKeyList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    forgetGitHostKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForgetHostKeysRequest"];
+            };
+        };
+        responses: {
+            /** @description Forgotten; remaining keys. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostKeyList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listInvites: {
         parameters: {
             query?: {
@@ -10088,6 +12988,83 @@ export interface operations {
             };
         };
     };
+    getOrgRegistry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgRegistryView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setOrgRegistry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgRegistryRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgRegistryView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listRoles: {
         parameters: {
             query?: never;
@@ -10165,6 +13142,45 @@ export interface operations {
             };
             /** @description Invalid input. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listTerminalSessions: {
+        parameters: {
+            query?: {
+                /** @description Only sessions in this resource. */
+                resource_id?: string;
+                /** @description Sessions created before this time (RFC 3339; paging). */
+                before?: string;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TerminalSessions"];
+                };
+            };
+            /** @description Missing audit:read. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10719,6 +13735,36 @@ export interface operations {
             };
         };
     };
+    clearBuildCache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Clearing on every build server that built it. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listResourceContainers: {
         parameters: {
             query?: never;
@@ -10742,6 +13788,130 @@ export interface operations {
             };
             /** @description No such resource (or no access). */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    containerAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Container name */
+                container: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContainerActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Done. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContainerActionResult"];
+                };
+            };
+            /** @description Missing resource:operate, or not a container of this resource. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource or container. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown action or missing confirmation. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listCronJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Jobs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronJobList"];
+                };
+            };
+        };
+    };
+    createCronJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App (resource) ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CronJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronJobView"];
+                };
+            };
+            /** @description Slug taken, or the resource is not an app/service. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid schedule, time zone, command, ... */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10918,6 +14088,405 @@ export interface operations {
                 };
             };
             /** @description No such file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getResourceGit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Git status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatusView"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkResourceGit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitCheckView"];
+                };
+            };
+            /** @description The resource has no Git repository or no server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteGitCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatusView"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    generateDeployKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generated. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeployKeyView"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setGitToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HttpsTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatusView"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getLogSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Usage and limits. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogUsage"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setLogSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogSettings"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogUsage"];
+                };
+            };
+            /** @description Missing resource:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    searchLogs: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Text to find (case-insensitive substring; a regular expression with
+                 *     `regex=true`, at most 256 characters).
+                 */
+                q?: string;
+                /**
+                 * @description Treat `q` as a regular expression (RE2-style syntax, linear time; no
+                 *     look-around or back-references).
+                 */
+                regex?: boolean;
+                /** @description `stdout` or `stderr`. */
+                stream?: string;
+                /** @description Replica index. */
+                replica?: number;
+                /** @description Container name. */
+                container?: string;
+                /** @description Minimum level (`debug`, `info`, `warn`, `error`). */
+                level?: components["schemas"]["Level"];
+                /** @description Release (deployment ID). */
+                deployment_id?: string;
+                /** @description From (RFC 3339, inclusive). */
+                since?: string;
+                /** @description Until (RFC 3339, exclusive). */
+                until?: string;
+                /** @description Cursor from `next_before`. */
+                before?: string;
+                /** @description Page size (1–1000, default 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lines, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogPage"];
+                };
+            };
+            /** @description Missing log:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter or pattern. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    liveLogs: {
+        parameters: {
+            query?: {
+                /** @description Lines of history to start with (0–1000, default 100). */
+                tail?: number;
+                /**
+                 * @description Text to find (case-insensitive substring; a regular expression with
+                 *     `regex=true`, at most 256 characters).
+                 */
+                q?: string;
+                /**
+                 * @description Treat `q` as a regular expression (RE2-style syntax, linear time; no
+                 *     look-around or back-references).
+                 */
+                regex?: boolean;
+                /** @description `stdout` or `stderr`. */
+                stream?: string;
+                /** @description Replica index. */
+                replica?: number;
+                /** @description Container name. */
+                container?: string;
+                /** @description Minimum level (`debug`, `info`, `warn`, `error`). */
+                level?: components["schemas"]["Level"];
+                /** @description Release (deployment ID). */
+                deployment_id?: string;
+                /** @description From (RFC 3339, inclusive). */
+                since?: string;
+                /** @description Until (RFC 3339, exclusive). */
+                until?: string;
+                /** @description Cursor from `next_before`. */
+                before?: string;
+                /** @description Page size (1–1000, default 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket; messages are `LogStreamMessage` JSON text frames. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Cross-origin handshake or missing log:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -11370,6 +14939,75 @@ export interface operations {
             };
         };
     };
+    openTerminal: {
+        parameters: {
+            query?: {
+                /** @description Container (default: the first running replica). */
+                container?: string;
+                /** @description Columns (default 80). */
+                cols?: number;
+                /** @description Rows (default 24). */
+                rows?: number;
+                /**
+                 * @description Shell to run, an absolute path such as `/bin/bash` (default: bash
+                 *     when the image has it, else sh).
+                 */
+                shell?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket (see the operation description for the protocol). */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Cross-origin handshake or missing terminal:open. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No running container. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many open sessions. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listAttachedGroups: {
         parameters: {
             query?: never;
@@ -11694,6 +15332,339 @@ export interface operations {
             };
         };
     };
+    listVolumes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Volumes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeList"];
+                };
+            };
+            /** @description Missing volume:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    makeDirectory: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Path relative to the volume root (`""` or `/` = the root). `..` is
+                 *     refused.
+                 */
+                path?: string;
+                /**
+                 * @description Content: return as an attachment (up to 4 MiB) instead of a preview
+                 *     (up to 1 MiB, cut).
+                 */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Volume name */
+                volume: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChange"];
+                };
+            };
+            /** @description Missing volume:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listFiles: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Path relative to the volume root (`""` or `/` = the root). `..` is
+                 *     refused.
+                 */
+                path?: string;
+                /**
+                 * @description Content: return as an attachment (up to 4 MiB) instead of a preview
+                 *     (up to 1 MiB, cut).
+                 */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Volume name */
+                volume: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Listing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileListing"];
+                };
+            };
+            /** @description Missing volume:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource or volume. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path (e.g. `..`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteFile: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Path relative to the volume root (`""` or `/` = the root). `..` is
+                 *     refused.
+                 */
+                path?: string;
+                /**
+                 * @description Content: return as an attachment (up to 4 MiB) instead of a preview
+                 *     (up to 1 MiB, cut).
+                 */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Volume name */
+                volume: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChange"];
+                };
+            };
+            /** @description Missing volume:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    readFile: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Path relative to the volume root (`""` or `/` = the root). `..` is
+                 *     refused.
+                 */
+                path?: string;
+                /**
+                 * @description Content: return as an attachment (up to 4 MiB) instead of a preview
+                 *     (up to 1 MiB, cut).
+                 */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Volume name */
+                volume: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File content. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": number[];
+                };
+            };
+            /** @description No such file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too large to download through the API. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path or not a regular file. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    writeFile: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Path relative to the volume root (`""` or `/` = the root). `..` is
+                 *     refused.
+                 */
+                path?: string;
+                /**
+                 * @description Content: return as an attachment (up to 4 MiB) instead of a preview
+                 *     (up to 1 MiB, cut).
+                 */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Volume name */
+                volume: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            /** @description Written. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileChange"];
+                };
+            };
+            /** @description Missing volume:write. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Larger than 1 MiB. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getRole: {
         parameters: {
             query?: never;
@@ -11989,6 +15960,47 @@ export interface operations {
             };
         };
     };
+    listServerContainers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Containers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerContainers"];
+                };
+            };
+            /** @description No access to the server pool. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The server's agent is not reachable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listServerEvents: {
         parameters: {
             query?: {
@@ -12056,6 +16068,97 @@ export interface operations {
             };
             /** @description Unknown or removed server. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    openHostShell: {
+        parameters: {
+            query: {
+                /** @description Ticket from `POST /servers/{id}/host-shell/tickets`. */
+                ticket: string;
+                /** @description Columns (default 80). */
+                cols?: number;
+                /** @description Rows (default 24). */
+                rows?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket (same protocol as the container terminal). */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Cross-origin handshake, invalid/expired ticket, or not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createHostShellTicket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Ticket. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostShellTicket"];
+                };
+            };
+            /** @description Not allowed, host shells disabled, or re-authentication failed / required (`reason`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many open sessions. */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12409,6 +16512,38 @@ export interface operations {
             };
             /** @description Rate limited or locked. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getTerminalRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session ID */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description asciicast v2 (newline-delimited JSON). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-asciicast": string;
+                };
+            };
+            /** @description No such session, no recording, or no access. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

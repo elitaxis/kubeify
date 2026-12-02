@@ -75,9 +75,10 @@ pub struct MeshSettingsView {
     /// Control endpoints agents use (mesh addresses of control-plane nodes).
     pub control_endpoints: Vec<String>,
     /// The control endpoint is still public: agents reach it through the
-    /// join address on 443 because no control-plane host has a mesh
-    /// address yet (or there is no mesh). A bootstrap fallback until the
-    /// mesh is up (`docs/decisions.md`, D7 note).
+    /// join address on 443 because no control-plane host's agent has
+    /// reported its mesh working yet (an allocated but never-applied
+    /// address does not count), or there is no mesh. A bootstrap fallback
+    /// until the mesh is up (`docs/decisions.md`, D7 note).
     pub control_endpoint_public: bool,
     /// Relay endpoint for nodes that cannot reach each other directly.
     pub relay_endpoint: Option<String>,
@@ -95,6 +96,10 @@ fn control_endpoint_public(hub: &AgentHub) -> bool {
 }
 
 async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsView, ApiError> {
+    // Current reported state, not the cache of the last push.
+    if let Err(e) = hub.mesh().refresh(&state.pool).await {
+        tracing::warn!(error = %e, "cannot refresh the mesh control endpoints");
+    }
     let s = db::settings(&state.pool).await?.ok_or_else(|| {
         ApiError::from(CoreError::Unavailable(
             "the mesh is not initialized yet".into(),

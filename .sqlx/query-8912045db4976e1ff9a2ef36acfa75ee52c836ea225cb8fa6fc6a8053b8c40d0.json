@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE instance_settings SET host_shell_enabled = $1, terminal_recording = $2,\n               terminal_recording_retention_days = $3, log_retention_days = $4,\n               log_max_bytes_per_resource = $5, updated_at = now(), updated_by = $6",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8912045db4976e1ff9a2ef36acfa75ee52c836ea225cb8fa6fc6a8053b8c40d0"
+}

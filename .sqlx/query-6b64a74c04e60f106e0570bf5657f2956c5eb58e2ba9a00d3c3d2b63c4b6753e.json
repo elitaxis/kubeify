@@ -1,0 +1,209 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.org_id, c.resource_id, c.slug, c.name, c.schedule, c.timezone, c.command,\n                  c.concurrency, c.timeout_seconds, c.starting_deadline_seconds, c.enabled,\n                  c.next_run_at, c.created_by, c.created_at, c.updated_at\n           FROM cron_jobs c\n           WHERE c.enabled AND c.next_run_at <= $1\n           ORDER BY c.next_run_at\n           LIMIT $2\n           FOR UPDATE OF c SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "schedule",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "schedule"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "timezone",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "timezone"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "command",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "command"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "concurrency",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "concurrency"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "timeout_seconds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "timeout_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "starting_deadline_seconds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "starting_deadline_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "next_run_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "next_run_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cron_jobs",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "6b64a74c04e60f106e0570bf5657f2956c5eb58e2ba9a00d3c3d2b63c4b6753e"
+}

@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT host_shell_enabled, terminal_recording, terminal_recording_retention_days,\n                  log_retention_days, log_max_bytes_per_resource\n           FROM instance_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "host_shell_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "host_shell_enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "terminal_recording",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "terminal_recording"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "terminal_recording_retention_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "terminal_recording_retention_days"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "log_retention_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "log_retention_days"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "log_max_bytes_per_resource",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "log_max_bytes_per_resource"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7f3dd5e8e4c1a1640c051f6d13521c0592c64670bc9c7144f4236d0d523d2cd5"
+}

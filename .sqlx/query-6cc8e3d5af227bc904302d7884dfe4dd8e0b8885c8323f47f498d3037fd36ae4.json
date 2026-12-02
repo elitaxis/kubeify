@@ -1,0 +1,135 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seq, at, container, replica, deployment_id, role, stream, level, line\n           FROM log_lines\n           WHERE resource_id = $1\n             AND ($2::TIMESTAMPTZ IS NULL OR at >= $2)\n             AND ($3::TIMESTAMPTZ IS NULL OR at < $3)\n             AND ($4::SMALLINT IS NULL OR stream = $4)\n             AND ($5::INTEGER IS NULL OR replica = $5)\n             AND ($6::TEXT IS NULL OR container = $6)\n             AND ($7::SMALLINT IS NULL OR level >= $7)\n             AND ($8::TEXT IS NULL OR line ILIKE '%' || $8 || '%' ESCAPE '\\')\n             AND ($9::UUID IS NULL OR deployment_id = $9)\n             AND ($10::TIMESTAMPTZ IS NULL OR (at, seq) < ($10, $11::BIGINT))\n           ORDER BY at DESC, seq DESC\n           LIMIT $12",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "container",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "container"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "replica",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "replica"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "stream",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "stream"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "level",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "line",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "log_lines",
+            "name": "line"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Int2",
+        "Int4",
+        "Text",
+        "Int2",
+        "Text",
+        "Uuid",
+        "Timestamptz",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6cc8e3d5af227bc904302d7884dfe4dd8e0b8885c8323f47f498d3037fd36ae4"
+}

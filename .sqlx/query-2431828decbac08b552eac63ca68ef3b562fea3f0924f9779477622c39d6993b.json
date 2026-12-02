@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE terminal_sessions SET state = 'closed', ended_at = now(), last_seen_at = now(),\n               bytes_in = $2, bytes_out = $3, exit_code = $4, close_reason = $5,\n               recording_purge_after = $6, ticket_hash = NULL\n           WHERE id = $1 AND state <> 'closed'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2431828decbac08b552eac63ca68ef3b562fea3f0924f9779477622c39d6993b"
+}

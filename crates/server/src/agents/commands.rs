@@ -46,6 +46,9 @@ pub const MAX_SLEEP: Duration = Duration::from_secs(600);
 /// Longest overall deadline of a command that is not long-running
 /// ([`AgentCommand::long_running`]); longer timeouts are capped.
 pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Longest overall deadline of a long-running command (builds: their
+/// timeout of at most four hours, plus clean-up).
+pub const MAX_LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 3600);
 
 /// A command an agent can execute.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +86,27 @@ pub enum AgentCommand {
     DockerResourceStatus(Box<pb::DockerResourceStatus>),
     /// Docker: remove unused images.
     DockerRemoveImages(Box<pb::DockerRemoveImages>),
+    /// Operations: an interactive terminal (sent on the agent's stream
+    /// directly, never queued: see `crate::ops::channels`).
+    OpenChannel(Box<pb::OpenChannel>),
+    /// Operations: start/stop/restart/remove one container.
+    DockerContainerAction(Box<pb::DockerContainerAction>),
+    /// Operations: volume file browser.
+    DockerVolumeFiles(Box<pb::DockerVolumeFiles>),
+    /// Operations: a scheduled-job run (carries the app's environment).
+    DockerRunJob(Box<pb::DockerRunJob>),
+    /// Builds: resolve a Git ref, scan host keys, read a file (carries Git
+    /// credentials).
+    GitResolve(Box<pb::GitResolve>),
+    /// Builds: fetch, build with BuildKit and push (carries Git
+    /// credentials, build secrets and registry credentials).
+    BuildImage(Box<pb::BuildImage>),
+    /// Builds: remove a resource's build cache.
+    BuildCacheClear(Box<pb::BuildCacheClear>),
+    /// Builds: run the managed registry (carries its TLS key).
+    RegistryEnsure(Box<pb::RegistryEnsure>),
+    /// Builds: registry garbage collection.
+    RegistryGc(Box<pb::RegistryGc>),
 }
 
 impl AgentCommand {
@@ -104,6 +128,15 @@ impl AgentCommand {
             Self::DockerRemoveResource(_) => "docker_remove_resource",
             Self::DockerResourceStatus(_) => "docker_resource_status",
             Self::DockerRemoveImages(_) => "docker_remove_images",
+            Self::OpenChannel(_) => "open_channel",
+            Self::DockerContainerAction(_) => "docker_container_action",
+            Self::DockerVolumeFiles(_) => "docker_volume_files",
+            Self::DockerRunJob(_) => "docker_run_job",
+            Self::GitResolve(_) => "git_resolve",
+            Self::BuildImage(_) => "build_image",
+            Self::BuildCacheClear(_) => "build_cache_clear",
+            Self::RegistryEnsure(_) => "registry_ensure",
+            Self::RegistryGc(_) => "registry_gc",
         }
     }
 
@@ -112,18 +145,25 @@ impl AgentCommand {
     #[must_use]
     pub fn carries_secrets(&self) -> bool {
         match self {
-            Self::DockerRollout(_) => true,
+            Self::DockerRollout(_) | Self::BuildImage(_) | Self::RegistryEnsure(_) => true,
             Self::DockerPullImage(p) => p.auth.is_some(),
+            Self::DockerRunJob(_) => true,
+            Self::DockerVolumeFiles(f) => !f.data.is_empty(),
+            Self::GitResolve(g) => g
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.ssh_private_key.is_empty() || !s.https_token.is_empty()),
             _ => false,
         }
     }
 
-    /// Kinds that may run without an overall deadline (none yet; later
-    /// phases add e.g. long builds). Every other command needs a timeout,
-    /// so a command can never stay `running` forever.
+    /// Kinds whose timeout may exceed [`MAX_COMMAND_TIMEOUT`] (builds:
+    /// up to their configured build timeout). Every other command needs a
+    /// timeout of at most an hour, so a command can never stay `running`
+    /// forever.
     #[must_use]
     pub const fn long_running(&self) -> bool {
-        false
+        matches!(self, Self::BuildImage(_) | Self::OpenChannel(_))
     }
 
     /// The protobuf command.
@@ -155,6 +195,17 @@ impl AgentCommand {
             Self::DockerRemoveResource(c) => pb::command::Kind::DockerRemoveResource((**c).clone()),
             Self::DockerResourceStatus(c) => pb::command::Kind::DockerResourceStatus((**c).clone()),
             Self::DockerRemoveImages(c) => pb::command::Kind::DockerRemoveImages((**c).clone()),
+            Self::OpenChannel(c) => pb::command::Kind::OpenChannel((**c).clone()),
+            Self::DockerContainerAction(c) => {
+                pb::command::Kind::DockerContainerAction((**c).clone())
+            }
+            Self::DockerVolumeFiles(c) => pb::command::Kind::DockerVolumeFiles((**c).clone()),
+            Self::DockerRunJob(c) => pb::command::Kind::DockerRunJob((**c).clone()),
+            Self::GitResolve(c) => pb::command::Kind::GitResolve((**c).clone()),
+            Self::BuildImage(c) => pb::command::Kind::BuildImage((**c).clone()),
+            Self::BuildCacheClear(c) => pb::command::Kind::BuildCacheClear((**c).clone()),
+            Self::RegistryEnsure(c) => pb::command::Kind::RegistryEnsure((**c).clone()),
+            Self::RegistryGc(c) => pb::command::Kind::RegistryGc((**c).clone()),
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -205,6 +256,20 @@ pub enum CommandOutput {
     DockerResourceStatus(Box<pb::DockerResourceStatusReport>),
     /// `docker_stop_resource`, `docker_remove_resource`, `docker_remove_images`.
     DockerRemoved(Box<pb::DockerRemoved>),
+    /// `open_channel` ended.
+    ChannelClosed(Box<pb::ChannelClosed>),
+    /// `docker_volume_files`.
+    VolumeFiles(Box<pb::VolumeFilesResult>),
+    /// `docker_run_job`.
+    DockerJob(Box<pb::DockerJobResult>),
+    /// `git_resolve`.
+    GitResolved(Box<pb::GitResolved>),
+    /// `build_image`.
+    BuildImage(Box<pb::BuildImageResult>),
+    /// `registry_ensure`.
+    RegistryStatus(Box<pb::RegistryStatus>),
+    /// `registry_gc`.
+    RegistryGc(Box<pb::RegistryGcResult>),
     /// No output.
     None,
 }
@@ -236,6 +301,25 @@ impl CommandOutput {
                 Self::DockerResourceStatus(Box::new(r.clone()))
             }
             Some(pb::command_result::Output::DockerRemoved(r)) => Self::DockerRemoved(Box::new(*r)),
+            Some(pb::command_result::Output::ChannelClosed(c)) => {
+                Self::ChannelClosed(Box::new(c.clone()))
+            }
+            Some(pb::command_result::Output::VolumeFiles(f)) => {
+                Self::VolumeFiles(Box::new(f.clone()))
+            }
+            Some(pb::command_result::Output::DockerJob(j)) => Self::DockerJob(Box::new(*j)),
+            Some(pb::command_result::Output::GitResolved(r)) => {
+                Self::GitResolved(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::BuildImage(r)) => {
+                Self::BuildImage(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::RegistryStatus(r)) => {
+                Self::RegistryStatus(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::RegistryGc(r)) => {
+                Self::RegistryGc(Box::new(r.clone()))
+            }
             None => Self::None,
         }
     }
@@ -488,6 +572,7 @@ pub async fn queue_sealed_in(
         .filter(|s| s.removed_at.is_none())
         .ok_or(CommandError::UnknownServer(server_id))?;
     let timeout = match opts.timeout {
+        Some(t) if command.long_running() => Some(t.min(MAX_LONG_COMMAND_TIMEOUT)),
         Some(t) => Some(t.min(MAX_COMMAND_TIMEOUT)),
         None if command.long_running() => None,
         None => return Err(CommandError::NoTimeout(command.kind())),

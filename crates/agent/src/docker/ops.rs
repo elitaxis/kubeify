@@ -70,7 +70,22 @@ pub async fn container_statuses(
     resources: &[String],
     include_usage: bool,
 ) -> Result<Vec<pb::ContainerStatus>, RuntimeError> {
-    let list = list_managed(docker, &[(naming::LABEL_ROLE, naming::ROLE_REPLICA)]).await?;
+    container_statuses_of(docker, resources, include_usage, false).await
+}
+
+/// [`container_statuses`]; with `all_roles`, every managed container of the
+/// resources (hooks, job runs, file helpers) instead of replicas only.
+pub async fn container_statuses_of(
+    docker: &Docker,
+    resources: &[String],
+    include_usage: bool,
+    all_roles: bool,
+) -> Result<Vec<pb::ContainerStatus>, RuntimeError> {
+    let list = if all_roles {
+        list_managed(docker, &[]).await?
+    } else {
+        list_managed(docker, &[(naming::LABEL_ROLE, naming::ROLE_REPLICA)]).await?
+    };
     let wanted: BTreeSet<&str> = resources.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     for c in list {
@@ -130,12 +145,31 @@ pub async fn container_statuses(
                 .and_then(|r| r.parse().ok())
                 .unwrap_or(0),
             exit_code: st.exit_code.unwrap_or(0),
+            role: labels.get(naming::LABEL_ROLE).cloned().unwrap_or_default(),
+            component: labels
+                .get(naming::LABEL_COMPONENT)
+                .cloned()
+                .unwrap_or_default(),
         });
     }
     out.sort_by(|a, b| {
         (&a.resource_id, a.replica, &a.name).cmp(&(&b.resource_id, b.replica, &b.name))
     });
     Ok(out)
+}
+
+/// The edge route keys of a resource: its own and its compose services'
+/// (`<resource>_<service>`).
+fn route_keys(rt: &Runtime, resource: &str) -> Vec<String> {
+    let prefix = format!("{resource}_");
+    let mut keys: Vec<String> = edge::all_routes(&rt.edge_dir())
+        .into_keys()
+        .filter(|k| k == resource || k.starts_with(&prefix))
+        .collect();
+    if !keys.iter().any(|k| k == resource) {
+        keys.push(resource.to_owned());
+    }
+    keys
 }
 
 /// Stops every replica of a resource after taking it out of the edge.
@@ -146,9 +180,11 @@ pub async fn stop_resource(
 ) -> Result<pb::DockerRemoved, RuntimeError> {
     let docker = rt.client()?;
     let edge_settings = cmd.edge.clone().unwrap_or_default();
-    if let Some(mut r) = edge::load(&rt.edge_dir(), &cmd.resource_id) {
-        r.backends.clear();
-        edge::apply(&docker, &rt.edge_dir(), &edge_settings, r, report).await?;
+    for key in route_keys(rt, &cmd.resource_id) {
+        if let Some(mut r) = edge::load(&rt.edge_dir(), &key) {
+            r.backends.clear();
+            edge::apply(&docker, &rt.edge_dir(), &edge_settings, r, report).await?;
+        }
     }
     let list = list_managed(&docker, &[(naming::LABEL_RESOURCE, &cmd.resource_id)]).await?;
     let mut n = 0;
@@ -176,14 +212,9 @@ pub async fn remove_resource(
 ) -> Result<pb::DockerRemoved, RuntimeError> {
     let docker = rt.client()?;
     let edge_settings = cmd.edge.clone().unwrap_or_default();
-    edge::remove(
-        &docker,
-        &rt.edge_dir(),
-        &edge_settings,
-        &cmd.resource_id,
-        report,
-    )
-    .await?;
+    for key in route_keys(rt, &cmd.resource_id) {
+        edge::remove(&docker, &rt.edge_dir(), &edge_settings, &key, report).await?;
+    }
     let mut out = pb::DockerRemoved::default();
     for c in list_managed(&docker, &[(naming::LABEL_RESOURCE, &cmd.resource_id)]).await? {
         let name = summary_name(&c);
@@ -234,6 +265,10 @@ pub async fn remove_resource(
     }
     if !cmd.network.is_empty() {
         remove_network_if_unused(&docker, &cmd.network).await?;
+    }
+    // A compose stack's private network.
+    if let Ok(id) = uuid::Uuid::parse_str(&cmd.resource_id) {
+        remove_network_if_unused(&docker, &naming::stack_network(id)).await?;
     }
     Ok(out)
 }

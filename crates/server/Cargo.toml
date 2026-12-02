@@ -75,6 +75,7 @@ base64.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 hex.workspace = true
+curve25519-dalek.workspace = true
 zeroize.workspace = true
 lettre.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
@@ -86,6 +87,8 @@ oauth2.workspace = true
 openidconnect.workspace = true
 url.workspace = true
 rand.workspace = true
+jiff.workspace = true
+regex.workspace = true
 
 [features]
 default = []

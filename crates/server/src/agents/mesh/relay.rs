@@ -180,6 +180,20 @@ impl pb::mesh_relay_server::MeshRelay for RelayService {
         let (tx, rx) = mpsc::channel(QUEUE);
         let relay = self.hub.mesh_relay().clone();
         let (id, replaced) = relay.register(server, tx);
+        // Re-check once registered: a renewal that committed between the
+        // first check and the registration refuses this certificate (one
+        // committing later is like a renewal while the stream is open).
+        if let Err(e) = super::super::session::check_cert(
+            &self.hub,
+            &info,
+            server,
+            super::super::session::CertUse::Stream,
+        )
+        .await
+        {
+            relay.unregister(server, id);
+            return Err(e);
+        }
         tracing::info!(server = %server, peer = %info.remote, "relay stream opened");
         // Remember the node's public (NAT) address for peers' firewalls.
         let hub = self.hub.clone();

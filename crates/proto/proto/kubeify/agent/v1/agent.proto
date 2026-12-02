@@ -176,6 +176,17 @@ message Envelope {
     // returned. From then on the certificate it replaced is refused for
     // everything (including renewals).
     CertificateAck certificate_ack = 19;
+
+    // Operations (Phase 3). Tags 40+ are reserved for operations frames.
+    // control plane -> agent: input for an interactive command
+    // (`open_channel`), correlated by `request_id`.
+    ChannelInput channel_input = 40;
+    // agent -> control plane: container log lines shipped for the log
+    // store (unsolicited; `request_id` empty). Answered with
+    // `log_batch_ack` once stored.
+    LogBatch log_batch = 41;
+    // control plane -> agent: a `log_batch` was stored.
+    LogBatchAck log_batch_ack = 42;
   }
 }
 
@@ -262,6 +273,23 @@ message Command {
     DockerRemoveResource docker_remove_resource = 21;
     DockerResourceStatus docker_resource_status = 22;
     DockerRemoveImages docker_remove_images = 23;
+    // Builds (Phase 3). Tags 60+ are reserved for the build service.
+    GitResolve git_resolve = 60;
+    BuildImage build_image = 61;
+    BuildCacheClear build_cache_clear = 62;
+    RegistryEnsure registry_ensure = 63;
+    RegistryGc registry_gc = 64;
+
+    // Operations (Phase 3). Tags 40+ are reserved for operations commands.
+    // An interactive PTY (container exec or host shell); input arrives as
+    // `channel_input` frames, output leaves as `log_chunk` (stdout).
+    OpenChannel open_channel = 40;
+    // Start, stop, restart or remove one managed container.
+    DockerContainerAction docker_container_action = 41;
+    // Browse or change files in a named volume (helper container).
+    DockerVolumeFiles docker_volume_files = 42;
+    // Run a one-off job container (scheduled jobs) and wait for it.
+    DockerRunJob docker_run_job = 43;
   }
 }
 
@@ -386,6 +414,16 @@ message CommandResult {
     DockerRolloutResult docker_rollout = 17;
     DockerResourceStatusReport docker_resource_status = 18;
     DockerRemoved docker_removed = 19;
+    // Builds (Phase 3). Tags 60+ are reserved for the build service.
+    GitResolved git_resolved = 60;
+    BuildImageResult build_image = 61;
+    RegistryStatus registry_status = 62;
+    RegistryGcResult registry_gc = 63;
+
+    // Operations (Phase 3).
+    ChannelClosed channel_closed = 40;
+    VolumeFilesResult volume_files = 41;
+    DockerJobResult docker_job = 42;
   }
 }
 
@@ -490,6 +528,14 @@ message RegistryAuth {
   string server = 1;
   string username = 2;
   string password = 3;
+  // A bearer token for the registry (Kubeify's managed registry issues
+  // short-lived, repository-scoped tokens); used instead of username and
+  // password when set.
+  string registry_token = 4;
+  // CA bundle (PEM) the Docker Engine must trust for this registry (the
+  // managed registry's certificate comes from the internal CA). The agent
+  // writes it to `<certs.d>/<server>/ca.crt`.
+  bytes ca_pem = 5;
 }
 
 // Pulls an image (resolving its tag) and reports the pinned reference.
@@ -599,6 +645,28 @@ message Workload {
   // to on it once healthy.
   string network = 34;
   repeated string aliases = 35;
+  // Compose stacks (Phase 3 builds): the service this workload is ("" for
+  // a single-workload resource). Replicas carry the `kubeify.component`
+  // label and are rolled out per component.
+  string component = 60;
+  // More networks to join (a compose stack's private network, where the
+  // service answers to its service name). Aliases are added at the
+  // traffic switch, like `aliases` on `network`.
+  repeated NetworkAttachment extra_networks = 61;
+  // Capabilities (compose `cap_add` from Docker's default set, `cap_drop`).
+  repeated string cap_add = 62;
+  repeated string cap_drop = 63;
+  bool read_only = 64;
+  bool init = 65;
+  // Replace replicas stop-then-start instead of rolling (one-click
+  // databases: two server processes must never share a data volume).
+  // Tags 90+ are reserved for operations fields.
+  bool stop_first = 90;
+}
+
+message NetworkAttachment {
+  string name = 1;
+  repeated string aliases = 2;
 }
 
 // The per-server edge router and probe helper.
@@ -640,6 +708,10 @@ message ContainerStatus {
   string image = 12;
   uint32 replica = 13;
   int64 exit_code = 14;
+  // Compose service ("" for single-workload resources).
+  string component = 20;
+  // `kubeify.role` label (replica, hook, job, edge, probe, files).
+  string role = 90;
 }
 
 message RolloutStage {
@@ -687,6 +759,9 @@ message DockerResourceStatus {
   repeated string resource_ids = 1;
   // Also sample CPU and memory (slower).
   bool include_usage = 2;
+  // Every managed container (replicas, hooks, jobs, edge, probe, file
+  // helpers) instead of replicas only.
+  bool all_roles = 90;
 }
 
 message DockerResourceStatusReport {
@@ -698,6 +773,322 @@ message DockerRemoveImages {
   repeated string images = 1;
 }
 
+// ---------------------------------------------------------------------------
+// Operations (Phase 3): terminals, log shipping, container actions, volume
+// files, one-off jobs.
+// ---------------------------------------------------------------------------
+
+// Opens an interactive PTY. Long-running: ends when the process exits, the
+// command is cancelled, or the control stream ends (interactive commands
+// are never re-attached after a reconnect).
+message OpenChannel {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // `docker exec` with a TTY in `container`.
+    KIND_EXEC = 1;
+    // A login shell on the host, as the agent's user (root).
+    KIND_HOST_SHELL = 2;
+  }
+  Kind kind = 1;
+  // Container name (exec). The agent refuses containers that are not
+  // labelled `kubeify.managed=true` and `kubeify.resource=<resource_id>`.
+  string container = 2;
+  string resource_id = 3;
+  // Program and arguments (exec; empty = `/bin/sh`).
+  repeated string command = 4;
+  uint32 cols = 5;
+  uint32 rows = 6;
+  // Close after this long without input (0 = never).
+  uint32 idle_timeout_seconds = 7;
+  // Output rate limit in bytes per second (0 = default 1 MiB/s).
+  uint32 max_output_rate = 8;
+}
+
+// Input for an interactive command.
+message ChannelInput {
+  // Raw bytes for the PTY.
+  bytes data = 1;
+  // New terminal size (0 = unchanged).
+  uint32 cols = 2;
+  uint32 rows = 3;
+  // End of input: close the PTY.
+  bool close = 4;
+}
+
+message ChannelClosed {
+  // Exit status of the process (-1 when unknown).
+  int64 exit_code = 1;
+  // Why the channel closed (exited, idle, cancelled).
+  string reason = 2;
+}
+
+// Container log lines for the log store.
+message LogBatch {
+  // Agent-local sequence; echoed in `log_batch_ack`.
+  uint64 batch_id = 1;
+  repeated LogEntry entries = 2;
+  // Lines the agent dropped (rate limits, buffer overflow) since the last
+  // batch, per resource ID.
+  map<string, uint64> dropped = 3;
+}
+
+message LogEntry {
+  string resource_id = 1;
+  string container = 2;
+  string container_id = 3;
+  uint32 replica = 4;
+  string deployment_id = 5;
+  // `kubeify.role`: replica, hook, job.
+  string role = 6;
+  // 1 = stdout, 2 = stderr.
+  uint32 stream = 7;
+  // When Docker received the line.
+  google.protobuf.Timestamp timestamp = 8;
+  // The line without its trailing newline (at most 16 KiB; longer lines
+  // are cut).
+  string line = 9;
+}
+
+message LogBatchAck {
+  uint64 batch_id = 1;
+}
+
+// Starts, stops, restarts or removes one container of a resource.
+message DockerContainerAction {
+  string resource_id = 1;
+  string container = 2;
+  // start, stop, restart, remove.
+  string action = 3;
+  uint32 stop_grace_seconds = 4;
+}
+
+// File operations in a named volume, executed in a short-lived helper
+// container that mounts only that volume (read-only unless writing), so
+// paths and symlinks resolve inside the helper, never on the host.
+message DockerVolumeFiles {
+  // Docker volume name; the agent refuses volumes not labelled
+  // `kubeify.managed=true` and `kubeify.resource=<resource_id>`.
+  string volume = 1;
+  string resource_id = 2;
+  // list, read, write, delete, mkdir.
+  string op = 3;
+  // Normalized path relative to the volume root ("" = the root).
+  string path = 4;
+  // read: most bytes to return.
+  uint64 limit = 5;
+  // write: content.
+  bytes data = 6;
+  // Helper image (busybox, pinned).
+  string helper_image = 7;
+  // write: file mode (0 = 0644).
+  uint32 mode = 8;
+}
+
+message VolumeEntry {
+  string name = 1;
+  // file, dir, symlink, other.
+  string kind = 2;
+  uint64 size = 3;
+  google.protobuf.Timestamp modified_at = 4;
+  uint32 mode = 5;
+  // Symlink target (not followed).
+  string target = 6;
+}
+
+message VolumeFilesResult {
+  repeated VolumeEntry entries = 1;
+  // read: content (at most `limit` bytes).
+  bytes data = 2;
+  // read: full size of the file.
+  uint64 size = 3;
+  // list: more entries than returned; read: content cut at `limit`.
+  bool truncated = 4;
+  // The path is a directory / file / missing.
+  string kind = 5;
+}
+
+// Runs one job container from a workload (its image, environment,
+// volumes, network) with `command`, streams its output (masked) as
+// `log_chunk`s and waits for it to exit.
+message DockerRunJob {
+  Workload workload = 1;
+  repeated string command = 2;
+  uint32 timeout_seconds = 3;
+  // Container name.
+  string name = 4;
+  RegistryAuth registry_auth = 5;
+  // Extra labels (e.g. `kubeify.cron-job`, `kubeify.cron-run`).
+  map<string, string> labels = 6;
+}
+
+message DockerJobResult {
+  int64 exit_code = 1;
+  google.protobuf.Duration duration = 2;
+  // The job ran past `timeout_seconds` and was stopped.
+  bool timed_out = 3;
+}
+
+
+// ---------------------------------------------------------------------------
+// Builds (Phase 3): Git sources, BuildKit builds, the managed registry
+// ---------------------------------------------------------------------------
+
+// How the agent reaches a Git repository. Carries secrets: commands with it
+// are sealed.
+message GitSourceSpec {
+  // ssh://, user@host:path or https:// (validated by the control plane).
+  string url = 1;
+  // Branch, tag or commit SHA.
+  string ref = 2;
+  // The commit to fetch (pinned at deploy time); empty = resolve `ref`.
+  string commit = 3;
+  // OpenSSH private key (the resource's deploy key) for SSH URLs. Written
+  // to a RAM-backed file inside the helper container, never in argv or the
+  // environment.
+  string ssh_private_key = 4;
+  // Token for HTTPS URLs (given to git through a credential helper that
+  // reads it from a file).
+  string https_token = 5;
+  string https_user = 6;
+  // Recorded host keys (`type base64` lines) for SSH: strict checking.
+  // Empty = first use: the agent scans the host's keys, uses them for this
+  // fetch and returns them to be recorded (trust on first use).
+  repeated string known_hosts = 7;
+  // Helper image with git and ssh (the BuildKit image).
+  string helper_image = 8;
+}
+
+// Resolves `ref` to a commit, scans host keys when none are recorded, and
+// reads files (the first of `read_any` that exists).
+message GitResolve {
+  GitSourceSpec source = 1;
+  repeated string read_any = 2;
+}
+
+message GitResolved {
+  string commit = 1;
+  // Host keys the host presented (`type base64`), when scanned.
+  repeated string host_keys = 2;
+  bool host_keys_scanned = 3;
+  // Path of the file read (from `read_any`) and its content.
+  string file_path = 4;
+  bytes file_content = 5;
+}
+
+// One image to build from the checkout.
+message BuildImageSpec {
+  // Compose service ("" for single-image builds).
+  string component = 1;
+  // Paths relative to the repository root.
+  string dockerfile = 2;
+  string context = 3;
+  map<string, string> build_args = 4;
+  string target = 5;
+  // Where to push (`registry/repository:tag`).
+  string push_ref = 6;
+}
+
+message BuildRegistry {
+  // host:port.
+  string address = 1;
+  string username = 2;
+  string password = 3;
+  // Bearer token (managed registry).
+  string token = 4;
+  // CA bundle to trust for the registry (managed registry), PEM.
+  bytes ca_pem = 5;
+}
+
+// Builds images with BuildKit and pushes them. Long-running, cooperative
+// (cancellation removes the build container, which ends the build).
+message BuildImage {
+  // The deployment (names the build container and workspace).
+  string build_id = 1;
+  string resource_id = 2;
+  GitSourceSpec source = 3;
+  repeated BuildImageSpec images = 4;
+  // BuildKit secrets: id -> value (from secret build variables). Never
+  // build arguments, never logged.
+  map<string, string> secrets = 5;
+  // Target platforms ("" = the builder's own).
+  repeated string platforms = 6;
+  BuildRegistry registry = 7;
+  // Cache directory key (resource and branch); empty = no cache.
+  string cache_key = 8;
+  // Cache cap for this resource, bytes (oldest branches evicted first).
+  uint64 cache_max_bytes = 9;
+  // BuildKit image (pinned): runs buildkitd and the build client.
+  string buildkit_image = 10;
+  // Size the BuildKit daemon's own cache is garbage-collected down to.
+  uint64 builder_keep_bytes = 11;
+}
+
+message BuiltImage {
+  string component = 1;
+  // sha256:... of the pushed manifest (index for multi-platform builds).
+  string digest = 2;
+  // push_ref pinned by digest.
+  string pinned = 3;
+}
+
+message BuildImageResult {
+  string commit = 1;
+  repeated BuiltImage images = 2;
+  repeated string host_keys = 3;
+  bool host_keys_scanned = 4;
+  // Steps served from the cache / total steps (informational).
+  uint32 cached_steps = 5;
+  uint32 total_steps = 6;
+}
+
+// Removes build cache directories of a resource (one key, or all with an
+// empty key).
+message BuildCacheClear {
+  string resource_id = 1;
+  string cache_key = 2;
+  // Helper image (the BuildKit image) that mounts the cache volume.
+  string helper_image = 3;
+}
+
+// Runs (or updates) the managed registry container on this server, bound to
+// `bind_address` (its mesh address) only. Sealed (TLS key).
+message RegistryEnsure {
+  string image = 1;
+  string bind_address = 2;
+  uint32 port = 3;
+  bytes tls_cert_pem = 4;
+  bytes tls_key_pem = 5;
+  // Certificate whose key signs registry tokens.
+  bytes token_cert_pem = 6;
+  string service = 7;
+  string issuer = 8;
+  string realm = 9;
+  // Recreate the container when this changes.
+  string config_hash = 10;
+}
+
+message RegistryStatus {
+  string address = 1;
+  bool running = 2;
+  string container_id = 3;
+  bool recreated = 4;
+}
+
+message RegistryTag {
+  string repository = 1;
+  string tag = 2;
+}
+
+// Deletes tags and garbage-collects unreferenced manifests and blobs.
+message RegistryGc {
+  repeated RegistryTag tags = 1;
+}
+
+message RegistryGcResult {
+  uint32 deleted_tags = 1;
+  // Tail of the garbage collector's output.
+  string output = 2;
+}
 
 // Progress of a running command.
 message Progress {

@@ -369,11 +369,17 @@ impl MeshManager {
     /// tailnet if Kubeify joined it. Returns what it did.
     pub async fn down(&self) -> Result<Vec<String>, MeshError> {
         let mut done = Vec::new();
-        self.wg.down().await?;
-        done.push(format!("removed the {INTERFACE} interface"));
-        if self.ts.down().await? {
+        // Both steps run even if the other fails.
+        let wg = self.wg.down().await;
+        if wg.is_ok() {
+            done.push(format!("removed the {INTERFACE} interface"));
+        }
+        let ts = self.ts.down().await;
+        if matches!(ts, Ok(true)) {
             done.push("left the tailnet (tailscale logout)".to_owned());
         }
+        wg?;
+        ts?;
         Ok(done)
     }
 
@@ -648,6 +654,7 @@ mod tests {
             control_server_name: "control.kubeify.internal".into(),
             ca_fingerprint: String::new(),
             docker_socket: "/var/run/docker.sock".into(),
+            docker_certs_dir: None,
             mesh_endpoint: None,
             mesh_listen_port: None,
             firewall: firewall::Settings::default(),

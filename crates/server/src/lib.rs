@@ -22,6 +22,8 @@
 //!   certificates).
 //! - [`agents`]: enrollment, the agent mTLS control channel, command
 //!   routing across instances, server health.
+//! - [`ops`]: operations: container logs, terminals, volume files,
+//!   one-click databases, scheduled jobs.
 
 // Panic isolation (CatchPanicLayer for HTTP handlers, per-task isolation in
 // the job worker) needs unwinding; with `panic = "abort"` one panicking
@@ -49,6 +51,7 @@ pub mod jobs;
 pub mod mail;
 pub mod maintenance;
 pub mod metrics;
+pub mod ops;
 pub mod secrets;
 pub mod server;
 pub mod state;

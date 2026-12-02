@@ -44,14 +44,42 @@ pub struct Report {
     /// Everything OK.
     pub healthy: bool,
     /// The agent control endpoint is still public (this host's mesh is not
-    /// up, so the installer kept `control.kubeify.internal` on the join
-    /// port).
+    /// up, so the installer kept `control.kubeify.internal` on the public
+    /// entrypoints: the bootstrap port and, unless disabled, the join
+    /// port). Independent of `--join-port 0`.
     pub control_endpoint_public: bool,
+    /// Host ports the public control route is reachable on (empty when
+    /// it is mesh-only).
+    pub control_endpoint_public_ports: Vec<u16>,
 }
 
-/// Whether the install still serves the agent control endpoint publicly.
+/// Whether the install still serves the agent control endpoint publicly:
+/// until this host's mesh is up the control route stays on the public
+/// entrypoints. The bootstrap entrypoint always carries it, so
+/// `--join-port 0` does not make it private.
 fn control_public(s: &InstallState) -> bool {
-    s.mesh_address.is_none() && s.join_port != Some(0)
+    s.mesh_address.is_none()
+}
+
+/// Host ports the public control route listens on.
+fn control_public_ports(s: &InstallState) -> Vec<u16> {
+    if !control_public(s) {
+        return Vec::new();
+    }
+    let mut v = vec![s.port];
+    let join = s.join_port.unwrap_or(443);
+    if join != 0 {
+        v.push(join);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// A configured mesh that is not up on a host whose agent runs: the
+/// control endpoint is public although it should be mesh-only (degraded).
+fn mesh_down(s: &InstallState) -> bool {
+    control_public(s) && s.local_agent.is_some()
 }
 
 fn row(component: &str, name: &str, c: Option<&ContainerInfo>) -> Row {
@@ -122,9 +150,13 @@ pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Re
     let healthy = components.iter().all(|r| r.ok)
         && install
             .as_ref()
-            .is_none_or(|s| s.status == Status::Installed);
+            .is_none_or(|s| s.status == Status::Installed && !mesh_down(s));
     Ok(Report {
         control_endpoint_public: install.as_ref().is_some_and(control_public),
+        control_endpoint_public_ports: install
+            .as_ref()
+            .map(control_public_ports)
+            .unwrap_or_default(),
         install,
         components,
         healthy,
@@ -189,11 +221,17 @@ fn print_report(r: &Report, note: Option<&str>) {
                     "  Agent control: mesh only ({a}:{})\n",
                     kubeify_core::mesh::MESH_CONTROL_PORT
                 )),
-                None if control_public(s) => out.push_str(&format!(
-                    "  Agent control: WARNING control endpoint public (mesh not up) on \
-                     {join_port}/tcp; fix the mesh and re-run `kubeify install`\n"
-                )),
-                None => {}
+                None => {
+                    let ports: Vec<String> = control_public_ports(s)
+                        .iter()
+                        .map(|p| format!("{p}/tcp"))
+                        .collect();
+                    out.push_str(&format!(
+                        "  Agent control: WARNING control endpoint public (mesh not up) on {}; \
+                         fix the mesh and re-run `kubeify install`\n",
+                        ports.join(" and ")
+                    ));
+                }
             }
         }
         None => out.push_str(note.unwrap_or("Kubeify install state not found")),
@@ -257,5 +295,61 @@ mod tests {
         let r = report(&d, None).await.unwrap();
         assert!(r.healthy, "{:?}", r.components);
         assert_eq!(r.components[1].version, "1.0.0");
+    }
+
+    fn state(extra: &str) -> InstallState {
+        serde_json::from_str(&format!(
+            r#"{{"schema":1,"status":"installed","version":"1.0.0","prefix":"kubeify",
+            "port":8443,"bind":"0.0.0.0","host":"h","download_url":"https://x",
+            "dashboard_url":"https://h:8443","tls":null,"postgres_major":16,
+            "installed_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// `--join-port 0` does not hide the warning: the bootstrap
+    /// entrypoint still carries the public control route.
+    #[test]
+    fn the_public_control_warning_does_not_depend_on_the_join_port() {
+        let s = state(r#","join_port":0"#);
+        assert!(control_public(&s));
+        assert_eq!(control_public_ports(&s), vec![8443]);
+        let s = state(r#","join_port":7443"#);
+        assert_eq!(control_public_ports(&s), vec![7443, 8443]);
+        // Pre-Phase-2 states: join port 443.
+        assert_eq!(control_public_ports(&state("")), vec![443, 8443]);
+        let s = state(r#","join_port":0,"mesh_address":"10.213.128.1""#);
+        assert!(!control_public(&s));
+        assert!(control_public_ports(&s).is_empty());
+    }
+
+    /// A running local agent whose mesh is not up degrades the report;
+    /// installs without a local agent (no systemd) only warn.
+    #[tokio::test]
+    async fn a_mesh_that_is_not_up_degrades_health() {
+        let d = FakeDocker::default();
+        let s = stack::build(&config("kubeify"), &images());
+        let opts = ApplyOptions {
+            poll: std::time::Duration::from_millis(1),
+            stable_polls: 1,
+            timeout_scale: 0.01,
+        };
+        apply(&d, &s, &plan(&d, &s).await.unwrap(), opts, &|_| {})
+            .await
+            .unwrap();
+        let r = report(&d, Some(state(r#","join_port":0"#))).await.unwrap();
+        assert!(r.healthy && r.control_endpoint_public);
+        let r = report(&d, Some(state(r#","join_port":0,"local_agent":"x""#)))
+            .await
+            .unwrap();
+        assert!(!r.healthy && r.control_endpoint_public);
+        assert_eq!(r.control_endpoint_public_ports, vec![8443]);
+        let r = report(
+            &d,
+            Some(state(r#","local_agent":"x","mesh_address":"10.213.128.1""#)),
+        )
+        .await
+        .unwrap();
+        assert!(r.healthy && !r.control_endpoint_public);
     }
 }

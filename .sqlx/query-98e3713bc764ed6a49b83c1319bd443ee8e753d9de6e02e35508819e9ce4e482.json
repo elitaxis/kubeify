@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET payload = ''::BYTEA, result = NULL WHERE id = $1 AND state <> 'pending' AND state <> 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98e3713bc764ed6a49b83c1319bd443ee8e753d9de6e02e35508819e9ce4e482"
+}

@@ -10,10 +10,15 @@ pub mod account;
 pub mod audit;
 pub mod auth;
 pub mod auth_admin;
+pub mod builds;
 pub mod common;
+pub mod containers;
+pub mod cron;
+pub mod databases;
 pub mod deployments;
 pub mod instance;
 pub mod jobs;
+pub mod logs;
 pub mod me;
 pub mod members;
 pub mod mesh;
@@ -22,6 +27,7 @@ pub mod projects;
 pub mod resources;
 pub mod servers;
 pub mod system;
+pub mod terminal;
 pub mod variables;
 
 use std::sync::OnceLock;
@@ -48,7 +54,7 @@ use crate::state::AppState;
             (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, \
             sign-in, sign-up, recovery).\n\n\
             Endpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, \
-            `instance`, `servers`, `resources`, `deployments` and `variables` require an authenticated caller (`401 unauthenticated` otherwise); every \
+            `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every \
             permission check goes through one policy function and fails with \
             `403 permission_denied` naming the missing permission, or `404` when the caller \
             may not know the object exists. Every mutation is recorded in the audit log.\n\n\
@@ -70,6 +76,10 @@ use crate::state::AppState;
         (name = "resources", description = "Apps, services and volumes in an environment (databases and cron jobs arrive later): configuration, placement on one server, published host ports, registry credentials, file mounts, container status. Soft delete with a recovery window."),
         (name = "deployments", description = "Deploy, redeploy, roll back, restart, stop, start and scale; deployment history with stages, timing, config diffs and logs; cancellation; live events over WebSocket."),
         (name = "variables", description = "Environment variables of environments, resources and shared groups: references, build/runtime flags, secrets (encrypted, masked, audited reveals), `.env` import/export, change history."),
+        (name = "builds", description = "Builds: Git deploy keys and HTTPS tokens, pinned SSH host keys (trust on first use), connection checks, compose validation (dry run), environment build settings, build cache, the Kubeify-managed registry and per-org external registries."),
+        (name = "operations", description = "Operations (authenticated): container logs (search and live tail over WebSocket), terminals into containers and host shells (WebSocket), terminal session history and recordings, container lists and actions, the volume file browser, operations settings. WebSocket protocols: see `docs/api.md`."),
+        (name = "databases", description = "One-click databases (authenticated): Postgres, MySQL, MariaDB, MongoDB, Redis, Valkey — generated credentials, connection strings (masked unless `env:read_secret`), public exposure (off by default). A database is a resource of kind `database`: deploy, restart, stop, logs and delete through the resource endpoints."),
+        (name = "cron", description = "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -249,6 +259,26 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(deployments::deployment_logs))
         .routes(routes!(deployments::cancel_deployment))
         .routes(routes!(deployments::deployment_events))
+        .routes(routes!(builds::get_resource_git))
+        .routes(routes!(builds::generate_deploy_key))
+        .routes(routes!(builds::set_git_token))
+        .routes(routes!(builds::delete_git_credentials))
+        .routes(routes!(builds::check_resource_git))
+        .routes(routes!(builds::clear_build_cache))
+        .routes(routes!(builds::list_git_host_keys))
+        .routes(routes!(builds::forget_git_host_keys))
+        .routes(routes!(builds::validate_compose))
+        .routes(routes!(
+            builds::get_environment_build_settings,
+            builds::set_environment_build_settings
+        ))
+        .routes(routes!(builds::get_org_registry, builds::set_org_registry))
+        .routes(routes!(
+            builds::get_managed_registry,
+            builds::set_managed_registry
+        ))
+        .routes(routes!(builds::ensure_managed_registry))
+        .routes(routes!(builds::run_registry_gc, builds::plan_registry_gc))
         .routes(routes!(
             variables::list_environment_variables,
             variables::create_environment_variable
@@ -288,6 +318,50 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
 }
 
+/// Operations (Phase 3): logs, terminals, containers, volume files,
+/// databases, scheduled jobs. Authenticated like [`authenticated_routes`].
+fn operations_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(logs::search_logs))
+        .routes(routes!(logs::live_logs))
+        .routes(routes!(logs::get_log_settings, logs::set_log_settings))
+        .routes(routes!(terminal::open_terminal))
+        .routes(routes!(terminal::create_host_shell_ticket))
+        .routes(routes!(terminal::open_host_shell))
+        .routes(routes!(terminal::list_terminal_sessions))
+        .routes(routes!(terminal::list_host_shell_sessions))
+        .routes(routes!(terminal::get_recording))
+        .routes(routes!(
+            terminal::get_operations_settings,
+            terminal::set_operations_settings
+        ))
+        .routes(routes!(containers::list_server_containers))
+        .routes(routes!(containers::container_action))
+        .routes(routes!(containers::list_volumes))
+        .routes(routes!(containers::list_files, containers::delete_file))
+        .routes(routes!(containers::read_file, containers::write_file))
+        .routes(routes!(containers::make_directory))
+        .routes(routes!(databases::catalogue_view))
+        .routes(routes!(
+            databases::list_databases,
+            databases::create_database
+        ))
+        .routes(routes!(databases::get_database))
+        .routes(routes!(databases::reveal_connection))
+        .routes(routes!(databases::set_exposure))
+        .routes(routes!(cron::list_cron_jobs, cron::create_cron_job))
+        .routes(routes!(
+            cron::get_cron_job,
+            cron::update_cron_job,
+            cron::delete_cron_job
+        ))
+        .routes(routes!(cron::run_cron_job))
+        .routes(routes!(cron::list_cron_runs))
+        .routes(routes!(cron::get_cron_run))
+        .routes(routes!(cron::get_cron_run_logs))
+        .routes(routes!(cron::cancel_cron_run))
+}
+
 fn dev_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
@@ -315,7 +389,10 @@ pub fn auth_router() -> Router<AppState> {
 /// Routes that need an authenticated [`crate::actor::Caller`] (they extract
 /// it themselves and answer `401` without one).
 pub fn authenticated_router() -> Router<AppState> {
-    authenticated_routes().split_for_parts().0
+    authenticated_routes()
+        .merge(operations_routes())
+        .split_for_parts()
+        .0
 }
 
 /// Routes served only with `server.dev_endpoints` (unauthenticated in Phase 0).
@@ -332,6 +409,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge(session_routes())
         .merge(auth_routes())
         .merge(authenticated_routes())
+        .merge(operations_routes())
         .merge(dev_routes())
         .into_openapi()
 }
@@ -494,6 +572,35 @@ mod tests {
             "/api/v1/orgs/{org_id}/variable-groups",
             "/api/v1/variable-groups/{group_id}",
             "/api/v1/resources/{resource_id}/variable-groups",
+            // Operations (Phase 3).
+            "/api/v1/resources/{resource_id}/logs",
+            "/api/v1/resources/{resource_id}/logs/live",
+            "/api/v1/resources/{resource_id}/log-settings",
+            "/api/v1/resources/{resource_id}/terminal",
+            "/api/v1/servers/{server_id}/host-shell/tickets",
+            "/api/v1/servers/{server_id}/host-shell",
+            "/api/v1/orgs/{org_id}/terminal-sessions",
+            "/api/v1/instance/terminal-sessions",
+            "/api/v1/terminal-sessions/{session_id}/recording",
+            "/api/v1/instance/operations",
+            "/api/v1/servers/{server_id}/containers",
+            "/api/v1/resources/{resource_id}/containers/{container}/actions",
+            "/api/v1/resources/{resource_id}/volumes",
+            "/api/v1/resources/{resource_id}/volumes/{volume}/files",
+            "/api/v1/resources/{resource_id}/volumes/{volume}/files/content",
+            "/api/v1/resources/{resource_id}/volumes/{volume}/directories",
+            "/api/v1/databases/catalogue",
+            "/api/v1/environments/{environment_id}/databases",
+            "/api/v1/databases/{resource_id}",
+            "/api/v1/databases/{resource_id}/connection/reveal",
+            "/api/v1/databases/{resource_id}/exposure",
+            "/api/v1/resources/{resource_id}/cron-jobs",
+            "/api/v1/cron-jobs/{cron_job_id}",
+            "/api/v1/cron-jobs/{cron_job_id}/run",
+            "/api/v1/cron-jobs/{cron_job_id}/runs",
+            "/api/v1/cron-runs/{run_id}",
+            "/api/v1/cron-runs/{run_id}/logs",
+            "/api/v1/cron-runs/{run_id}/cancel",
         ] {
             assert!(spec["paths"].get(p).is_some(), "missing {p}");
         }

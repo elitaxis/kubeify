@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT u.resource_id AS \"id!\" FROM log_usage u\n           LEFT JOIN resources r ON r.id = u.resource_id\n           WHERE r.id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "log_usage",
+            "name": "resource_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ae877bd9e3d8a678613f77bf78827093547c30a91dc9652435665e1a996db037"
+}

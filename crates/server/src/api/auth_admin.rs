@@ -151,8 +151,10 @@ pub async fn update_auth_settings(
 pub struct ProviderView {
     /// ID.
     pub id: Uuid,
-    /// Kind.
-    pub kind: ProviderKind,
+    /// Kind; `null` when the stored kind is unknown to this release
+    /// (`settings_unreadable` is then true).
+    #[schema(required = true)]
+    pub kind: Option<ProviderKind>,
     /// URL key.
     pub slug: String,
     /// Button label.
@@ -165,9 +167,11 @@ pub struct ProviderView {
     pub client_secret_set: bool,
     /// Kind-specific settings (empty when `settings_unreadable`).
     pub settings: ProviderSettings,
-    /// The stored settings could not be read (written by another version,
-    /// or damaged): the provider cannot be used or edited, and its group
-    /// mapping is never applied. Delete it and configure it again.
+    /// The stored settings (or kind) could not be read (written by another
+    /// version, or damaged): the provider cannot be used or edited (`PATCH`
+    /// answers 409 `settings_unreadable`), is not offered on the sign-in
+    /// page, and its group mapping is never applied. Delete it and
+    /// configure it again.
     pub settings_unreadable: bool,
     /// Register this redirect (callback) URI at the provider. Absent
     /// until `server.public_base_url` is set.
@@ -191,8 +195,15 @@ fn provider_kind(r: &ProviderRow) -> Result<ProviderKind, ApiError> {
 }
 
 fn provider_view(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiError> {
+    provider_kind(r)?;
     let settings = oauth::stored_settings(r)?;
     view_with(state, r, settings, false)
+}
+
+/// Whether a stored provider can be read by this release (known kind,
+/// readable settings).
+fn readable(r: &ProviderRow) -> bool {
+    ProviderKind::parse(&r.kind).is_some() && oauth::stored_settings(r).is_ok()
 }
 
 /// For reading (list, get): a provider whose settings cannot be read is
@@ -201,9 +212,12 @@ fn provider_view(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiE
 /// settings keeps failing closed ([`oauth::stored_settings`]).
 fn provider_listing(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiError> {
     match oauth::stored_settings(r) {
-        Ok(settings) => view_with(state, r, settings, false),
-        Err(_) => {
-            tracing::warn!(provider = %r.slug, "stored sign-in provider settings are unreadable");
+        Ok(settings) if ProviderKind::parse(&r.kind).is_some() => {
+            view_with(state, r, settings, false)
+        }
+        _ => {
+            tracing::warn!(provider = %r.slug, kind = %r.kind,
+                "stored sign-in provider settings (or kind) are unreadable");
             view_with(state, r, ProviderSettings::default(), true)
         }
     }
@@ -217,7 +231,7 @@ fn view_with(
 ) -> Result<ProviderView, ApiError> {
     Ok(ProviderView {
         id: r.id.as_uuid(),
-        kind: provider_kind(r)?,
+        kind: ProviderKind::parse(&r.kind),
         slug: r.slug.clone(),
         name: r.name.clone(),
         enabled: r.enabled,
@@ -459,7 +473,7 @@ pub async fn create_provider(
     responses(
         (status = 200, description = "Updated.", body = ProviderView),
         (status = 404, description = "Not found.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Slug in use.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug in use, or the stored settings are unreadable (`settings_unreadable`: delete and configure it again).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -477,6 +491,16 @@ pub async fn update_provider(
     let current = db::lock_provider(m.conn(), AuthProviderId::from_uuid(id))
         .await?
         .ok_or_else(|| not_found(id))?;
+    if !readable(&current) {
+        return Err(auth::with_reason(
+            CoreError::Conflict(
+                "this provider's stored settings cannot be read by this release; delete it and \
+                 configure it again"
+                    .into(),
+            ),
+            "settings_unreadable",
+        ));
+    }
     let before = provider_view(&state, &current)?;
     let kind = provider_kind(&current)?;
     let current_settings = oauth::stored_settings(&current)?;

@@ -80,8 +80,16 @@ pub struct DeploymentView {
     pub source_deployment_id: Option<Uuid>,
     /// Image as configured.
     pub image: Option<String>,
-    /// Image pinned by digest (set once resolved).
+    /// Image pinned by digest (set once resolved or built).
     pub image_digest: Option<String>,
+    /// Commit built (Git sources; pinned when the build fetched it).
+    pub commit: Option<String>,
+    /// Source type (`image`, `dockerfile`, `git`, `compose`).
+    pub source_type: Option<String>,
+    /// Server the images were built on.
+    pub build_server_id: Option<Uuid>,
+    /// Images the build pushed (pinned references).
+    pub built_images: Vec<String>,
     /// SHA-256 of the configuration snapshot.
     pub config_hash: String,
     /// Replicas.
@@ -132,6 +140,22 @@ fn view(
         source_deployment_id: d.source_deployment_id.map(|x| x.as_uuid()),
         image: d.image.clone(),
         image_digest: d.image_digest.clone(),
+        commit: d.config["commit"].as_str().map(str::to_owned),
+        source_type: d.config["source"]["type"].as_str().map(str::to_owned),
+        // Only deploys build; redeploys and rollbacks reuse a release.
+        build_server_id: (d.trigger == "deploy")
+            .then(|| d.config["build"]["server_id"].as_str())
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        built_images: (d.trigger == "deploy")
+            .then(|| d.config["build"]["images"].as_array())
+            .flatten()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i["pinned"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
         config_hash: d.config_hash.clone(),
         replicas: d.replicas,
         current: current == Some(d.id),
@@ -476,8 +500,12 @@ pub struct DeployPreview {
     /// image tag).
     pub changed: bool,
     /// Field-level diff (variable values only with `env:read`; secret
-    /// values never).
+    /// values never). Git sources include `commit` (`before` → `after`,
+    /// the commit the ref points to now).
     pub diff: Value,
+    /// Why the commit could not be resolved now (no build server, auth,
+    /// host key, ...); the diff then has no `commit`.
+    pub commit_error: Option<String>,
 }
 
 /// Dry run (spec §10): the configuration diff a deploy would apply now,
@@ -513,27 +541,61 @@ pub async fn preview_deploy(
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
     let snap = snapshot::build(&state, &r, &spec, &project, &env).await?;
+    let mut after = snap.config;
+    // Git sources: the commit a deploy would build now.
+    let mut commit_error = None;
+    if let (Some((url, git_ref)), Some(app)) =
+        (crate::deploy::build::repository_of(&spec), r.server_id)
+    {
+        match crate::deploy::build::choose_builder(&state, &r, &spec, app).await {
+            Ok(server) => {
+                match crate::deploy::build::resolve(
+                    &state,
+                    &r,
+                    server,
+                    &url,
+                    &git_ref,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                {
+                    Ok(res) => after["commit"] = Value::String(res.commit),
+                    Err((c, m)) => commit_error = Some(format!("{c}: {m}")),
+                }
+            }
+            Err((c, m)) => commit_error = Some(format!("{c}: {m}")),
+        }
+    }
     let current = match r.current_deployment_id {
         Some(id) => db::get_deployment(&state.pool, id).await?,
         None => None,
     };
     let mut before = current.as_ref().map_or(Value::Null, |d| d.config.clone());
-    // The digest is resolved at deploy time; compare like with like.
+    // The digest and build results are resolved at deploy time; compare
+    // like with like.
     if let Some(b) = before.as_object_mut() {
         b.insert("image_digest".into(), Value::Null);
+        b.remove("build");
+        b.remove("compose");
+        if commit_error.is_some() {
+            b.insert("commit".into(), Value::Null);
+        }
     }
-    let mut diff = snapshot::diff(&before, &snap.config);
+    let mut diff = snapshot::diff(&before, &after);
     let can_read_env =
         authz::authorize(&caller.actor, Permission::EnvRead, &resource_target(&r)).is_ok();
     if !can_read_env {
         strip_values(&mut diff);
     }
     let before_hash = (!before.is_null()).then(|| snapshot::hash_config(&before));
+    let after_hash = snapshot::hash_config(&after);
     Ok(Json(DeployPreview {
-        changed: before_hash.as_deref() != Some(snap.config_hash.as_str()),
-        config_hash: snap.config_hash,
+        changed: before_hash.as_deref() != Some(after_hash.as_str()),
+        config_hash: after_hash,
         current_config_hash: current.map(|d| d.config_hash),
         diff,
+        commit_error,
     }))
 }
 

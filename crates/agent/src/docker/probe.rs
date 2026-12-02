@@ -22,8 +22,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::{RuntimeError, connect, exec};
 
-/// Ensures the probe helper runs and is attached to `network`.
+/// Ensures the probe helper runs and is attached to `network`. Serialized:
+/// concurrent rollouts on one server (e.g. several databases created at
+/// once) would otherwise race to create the same container.
 pub async fn ensure_probe(docker: &Docker, image: &str, network: &str) -> Result<(), RuntimeError> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _serial = LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let name = naming::PROBE_CONTAINER;
     let current = docker
         .inspect_container(

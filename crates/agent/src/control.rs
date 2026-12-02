@@ -144,10 +144,15 @@ pub async fn run(
         root: "/".into(),
     })
     .with_network(mesh.clone(), firewall.clone())
-    .with_docker(crate::docker::Runtime::new(
-        config.docker_socket.clone(),
-        paths.state_dir.clone(),
-    ));
+    .with_docker({
+        let rt = crate::docker::Runtime::new(config.docker_socket.clone(), paths.state_dir.clone());
+        match &config.docker_certs_dir {
+            Some(d) => rt.with_certs_dir(d),
+            None => rt,
+        }
+    });
+    // Container logs go to the control plane whenever a stream is up.
+    executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control
     // endpoint is normally on it. A failure is retried in the background
     // and reported with the next connection.
@@ -543,6 +548,8 @@ async fn session(
                     match env.payload {
                         Some(Payload::Command(c)) => executor.start(env.request_id, c),
                         Some(Payload::Cancel(_)) => executor.cancel(&env.request_id),
+                        Some(Payload::ChannelInput(i)) => executor.channel_input(&env.request_id, i),
+                        Some(Payload::LogBatchAck(a)) => executor.log_ack(a.batch_id),
                         Some(Payload::Decommission(d)) => break End::Decommissioned(d.reason),
                         Some(Payload::Heartbeat(_) | Payload::Welcome(_)) => {}
                         _ => tracing::debug!("ignoring an unexpected frame"),

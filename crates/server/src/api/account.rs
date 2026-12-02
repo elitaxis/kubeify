@@ -963,6 +963,16 @@ pub async fn delete_passkey(
     let still = two_factor_removal_allowed(&state, &user, false, true).await?;
     let id = PasskeyId::from_uuid(id);
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Re-check under the user's row lock: a concurrent removal of another
+    // factor (unlinking the last identity) must not leave no way to sign in.
+    db::lock_user(m.conn(), user.id).await?;
+    let f = db::factors(m.conn(), user.id).await?;
+    if !f.password && f.identities == 0 && f.passkeys <= 1 {
+        return Err(conflict(
+            "last_sign_in_method",
+            "this is your only way to sign in; set a password or link an account first",
+        ));
+    }
     let Some(name) = db::delete_passkey(m.conn(), id, user.id).await? else {
         return Err(CoreError::NotFound {
             kind: "passkey",
@@ -1079,6 +1089,17 @@ pub async fn unlink_identity(
         .await?
         .ok_or_else(not_found)?;
     db::share_lock_provider(m.conn(), provider).await?;
+    // Re-check under the user's row lock (after the provider, like
+    // sign-in): a concurrent removal of another factor (the last passkey)
+    // must not leave no way to sign in.
+    db::lock_user(m.conn(), user.id).await?;
+    let f = db::factors(m.conn(), user.id).await?;
+    if !f.password && f.passkeys == 0 && f.identities <= 1 {
+        return Err(conflict(
+            "last_sign_in_method",
+            "this is your only way to sign in; set a password or add a passkey first",
+        ));
+    }
     let Some(slug) = db::unlink_identity(m.conn(), id, user.id).await? else {
         return Err(not_found());
     };

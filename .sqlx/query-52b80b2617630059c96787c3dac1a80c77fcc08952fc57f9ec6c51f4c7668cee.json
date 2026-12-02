@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO log_lines (at, resource_id, server_id, container, replica, deployment_id,\n                                  role, stream, level, line)\n           SELECT at, rid, $1, c, r, NULLIF(d, '00000000-0000-0000-0000-000000000000'::UUID), ro, s, l, li\n           FROM UNNEST($2::TIMESTAMPTZ[], $3::UUID[], $4::TEXT[], $5::INTEGER[], $6::UUID[],\n                       $7::TEXT[], $8::SMALLINT[], $9::SMALLINT[], $10::TEXT[])\n                AS t(at, rid, c, r, d, ro, s, l, li)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TimestamptzArray",
+        "UuidArray",
+        "TextArray",
+        "Int4Array",
+        "UuidArray",
+        "TextArray",
+        "Int2Array",
+        "Int2Array",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52b80b2617630059c96787c3dac1a80c77fcc08952fc57f9ec6c51f4c7668cee"
+}

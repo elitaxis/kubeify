@@ -2210,6 +2210,7 @@ checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
  "jiff-core 1.1.0",
  "jiff-static 1.1.0",
+ "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -2450,6 +2451,8 @@ dependencies = [
  "ipnet",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.3",
  "sqlx",
  "thiserror 2.0.21",
  "utoipa",
@@ -2502,6 +2505,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "clap",
+ "curve25519-dalek",
  "futures",
  "getrandom 0.3.4",
  "governor",
@@ -2509,6 +2513,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "ipnet",
+ "jiff 1.1.0",
  "kubeify-agent",
  "kubeify-core",
  "kubeify-db",
@@ -2526,6 +2531,7 @@ dependencies = [
  "prost-types",
  "rand 0.10.4",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -4476,6 +4482,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "serdect"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5579,6 +5598,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

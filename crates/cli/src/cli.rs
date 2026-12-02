@@ -315,9 +315,18 @@ pub struct UninstallArgs {
     pub yes: bool,
 
     /// Also delete all Kubeify data: the database volume, server data and
-    /// `/etc/kubeify` (secrets, certificates). Cannot be undone.
+    /// `/etc/kubeify` (secrets, certificates), and remove every
+    /// Kubeify-managed workload on this server (app, database and job
+    /// containers, the edge router, helpers, their networks), after listing
+    /// them and asking. Workload volumes (application and database data)
+    /// are kept unless you confirm separately. Cannot be undone.
     #[arg(long)]
     pub purge: bool,
+
+    /// With `--purge`: also delete the workload volumes (application and
+    /// database data) without asking. Cannot be undone.
+    #[arg(long, requires = "purge")]
+    pub delete_workload_volumes: bool,
 }
 
 /// `kubeify status`.

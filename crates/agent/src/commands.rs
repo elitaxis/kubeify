@@ -22,6 +22,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::facts::{self, FactsSource};
 
+/// Operations commands (Phase 3): terminals, container actions, volume
+/// files, job runs, log shipping.
+mod ops;
+
 /// Longest `Sleep` honoured.
 pub const MAX_SLEEP: Duration = Duration::from_secs(600);
 /// How long idempotent results are remembered.
@@ -49,6 +53,10 @@ pub struct Executor {
     mesh: Option<Arc<dyn crate::mesh::MeshAgent>>,
     firewall: Option<Arc<crate::firewall::Manager>>,
     docker: Option<crate::docker::Runtime>,
+    /// Inputs of interactive channels (terminals) by request ID.
+    channels: Arc<Mutex<HashMap<String, ops::ChannelSlot>>>,
+    /// Acknowledgements of shipped log batches.
+    log_acks: Arc<Mutex<Option<mpsc::UnboundedSender<u64>>>>,
 }
 
 /// How long a cooperative command (Docker rollouts) may keep running after
@@ -148,6 +156,8 @@ impl Executor {
             mesh: None,
             firewall: None,
             docker: None,
+            channels: Arc::new(Mutex::new(HashMap::new())),
+            log_acks: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -193,9 +203,11 @@ impl Executor {
         let _ = self.sink.send(Some(sink));
     }
 
-    /// The stream ended: hold frames until the next one.
+    /// The stream ended: hold frames until the next one. Interactive
+    /// channels (terminals) end with the stream.
     pub fn detach(&self) {
         let _ = self.sink.send(None);
+        self.close_channels();
     }
 
     fn emit(&self, env: pb::Envelope) {
@@ -204,6 +216,11 @@ impl Executor {
 
     /// Starts a command (ignored if `request_id` is already running).
     pub fn start(&self, request_id: String, command: pb::Command) {
+        // Terminal input may follow the command on the stream right away:
+        // its channel exists before the command's task runs.
+        if matches!(command.kind, Some(pb::command::Kind::OpenChannel(_))) {
+            self.prepare_channel(&request_id);
+        }
         let key = command.idempotency_key.clone();
         let cancel = CancellationToken::new();
         {
@@ -239,6 +256,10 @@ impl Executor {
                 command.kind,
                 Some(pb::command::Kind::DockerRollout(_))
                     | Some(pb::command::Kind::DockerPullImage(_))
+                    | Some(pb::command::Kind::DockerRunJob(_))
+                    | Some(pb::command::Kind::OpenChannel(_))
+                    | Some(pb::command::Kind::BuildImage(_))
+                    | Some(pb::command::Kind::GitResolve(_))
             );
             let grace = if cooperative {
                 CLEANUP_GRACE
@@ -413,8 +434,19 @@ impl Executor {
                 | Kind::DockerStopResource(_)
                 | Kind::DockerRemoveResource(_)
                 | Kind::DockerResourceStatus(_)
-                | Kind::DockerRemoveImages(_)),
+                | Kind::DockerRemoveImages(_)
+                | Kind::GitResolve(_)
+                | Kind::BuildImage(_)
+                | Kind::BuildCacheClear(_)
+                | Kind::RegistryEnsure(_)
+                | Kind::RegistryGc(_)),
             ) => self.execute_docker(request_id, k, cancel).await,
+            Some(
+                k @ (Kind::OpenChannel(_)
+                | Kind::DockerContainerAction(_)
+                | Kind::DockerVolumeFiles(_)
+                | Kind::DockerRunJob(_)),
+            ) => self.execute_ops(request_id, k, cancel).await,
             None => result(
                 Status::Unsupported,
                 "this agent does not support the command (update the agent)",
@@ -490,7 +522,8 @@ impl Executor {
                     Ok(d) => d,
                     Err(e) => return failed(e, None),
                 };
-                let pull = crate::docker::pull(&docker, &p.image, p.auth.as_ref(), &report);
+                let pull =
+                    crate::docker::pull_trusted(rt, &docker, &p.image, p.auth.as_ref(), &report);
                 tokio::select! {
                     r = pull => match r {
                         Ok(out) => ok(Output::DockerPulledImage(out)),
@@ -522,10 +555,11 @@ impl Executor {
                     Ok(d) => d,
                     Err(e) => return failed(e, None),
                 };
-                match crate::docker::ops::container_statuses(
+                match crate::docker::ops::container_statuses_of(
                     &docker,
                     &s.resource_ids,
                     s.include_usage,
+                    s.all_roles,
                 )
                 .await
                 {
@@ -541,6 +575,34 @@ impl Executor {
                     Err(e) => failed(e, None),
                 }
             }
+            // Builds (Phase 3).
+            Kind::GitResolve(g) => {
+                match crate::docker::build::resolve(rt, &g, request_id, &report, &cancel).await {
+                    Ok(out) => ok(Output::GitResolved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::BuildImage(b) => {
+                match crate::docker::build::build(rt, &b, &report, &cancel).await {
+                    Ok(out) => ok(Output::BuildImage(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::BuildCacheClear(c) => {
+                match crate::docker::build::clear_cache(rt, &c, &c.helper_image).await {
+                    Ok(out) => ok(Output::DockerRemoved(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
+            Kind::RegistryEnsure(r) => match crate::docker::registry::ensure(rt, &r, &report).await
+            {
+                Ok(out) => ok(Output::RegistryStatus(out)),
+                Err(e) => failed(e, None),
+            },
+            Kind::RegistryGc(g) => match crate::docker::registry::gc(rt, &g).await {
+                Ok(out) => ok(Output::RegistryGc(out)),
+                Err(e) => failed(e, None),
+            },
             _ => result(
                 Status::Unsupported,
                 "not a Docker command",

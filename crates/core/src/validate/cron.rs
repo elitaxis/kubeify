@@ -323,6 +323,46 @@ fn parse_field(field: &str, spec: FieldSpec) -> Result<u64, CronError> {
     Ok(set)
 }
 
+/// Field-level matching (used to compute the next fire time without
+/// scanning every minute; see `kubeify_core::ops::cron`).
+impl CronSchedule {
+    fn has(set: u64, v: u8) -> bool {
+        v < 64 && set & (1u64 << v) != 0
+    }
+
+    /// Whether the month (1–12) matches.
+    #[must_use]
+    pub fn matches_month(&self, month: u8) -> bool {
+        Self::has(self.months, month)
+    }
+
+    /// Whether the day matches (day of month 1–31, day of week 0–6 with
+    /// Sunday = 0), with Vixie cron's either-or rule when both are
+    /// restricted.
+    #[must_use]
+    pub fn matches_day(&self, day_of_month: u8, day_of_week: u8) -> bool {
+        let dom_ok = Self::has(self.days_of_month, day_of_month);
+        let dow_ok = Self::has(self.days_of_week, day_of_week % 7);
+        if self.dom_restricted && self.dow_restricted {
+            dom_ok || dow_ok
+        } else {
+            dom_ok && dow_ok
+        }
+    }
+
+    /// Whether the hour (0–23) matches.
+    #[must_use]
+    pub fn matches_hour(&self, hour: u8) -> bool {
+        Self::has(self.hours, hour)
+    }
+
+    /// Whether the minute (0–59) matches.
+    #[must_use]
+    pub fn matches_minute(&self, minute: u8) -> bool {
+        Self::has(self.minutes, minute)
+    }
+}
+
 impl FromStr for CronSchedule {
     type Err = CronError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {

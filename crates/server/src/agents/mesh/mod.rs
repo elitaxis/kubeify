@@ -22,9 +22,13 @@
 //! cannot reach each other directly tunnel WireGuard packets through the
 //! [`relay`].
 //!
-//! Once a control-plane node has a mesh address, agents connect to the
-//! control endpoint on that address ([`MeshAllocator::control_endpoints`])
-//! and the installer removes the public `control.kubeify.internal` route.
+//! Once a control-plane node's agent reports its mesh working on its
+//! address (the latest `MeshStatus` carries that overlay address and no
+//! error, see [`reported_up`]), agents connect to the control endpoint on
+//! that address ([`MeshAllocator::control_endpoints`]) and the installer
+//! removes the public `control.kubeify.internal` route. A stored
+//! allocation alone (a node that never brought its interface up) is never
+//! advertised.
 
 pub mod relay;
 pub mod rotation;
@@ -112,7 +116,9 @@ pub trait MeshAllocator: Send + Sync + fmt::Debug {
     async fn on_remove(&self, conn: &mut PgConnection, server: ServerId) -> Result<(), MeshError>;
 
     /// Control endpoints reachable over the mesh, preferred over the
-    /// configured `agent.control_endpoints`. Empty = none.
+    /// configured `agent.control_endpoints`: control-plane nodes whose
+    /// agent reported the mesh working on their address ([`reported_up`]).
+    /// Empty = none.
     fn control_endpoints(&self) -> Vec<String>;
 
     /// The server's current assignment (for `Welcome` and pushes).
@@ -194,6 +200,28 @@ impl MeshAllocator for NoMesh {
     }
 }
 
+/// The overlay address a mesh report shows working: the reported address
+/// (CIDR notation) when the report carries no error.
+#[must_use]
+pub fn working_address(overlay_address: &str, error: &str) -> Option<std::net::Ipv4Addr> {
+    if !error.trim().is_empty() {
+        return None;
+    }
+    overlay_address.split('/').next()?.trim().parse().ok()
+}
+
+/// Whether `server`'s latest report shows its mesh working on `address`.
+#[must_use]
+pub fn reported_up(
+    reports: &[db::ControlPlaneReport],
+    server: ServerId,
+    address: std::net::Ipv4Addr,
+) -> bool {
+    reports.iter().any(|r| {
+        r.server_id == server && working_address(&r.overlay_address, &r.error) == Some(address)
+    })
+}
+
 /// Keyring context of the stored Tailscale auth key.
 #[must_use]
 pub fn tailscale_key_context() -> SecretContext {
@@ -212,7 +240,33 @@ pub async fn from_config(
     let m = &config.agent.mesh;
     let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
     let stored = match db::lock_settings(&mut tx).await? {
-        Some(s) => s,
+        Some(mut s) => {
+            let port = i32::from(m.listen_port);
+            if m.provider == Provider::Wireguard
+                && s.provider == Provider::Wireguard.as_str()
+                && s.listen_port != port
+            {
+                // `--mesh-port` given (or changed) after the settings were
+                // recorded: fine until a node applied an address; after that
+                // the port is fixed (peers and firewalls use it).
+                if db::applied_address_count(&mut *tx).await? > 0 {
+                    return Err(MeshError::Settings(format!(
+                        "agent.mesh.listen_port is {}, but the WireGuard mesh already runs on \
+                         UDP port {} and servers have applied mesh addresses; the port cannot \
+                         change any more (set agent.mesh.listen_port / --mesh-port back to {})",
+                        m.listen_port, s.listen_port, s.listen_port
+                    )));
+                }
+                s.revision = db::set_listen_port(&mut tx, port).await?;
+                tracing::info!(
+                    from = s.listen_port,
+                    to = port,
+                    "the WireGuard port changed before any node applied an address; using the configured one"
+                );
+                s.listen_port = port;
+            }
+            s
+        }
         None => {
             let auth_key = match &m.tailscale_auth_key {
                 Some(k) if m.provider == Provider::Tailscale => {

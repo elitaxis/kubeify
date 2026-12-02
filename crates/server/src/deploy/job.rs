@@ -73,16 +73,17 @@ pub struct TeardownHandler {
 }
 
 /// How a deployment ended.
-struct End {
-    state: DeploymentState,
-    code: Option<String>,
-    message: Option<String>,
-    kept_previous: bool,
-    result: Option<Value>,
+#[derive(Debug)]
+pub struct End {
+    pub(crate) state: DeploymentState,
+    pub(crate) code: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) kept_previous: bool,
+    pub(crate) result: Option<Value>,
 }
 
 impl End {
-    fn failed(code: &str, message: impl Into<String>, kept_previous: bool) -> Self {
+    pub(crate) fn failed(code: &str, message: impl Into<String>, kept_previous: bool) -> Self {
         Self {
             state: DeploymentState::Failed,
             code: Some(code.to_owned()),
@@ -91,6 +92,25 @@ impl End {
             result: None,
         }
     }
+
+    pub(crate) fn cancelled(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            state: DeploymentState::Cancelled,
+            code: Some(code.to_owned()),
+            message: Some(message.into()),
+            kept_previous: true,
+            result: None,
+        }
+    }
+}
+
+/// Which stages a relayed command reports into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relay {
+    /// Pull and rollout progress: the `roll_out` stage.
+    Rollout,
+    /// Build progress: `build`, then `push` once the agent pushes.
+    Build,
 }
 
 fn hub(state: &AppState) -> Result<&AgentHub, JobError> {
@@ -100,7 +120,7 @@ fn hub(state: &AppState) -> Result<&AgentHub, JobError> {
         .ok_or_else(|| JobError::permanent("agents are disabled on this control plane"))
 }
 
-async fn log(state: &AppState, id: DeploymentId, stream: &str, line: &str) {
+pub(crate) async fn log(state: &AppState, id: DeploymentId, stream: &str, line: &str) {
     let mut conn = match state.pool.acquire().await {
         Ok(c) => c,
         Err(e) => {
@@ -130,9 +150,15 @@ async fn finish(
             );
         }
         DeploymentState::Failed => {
+            // The stage that was running failed (build, push or roll-out).
+            let running = stages.as_array().and_then(|a| {
+                a.iter()
+                    .find(|s| s["state"] == "running" && s["stage"] != "queued")
+                    .and_then(|s| serde_json::from_value::<Stage>(s["stage"].clone()).ok())
+            });
             set_stage(
                 stages,
-                Stage::RollOut,
+                running.unwrap_or(Stage::RollOut),
                 StageState::Failed,
                 end.message.as_deref(),
             );
@@ -189,15 +215,25 @@ async fn retire_images(state: &AppState, d: &Deployment) {
     let Ok(releases) = db::successful_releases(&state.pool, d.resource_id, 200).await else {
         return;
     };
-    let kept: BTreeSet<String> = releases
-        .iter()
-        .take(keep)
-        .filter_map(|r| r.image_digest.clone())
-        .collect();
+    // Every image a release runs (compose releases run several).
+    let images = |r: &Deployment| -> Vec<String> {
+        let mut v: Vec<String> = r.image_digest.iter().cloned().collect();
+        for s in r.config["compose"]["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(i) = s["image"].as_str() {
+                v.push(i.to_owned());
+            }
+        }
+        v
+    };
+    let kept: BTreeSet<String> = releases.iter().take(keep).flat_map(images).collect();
     let old: Vec<String> = releases
         .iter()
         .skip(keep)
-        .filter_map(|r| r.image_digest.clone())
+        .flat_map(images)
         .filter(|i| !kept.contains(i))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -223,13 +259,14 @@ async fn retire_images(state: &AppState, d: &Deployment) {
 /// Copies a command's progress and output into the deployment and waits
 /// for its outcome. On user cancellation the agent command is cancelled
 /// (the agent cleans up) and the outcome still awaited.
-async fn relay(
+pub(crate) async fn relay(
     state: &AppState,
     hub: &AgentHub,
     d: &Deployment,
     stages: &mut Value,
     cmd: AgentCommandId,
     ctx: &JobContext,
+    mode: Relay,
 ) -> Result<CommandOutcome, JobError> {
     let mut rx = hub.subscribe();
     let mut seq = 0;
@@ -273,9 +310,22 @@ async fn relay(
                 let detail = parsed["detail"].as_str().unwrap_or_default();
                 let stage = parsed["stage"].as_str().unwrap_or("roll_out");
                 let text = format!("{stage}: {detail}");
-                set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
-                db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages)
-                    .await?;
+                let dstate = match mode {
+                    Relay::Rollout => {
+                        set_stage(stages, Stage::RollOut, StageState::Running, Some(&text));
+                        DeploymentState::Deploying
+                    }
+                    Relay::Build if stage == "push" => {
+                        set_stage(stages, Stage::Build, StageState::Succeeded, None);
+                        set_stage(stages, Stage::Push, StageState::Running, Some(detail));
+                        DeploymentState::Pushing
+                    }
+                    Relay::Build => {
+                        set_stage(stages, Stage::Build, StageState::Running, Some(detail));
+                        DeploymentState::Building
+                    }
+                };
+                db::set_deployment_state(&state.pool, d.id, dstate, stages).await?;
                 let pct = outcome.progress_percent.and_then(|p| u8::try_from(p).ok());
                 let _ = ctx.progress(pct, &text).await;
             }
@@ -347,6 +397,7 @@ async fn registry_auth(
         server: auth.server.clone(),
         username: auth.username.clone(),
         password: auth.password.clone(),
+        ..Default::default()
     }))
 }
 
@@ -380,14 +431,22 @@ impl DeployHandler {
             .await;
         }
         let trigger = d.trigger()?;
+        let builds = snapshot::spec_of(&d.config)
+            .map(|s| snapshot::needs_build(&s))
+            .unwrap_or(false)
+            && d.image_digest.is_none()
+            && trigger == Trigger::Deploy;
         set_stage(&mut stages, Stage::Queued, StageState::Succeeded, None);
-        set_stage(
-            &mut stages,
-            Stage::RollOut,
-            StageState::Running,
-            Some("starting"),
-        );
-        db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages).await?;
+        if !builds {
+            set_stage(
+                &mut stages,
+                Stage::RollOut,
+                StageState::Running,
+                Some("starting"),
+            );
+            db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
+                .await?;
+        }
         if ctx.attempt() == 1 {
             log(
                 state,
@@ -419,7 +478,7 @@ impl DeployHandler {
                 .await
                 .map_err(|e| JobError::retryable(e.to_string()))?;
             db::set_deployment_command(&state.pool, d.id, rec.id).await?;
-            let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+            let out = relay(state, hub, &d, &mut stages, rec.id, ctx, Relay::Rollout).await?;
             let end = if out.state == CommandState::Succeeded {
                 End {
                     state: DeploymentState::Succeeded,
@@ -435,8 +494,30 @@ impl DeployHandler {
             return finish(state, &d, &mut stages, end).await;
         }
 
-        let auth = registry_auth(state, &resource).await?;
         let mut d = d;
+        // Build and push (sources other than images; only new releases).
+        if builds {
+            if let Err(end) =
+                super::build::run(state, hub, &resource, &mut d, &mut stages, ctx).await?
+            {
+                let cancelled = end.state == DeploymentState::Cancelled;
+                finish(state, &d, &mut stages, end).await?;
+                return if cancelled {
+                    Err(JobError::Cancelled)
+                } else {
+                    Ok(())
+                };
+            }
+            set_stage(
+                &mut stages,
+                Stage::RollOut,
+                StageState::Running,
+                Some("starting"),
+            );
+            db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
+                .await?;
+        }
+        let auth = registry_auth(state, &resource).await?;
         // Resolve the tag to a digest and pin it in the snapshot.
         if d.image_digest.is_none() {
             let image = d
@@ -459,7 +540,7 @@ impl DeployHandler {
                 .dispatch(d.server_id, &cmd, &opts(state, &d, "pull", timeout))
                 .await
                 .map_err(|e| JobError::retryable(e.to_string()))?;
-            let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+            let out = relay(state, hub, &d, &mut stages, rec.id, ctx, Relay::Rollout).await?;
             let pinned = match (&out.state, &out.output) {
                 (CommandState::Succeeded, Some(CommandOutput::DockerPulledImage(p))) => {
                     p.pinned.clone()
@@ -496,6 +577,10 @@ impl DeployHandler {
             .clone()
             .ok_or_else(|| JobError::permanent("no pinned image"))?;
         let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
+        // Built images live in the managed (or the org's external) registry.
+        let auth = super::build::pull_auth(state, &resource, &image, auth)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
 
         // The pre-start runtime policy check (authoritative).
         if let Err(e) = super::policy::enforce(
@@ -523,6 +608,27 @@ impl DeployHandler {
         let bundle = snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets)
             .await
             .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+        // Compose stacks roll out service by service.
+        if d.config["compose"]["services"].is_array() {
+            let end = super::build::rollout_compose(
+                state,
+                hub,
+                &resource,
+                &d,
+                &mut stages,
+                ctx,
+                trigger,
+                &bundle,
+            )
+            .await?;
+            let cancelled = end.state == DeploymentState::Cancelled;
+            finish(state, &d, &mut stages, end).await?;
+            return if cancelled {
+                Err(JobError::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
         let workload = super::workload(&resource, &d, &spec, &bundle, &image);
         let cmd = AgentCommand::DockerRollout(Box::new(pb::DockerRollout {
             workload: Some(workload),
@@ -536,7 +642,7 @@ impl DeployHandler {
             .await
             .map_err(|e| JobError::retryable(e.to_string()))?;
         db::set_deployment_command(&state.pool, d.id, rec.id).await?;
-        let out = relay(state, hub, &d, &mut stages, rec.id, ctx).await?;
+        let out = relay(state, hub, &d, &mut stages, rec.id, ctx, Relay::Rollout).await?;
         let result = match &out.output {
             Some(CommandOutput::DockerRollout(r)) => Some(rollout_json(r)),
             _ => None,

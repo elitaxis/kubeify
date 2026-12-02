@@ -30,6 +30,7 @@ pub mod id;
 pub mod join_token;
 pub mod mesh;
 pub mod node;
+pub mod ops;
 pub mod registration;
 pub mod secret;
 pub mod validate;

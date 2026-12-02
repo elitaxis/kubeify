@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO git_credentials\n               (resource_id, org_id, kind, public_key, fingerprint, https_user, ciphertext,\n                created_by, created_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())\n           ON CONFLICT (resource_id) DO UPDATE SET\n               kind = EXCLUDED.kind, public_key = EXCLUDED.public_key,\n               fingerprint = EXCLUDED.fingerprint, https_user = EXCLUDED.https_user,\n               ciphertext = EXCLUDED.ciphertext, created_by = EXCLUDED.created_by,\n               created_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d589c024a09374c9dafb4a7505be16266359e66dff0d8128fe627a72d7f6290f"
+}

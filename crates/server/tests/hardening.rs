@@ -1123,10 +1123,13 @@ async fn managed_memberships_with_unknown_groups_survive_provider_changes() {
         .execute(&db.pool)
         .await
         .unwrap();
-    owner
-        .patch(&path, json!({"enabled": false}))
-        .await
-        .expect(500);
+    assert_eq!(
+        owner
+            .patch(&path, json!({"enabled": false}))
+            .await
+            .expect(409)["reason"],
+        "settings_unreadable"
+    );
     assert_eq!(
         membership_of(&db, "ada@example.com").await.unwrap().0,
         "maintainer"
@@ -1817,14 +1820,67 @@ async fn providers_with_unreadable_settings_are_listed_and_deletable() {
         owner.get(&path).await.expect(200)["settings_unreadable"],
         true
     );
-    // Acting on the settings still fails closed.
-    assert!(
+    // Acting on the settings still fails closed, with a reason.
+    assert_eq!(
         owner
             .patch(&path, json!({"name": "Renamed"}))
             .await
-            .status
-            .is_server_error()
+            .expect(409)["reason"],
+        "settings_unreadable"
     );
+    // Not offered on the sign-in page (enabled, but unusable).
+    let options = env
+        .browser()
+        .get("/api/v1/auth/providers")
+        .await
+        .expect(200);
+    let offered: Vec<&str> = options["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["slug"].as_str())
+        .collect();
+    assert!(
+        !offered.contains(&"sso") && offered.contains(&"gh"),
+        "{options}"
+    );
+    // An unknown kind (a newer release's provider) is flagged the same
+    // way instead of failing the list, and can be deleted.
+    let gh = by_slug("gh")["id"].as_str().unwrap().to_owned();
+    // (A newer release's schema allows the kind.)
+    sqlx::query("ALTER TABLE auth_providers DROP CONSTRAINT auth_providers_kind_check")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth_providers SET kind = 'from_the_future' WHERE id = $1")
+        .bind(gh.parse::<uuid::Uuid>().unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let list = owner
+        .get("/api/v1/instance/auth/providers")
+        .await
+        .expect(200);
+    let future = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == "gh")
+        .unwrap();
+    assert_eq!(future["settings_unreadable"], true, "{list}");
+    assert!(future["kind"].is_null(), "{list}");
+    let gh_path = format!("/api/v1/instance/auth/providers/{gh}");
+    assert_eq!(
+        owner
+            .patch(&gh_path, json!({"name": "x"}))
+            .await
+            .expect(409)["reason"],
+        "settings_unreadable"
+    );
+    owner
+        .delete(&gh_path, Some(json!({"confirm": "gh"})))
+        .await
+        .expect(204);
     owner
         .delete(&path, Some(json!({"confirm": "sso"})))
         .await
@@ -1833,7 +1889,7 @@ async fn providers_with_unreadable_settings_are_listed_and_deletable() {
         .get("/api/v1/instance/auth/providers")
         .await
         .expect(200);
-    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
     env.server.shutdown().await;
 }
 

@@ -10,6 +10,7 @@
 //! kubeify-server admin reset --email <owner@example.com> [--disable-2fa] [--remove-passkeys]
 //! kubeify-server admin list-admins  # instance admins (who to reset)
 //! kubeify-server agent issue-join-token [--control-plane] [--join-address host:port] [--json]
+//! kubeify-server agent mesh-rekey --server <id> [--json]   # Tailscale: rejoin after uninstall
 //! ```
 //!
 //! Exit codes: 0 success, 1 runtime failure, 2 invalid configuration.
@@ -96,6 +97,19 @@ enum AgentCommand {
         #[arg(long, value_parser = config::parse_duration)]
         ttl: Option<Duration>,
         /// Print JSON (token, expiry, CA fingerprint).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tailscale mesh: re-key a server (a new auth-key window; its
+    /// recorded tailnet address is forgotten). `kubeify install` runs it
+    /// when this host left the tailnet on uninstall and is reinstalled
+    /// with its data, so the agent can rejoin. Same as "Rotate mesh key"
+    /// in the dashboard.
+    MeshRekey {
+        /// The server's ID.
+        #[arg(long)]
+        server: uuid::Uuid,
+        /// Print JSON (`{"rekeyed": bool, "reason": ...}`).
         #[arg(long)]
         json: bool,
     },
@@ -381,15 +395,99 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
 
 /// `agent ...`: bootstrap helpers for the installer.
 async fn agent(config: &Config, cmd: AgentCommand) -> ExitCode {
+    match cmd {
+        AgentCommand::IssueJoinToken {
+            control_plane,
+            join_address,
+            name,
+            ttl,
+            json,
+        } => issue_join_token_cmd(config, control_plane, join_address, name, ttl, json).await,
+        AgentCommand::MeshRekey { server, json } => mesh_rekey_cmd(config, server, json).await,
+    }
+}
+
+/// `agent mesh-rekey`.
+async fn mesh_rekey_cmd(config: &Config, server: uuid::Uuid, json: bool) -> ExitCode {
+    use kubeify_server::audit::{AuditEntry, AuditTarget};
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:agent").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server agent: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let id = kubeify_core::ServerId::from_uuid(server);
+    let result = async {
+        let provider = kubeify_db::mesh::settings(&pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|s| s.provider)
+            .unwrap_or_default();
+        if provider != "tailscale" {
+            return Ok::<_, String>((
+                false,
+                format!("the mesh provider is '{provider}', not tailscale"),
+            ));
+        }
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        if !kubeify_server::agents::mesh::tailscale::rekey_node(&mut tx, id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok((false, "no such Tailscale mesh node".to_owned()));
+        }
+        kubeify_db::servers::insert_event(
+            &mut *tx,
+            id,
+            "mesh_key_rotated",
+            "re-keyed by the installer: this host left the tailnet when Kubeify was \
+             uninstalled, so its agent may receive the auth key once more and report a new \
+             tailnet address",
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        kubeify_server::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "server.mesh_rotate",
+                AuditTarget::instance("server", Some(id.to_string()), id.to_string()),
+            )
+            .metadata(serde_json::json!({"via": "kubeify-server agent mesh-rekey"})),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok((true, String::new()))
+    }
+    .await;
+    pool.close().await;
+    match result {
+        Ok((rekeyed, reason)) if json => out(&format!(
+            "{}\n",
+            serde_json::json!({"rekeyed": rekeyed, "reason": reason})
+        )),
+        Ok((true, _)) => out("re-keyed\n"),
+        Ok((false, reason)) => out(&format!("not re-keyed: {reason}\n")),
+        Err(e) => {
+            eprintln!("kubeify-server agent mesh-rekey: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `agent issue-join-token`.
+async fn issue_join_token_cmd(
+    config: &Config,
+    control_plane: bool,
+    join_address: Option<String>,
+    name: Option<String>,
+    ttl: Option<Duration>,
+    json: bool,
+) -> ExitCode {
     use kubeify_server::api::servers::{IssueOptions, TokenDefaults, issue_join_token};
     use kubeify_server::audit::{AuditEntry, AuditTarget};
-    let AgentCommand::IssueJoinToken {
-        control_plane,
-        join_address,
-        name,
-        ttl,
-        json,
-    } = cmd;
     let pool = match server::connect_with_retry(&config.database, "kubeify-server:agent").await {
         Ok(p) => p,
         Err(e) => {

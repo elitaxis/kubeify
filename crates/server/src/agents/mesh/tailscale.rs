@@ -113,11 +113,17 @@ impl TailscaleMesh {
         serde_json::from_value(v.clone()).ok()
     }
 
-    fn set_endpoints(&self, members: &[db::MeshMember]) {
+    /// Caches the control endpoints: control-plane nodes whose recorded
+    /// tailnet address their agent currently reports working.
+    fn set_endpoints(&self, members: &[db::MeshMember], reports: &[db::ControlPlaneReport]) {
         let eps: Vec<String> = members
             .iter()
             .filter(|m| m.is_control_plane)
-            .filter_map(|m| Self::parse(&m.mesh)?.address)
+            .filter_map(|m| {
+                Self::parse(&m.mesh)?
+                    .address
+                    .filter(|a| super::reported_up(reports, m.server_id, *a))
+            })
             .map(|a| format!("{a}:{MESH_CONTROL_PORT}"))
             .collect();
         if let Ok(mut e) = self.endpoints.write() {
@@ -141,6 +147,10 @@ impl TailscaleMesh {
         server: ServerId,
         name: &str,
     ) -> Result<bool, MeshError> {
+        // Inside a caller's transaction (enrollment) sqlx makes this a
+        // savepoint (`SAVEPOINT` / `RELEASE SAVEPOINT`), so the delivery
+        // stays part of — and rolls back with — the outer transaction;
+        // outside one (Welcome, pushes) it is its own transaction.
         let mut tx = conn.begin().await.map_err(kubeify_db::DbError::from)?;
         let Some(v) = db::lock_member(&mut tx, server).await? else {
             return Ok(false);
@@ -183,7 +193,8 @@ impl TailscaleMesh {
             return Ok(None);
         };
         let members = db::members(&mut *conn, "tailscale").await?;
-        self.set_endpoints(&members);
+        let reports = db::control_plane_reports(&mut *conn).await?;
+        self.set_endpoints(&members, &reports);
         let Some(me) = members.iter().find(|m| m.server_id == server) else {
             return Ok(None);
         };
@@ -241,20 +252,7 @@ impl TailscaleMesh {
         conn: &mut PgConnection,
         server: ServerId,
     ) -> Result<bool, MeshError> {
-        let Some(v) = db::lock_member(&mut *conn, server).await? else {
-            return Ok(false);
-        };
-        let Some(mut stored) = Self::parse(&v).filter(|s| s.provider == "tailscale") else {
-            return Ok(false);
-        };
-        stored.address = None;
-        stored.rejected_address = None;
-        // Strictly after any earlier delivery, even within the same second.
-        let now = now_unix().max(stored.auth_key_sent_at.map_or(0, |s| s + 1));
-        stored.key_window_opened_at = Some(now);
-        db::set_member(&mut *conn, server, &stored.to_json()?).await?;
-        db::bump_revision(&mut *conn).await?;
-        Ok(true)
+        rekey_node(conn, server).await
     }
 
     async fn reject_address(
@@ -280,6 +278,27 @@ impl TailscaleMesh {
         db::set_member(&mut *conn, server, &stored.to_json()?).await?;
         Ok(false)
     }
+}
+
+/// Re-keys a Tailscale node (see [`TailscaleMesh::rekey`]): opens a new
+/// auth-key window and forgets its tailnet address. Also used by
+/// `kubeify-server agent mesh-rekey` (the installer, when this host left
+/// the tailnet on uninstall and is reinstalled with its data).
+pub async fn rekey_node(conn: &mut PgConnection, server: ServerId) -> Result<bool, MeshError> {
+    let Some(v) = db::lock_member(&mut *conn, server).await? else {
+        return Ok(false);
+    };
+    let Some(mut stored) = TailscaleMesh::parse(&v).filter(|s| s.provider == "tailscale") else {
+        return Ok(false);
+    };
+    stored.address = None;
+    stored.rejected_address = None;
+    // Strictly after any earlier delivery, even within the same second.
+    let now = now_unix().max(stored.auth_key_sent_at.map_or(0, |s| s + 1));
+    stored.key_window_opened_at = Some(now);
+    db::set_member(&mut *conn, server, &stored.to_json()?).await?;
+    db::bump_revision(&mut *conn).await?;
+    Ok(true)
 }
 
 /// A server name usable as a tailnet host name.
@@ -409,7 +428,8 @@ impl MeshAllocator for TailscaleMesh {
 
     async fn refresh(&self, pool: &PgPool) -> Result<(), MeshError> {
         let members = db::members(pool, "tailscale").await?;
-        self.set_endpoints(&members);
+        let reports = db::control_plane_reports(pool).await?;
+        self.set_endpoints(&members, &reports);
         Ok(())
     }
 

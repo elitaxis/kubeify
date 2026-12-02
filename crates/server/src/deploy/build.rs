@@ -1,0 +1,1220 @@
+//! The build stage of `deploy.run` (Phase 3 builds) and compose rollouts.
+//!
+//! ```text
+//!  deploy (source ≠ image, no pinned image yet)
+//!   ├─ choose the build server   build.server_id, else least busy online `role=builder`
+//!   │                            server; the app's own server only when allowed
+//!   │                            (resource build.allow_app_server or the environment)
+//!   ├─ compose from a repo       git_resolve on the build server: commit + compose file
+//!   │                            (host keys recorded on first use), parsed and checked
+//!   ├─ build_image               sealed: deploy key / token, BuildKit secrets, push token
+//!   │    progress "build" ─▶ stage build, "push" ─▶ stage push; logs scrubbed on the agent
+//!   └─ pin                       commit, pushed digests ─▶ snapshot (config + sealed bundle)
+//!  roll out                      single image: unchanged path; compose: one health-gated
+//!                                rollout per service in dependency order
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, pick_builder};
+use kubeify_core::deploy::compose::{self, ComposeStack, InterpolationVar, ParseContext};
+use kubeify_core::deploy::spec::{COMPOSE_FILE_NAMES, Repository, ResourceSpec, Source};
+use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger, naming};
+use kubeify_core::validate::ImageRef;
+use kubeify_core::{Error as CoreError, ServerId};
+use kubeify_db::builds as bdb;
+use kubeify_db::deploy::{self as db, Deployment, Resource};
+use kubeify_db::queue::{JobContext, JobError};
+use kubeify_db::servers::{self as servers_db, CommandState, ServerStatus};
+use kubeify_proto::agent::v1 as pb;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::job::{End, Relay, log, relay};
+use super::snapshot::{self, SecretBundle, ServiceEnv};
+use super::{git, registry, set_stage};
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::state::AppState;
+
+/// The variables compose files may interpolate (runtime and build).
+#[must_use]
+pub fn interpolation_vars(bundle: &SecretBundle) -> BTreeMap<String, InterpolationVar> {
+    let mut out = BTreeMap::new();
+    for (k, v) in &bundle.build_env {
+        out.insert(
+            k.clone(),
+            InterpolationVar {
+                value: v.clone(),
+                secret: bundle.build_secret.contains(k),
+            },
+        );
+    }
+    for (k, v) in &bundle.env {
+        out.insert(
+            k.clone(),
+            InterpolationVar {
+                value: v.clone(),
+                secret: bundle.secret_env.contains(k),
+            },
+        );
+    }
+    out
+}
+
+/// The directory of a compose file in the repository.
+fn base_dir(path: &str) -> String {
+    path.rsplit_once('/')
+        .map(|(d, _)| d.to_owned())
+        .unwrap_or_default()
+}
+
+/// Parses a compose file in a resource's context.
+pub async fn parse_compose(
+    state: &AppState,
+    resource: &Resource,
+    text: &str,
+    path: &str,
+    has_repository: bool,
+    vars: BTreeMap<String, InterpolationVar>,
+) -> Result<Result<ComposeStack, Vec<kubeify_core::FieldError>>, CoreError> {
+    let policy = super::policy::effective(
+        &state.pool,
+        resource.org_id,
+        resource.project_id,
+        resource.environment_id,
+    )
+    .await?;
+    Ok(compose::parse(
+        text,
+        &ParseContext {
+            base_dir: base_dir(path),
+            has_repository,
+            variables: vars,
+            policy,
+        },
+    ))
+}
+
+/// Picks the build server for a resource.
+pub async fn choose_builder(
+    state: &AppState,
+    resource: &Resource,
+    spec: &ResourceSpec,
+    app_server: ServerId,
+) -> Result<ServerId, (String, String)> {
+    let fail = |e: kubeify_core::deploy::build::BuilderError| (e.code().to_owned(), e.to_string());
+    let db_err = |e: kubeify_db::DbError| ("deploy_failed".to_owned(), e.to_string());
+    let servers = servers_db::list_servers(&state.pool, false)
+        .await
+        .map_err(db_err)?;
+    let busy: BTreeMap<ServerId, i64> = bdb::running_builds(&state.pool)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .collect();
+    let env_allows = bdb::builds_on_app_servers(&state.pool, resource.environment_id)
+        .await
+        .map_err(db_err)?;
+    let (k, v) = kubeify_core::deploy::build::BUILDER_LABEL;
+    let candidates: Vec<BuilderCandidate> = servers
+        .iter()
+        .map(|s| {
+            let facts = s.facts.clone().unwrap_or_default();
+            let labels: BTreeMap<String, String> =
+                serde_json::from_value(s.labels.clone()).unwrap_or_default();
+            BuilderCandidate {
+                id: s.id.as_uuid(),
+                ready: s.status == ServerStatus::Online && facts["docker"]["state"] == "running",
+                builder_label: labels.get(k).is_some_and(|x| x == v),
+                running_builds: u32::try_from(busy.get(&s.id).copied().unwrap_or(0))
+                    .unwrap_or(u32::MAX),
+            }
+        })
+        .collect();
+    pick_builder(
+        &candidates,
+        spec.build.server_id,
+        app_server.as_uuid(),
+        spec.build.allow_app_server || env_allows,
+    )
+    .map(ServerId::from_uuid)
+    .map_err(fail)
+}
+
+fn dispatch_opts(d: &Deployment, what: &str, timeout: Duration) -> DispatchOptions {
+    DispatchOptions {
+        deliver_within: Duration::from_secs(120),
+        timeout: Some(timeout),
+        idempotency_key: Some(format!("deploy:{}:{what}", d.id)),
+        requested_by: format!("deployment:{}", d.id),
+    }
+}
+
+fn failure(o: &crate::agents::commands::CommandOutcome) -> (String, String) {
+    (
+        o.error_code
+            .clone()
+            .unwrap_or_else(|| o.state.as_str().to_owned()),
+        o.error_message
+            .clone()
+            .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str())),
+    )
+}
+
+/// Resolves a Git source's ref to a commit on a build server (and reads
+/// the first existing file of `read_any`). Host keys seen for the first
+/// time are recorded.
+pub async fn resolve(
+    state: &AppState,
+    resource: &Resource,
+    server: ServerId,
+    url: &str,
+    git_ref: &str,
+    read_any: Vec<String>,
+    idempotency: Option<String>,
+) -> Result<pb::GitResolved, (String, String)> {
+    let hub = state
+        .agents
+        .as_ref()
+        .ok_or_else(|| ("deploy_failed".to_owned(), "agents are disabled".to_owned()))?;
+    let source = git::source_spec(state, resource.org_id, resource.id, url, git_ref, None)
+        .await
+        .map_err(|e| ("git_source_invalid".to_owned(), e.to_string()))?;
+    let cmd = AgentCommand::GitResolve(Box::new(pb::GitResolve {
+        source: Some(source),
+        read_any,
+    }));
+    let opts = DispatchOptions {
+        deliver_within: Duration::from_secs(30),
+        timeout: Some(state.config.deploy.git_timeout),
+        idempotency_key: idempotency,
+        requested_by: format!("resource:{}", resource.id),
+    };
+    let out = hub
+        .run(server, &cmd, &opts)
+        .await
+        .map_err(|e| ("build_server_unavailable".to_owned(), e.to_string()))?;
+    let r = match (&out.state, &out.output) {
+        (CommandState::Succeeded, Some(CommandOutput::GitResolved(r))) => (**r).clone(),
+        _ => return Err(failure(&out)),
+    };
+    match git::after_fetch(
+        state,
+        resource.org_id,
+        Some(resource.id),
+        url,
+        &r.host_keys,
+        r.host_keys_scanned,
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(r),
+        Ok(Err(p)) => Err((p.code.to_owned(), p.message)),
+        Err(e) => Err(("deploy_failed".to_owned(), e.to_string())),
+    }
+}
+
+/// What the build stage produced.
+struct Prepared {
+    commit: Option<String>,
+    stack: Option<ComposeStack>,
+    compose_path: Option<String>,
+}
+
+/// One image to build.
+struct ToBuild {
+    component: String,
+    dockerfile: String,
+    context: String,
+    args: BTreeMap<String, String>,
+    target: String,
+}
+
+/// Runs the build stage. `Ok(Err(end))` ends the deployment.
+#[allow(clippy::too_many_lines)]
+pub async fn run(
+    state: &AppState,
+    hub: &AgentHub,
+    resource: &Resource,
+    d: &mut Deployment,
+    stages: &mut Value,
+    ctx: &JobContext,
+) -> Result<Result<(), End>, JobError> {
+    let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
+    let Some(source) = spec.source.clone() else {
+        return Err(JobError::permanent("the deployment has no source"));
+    };
+    let secrets_ct = d
+        .secrets_ciphertext
+        .clone()
+        .ok_or_else(|| JobError::permanent("the deployment has no snapshot"))?;
+    let mut bundle =
+        snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, &secrets_ct)
+            .await
+            .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+    set_stage(stages, Stage::Queued, StageState::Succeeded, None);
+    set_stage(
+        stages,
+        Stage::Build,
+        StageState::Running,
+        Some("choosing a build server"),
+    );
+    db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
+    let fail = |code: String, msg: String| Ok(Err(End::failed(&code, msg, true)));
+
+    // Where.
+    let builder = match choose_builder(state, resource, &spec, d.server_id).await {
+        Ok(b) => b,
+        Err((c, m)) => return fail(c, m),
+    };
+    bdb::set_deployment_build(&state.pool, d.id, None, Some(builder), None).await?;
+    let builder_name = servers_db::get_server(&state.pool, builder)
+        .await?
+        .map_or_else(|| builder.to_string(), |s| s.name);
+    if ctx.attempt() == 1 {
+        log(
+            state,
+            d.id,
+            "system",
+            &format!("building on server {builder_name}"),
+        )
+        .await;
+    }
+
+    // What: the repository and, for compose, the stack.
+    let git = source.git().map(|(u, r)| (u.to_owned(), r.to_owned()));
+    if let Some((url, _)) = &git
+        && GitUrl::parse(url).is_err()
+    {
+        return fail(
+            "git_url_invalid".into(),
+            format!("'{url}' is not a supported Git URL"),
+        );
+    }
+    let mut prepared = Prepared {
+        commit: None,
+        stack: None,
+        compose_path: None,
+    };
+    if let Source::Compose(c) = &source {
+        let (text, path) = match (&c.inline, &git) {
+            (Some(t), _) => (t.clone(), String::new()),
+            (None, Some((url, git_ref))) => {
+                set_stage(
+                    stages,
+                    Stage::Build,
+                    StageState::Running,
+                    Some("reading the compose file"),
+                );
+                db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages)
+                    .await?;
+                let read: Vec<String> = match &c.path {
+                    Some(p) => vec![p.clone()],
+                    None => COMPOSE_FILE_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+                };
+                let r = match resolve(
+                    state,
+                    resource,
+                    builder,
+                    url,
+                    git_ref,
+                    read.clone(),
+                    Some(format!("deploy:{}:resolve", d.id)),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err((c, m)) => return fail(c, m),
+                };
+                if r.file_path.is_empty() {
+                    return fail(
+                        "compose_file_missing".into(),
+                        format!(
+                            "none of {} exists in the repository at {}",
+                            read.join(", "),
+                            r.commit
+                        ),
+                    );
+                }
+                prepared.commit = Some(r.commit.clone());
+                log(
+                    state,
+                    d.id,
+                    "system",
+                    &format!("read {} at {}", r.file_path, r.commit),
+                )
+                .await;
+                (
+                    String::from_utf8_lossy(&r.file_content).into_owned(),
+                    r.file_path,
+                )
+            }
+            (None, None) => {
+                return fail(
+                    "compose_invalid".into(),
+                    "the compose source has no file".into(),
+                );
+            }
+        };
+        let parsed = parse_compose(
+            state,
+            resource,
+            &text,
+            &path,
+            git.is_some(),
+            interpolation_vars(&bundle),
+        )
+        .await
+        .map_err(|e| JobError::retryable(e.to_string()))?;
+        match parsed {
+            Ok(stack) => {
+                for v in &stack.unknown_variables {
+                    log(
+                        state,
+                        d.id,
+                        "system",
+                        &format!("warning: ${{{v}}} is not defined; it was left empty"),
+                    )
+                    .await;
+                }
+                for name in c.services.keys() {
+                    if !stack.services.iter().any(|s| &s.name == name) {
+                        log(state, d.id, "system", &format!("warning: settings for '{name}', which the compose file does not define")).await;
+                    }
+                }
+                prepared.stack = Some(stack);
+                prepared.compose_path = Some(path);
+            }
+            Err(errors) => {
+                let msg = errors
+                    .iter()
+                    .take(5)
+                    .map(|e| format!("{}: {}", e.field, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                for e in &errors {
+                    log(
+                        state,
+                        d.id,
+                        "system",
+                        &format!("{} ({}): {}", e.field, e.code, e.message),
+                    )
+                    .await;
+                }
+                return fail("compose_invalid".into(), msg);
+            }
+        }
+    }
+
+    // Images to build.
+    let mut builds: Vec<ToBuild> = Vec::new();
+    let non_secret_args: BTreeMap<String, String> = bundle
+        .build_env
+        .iter()
+        .filter(|(k, _)| !bundle.build_secret.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(b) = source.dockerfile_build() {
+        let mut args = non_secret_args.clone();
+        args.extend(b.build_args.clone());
+        builds.push(ToBuild {
+            component: String::new(),
+            dockerfile: b.dockerfile.to_owned(),
+            context: b.context.to_owned(),
+            args,
+            target: b.target.unwrap_or_default().to_owned(),
+        });
+    }
+    if let Some(stack) = &prepared.stack {
+        for s in stack.built() {
+            if let Some(b) = &s.build {
+                let mut args = non_secret_args.clone();
+                args.extend(b.args.clone());
+                builds.push(ToBuild {
+                    component: s.name.clone(),
+                    dockerfile: b.dockerfile.clone(),
+                    context: b.context.clone(),
+                    args,
+                    target: b.target.clone().unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    let mut built: Vec<Value> = Vec::new();
+    let mut pinned_by_component: BTreeMap<String, String> = BTreeMap::new();
+    if builds.is_empty() {
+        set_stage(
+            stages,
+            Stage::Build,
+            StageState::Succeeded,
+            Some("nothing to build"),
+        );
+        set_stage(stages, Stage::Push, StageState::Skipped, None);
+    } else {
+        let Some((url, git_ref)) = git.clone() else {
+            return fail(
+                "compose_build_needs_repository".into(),
+                "building needs a repository".into(),
+            );
+        };
+        // Garbage collection must not run while we push.
+        for _ in 0..120 {
+            if !bdb::registry_gc_running(&state.pool).await? {
+                break;
+            }
+            set_stage(
+                stages,
+                Stage::Build,
+                StageState::Running,
+                Some("waiting for registry garbage collection"),
+            );
+            db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        set_stage(
+            stages,
+            Stage::Build,
+            StageState::Running,
+            Some("preparing the registry"),
+        );
+        db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
+        let target = match registry::push_target(state, resource.org_id).await {
+            Ok(t) => t,
+            Err(e) => return fail("registry_unavailable".into(), e.to_string()),
+        };
+        let tag = d.id.as_uuid().simple().to_string();
+        let repos: Vec<String> = builds
+            .iter()
+            .map(|b| target.repository(resource.org_id, resource.id, &b.component))
+            .collect();
+        let timeout = Duration::from_secs(u64::from(spec.build.timeout_seconds));
+        let reg = if target.kind == "managed" {
+            let token = registry::token(
+                state,
+                &repos
+                    .iter()
+                    .map(|r| registry::Access {
+                        repository: r.clone(),
+                        actions: vec!["pull", "push"],
+                    })
+                    .collect::<Vec<_>>(),
+                timeout + Duration::from_secs(1800),
+            )
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+            pb::BuildRegistry {
+                address: target.address.clone(),
+                username: String::new(),
+                password: String::new(),
+                token: token.as_str().to_owned(),
+                ca_pem: target.ca_pem.clone(),
+            }
+        } else {
+            pb::BuildRegistry {
+                address: target.address.clone(),
+                username: target.username.clone(),
+                password: target.password.as_str().to_owned(),
+                token: String::new(),
+                ca_pem: Vec::new(),
+            }
+        };
+        let commit = prepared.commit.clone();
+        let src = git::source_spec(
+            state,
+            resource.org_id,
+            resource.id,
+            &url,
+            &git_ref,
+            commit.as_deref(),
+        )
+        .await
+        .map_err(|e| JobError::permanent(e.to_string()))?;
+        let cache_key = (spec.build.cache_mb > 0).then(|| {
+            format!(
+                "{}/{}",
+                resource.id.as_uuid().simple(),
+                &hex::encode(Sha256::digest(git_ref.as_bytes()))[..16]
+            )
+        });
+        let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
+            build_id: d.id.as_uuid().simple().to_string(),
+            resource_id: resource.id.to_string(),
+            source: Some(src),
+            images: builds
+                .iter()
+                .zip(&repos)
+                .map(|(b, repo)| pb::BuildImageSpec {
+                    component: b.component.clone(),
+                    dockerfile: b.dockerfile.clone(),
+                    context: b.context.clone(),
+                    build_args: b.args.clone().into_iter().collect(),
+                    target: b.target.clone(),
+                    push_ref: format!("{}/{repo}:{tag}", target.address),
+                })
+                .collect(),
+            secrets: bundle
+                .build_secret
+                .iter()
+                .filter_map(|k| bundle.build_env.get(k).map(|v| (k.clone(), v.clone())))
+                .collect(),
+            platforms: spec.build.platforms.clone(),
+            registry: Some(reg),
+            cache_key: cache_key.unwrap_or_default(),
+            cache_max_bytes: u64::from(spec.build.cache_mb) * 1024 * 1024,
+            buildkit_image: state.config.deploy.buildkit_image.clone(),
+            builder_keep_bytes: state.config.deploy.builder_cache_bytes,
+        }));
+        set_stage(
+            stages,
+            Stage::Build,
+            StageState::Running,
+            Some(&format!("building on {builder_name}")),
+        );
+        db::set_deployment_state(&state.pool, d.id, DeploymentState::Building, stages).await?;
+        let rec = hub
+            .dispatch(
+                builder,
+                &cmd,
+                &dispatch_opts(d, "build", timeout + Duration::from_secs(300)),
+            )
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        db::set_deployment_command(&state.pool, d.id, rec.id).await?;
+        let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Build).await?;
+        let result = match (&out.state, &out.output) {
+            (CommandState::Succeeded, Some(CommandOutput::BuildImage(r))) => (**r).clone(),
+            (CommandState::Cancelled, _) => {
+                let (c, m) = failure(&out);
+                return Ok(Err(End::cancelled(&c, m)));
+            }
+            _ => {
+                let (c, m) = failure(&out);
+                return fail(c, m);
+            }
+        };
+        match git::after_fetch(
+            state,
+            resource.org_id,
+            Some(resource.id),
+            &url,
+            &result.host_keys,
+            result.host_keys_scanned,
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(p)) => return fail(p.code.to_owned(), p.message),
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        }
+        prepared.commit = Some(result.commit.clone());
+        for img in &result.images {
+            let repo = target.repository(resource.org_id, resource.id, &img.component);
+            built.push(json!({
+                "component": img.component, "registry": target.kind, "address": target.address,
+                "repository": repo, "tag": tag, "digest": img.digest, "pinned": img.pinned,
+            }));
+            pinned_by_component.insert(img.component.clone(), img.pinned.clone());
+        }
+        set_stage(stages, Stage::Build, StageState::Succeeded, None);
+        set_stage(
+            stages,
+            Stage::Push,
+            StageState::Succeeded,
+            Some(&format!(
+                "{} image(s) to the {} registry ({} of {} steps cached)",
+                result.images.len(),
+                target.kind,
+                result.cached_steps,
+                result.total_steps
+            )),
+        );
+    }
+    bdb::set_deployment_build(
+        &state.pool,
+        d.id,
+        prepared.commit.as_deref(),
+        None,
+        (!built.is_empty()).then_some(&Value::Array(built.clone())),
+    )
+    .await?;
+
+    // Pin into the snapshot.
+    let mut config = d.config.clone();
+    config["commit"] = prepared.commit.clone().map_or(Value::Null, Value::String);
+    config["build"] = json!({"server_id": builder.as_uuid(), "images": built});
+    let image_digest = if let Some(stack) = &prepared.stack {
+        let mut services = Vec::new();
+        bundle.services.clear();
+        for s in &stack.services {
+            let image = if s.build.is_some() {
+                pinned_by_component.get(&s.name).cloned()
+            } else {
+                s.image.clone()
+            };
+            let env: BTreeMap<String, String> = s
+                .environment
+                .iter()
+                .map(|e| (e.name.clone(), e.value.clone()))
+                .collect();
+            bundle.services.insert(
+                s.name.clone(),
+                ServiceEnv {
+                    env,
+                    secret_env: s
+                        .environment
+                        .iter()
+                        .filter(|e| e.secret)
+                        .map(|e| e.name.clone())
+                        .collect(),
+                },
+            );
+            services.push(json!({
+                "name": s.name,
+                "image": image,
+                "built": s.build.is_some(),
+                "spec": s.spec,
+                "depends_on": s.depends_on,
+                "cap_add": s.cap_add,
+                "cap_drop": s.cap_drop,
+                "read_only": s.read_only,
+                "init": s.init,
+                "environment": s.environment.iter().map(|e| json!({
+                    "name": e.name, "secret": e.secret,
+                    "value": if e.secret { Value::Null } else { Value::String(e.value.clone()) },
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        config["compose"] = json!({
+            "file": prepared.compose_path,
+            "services": services,
+            "volumes": stack.volumes,
+        });
+        // Pulled services are pinned on the app server before any rollout.
+        pin_compose_images(state, hub, d, &mut config, stages, ctx).await?
+    } else {
+        match pinned_by_component.get("") {
+            Some(p) => Ok(p.clone()),
+            None => Err((
+                "build_failed".to_owned(),
+                "the build pushed no image".to_owned(),
+            )),
+        }
+    };
+    let image_digest = match image_digest {
+        Ok(i) => i,
+        Err((c, m)) => return fail(c, m),
+    };
+    config["image_digest"] = Value::String(image_digest.clone());
+    let hash = snapshot::hash_config(&config);
+    let sealed = snapshot::seal_bundle(&state.keyring, resource.org_id, resource.id, &bundle)
+        .await
+        .map_err(|e| JobError::permanent(e.to_string()))?;
+    db::set_deployment_snapshot(&state.pool, d.id, &image_digest, &config, &hash, &sealed).await?;
+    log(
+        state,
+        d.id,
+        "system",
+        &format!(
+            "pinned {image_digest}{}",
+            prepared
+                .commit
+                .as_ref()
+                .map(|c| format!(" (commit {c})"))
+                .unwrap_or_default()
+        ),
+    )
+    .await;
+    d.image_digest = Some(image_digest);
+    d.config = config;
+    d.config_hash = hash;
+    d.secrets_ciphertext = Some(sealed);
+    Ok(Ok(()))
+}
+
+/// Pins the pulled images of a compose stack on the app server. Returns
+/// the first service's image (the deployment's `image_digest`).
+async fn pin_compose_images(
+    state: &AppState,
+    hub: &AgentHub,
+    d: &Deployment,
+    config: &mut Value,
+    stages: &mut Value,
+    ctx: &JobContext,
+) -> Result<Result<String, (String, String)>, JobError> {
+    let Some(services) = config["compose"]["services"].as_array_mut() else {
+        return Ok(Err(("compose_invalid".into(), "no services".into())));
+    };
+    for svc in services.iter_mut() {
+        if svc["built"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(image) = svc["image"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if ImageRef::parse(&image).is_ok_and(|r| r.is_pinned()) {
+            continue;
+        }
+        let name = svc["name"].as_str().unwrap_or_default().to_owned();
+        let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
+            image: image.clone(),
+            auth: None,
+        }));
+        let rec = hub
+            .dispatch(
+                d.server_id,
+                &cmd,
+                &dispatch_opts(
+                    d,
+                    &format!("pull:{name}"),
+                    state.config.deploy.rollout_timeout,
+                ),
+            )
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Rollout).await?;
+        match (&out.state, &out.output) {
+            (CommandState::Succeeded, Some(CommandOutput::DockerPulledImage(p))) => {
+                svc["image"] = Value::String(p.pinned.clone());
+            }
+            _ => return Ok(Err(failure(&out))),
+        }
+    }
+    Ok(services
+        .first()
+        .and_then(|s| s["image"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| ("compose_invalid".to_owned(), "no services".to_owned())))
+}
+
+/// Pull credentials for an image of a deployment: the managed registry
+/// (token), the org's external registry, or the resource's own
+/// credentials.
+pub async fn pull_auth(
+    state: &AppState,
+    resource: &Resource,
+    image: &str,
+    own: Option<pb::RegistryAuth>,
+) -> Result<Option<pb::RegistryAuth>, CoreError> {
+    if let Some(a) = registry::pull_auth(state, image).await? {
+        return Ok(Some(a));
+    }
+    if let (Ok(r), Some(org)) = (
+        ImageRef::parse(image),
+        bdb::org_registry(&state.pool, resource.org_id).await?,
+    ) && org.mode == "external"
+        && let (Some(url), Some(user), Some(ct)) = (
+            &org.external_url,
+            &org.external_username,
+            &org.credentials_ciphertext,
+        )
+        && url.split('/').next() == Some(r.registry())
+    {
+        let pw = state
+            .keyring
+            .decrypt_str(&registry::external_context(resource.org_id), ct)
+            .await
+            .map_err(CoreError::from)?;
+        return Ok(Some(pb::RegistryAuth {
+            server: r.registry().to_owned(),
+            username: user.clone(),
+            password: pw.expose().to_owned(),
+            registry_token: String::new(),
+            ca_pem: Vec::new(),
+        }));
+    }
+    Ok(own)
+}
+
+/// Allocates host ports for a stack's published service ports (kept when
+/// unchanged) on `server`.
+pub async fn sync_compose_ports(
+    state: &AppState,
+    resource: &Resource,
+    server: ServerId,
+    services: &[Value],
+) -> Result<Result<(), String>, kubeify_db::DbError> {
+    use kubeify_core::deploy::ports::{self as core_ports, PortAllocError};
+    let mut wanted: Vec<(String, String, u16, Option<u16>)> = Vec::new();
+    for s in services {
+        let name = s["name"].as_str().unwrap_or_default().to_owned();
+        let Ok(spec) = serde_json::from_value::<ResourceSpec>(s["spec"].clone()) else {
+            continue;
+        };
+        for (cp, proto, host) in spec.published() {
+            wanted.push((name.clone(), proto.to_owned(), cp, host));
+        }
+    }
+    let mut tx = state.pool.begin().await?;
+    db::lock_server_ports(&mut tx, server).await?;
+    let current = bdb::component_ports(&mut *tx, resource.id).await?;
+    for c in &current {
+        let keep = wanted.iter().any(|(n, p, cp, h)| {
+            *n == c.component
+                && *p == c.protocol
+                && i32::from(*cp) == c.container_port
+                && h.is_none_or(|h| i32::from(h) == c.host_port)
+        });
+        if !keep {
+            bdb::release_component_port(
+                &mut tx,
+                resource.id,
+                &c.component,
+                &c.protocol,
+                c.container_port,
+            )
+            .await?;
+        }
+    }
+    let current = bdb::component_ports(&mut *tx, resource.id).await?;
+    let (start, end) = db::port_range(&mut *tx, server).await?.unwrap_or((
+        i32::from(core_ports::DEFAULT_RANGE.0),
+        i32::from(core_ports::DEFAULT_RANGE.1),
+    ));
+    let mut taken: BTreeSet<(String, u16)> = db::server_ports(&mut *tx, server)
+        .await?
+        .iter()
+        .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
+        .collect();
+    for (name, proto, cp, host) in wanted {
+        if current.iter().any(|c| {
+            c.component == name && c.protocol == proto && c.container_port == i32::from(cp)
+        }) {
+            continue;
+        }
+        let same: BTreeSet<u16> = taken
+            .iter()
+            .filter(|(p, _)| *p == proto)
+            .map(|(_, x)| *x)
+            .collect();
+        let port = match host {
+            Some(h) => core_ports::check_explicit(h, &same).map(|()| h),
+            None => core_ports::pick(
+                u16::try_from(start).unwrap_or(core_ports::DEFAULT_RANGE.0),
+                u16::try_from(end).unwrap_or(core_ports::DEFAULT_RANGE.1),
+                &same,
+            ),
+        };
+        let port = match port {
+            Ok(p) => p,
+            Err(PortAllocError::Taken(p)) => {
+                return Ok(Err(format!(
+                    "host port {p}/{proto} ({name}) is already in use on this server"
+                )));
+            }
+            Err(e) => return Ok(Err(format!("{name}: {e}"))),
+        };
+        let r = bdb::allocate_component_port(
+            &mut tx,
+            server,
+            resource.id,
+            &bdb::ComponentPort {
+                component: name.clone(),
+                protocol: proto.clone(),
+                container_port: i32::from(cp),
+                host_port: i32::from(port),
+            },
+        )
+        .await;
+        if let Err(e) = r {
+            if e.unique_violation().is_some() {
+                return Ok(Err(format!(
+                    "host port {port}/{proto} is already in use on this server"
+                )));
+            }
+            return Err(e);
+        }
+        taken.insert((proto, port));
+    }
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+/// The workload of one compose service.
+#[allow(clippy::too_many_arguments)]
+fn service_workload(
+    resource: &Resource,
+    d: &Deployment,
+    svc: &Value,
+    spec: &ResourceSpec,
+    bundle: &SecretBundle,
+    image: &str,
+    ports: &[bdb::ComponentPort],
+    replicas: u32,
+) -> pb::Workload {
+    let name = svc["name"].as_str().unwrap_or_default().to_owned();
+    let mut merged = SecretBundle::default();
+    merged.env.clone_from(&bundle.env);
+    merged.secret_env.clone_from(&bundle.secret_env);
+    if let Some(own) = bundle.services.get(&name) {
+        for (k, v) in &own.env {
+            merged.env.insert(k.clone(), v.clone());
+            merged.secret_env.retain(|x| x != k);
+        }
+        merged.secret_env.extend(own.secret_env.iter().cloned());
+    }
+    let mut w = super::workload(resource, d, spec, &merged, image);
+    w.component.clone_from(&name);
+    w.replicas = replicas;
+    w.ports = spec
+        .ports
+        .iter()
+        .map(|p| pb::PortMapping {
+            container_port: u32::from(p.container_port),
+            protocol: p.protocol.clone(),
+            host_port: ports
+                .iter()
+                .find(|a| {
+                    a.component == name
+                        && a.protocol == p.protocol
+                        && a.container_port == i32::from(p.container_port)
+                })
+                .and_then(|a| u32::try_from(a.host_port).ok())
+                .filter(|_| p.publish.is_some())
+                .unwrap_or(0),
+        })
+        .collect();
+    w.volumes = spec
+        .volumes
+        .iter()
+        .map(|v| pb::VolumeSpec {
+            name: naming::private_volume(resource.id.as_uuid(), &v.name),
+            path: v.path.clone(),
+            read_only: v.read_only,
+            labels: [
+                (naming::LABEL_RESOURCE.to_owned(), resource.id.to_string()),
+                (
+                    naming::LABEL_ENVIRONMENT.to_owned(),
+                    resource.environment_id.to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        })
+        .collect();
+    w.files = Vec::new();
+    w.aliases = vec![format!("{}-{}", resource.slug, name.replace('_', "-"))];
+    w.extra_networks = vec![pb::NetworkAttachment {
+        name: naming::stack_network(resource.id.as_uuid()),
+        aliases: vec![name.clone()],
+    }];
+    w.cap_add = str_list(&svc["cap_add"]);
+    w.cap_drop = str_list(&svc["cap_drop"]);
+    w.read_only = svc["read_only"].as_bool().unwrap_or(false);
+    w.init = svc["init"].as_bool().unwrap_or(false);
+    w
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rolls a compose release out service by service (dependency order),
+/// then scales services the new release no longer defines to zero.
+#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the deploy job's context (state, hub, resource, deployment, stages, job, trigger, secrets)"
+)]
+pub async fn rollout_compose(
+    state: &AppState,
+    hub: &AgentHub,
+    resource: &Resource,
+    d: &Deployment,
+    stages: &mut Value,
+    ctx: &JobContext,
+    trigger: Trigger,
+    bundle: &SecretBundle,
+) -> Result<End, JobError> {
+    let services: Vec<Value> = d.config["compose"]["services"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if services.is_empty() {
+        return Ok(End::failed(
+            "compose_invalid",
+            "the release has no services",
+            true,
+        ));
+    }
+    if trigger.creates_release() {
+        match sync_compose_ports(state, resource, d.server_id, &services).await? {
+            Ok(()) => {}
+            Err(m) => return Ok(End::failed("port_conflict", m, true)),
+        }
+    }
+    let ports = bdb::component_ports(&state.pool, resource.id).await?;
+    let policy = super::policy::effective(
+        &state.pool,
+        resource.org_id,
+        resource.project_id,
+        resource.environment_id,
+    )
+    .await?;
+    let edge = super::edge_settings(&state.config.deploy);
+    let timeout = state.config.deploy.rollout_timeout;
+    let mut done: Vec<String> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let stopping = d.replicas == 0;
+    let n = services.len();
+    for (i, svc) in services.iter().enumerate() {
+        let name = svc["name"].as_str().unwrap_or_default().to_owned();
+        let spec: ResourceSpec = serde_json::from_value(svc["spec"].clone())
+            .map_err(|e| JobError::permanent(format!("service {name}: {e}")))?;
+        let violations = kubeify_core::deploy::policy::check(&policy, &spec);
+        if let Some(v) = violations.first() {
+            return Ok(End::failed(
+                &format!("policy_violation:{}", v.rule),
+                format!("service {name}: {}", super::policy::summarize(&violations)),
+                done.is_empty(),
+            ));
+        }
+        let Some(image) = svc["image"].as_str().map(str::to_owned) else {
+            return Ok(End::failed(
+                "compose_invalid",
+                format!("service {name} has no pinned image"),
+                done.is_empty(),
+            ));
+        };
+        let auth = pull_auth(state, resource, &image, None)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        let replicas = if stopping { 0 } else { spec.replicas };
+        let workload = service_workload(resource, d, svc, &spec, bundle, &image, &ports, replicas);
+        let cmd = AgentCommand::DockerRollout(Box::new(pb::DockerRollout {
+            workload: Some(workload),
+            recreate: !matches!(trigger, Trigger::Scale | Trigger::Start),
+            edge: Some(edge.clone()),
+            registry_auth: auth,
+            run_hooks: false,
+        }));
+        let detail = format!("service {name} ({}/{n})", i + 1);
+        set_stage(stages, Stage::RollOut, StageState::Running, Some(&detail));
+        db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, stages).await?;
+        log(state, d.id, "system", &format!("rolling out {detail}")).await;
+        let rec = hub
+            .dispatch(
+                d.server_id,
+                &cmd,
+                &dispatch_opts(d, &format!("rollout:{name}"), timeout),
+            )
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        db::set_deployment_command(&state.pool, d.id, rec.id).await?;
+        let out = relay(state, hub, d, stages, rec.id, ctx, Relay::Rollout).await?;
+        let r = match &out.output {
+            Some(CommandOutput::DockerRollout(r)) => Some(super::job::rollout_json(r)),
+            _ => None,
+        };
+        results.push(json!({"service": name, "result": r}));
+        match out.state {
+            CommandState::Succeeded => done.push(name),
+            CommandState::Cancelled => {
+                let (c, m) = failure(&out);
+                let mut end = End::cancelled(&c, m);
+                end.kept_previous = done.is_empty();
+                end.result = Some(json!({"services": results}));
+                return Ok(end);
+            }
+            _ => {
+                let (c, m) = failure(&out);
+                let msg = if done.is_empty() {
+                    format!("service {name}: {m}")
+                } else {
+                    format!("service {name}: {m} (already updated: {})", done.join(", "))
+                };
+                let mut end = End::failed(&c, msg, done.is_empty());
+                end.result = Some(json!({"services": results}));
+                return Ok(end);
+            }
+        }
+    }
+    // Services the previous release ran that this one does not define.
+    if trigger.creates_release()
+        && let Some(prev) = resource.current_deployment_id
+        && prev != d.id
+        && let Some(prev) = db::get_deployment(&state.pool, prev).await?
+    {
+        let current: BTreeSet<&str> = services.iter().filter_map(|s| s["name"].as_str()).collect();
+        for old in prev.config["compose"]["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = old["name"].as_str() else {
+                continue;
+            };
+            if current.contains(name) {
+                continue;
+            }
+            let Ok(spec) = serde_json::from_value::<ResourceSpec>(old["spec"].clone()) else {
+                continue;
+            };
+            let image = old["image"].as_str().unwrap_or_default().to_owned();
+            let workload = service_workload(resource, &prev, old, &spec, bundle, &image, &[], 0);
+            let cmd = AgentCommand::DockerRollout(Box::new(pb::DockerRollout {
+                workload: Some(workload),
+                recreate: true,
+                edge: Some(edge.clone()),
+                registry_auth: None,
+                run_hooks: false,
+            }));
+            log(
+                state,
+                d.id,
+                "system",
+                &format!("removing service {name} (no longer in the compose file)"),
+            )
+            .await;
+            if let Ok(rec) = hub
+                .dispatch(
+                    d.server_id,
+                    &cmd,
+                    &dispatch_opts(d, &format!("remove:{name}"), timeout),
+                )
+                .await
+            {
+                let _ = relay(state, hub, d, stages, rec.id, ctx, Relay::Rollout).await;
+            }
+        }
+    }
+    Ok(End {
+        state: DeploymentState::Succeeded,
+        code: None,
+        message: None,
+        kept_previous: false,
+        result: Some(json!({"services": results})),
+    })
+}
+
+/// The repository a source fetches, for API views (`None` for images and
+/// inline compose files).
+#[must_use]
+pub fn repository_of(spec: &ResourceSpec) -> Option<(String, String)> {
+    spec.source
+        .as_ref()
+        .and_then(Source::git)
+        .map(|(u, r)| (u.to_owned(), r.to_owned()))
+}
+
+/// Whether the source is a GitHub App repository (reserved).
+#[must_use]
+pub fn is_github(spec: &ResourceSpec) -> bool {
+    matches!(
+        &spec.source,
+        Some(Source::Dockerfile(
+            kubeify_core::deploy::spec::DockerfileSource {
+                repository: Repository::Github(_),
+                ..
+            }
+        ))
+    )
+}

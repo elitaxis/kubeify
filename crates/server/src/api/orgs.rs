@@ -140,8 +140,16 @@ async fn change_default_org(
             e.into()
         }
     })?;
-    if !moved {
-        return Ok(None);
+    match moved {
+        tenancy::SetDefaultOrg::Changed => {}
+        tenancy::SetDefaultOrg::NoSuchOrg => return Ok(None),
+        tenancy::SetDefaultOrg::ChangedConcurrently => {
+            return Err(CoreError::Conflict(
+                "the default organization was changed at the same time; reload and try again"
+                    .to_owned(),
+            )
+            .into());
+        }
     }
     let org = tenancy::get_org(&mut *conn, next)
         .await?
