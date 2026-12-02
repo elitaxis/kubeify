@@ -9,13 +9,17 @@
 # the images from a temporary loopback registry on the server and installs
 # the control plane with install.sh. Then, through the API:
 #   - a throwaway bare Git repository is served over SSH from a container on
-#     the server, bound to the server's MESH address only (no external Git
-#     hosting);
+#     the server, bound to the docker0 gateway address only (no external Git
+#     hosting; a Git server on the mesh address is refused, checked too);
 #   - a Dockerfile app from that repository: deploy key, connection check
 #     (host key recorded on first use), build with a build argument, a build
 #     secret and a target stage, push to the Kubeify-managed registry (which
 #     must listen on the mesh address only: `ss -lntp`), deploy by digest,
 #     reachable from this machine;
+#   - the host firewall keeps app replicas off the mesh (registry, control
+#     endpoint) while the host itself and builds reach the registry;
+#   - a build context that links out of the checkout (`ctx -> /cache`) is
+#     refused; builds run on a per-org BuildKit daemon;
 #   - rebuild served from the cache; rollback without a rebuild;
 #   - a compose stack from the same repository (a built and a pulled service
 #     that talk by name);
@@ -120,6 +124,13 @@ services:
       interval: 2s
       retries: 20
 EOF
+  # A build context that escapes the checkout (refused).
+  ln -s /cache ctx
+  cat >Dockerfile.leak <<EOF
+FROM $BUSYBOX
+COPY . /leak
+RUN find /leak | head -50
+EOF
   git add .
   git commit -q -m app
 )
@@ -202,12 +213,16 @@ MESH=$(mesh_ip)
 echo "mesh address: $MESH"
 ORG=$(api GET /orgs | py "print((d['items'] if isinstance(d, dict) else d)[0]['id'])")
 
-say "a throwaway Git server on the server's mesh address ($MESH:2222)"
-on "docker pull -q $ALPINE >/dev/null && docker create --name kubeify-test-gitsrv -p $MESH:2222:2222 $ALPINE sh -c \"apk add --no-cache openssh-server git >/dev/null && ssh-keygen -A >/dev/null && adduser -D -s /bin/sh git && sed -i 's/^git:!/git:*/' /etc/shadow && mkdir -p /home/git/.ssh && touch /home/git/.ssh/authorized_keys && chmod 700 /home/git/.ssh && chmod 600 /home/git/.ssh/authorized_keys && chown -R git:git /home/git /srv/app.git && exec /usr/sbin/sshd -D -e -p 2222 -o PasswordAuthentication=no\" >/dev/null && docker cp $R/app.git kubeify-test-gitsrv:/srv/app.git && docker start kubeify-test-gitsrv >/dev/null"
+# Git servers on the private mesh are refused unless an admin allows them
+# (deploy.allowed_internal_hosts); this one listens on the docker0 gateway.
+GW=$(on "docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'")
+[ -n "$GW" ] || fail "no docker0 gateway address"
+say "a throwaway Git server on the docker0 gateway ($GW:2222)"
+on "docker pull -q $ALPINE >/dev/null && docker create --name kubeify-test-gitsrv -p $GW:2222:2222 $ALPINE sh -c \"apk add --no-cache openssh-server git >/dev/null && ssh-keygen -A >/dev/null && adduser -D -s /bin/sh git && sed -i 's/^git:!/git:*/' /etc/shadow && mkdir -p /home/git/.ssh && touch /home/git/.ssh/authorized_keys && chmod 700 /home/git/.ssh && chmod 600 /home/git/.ssh/authorized_keys && chown -R git:git /home/git /srv/app.git && exec /usr/sbin/sshd -D -e -p 2222 -o PasswordAuthentication=no\" >/dev/null && docker cp $R/app.git kubeify-test-gitsrv:/srv/app.git && docker start kubeify-test-gitsrv >/dev/null"
 git_up() { on "docker logs kubeify-test-gitsrv 2>&1" | grep -q "Server listening"; }
 wait_for "the Git server" 120 git_up
 add_key() { on "docker exec kubeify-test-gitsrv sh -c 'echo \"$1\" >> /home/git/.ssh/authorized_keys'"; }
-URL="ssh://git@$MESH:2222/srv/app.git"
+URL="ssh://git@$GW:2222/srv/app.git"
 
 say "a Dockerfile app from the repository"
 ENV_ID=$(api POST "/orgs/$ORG/projects" '{"name":"Builds"}' | py "print(d['environments'][0]['id'])")
@@ -245,6 +260,49 @@ if grep -Eq '(0\.0\.0\.0|\[::\]|\*):8447' "$WORK/ss.txt"; then fail "the registr
 if curl -sk -m 5 "https://$PUBLIC_HOST:8447/v2/" >/dev/null 2>&1; then fail "the registry answers on the public address"; fi
 echo "the public address does not answer on 8447"
 api GET /instance/registry | py "print('registry:', d['address'], 'tls until', d['tls_not_after'], 'error', d['last_error'])"
+
+say "workloads never reach the mesh (host firewall); builds push to the registry on it"
+REPLICA=$(on "docker ps -q --filter label=kubeify.resource=$RID --filter label=kubeify.role=replica | head -n 1")
+on "nft list table inet kubeify" | grep "never reach the mesh" | sed 's/^/   /'
+on "nft list table inet kubeify" | grep -q "workloads never reach the mesh" || fail "no mesh guard in the firewall"
+CODE=$(on "curl -sk -m 5 -o /dev/null -w '%{http_code}' https://$MESH:8447/v2/" || true)
+echo "the host reaches the registry on $MESH:8447 (HTTP $CODE)"
+[ "$CODE" = 401 ] || fail "the host cannot reach the registry on the mesh"
+OUT=$(on "docker exec $REPLICA sh -c 'nc -w 3 $GW 2222 </dev/null >/dev/null 2>&1; echo rc=\$?'")
+echo "app replica -> the docker0 gateway $GW:2222 (control): $OUT"
+[ "$OUT" = rc=0 ] || fail "the replica cannot open TCP connections at all ($OUT): the mesh check would prove nothing"
+for target in "$MESH 8447" "$MESH 8445"; do
+  OUT=$(on "docker exec $REPLICA sh -c 'nc -w 3 $target </dev/null >/dev/null 2>&1; echo rc=\$?'")
+  echo "app replica -> $target: $OUT"
+  [ "$OUT" != rc=0 ] || fail "an app replica reached the mesh service $target"
+done
+
+say "a Git server on the mesh address is refused (when saved)"
+csrf=$(awk '$6 ~ /kubeify_csrf$/ {print $7}' "$JAR" | tail -n 1)
+MRES=$(curl -sS --cacert "$WORK/ca.pem" -b "$JAR" -c "$JAR" -X POST -H "Origin: $BASE" -H "X-CSRF-Token: $csrf" \
+  -H 'Content-Type: application/json' -w '\n%{http_code}' \
+  --data "{\"name\":\"Mesh git\",\"slug\":\"meshgit\",\"kind\":\"app\",\"spec\":{\"source\":{\"type\":\"git\",\"url\":\"ssh://git@$MESH:2222/srv/app.git\"},\"build\":{\"allow_app_server\":true}}}" \
+  "$BASE/api/v1/environments/$ENV_ID/resources")
+echo "$MRES" | tail -n 1 | grep -q '^422$' || fail "a mesh Git host was accepted: $MRES"
+echo "$MRES" | grep -q host_not_allowed || fail "a mesh Git host was refused for another reason: $MRES"
+echo "$MRES" | head -n 1 | py "print('refused:', d['errors'][0]['code'], '-', d['errors'][0]['message'])"
+
+say "a build context that links out of the checkout (ctx -> /cache) is refused"
+LRES=$(api POST "/environments/$ENV_ID/resources" "{\"name\":\"Leak\",\"slug\":\"leak\",\"kind\":\"app\",\"spec\":{\"source\":{\"type\":\"dockerfile\",\"repository\":{\"type\":\"git\",\"url\":\"$URL\",\"ref\":\"main\"},\"dockerfile\":\"Dockerfile.leak\",\"context\":\"ctx\"},\"build\":{\"allow_app_server\":true}}}")
+LID=$(printf '%s' "$LRES" | py "print(d['id'])")
+add_key "$(api POST "/resources/$LID/git/deploy-key" '{}' | py "print(d['public_key'])")"
+DL=$(api POST "/resources/$LID/deploy" '{}' | py "print(d['id'])")
+i=0
+while :; do
+  STATE=$(api GET "/deployments/$DL" | py "print(d['deployment']['state'])")
+  case $STATE in succeeded | failed | cancelled) break ;; esac
+  i=$((i + 1)); [ "$i" -lt 600 ] || fail "deployment $DL stuck in $STATE"; sleep 1
+done
+api GET "/deployments/$DL" | py "x = d['deployment']; print('leak build:', x['state'], x['error_code'], x['error_message']); sys.exit(0 if x['state'] == 'failed' and x['error_code'] == 'build_context_outside' else 1)" || fail "the escaping build context was not refused"
+if logs "$DL" | grep -q "/leak/"; then fail "the escaping build context was sent to BuildKit"; fi
+on "docker ps --filter label=kubeify.role=buildkit --format '{{.Names}}'" | tee "$WORK/builders.txt"
+grep -q "^kubeify-buildkitd-" "$WORK/builders.txt" || fail "no per-org BuildKit daemon"
+on "docker volume ls -q --filter label=kubeify.managed=true" | grep -E 'build-cache|buildkit' | sed 's/^/   volume /'
 
 say "deploy #2: same commit, from the build cache"
 D2=$(api POST "/resources/$RID/deploy" '{}' | py "print(d['id'])")

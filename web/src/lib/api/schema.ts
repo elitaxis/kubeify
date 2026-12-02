@@ -4990,6 +4990,11 @@ export interface components {
             /** @description Host name. */
             hostname: string;
             /**
+             * @description Ports something listens on (TCP) or is bound to (UDP); never handed
+             *     out as published host ports.
+             */
+            listening_ports?: components["schemas"]["ListeningPortView"][];
+            /**
              * Format: int64
              * @description Available memory at collection time.
              */
@@ -5388,6 +5393,16 @@ export interface components {
              * @description Memory limit per replica in MiB.
              */
             memory_mb?: number | null;
+        };
+        /** @description A port in use on the host. */
+        ListeningPortView: {
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+            /** @description `tcp` or `udp`. */
+            protocol: string;
         };
         /** @description A log line. */
         LogLineView: {
@@ -7003,7 +7018,10 @@ export interface components {
         ServerFirewallView: {
             /**
              * @description Agents still reach the control plane over the public route (see
-             *     `MeshSettings.control_endpoint_public`).
+             *     `MeshSettings.control_endpoint_public`). Also `true` when this
+             *     control plane runs without the agent subsystem (no master key):
+             *     there is then no mesh control endpoint at all, so "public" is the
+             *     conservative answer rather than a statement that agents connect.
              */
             control_endpoint_public: boolean;
             /**
@@ -7027,7 +7045,10 @@ export interface components {
             applied_revision: number;
             /**
              * @description Agents still reach the control plane over the public route (see
-             *     `MeshSettings.control_endpoint_public`).
+             *     `MeshSettings.control_endpoint_public`). Also `true` when this
+             *     control plane runs without the agent subsystem (no master key):
+             *     there is then no mesh control endpoint at all, so "public" is the
+             *     conservative answer rather than a statement that agents connect.
              */
             control_endpoint_public: boolean;
             /** @description Candidate endpoints reported by the node. */
@@ -8000,6 +8021,7 @@ export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
 export type SchemaLevel = components['schemas']['Level'];
 export type SchemaLimits = components['schemas']['Limits'];
+export type SchemaListeningPortView = components['schemas']['ListeningPortView'];
 export type SchemaLogLineView = components['schemas']['LogLineView'];
 export type SchemaLogPage = components['schemas']['LogPage'];
 export type SchemaLogSettings = components['schemas']['LogSettings'];

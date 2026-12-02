@@ -258,11 +258,13 @@ install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
   host's own mesh address and the services bound to it — the managed
   registry, the control endpoint — are out of reach) and in `forward` (with
   anything leaving through the mesh interface), before Docker's bridges
-  are trusted. Kubeify's labelled system build network (`kubeify-build`,
+  are trusted. The rules match the connection's *original* destination
+  (conntrack): services Docker publishes on the mesh address are DNATed to
+  a container before `forward` sees them (found on a real host). Kubeify's labelled system build network (`kubeify-build`,
   role `buildkit`) may reach the overlay only on the managed registry's TCP
   port (BuildKit pushes there). New workload and build networks are created
-  and classified before a rollout, job or build starts a container on
-  them. With ufw or firewalld the same drops live in an accept-by-default
+  and classified before a rollout, job, build or Git lookup starts a
+  container on them. With ufw or firewalld the same drops live in an accept-by-default
   `input` chain of the `inet kubeify` table. Other bridges (`docker0`, the
   control-plane stack's network, other software's) are left as they were.
 - **Backends**: nftables — one table `inet kubeify`, replaced atomically
