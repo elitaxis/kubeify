@@ -86,9 +86,15 @@ test("a project-scoped Admin manages the project's members on its page", async (
   await expect(page.getByRole("dialog", { name: "Invite created" })).toBeVisible()
   await page.getByRole("button", { name: "Done" }).click()
 
-  // Organization settings stay out of reach.
+  // Org-wide settings stay out of reach. Members is open to every member (it's where they leave),
+  // but without org-wide access it offers no org invites.
   await page.goto("/settings/org")
   await settledPage(page)
-  await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Members" })).toHaveCount(0)
+  const nav = page.getByRole("navigation", { name: "Settings" })
+  await expect(nav.getByRole("link", { name: "Audit log" })).toHaveCount(0)
+  await expect(nav.getByRole("link", { name: "Roles" })).toHaveCount(0)
+  await nav.getByRole("link", { name: "Members" }).click()
+  await settledPage(page)
+  await expect(page.getByRole("button", { name: "Invite member" })).toHaveCount(0)
   await page.context().close()
 })

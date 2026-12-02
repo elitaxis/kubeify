@@ -909,6 +909,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/reauth/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts a passkey step-up: confirming a sensitive account change with a
+         *     passkey instead of the password or an authenticator code. Send the
+         *     assertion as `passkey: {challenge_token, credential}` with the change
+         *     (single use, bound to this session, 10 minutes).
+         */
+        post: operations["reauthPasskeyOptions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/recovery-codes": {
         parameters: {
             query?: never;
@@ -1165,8 +1187,9 @@ export interface paths {
         /**
          * Deletes an organization and everything in it (`org:delete`, owners
          *     only). Requires typing the org's slug. Refused while it still has live
-         *     projects, for the last remaining org, and for the default org unless
-         *     `new_default_org_id` names its successor (`409`, `reason: default_org`).
+         *     projects (`409`, `reason: projects_remain`), for the last remaining org
+         *     (`reason: only_org`), and for the default org unless
+         *     `new_default_org_id` names its successor (`reason: default_org`).
          */
         delete: operations["deleteOrg"];
         options?: never;
@@ -1532,6 +1555,8 @@ export interface paths {
          * Rotates a server's WireGuard key now (`instance:servers`): the
          *     `agents` leader runs the staged rotation (new key generated on the
          *     node, peers accept both keys, then switch) without dropping tunnels.
+         *     With Tailscale this re-keys the node instead: it may receive the auth
+         *     key once more (within an hour) and report a new tailnet address.
          */
         post: operations["rotateServerMeshKey"];
         delete?: never;
@@ -1569,7 +1594,7 @@ export interface paths {
         /**
          * Round trip to the server's agent through whichever control-plane
          *     instance holds its connection (pool readers; not audited: changes
-         *     nothing).
+         *     nothing). Rate limited per caller (30 per minute, burst 10).
          */
         post: operations["pingServer"];
         delete?: never;
@@ -1859,6 +1884,7 @@ export interface components {
              * @description The new password.
              */
             new_password: string;
+            passkey?: components["schemas"]["PasskeyProof"] | null;
             /** @description A TOTP code (accounts without a password). */
             totp_code?: string | null;
         };
@@ -2014,6 +2040,7 @@ export interface components {
             instance_permissions?: string[];
             /** @description Name (what it is for). */
             name: string;
+            passkey?: components["schemas"]["PasskeyProof"] | null;
             /** @description Org permission strings (see `GET /permissions`). */
             permissions?: string[];
             /** @description Re-authentication: a current TOTP code. */
@@ -2065,7 +2092,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Deleting the default org: the org that becomes the default instead
-             *     (needs `instance:orgs`).
+             *     (needs `instance:orgs`). Refused (`422`) for any other org.
              */
             new_default_org_id?: string | null;
         };
@@ -2830,7 +2857,8 @@ export interface components {
             /**
              * @description Org permissions the user holds in at least one org, project or
              *     environment (whatever the scope asked for): the most an API token
-             *     they create may carry.
+             *     they create may carry. Through an API token, only those within the
+             *     token's scopes.
              */
             held_anywhere: string[];
             /** @description Whether the caller is an instance admin. */
@@ -2861,6 +2889,7 @@ export interface components {
             /** @description Invite token for sign-up through the provider. */
             invite_token?: string | null;
             mode?: components["schemas"]["FlowMode"] | null;
+            passkey?: components["schemas"]["PasskeyProof"] | null;
             /** @description In-app path to return to (`/...`); default `/`. */
             return_to?: string | null;
             /** @description `link` only — re-authentication: a current TOTP code. */
@@ -2883,7 +2912,11 @@ export interface components {
              * @description ID.
              */
             id: string;
-            /** @description Whether this is the default org created at setup. */
+            /**
+             * @description Whether this is the instance's default org: the one sign-in group
+             *     → role mappings apply to. The org created at setup starts as the
+             *     default; instance admins can move it (`PUT /instance/default-org`).
+             */
             is_default: boolean;
             /** @description Display name. */
             name: string;
@@ -2933,6 +2966,16 @@ export interface components {
              *     or equivalent).
              */
             options: Record<string, never>;
+        };
+        /** @description A passkey assertion confirming a sensitive account change. */
+        PasskeyProof: {
+            /** @description From `POST /me/reauth/passkey` (single use, bound to this session). */
+            challenge_token: string;
+            /**
+             * @description The assertion (`navigator.credentials.get()` result,
+             *     `PublicKeyCredential.toJSON()`).
+             */
+            credential: Record<string, never>;
         };
         /** @description Finish passkey-only sign-in. */
         PasskeyVerifyRequest: {
@@ -3213,6 +3256,7 @@ export interface components {
              * @description The current password.
              */
             current_password?: string | null;
+            passkey?: components["schemas"]["PasskeyProof"] | null;
             /** @description A current TOTP code. */
             totp_code?: string | null;
         };
@@ -4020,6 +4064,7 @@ export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
+export type SchemaPasskeyProof = components['schemas']['PasskeyProof'];
 export type SchemaPasskeyVerifyRequest = components['schemas']['PasskeyVerifyRequest'];
 export type SchemaPasskeyView = components['schemas']['PasskeyView'];
 export type SchemaPeerReport = components['schemas']['PeerReport'];
@@ -5287,6 +5332,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Changed concurrently by someone else. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description No such org. */
             422: {
                 headers: {
@@ -6400,6 +6454,35 @@ export interface operations {
             };
         };
     };
+    reauthPasskeyOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Options for navigator.credentials.get(). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyOptions"];
+                };
+            };
+            /** @description No passkeys, or passkeys unavailable. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     regenerateRecoveryCodes: {
         parameters: {
             query?: never;
@@ -7071,7 +7154,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Projects remain, it is the only org, or it is the default org (`reason: default_org`). */
+            /** @description Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -7080,7 +7163,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Confirmation does not match. */
+            /** @description Confirmation does not match, or `new_default_org_id` given for an org that is not the default. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -8369,7 +8452,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Not a WireGuard mesh node. */
+            /** @description Not a mesh node. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8440,6 +8523,15 @@ export interface operations {
             };
             /** @description Unknown server. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many pings from this caller. */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

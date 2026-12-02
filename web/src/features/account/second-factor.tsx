@@ -72,7 +72,8 @@ export function RecoveryCodesView({ codes }: { codes: readonly string[] }) {
   )
 }
 
-export type Reauth = { current_password?: string; totp_code?: string }
+// Proof for sensitive account changes: the password, an authenticator code or a passkey step-up.
+export type Reauth = { current_password?: string; totp_code?: string; passkey?: { challenge_token: string; credential: object } }
 
 // Enrolling an authenticator app: scan or type the secret, confirm a code, then keep the recovery codes.
 export function TotpSetup({
