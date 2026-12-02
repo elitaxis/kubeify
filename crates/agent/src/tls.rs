@@ -208,8 +208,10 @@ pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-/// Whether a connection error means the control plane revoked this
-/// server's certificate (TLS alert `certificate_revoked`).
+/// Whether a connection error carries a `certificate_revoked` TLS alert.
+/// Such an alert arrives before the handshake completes and is therefore
+/// **unauthenticated**: callers must never act on it destructively (see
+/// [`crate::control`]).
 #[must_use]
 pub fn is_revoked(message: &str) -> bool {
     let m = message.to_ascii_lowercase();

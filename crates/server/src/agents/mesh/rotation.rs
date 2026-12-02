@@ -76,7 +76,8 @@ async fn step(hub: &AgentHub) -> Result<(), super::MeshError> {
         let next_rev = u64::try_from(current + 1).unwrap_or(0);
         let stage = n.rotation;
         let bumped = wg
-            .update_node(&mut tx, server, |node| {
+            .update_node(&mut tx, server, |s| {
+                let node = &mut s.node;
                 match stage {
                     Some(RotationStage::Prepared) => {
                         node.rotation = Some(RotationStage::Committed);
@@ -141,22 +142,35 @@ async fn step(hub: &AgentHub) -> Result<(), super::MeshError> {
             },
         )
         .await
-        .map_err(|e| super::MeshError(e.to_string()))?;
+        .map_err(|e| super::MeshError::Node(e.to_string()))?;
     let Some(CommandOutput::MeshStatus(status)) = out.output else {
-        return Err(super::MeshError(format!(
+        return Err(super::MeshError::Node(format!(
             "the node did not prepare a key: {}",
             out.error_message.unwrap_or_default()
         )));
     };
     let Some(next) = PublicKey::from_slice(&status.pending_public_key) else {
-        return Err(super::MeshError(
+        return Err(super::MeshError::Node(
             "the node returned no pending key".to_owned(),
         ));
     };
     let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
-    let current = db::settings(&mut *tx).await?.map_or(0, |s| s.revision);
+    // Under the settings lock: the prepared key must not be any other
+    // node's current or prepared key (it would take over that node's
+    // overlay route once committed).
+    let current = db::lock_settings(&mut tx).await?.map_or(0, |s| s.revision);
+    if let Err(e) = wg.ensure_unique_key(&mut tx, server, next).await {
+        drop(tx);
+        if let super::MeshError::DuplicateKey { owner } = &e {
+            tracing::error!(server = %server, %owner,
+                "mesh key rotation: the node prepared a key another server holds; refused");
+            refuse_rotation(hub, server, *owner, now).await;
+        }
+        return Err(e);
+    }
     let next_rev = u64::try_from(current + 1).unwrap_or(0);
-    wg.update_node(&mut tx, server, |node| {
+    wg.update_node(&mut tx, server, |s| {
+        let node = &mut s.node;
         if node.rotation.is_some() || node.public_key == Some(next) {
             return false;
         }
@@ -173,13 +187,57 @@ async fn step(hub: &AgentHub) -> Result<(), super::MeshError> {
     Ok(())
 }
 
-/// Asks for a rotation of `server`'s key at the next leader tick. Returns
-/// false when the server is not a WireGuard mesh node.
+/// Records a refused rotation (duplicate key) and postpones the node's next
+/// attempt by a full interval, so a node that keeps offering a taken key
+/// cannot make the leader retry every tick.
+async fn refuse_rotation(hub: &AgentHub, server: ServerId, owner: ServerId, now: i64) {
+    let Some(wg) = hub.mesh().wireguard() else {
+        return;
+    };
+    let r = async {
+        let mut tx = hub
+            .pool()
+            .begin()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        wg.update_node(&mut tx, server, |s| {
+            s.node.rotate_requested = false;
+            s.node.key_since = Some(now);
+            true
+        })
+        .await?;
+        kubeify_db::servers::insert_event(
+            &mut *tx,
+            server,
+            "mesh_key_rejected",
+            &format!(
+                "key rotation refused: the new WireGuard key the node prepared is already held by \
+                 server {owner}"
+            ),
+            Some(hub.instance_id()),
+        )
+        .await?;
+        tx.commit().await.map_err(kubeify_db::DbError::from)?;
+        Ok::<_, super::MeshError>(())
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(server = %server, error = %e, "cannot record a refused mesh key rotation");
+    }
+}
+
+/// Asks for a rotation of `server`'s key at the next leader tick (WireGuard),
+/// or re-keys a Tailscale node (a new auth-key window and a new tailnet
+/// address may be reported). Returns false when the server is not a mesh
+/// node.
 pub async fn request(
     hub: &AgentHub,
     conn: &mut sqlx::PgConnection,
     server: ServerId,
 ) -> Result<bool, super::MeshError> {
+    if let Some(ts) = hub.mesh().tailscale() {
+        return ts.rekey(conn, server).await;
+    }
     if hub.mesh().wireguard().is_none() {
         return Ok(false);
     }

@@ -562,6 +562,18 @@ pub const KEYS: &[Key] = &[
         "Networks the overlay must not overlap (the installer passes its internal Docker network).",
     ),
     key(
+        "agent.mesh.endpoint_networks",
+        Kind::List,
+        "",
+        "Private networks (CIDRs) whose WireGuard endpoints nodes may advertise, e.g. a VPC where servers reach each other directly. Advertised endpoints elsewhere are only used when public (or when the control plane saw the node connect from that address); others are dropped and recorded as a server event.",
+    ),
+    key(
+        "agent.mesh.tailscale_prefixes",
+        Kind::List,
+        "100.64.0.0/10",
+        "Tailnet address ranges a node may report with --mesh=tailscale (Tailscale's CGNAT range by default; add your Headscale prefixes if they differ).",
+    ),
+    key(
         "agent.relay_listen",
         Kind::Addr,
         "127.0.0.1:8446",
@@ -833,6 +845,10 @@ pub struct MeshConfig {
     pub rotation_interval: Duration,
     /// Networks the overlay must not overlap.
     pub avoid_cidrs: Vec<ipnet::Ipv4Net>,
+    /// Private networks whose advertised WireGuard endpoints are accepted.
+    pub endpoint_networks: Vec<ipnet::IpNet>,
+    /// Tailnet address ranges nodes may report.
+    pub tailscale_prefixes: Vec<ipnet::IpNet>,
     /// Headscale URL.
     pub tailscale_login_server: Option<String>,
     /// Tailscale auth key (from `tailscale_auth_key_file`).
@@ -847,6 +863,8 @@ impl fmt::Debug for MeshConfig {
             .field("listen_port", &self.listen_port)
             .field("rotation_interval", &self.rotation_interval)
             .field("avoid_cidrs", &self.avoid_cidrs)
+            .field("endpoint_networks", &self.endpoint_networks)
+            .field("tailscale_prefixes", &self.tailscale_prefixes)
             .field("tailscale_login_server", &self.tailscale_login_server)
             .field(
                 "tailscale_auth_key",
@@ -864,6 +882,10 @@ impl Default for MeshConfig {
             listen_port: kubeify_core::mesh::DEFAULT_LISTEN_PORT,
             rotation_interval: secs(u64::from(kubeify_core::mesh::DEFAULT_ROTATION_DAYS) * 86_400),
             avoid_cidrs: Vec::new(),
+            endpoint_networks: Vec::new(),
+            tailscale_prefixes: vec![ipnet::IpNet::V4(
+                ipnet::Ipv4Net::new(std::net::Ipv4Addr::new(100, 64, 0, 0), 10).unwrap_or_default(),
+            )],
             tailscale_login_server: None,
             tailscale_auth_key: None,
         }
@@ -1623,6 +1645,24 @@ fn build_mesh(r: &mut Reader<'_>) -> MeshConfig {
             }
         },
     };
+    let mut nets = |key: &'static str| -> Option<Vec<ipnet::IpNet>> {
+        r.list(key).map(|items| {
+            items
+                .into_iter()
+                .filter_map(|s| match s.parse::<ipnet::IpNet>() {
+                    Ok(n) => Some(n.trunc()),
+                    Err(_) => {
+                        r.err(key, format_args!("'{s}' is not a CIDR"));
+                        None
+                    }
+                })
+                .collect()
+        })
+    };
+    let endpoint_networks = nets("agent.mesh.endpoint_networks").unwrap_or_default();
+    let tailscale_prefixes = nets("agent.mesh.tailscale_prefixes")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| d.tailscale_prefixes.clone());
     let tailscale_login_server = r.string("agent.mesh.tailscale_login_server").and_then(|u| {
         normalize_http_url(&u, false)
             .map_err(|e| r.err("agent.mesh.tailscale_login_server", e))
@@ -1638,6 +1678,8 @@ fn build_mesh(r: &mut Reader<'_>) -> MeshConfig {
             Duration::ZERO,
         ),
         avoid_cidrs,
+        endpoint_networks,
+        tailscale_prefixes,
         tailscale_login_server,
         tailscale_auth_key: r
             .read_file("agent.mesh.tailscale_auth_key_file")

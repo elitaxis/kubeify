@@ -361,6 +361,10 @@ pub struct MockIdp {
     pub tokens: Arc<Mutex<HashMap<String, Value>>>,
     /// GitHub-style emails list for the GitHub mock.
     pub github_emails: Arc<Mutex<Value>>,
+    /// Held (write) by a test to pause token exchanges mid-flow.
+    pub token_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Token requests received (before passing the gate).
+    pub token_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockIdp {
@@ -381,6 +385,8 @@ impl MockIdp {
             grants: Arc::default(),
             tokens: Arc::default(),
             github_emails: Arc::new(Mutex::new(json!([]))),
+            token_gate: Arc::default(),
+            token_requests: Arc::default(),
         };
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -474,6 +480,9 @@ async fn token(
     State(idp): State<MockIdp>,
     Form(form): Form<HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
+    idp.token_requests
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    drop(idp.token_gate.read().await);
     let Some(grant) = idp.grants.lock().unwrap().remove(&form["code"]) else {
         return (
             StatusCode::BAD_REQUEST,

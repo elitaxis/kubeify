@@ -5,10 +5,15 @@
 //!   leaf → intermediate → root so the agent can find the root whose
 //!   fingerprint its join token pins.
 //! - **Control** (`agent.control_listen`): mutual TLS. Client certificates
-//!   must chain to a trusted root, carry client-auth, name a server in this
-//!   installation's trust domain (`kubeify://<td>/server/<id>`) and that
-//!   server must not be removed: revoked servers fail **during the
-//!   handshake** with a `certificate_revoked` alert.
+//!   must chain to a trusted root, carry client-auth and name a server in
+//!   this installation's trust domain (`kubeify://<td>/server/<id>`).
+//!   Removed servers still complete the handshake but every RPC answers
+//!   `PERMISSION_DENIED` — an answer the agent can trust because it comes
+//!   over the server-authenticated channel (a handshake alert could be
+//!   forged by anyone on the path, so agents never act on one).
+//! - The enrollment listener bounds concurrent unauthenticated connections
+//!   for their whole lifetime (not only the handshake), and the gRPC server
+//!   ends them after [`ENROLL_MAX_CONNECTION_AGE`].
 //!
 //! Both listeners accept an optional PROXY protocol v2 header from
 //! configured peers (Traefik's TCP passthrough), so enrollment sees the
@@ -36,7 +41,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +50,8 @@ use crate::ca::{Authority, ListenerCert};
 
 /// Time allowed for the PROXY header and the TLS handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest life of an (unauthenticated) enrollment connection.
+pub const ENROLL_MAX_CONNECTION_AGE: Duration = Duration::from_secs(60);
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -58,6 +65,8 @@ pub struct PeerInfo {
     pub remote: SocketAddr,
     /// The verified server identity (control endpoint only).
     pub server_id: Option<ServerId>,
+    /// SHA-256 of the verified client certificate (control endpoint only).
+    pub cert_fingerprint: Option<[u8; 32]>,
 }
 
 /// The current listener certificate, swappable at runtime.
@@ -183,7 +192,8 @@ pub fn server_identity(leaf: &[u8], trust_domain: &str) -> Option<ServerId> {
     }
 }
 
-/// Client verifier of the control endpoint (chain + identity + revocation).
+/// Client verifier of the control endpoint (chain + identity). Revocation
+/// is enforced by every RPC instead (see the module docs).
 #[derive(Debug)]
 pub struct NodeVerifier {
     trust: Arc<TrustState>,
@@ -213,14 +223,10 @@ impl ClientCertVerifier for NodeVerifier {
             .inner()
             .ok_or_else(|| rustls::Error::General("trust state unavailable".into()))?;
         inner.verify_client_cert(end_entity, intermediates, now)?;
-        let Some(id) = server_identity(end_entity, &self.trust.trust_domain()) else {
+        if server_identity(end_entity, &self.trust.trust_domain()).is_none() {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ));
-        };
-        if self.trust.is_revoked(id) {
-            tracing::info!(server = %id, "rejected a removed server at the TLS handshake");
-            return Err(rustls::Error::InvalidCertificate(CertificateError::Revoked));
         }
         Ok(ClientCertVerified::assertion())
     }
@@ -287,6 +293,9 @@ pub fn control_config(
 pub struct AgentConn {
     inner: TlsStream<TcpStream>,
     info: PeerInfo,
+    /// Held for the connection's lifetime on listeners that bound
+    /// established connections (enrollment).
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl AsyncRead for AgentConn {
@@ -349,6 +358,9 @@ pub struct ListenerSpec {
     /// Concurrent TLS handshakes (connections waiting for their PROXY
     /// header or handshake); further connections are dropped.
     pub max_connections: usize,
+    /// Also count established connections against `max_connections` until
+    /// they close (unauthenticated listeners).
+    pub hold_permits: bool,
     /// Extract the server identity from the client certificate.
     pub identify_client: bool,
     /// Trust domain for identities (control listener).
@@ -392,7 +404,10 @@ pub fn accept_loop(
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(tcp, peer, &spec, &acceptor))
                         .await;
                 match conn {
-                    Ok(Ok(conn)) => {
+                    Ok(Ok(mut conn)) => {
+                        if spec.hold_permits {
+                            conn._permit = Some(permit);
+                        }
                         let _ = tx.send(Ok(conn)).await;
                     }
                     Ok(Err(e)) => {
@@ -402,7 +417,6 @@ pub fn accept_loop(
                         tracing::debug!(listener = spec.name, %peer, "handshake timed out");
                     }
                 }
-                drop(permit);
             });
         }
     });
@@ -422,7 +436,7 @@ async fn handshake(
         remote = addr;
     }
     let tls = acceptor.accept(tcp).await?;
-    let server_id = if spec.identify_client {
+    let (server_id, cert_fingerprint) = if spec.identify_client {
         let (_, session) = tls.get_ref();
         let leaf = session
             .peer_certificates()
@@ -433,16 +447,20 @@ async fn handshake(
             .as_ref()
             .map(|t| t.trust_domain())
             .unwrap_or_default();
-        Some(
-            server_identity(leaf, &domain)
-                .ok_or_else(|| io::Error::other("client certificate names no server"))?,
-        )
+        let id = server_identity(leaf, &domain)
+            .ok_or_else(|| io::Error::other("client certificate names no server"))?;
+        (Some(id), Some(crate::ca::fingerprint(leaf)))
     } else {
-        None
+        (None, None)
     };
     Ok(AgentConn {
         inner: tls,
-        info: PeerInfo { remote, server_id },
+        info: PeerInfo {
+            remote,
+            server_id,
+            cert_fingerprint,
+        },
+        _permit: None,
     })
 }
 

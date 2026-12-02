@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT m.id AS \"id: MembershipId\", m.user_id AS \"user_id: UserId\", u.email,\n                  m.org_id AS \"org_id: OrgId\", m.role_id AS \"role_id: RoleId\",\n                  m.managed_by_provider AS \"provider_id!: AuthProviderId\",\n                  COALESCE(i.groups, '{}') AS \"groups!\"\n           FROM memberships m\n           JOIN users u ON u.id = m.user_id\n           LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider\n           WHERE m.managed_by_provider = $1\n           ORDER BY m.created_at, m.id\n           FOR UPDATE OF m",
+  "query": "SELECT m.id AS \"id: MembershipId\", m.user_id AS \"user_id: UserId\", u.email,\n                  m.org_id AS \"org_id: OrgId\", m.role_id AS \"role_id: RoleId\",\n                  m.managed_by_provider AS \"provider_id!: AuthProviderId\",\n                  CASE WHEN i.id IS NULL THEN '{}'::text[]\n                       WHEN i.groups_synced_at IS NULL THEN NULL\n                       ELSE i.groups END AS \"groups?: Vec<String>\"\n           FROM memberships m\n           JOIN users u ON u.id = m.user_id\n           LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider\n           WHERE m.managed_by_provider = $1\n           ORDER BY m.created_at, m.id\n           FOR UPDATE OF m",
   "describe": {
     "columns": [
       {
@@ -71,7 +71,7 @@
       },
       {
         "ordinal": 6,
-        "name": "groups!",
+        "name": "groups?: Vec<String>",
         "type_info": "TextArray",
         "origin": "Expression"
       }
@@ -91,5 +91,5 @@
       null
     ]
   },
-  "hash": "f620609a6beb9727a4c1c549e333bc59173709ad6ff8ba6f0b93f02a3dd16e89"
+  "hash": "d2e2e9f9f8db50ca23d856a9dbd11b0b091c40dde6f766719baa597b57fd577a"
 }

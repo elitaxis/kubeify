@@ -425,7 +425,18 @@ pub async fn rotate(
     session: &SessionContext,
 ) -> Result<super::SetCookies, ApiError> {
     let (token, hash) = tokens::generate(tokens::SESSION)?;
-    db::rotate_session(&mut *conn, session.id, &hash).await?;
+    if !db::rotate_session(&mut *conn, session.id, &hash).await? {
+        // Revoked (signed out elsewhere) while this request ran: the change
+        // must not go through on a session that no longer exists.
+        return Err(super::with_reason(
+            ApiError::new(
+                ErrorCode::Unauthenticated,
+                "This session was signed out. Sign in again.",
+            ),
+            "session_revoked",
+        )
+        .with_cookies(clear_cookies(state).0));
+    }
     Ok(IssuedSession {
         id: session.id,
         user_id: session.user_id,

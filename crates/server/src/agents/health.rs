@@ -5,7 +5,9 @@
 //!
 //! - every 15 s: forget instances whose heartbeat stopped, mark servers
 //!   whose stream holder is gone or that stopped heartbeating `offline`
-//!   (recording a server event), fail/expire commands nobody can finish;
+//!   (recording a server event), fail/expire commands nobody can finish
+//!   (including ones whose agent stream ended and that the agent did not
+//!   re-attach within [`super::COMMAND_DETACH_GRACE`]);
 //! - every 10 min: apply retention to health samples, server events,
 //!   finished commands and old join tokens;
 //! - every hour (and on taking the role): record `cert_expiring` events for
@@ -80,7 +82,14 @@ pub async fn sweep(hub: &AgentHub) {
         }
         Err(e) => tracing::warn!(error = %e, "cannot mark stale servers offline"),
     }
-    match db::expire_commands(pool, time::Duration::seconds(30), live_since).await {
+    match db::expire_commands(
+        pool,
+        time::Duration::seconds(30),
+        time::Duration::try_from(super::COMMAND_DETACH_GRACE).unwrap_or(time::Duration::MINUTE),
+        live_since,
+    )
+    .await
+    {
         Ok(ids) => {
             for id in ids {
                 hub.announce(id, NoticeKind::Finished).await;

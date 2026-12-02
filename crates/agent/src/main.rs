@@ -146,12 +146,18 @@ enum FirewallCommand {
     },
     /// Keep the last applied rules (disarm the revert timer).
     Confirm,
-    /// Restore the firewall to its state before Kubeify and stop managing it.
+    /// Restore the firewall to its state before Kubeify and stop managing
+    /// it; with --pending / --if-unconfirmed, roll an unconfirmed apply back
+    /// to the policy applied before it.
     Revert {
         /// Only revert the apply with this token if it is still unconfirmed
         /// (used by the revert timer).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pending")]
         if_unconfirmed: Option<String>,
+        /// Roll back whichever apply is unconfirmed (restores the previous
+        /// policy, or removes Kubeify's rules if there was none).
+        #[arg(long)]
+        pending: bool,
     },
     /// Show what is applied and whether it drifted.
     Status {
@@ -386,7 +392,7 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
                 eprintln!("kubeify-agent network down: {e}");
                 ok = false;
             }
-            match fw.revert(None).await {
+            match fw.revert(firewall::RevertMode::All).await {
                 Ok(_) => println!("mesh interface removed; firewall restored"),
                 Err(e) => {
                     eprintln!("kubeify-agent network down: {e}");
@@ -476,9 +482,18 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                 (confirm_within > 0).then(|| std::time::Duration::from_secs(confirm_within));
             match fw.apply(&plan, after).await {
                 Ok(token) => {
-                    // Persist "managed" so the running agent keeps it current.
+                    // Persist "managed" so the running agent keeps it current
+                    // (keeping the SSH ports confirmed so far, which the
+                    // apply may just have extended).
                     if let Ok(mut c) = kubeify_agent::config::AgentConfig::load(paths) {
-                        c.firewall = settings;
+                        let mut confirmed = c.firewall.confirmed_ssh_ports.clone();
+                        confirmed.extend(settings.confirmed_ssh_ports.iter().copied());
+                        confirmed.sort_unstable();
+                        confirmed.dedup();
+                        c.firewall = firewall::Settings {
+                            confirmed_ssh_ports: confirmed,
+                            ..settings
+                        };
                         if let Err(e) = c.save(paths) {
                             eprintln!("kubeify-agent firewall apply: cannot save agent.toml: {e}");
                         }
@@ -517,9 +532,17 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        FirewallCommand::Revert { if_unconfirmed } => {
-            match fw.revert(if_unconfirmed.as_deref()).await {
-                Ok(true) => {
+        FirewallCommand::Revert {
+            if_unconfirmed,
+            pending,
+        } => {
+            let mode = match (&if_unconfirmed, pending) {
+                (Some(t), _) => firewall::RevertMode::Token(t),
+                (None, true) => firewall::RevertMode::Pending,
+                (None, false) => firewall::RevertMode::All,
+            };
+            match fw.revert(mode).await {
+                Ok(firewall::Reverted::Removed) => {
                     if let Ok(mut c) = kubeify_agent::config::AgentConfig::load(paths) {
                         c.firewall.managed = false;
                         let _ = c.save(paths);
@@ -527,7 +550,11 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                     println!("firewall restored to its state before Kubeify");
                     ExitCode::SUCCESS
                 }
-                Ok(false) => {
+                Ok(firewall::Reverted::Restored) => {
+                    println!("the previous firewall policy is back");
+                    ExitCode::SUCCESS
+                }
+                Ok(firewall::Reverted::Nothing) => {
                     println!("already confirmed; nothing reverted");
                     ExitCode::SUCCESS
                 }
@@ -570,6 +597,10 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
     }
 }
 
+/// How often the service re-checks the firewall policy (new Docker
+/// networks, sshd ports).
+const FIREWALL_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn run(paths: Paths) -> ExitCode {
     let stop = CancellationToken::new();
     let s = stop.clone();
@@ -589,6 +620,23 @@ async fn run(paths: Paths) -> ExitCode {
     {
         tracing::warn!(error = %e, "cannot apply the firewall");
     }
+    // Keep the policy current between mesh changes: Docker networks created
+    // later get their bridge trusted, sshd port changes are picked up.
+    let (fw2, s2) = (fw.clone(), stop.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(FIREWALL_REFRESH);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = s2.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if let Err(e) = fw2.refresh().await {
+                tracing::warn!(error = %e, "cannot refresh the firewall");
+            }
+        }
+    });
     let mesh: Arc<dyn MeshAgent> = mesh;
     match control::run(paths, mesh, Some(fw), Timing::default(), stop).await {
         Ok(Exit::Stopped) => ExitCode::SUCCESS,

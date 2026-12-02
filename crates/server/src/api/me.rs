@@ -4,8 +4,7 @@
 use axum::Json;
 use axum::extract::State;
 use kubeify_core::authz::{
-    BuiltinRole, InstancePermission, Permission, PermissionSet, ScopeLevel, SecretVisibility,
-    secret_visibility,
+    BuiltinRole, InstancePermission, Permission, ScopeLevel, SecretVisibility, secret_visibility,
 };
 use kubeify_core::{Error as CoreError, OrgId};
 use serde::{Deserialize, Serialize};
@@ -57,7 +56,8 @@ pub struct MyPermissions {
     pub secrets: Option<SecretVisibilityDto>,
     /// Org permissions the user holds in at least one org, project or
     /// environment (whatever the scope asked for): the most an API token
-    /// they create may carry.
+    /// they create may carry. Through an API token, only those within the
+    /// token's scopes.
     pub held_anywhere: Vec<String>,
 }
 
@@ -112,12 +112,8 @@ pub async fn my_permissions(
             )
         }
     };
-    let held_anywhere = caller
-        .actor
-        .grants()
-        .iter()
-        .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions))
-        .to_strings();
+    // Through an API token: only what the token's scopes allow.
+    let held_anywhere = caller.actor.held_anywhere().to_strings();
     Ok(Json(MyPermissions {
         user_id: user_id.as_uuid(),
         instance_admin: caller.actor.is_instance_admin(),

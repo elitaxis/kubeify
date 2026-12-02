@@ -61,6 +61,9 @@ async fn server(db: &TestDatabase, ports: &Ports) -> RunningServer {
             ("KUBEIFY_AGENT_MESH_PROVIDER", "wireguard"),
             ("KUBEIFY_AGENT_MESH_CIDR", "10.213.128.0/17"),
             ("KUBEIFY_AGENT_MESH_AVOID_CIDRS", "10.213.37.0/24"),
+            // The test nodes' documentation addresses stand in for public
+            // ones; 203.0.113.128/25 and other ranges are not allowed.
+            ("KUBEIFY_AGENT_MESH_ENDPOINT_NETWORKS", "203.0.113.0/25"),
         ],
     )
     .await
@@ -76,6 +79,7 @@ fn timing() -> Timing {
         max_backoff: Duration::from_millis(500),
         connect_timeout: Duration::from_secs(5),
         renew_check: Duration::from_secs(3600),
+        suspended_backoff: Duration::from_millis(200),
     }
 }
 
@@ -464,7 +468,295 @@ async fn wireguard_mesh_allocation_push_removal_rotation_and_relay() {
     assert!(a.mesh.restore().await.unwrap());
     assert!(has_peer_with(&a, "10.213.128.3/32").await);
 
-    for n in [&a, &b, &c] {
+    // Endpoints that are neither public, observed nor in
+    // agent.mesh.endpoint_networks are dropped and flagged.
+    let d = join(&api, &s, &ports, "node-d", "198.51.100.7").await;
+    let v: Value = expect(
+        &api.get(&format!("/api/v1/servers/{}/mesh", d.id)).await,
+        200,
+    );
+    assert_eq!(v["endpoints"], json!([]), "{v}");
+    let events = expect(
+        &api.get(&format!("/api/v1/servers/{}/events", d.id)).await,
+        200,
+    );
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "mesh_endpoint_rejected"
+                && e["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("198.51.100.7:51820")),
+        "{events}"
+    );
+
+    // A node advertising a key another node holds is refused at enrollment
+    // (it would take over that node's overlay route).
+    let a_key = own_key(&a).await.unwrap();
+    let created = expect(
+        &api.post("/api/v1/join-tokens", json!({"server_name": "node-evil"}))
+            .await,
+        201,
+    );
+    let token = created["secret"].as_str().unwrap().to_owned();
+    let evil_dir = tempfile::tempdir().unwrap();
+    let ep = paths(evil_dir.path());
+    std::fs::create_dir_all(ep.config_dir.join("identity")).unwrap();
+    std::fs::copy(
+        a.paths.config_dir.join("identity/mesh-keys.json"),
+        ep.config_dir.join("identity/mesh-keys.json"),
+    )
+    .unwrap();
+    let evil_fake = Arc::new(FakeWg::with_host_addresses(vec![
+        "203.0.113.66".parse().unwrap(),
+    ]));
+    let evil_wg = Arc::new(WireguardDriver::new(&ep, evil_fake, None, None, 51820));
+    let evil_ts = Arc::new(TailscaleDriver::new(
+        &ep,
+        Arc::new(FakeTailscale::default()),
+    ));
+    let evil_mesh = MeshManager::new(&ep, evil_wg, evil_ts, None);
+    let err = kubeify_agent::enroll::enroll(&ep, &token, None, &evil_mesh, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("already used by another server"),
+        "{err}"
+    );
+    // The token was not used up by the refused attempt.
+    let tokens = expect(&api.get("/api/v1/join-tokens").await, 200);
+    assert!(
+        tokens
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["server_name"] == "node-evil" && t["state"] == "active"),
+        "{tokens}"
+    );
+    // A rotation preparing a taken key is refused the same way, and the
+    // database refuses duplicates from any writer.
+    let h = hub(&s).clone();
+    let wg = h.mesh().wireguard().unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    let e = wg
+        .ensure_unique_key(&mut conn, c.id, a_key)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, kubeify_server::agents::mesh::MeshError::DuplicateKey { owner } if owner == a.id),
+        "{e}"
+    );
+    let mut stolen = mesh_db::lock_member(&mut conn, c.id)
+        .await
+        .unwrap()
+        .unwrap();
+    stolen["next_public_key"] = json!(a_key.to_base64());
+    assert!(
+        mesh_db::set_member(&mut *conn, c.id, &stolen)
+            .await
+            .is_err()
+    );
+    drop(conn);
+
+    for n in [&a, &b, &c, &d] {
+        n.stop.cancel();
+    }
+    s.shutdown().await;
+}
+
+/// Tailscale: reported addresses must be tailnet addresses, unique, and
+/// fixed once reported (until a re-key); the auth key goes to a node once
+/// per enrollment / re-key window, audited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tailscale_addresses_and_auth_key_delivery() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports {
+        enroll: free_port(),
+        control: free_port(),
+        relay: free_port(),
+    };
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_file = key_dir.path().join("ts.key");
+    std::fs::write(&key_file, "tskey-auth-test-0123456789").unwrap();
+    let enroll = format!("127.0.0.1:{}", ports.enroll);
+    let control = format!("127.0.0.1:{}", ports.control);
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
+            ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", control.as_str()),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+            ("KUBEIFY_AGENT_MESH_PROVIDER", "tailscale"),
+            (
+                "KUBEIFY_AGENT_MESH_TAILSCALE_AUTH_KEY_FILE",
+                key_file.to_str().unwrap(),
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    assert_eq!(hub(&s).mesh().provider(), "tailscale");
+
+    struct TsNode {
+        _dir: tempfile::TempDir,
+        id: ServerId,
+        fake: Arc<FakeTailscale>,
+        stop: CancellationToken,
+    }
+    let join_ts = |name: &'static str, assign: &'static str| {
+        let api = &api;
+        let s = &s;
+        async move {
+            let created = expect(
+                &api.post("/api/v1/join-tokens", json!({"server_name": name}))
+                    .await,
+                201,
+            );
+            let token = created["secret"].as_str().unwrap().to_owned();
+            let dir = tempfile::tempdir().unwrap();
+            let p = paths(dir.path());
+            let fake = Arc::new(FakeTailscale {
+                assign: assign.to_owned(),
+                ..FakeTailscale::default()
+            });
+            let wgd = Arc::new(WireguardDriver::new(
+                &p,
+                Arc::new(FakeWg::with_host_addresses(vec![])),
+                None,
+                None,
+                51820,
+            ));
+            let ts = Arc::new(TailscaleDriver::new(&p, fake.clone()));
+            let mesh = Arc::new(MeshManager::new(&p, wgd, ts, None));
+            let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, mesh.as_ref(), false)
+                .await
+                .unwrap();
+            let id: ServerId = enrolled.server_id.parse().unwrap();
+            let stop = CancellationToken::new();
+            let m: Arc<dyn MeshAgent> = mesh;
+            tokio::spawn(control::run(p, m, None, timing(), stop.clone()));
+            let h = hub(s).clone();
+            wait_for("agent online", Duration::from_secs(15), || {
+                let h = h.clone();
+                async move { h.is_connected_here(id) }
+            })
+            .await;
+            TsNode {
+                _dir: dir,
+                id,
+                fake,
+                stop,
+            }
+        }
+    };
+    let stored = |id: ServerId| {
+        let pool = db.pool.clone();
+        async move {
+            let members = mesh_db::members(&pool, "tailscale").await.unwrap();
+            members
+                .into_iter()
+                .find(|m| m.server_id == id)
+                .map(|m| m.mesh)
+                .unwrap()
+        }
+    };
+    let kinds = |id: ServerId| {
+        let api = &api;
+        async move {
+            let events = expect(&api.get(&format!("/api/v1/servers/{id}/events")).await, 200);
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap().to_owned())
+                .collect::<Vec<String>>()
+        }
+    };
+
+    // The first node joins the tailnet with the key (sent once, audited)
+    // and its address is recorded.
+    let n1 = join_ts("ts-1", "100.64.0.7").await;
+    assert_eq!(n1.fake.calls.lock().unwrap().len(), 1, "tailscale up once");
+    wait_for("address recorded", Duration::from_secs(20), || async {
+        stored(n1.id).await["address"] == "100.64.0.7"
+    })
+    .await;
+    assert!(
+        kinds(n1.id)
+            .await
+            .contains(&"mesh_auth_key_sent".to_owned())
+    );
+    // Later assignments (Welcome, pushes) never carry the key again.
+    let a = hub(&s).mesh_assignment(n1.id).await.unwrap();
+    assert!(
+        !a.proto
+            .provider_data
+            .contains_key(kubeify_core::mesh::keys::TS_AUTH_KEY)
+    );
+
+    // A second node reporting the same address is refused.
+    let n2 = join_ts("ts-2", "100.64.0.7").await;
+    wait_for("duplicate refused", Duration::from_secs(15), || async {
+        kinds(n2.id)
+            .await
+            .contains(&"mesh_address_rejected".to_owned())
+    })
+    .await;
+    assert!(stored(n2.id).await["address"].is_null());
+    // It got its key once, at enrollment; an assignment built now has none.
+    let a = hub(&s).mesh_assignment(n2.id).await.unwrap();
+    assert!(
+        !a.proto
+            .provider_data
+            .contains_key(kubeify_core::mesh::keys::TS_AUTH_KEY)
+    );
+
+    // An address outside the tailnet ranges is refused.
+    let n3 = join_ts("ts-3", "10.9.9.9").await;
+    wait_for("outside refused", Duration::from_secs(15), || async {
+        kinds(n3.id)
+            .await
+            .contains(&"mesh_address_rejected".to_owned())
+    })
+    .await;
+    assert!(stored(n3.id).await["address"].is_null());
+
+    // A recorded address cannot silently change…
+    *n1.fake.address.lock().unwrap() = Some("100.64.0.99".to_owned());
+    wait_for("change refused", Duration::from_secs(20), || async {
+        stored(n1.id).await["rejected_address"] == "100.64.0.99"
+    })
+    .await;
+    assert_eq!(stored(n1.id).await["address"], "100.64.0.7");
+    // …except after an explicit re-key by an administrator.
+    expect(
+        &api.post(&format!("/api/v1/servers/{}/mesh/rotate", n1.id), json!({}))
+            .await,
+        202,
+    );
+    wait_for("new address recorded", Duration::from_secs(20), || async {
+        stored(n1.id).await["address"] == "100.64.0.99"
+    })
+    .await;
+
+    let audit = expect(&api.get("/api/v1/instance/audit?limit=200").await, 200);
+    let sent = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "server.mesh_auth_key_send")
+        .count();
+    // One per enrollment, plus possibly one in the re-key window.
+    assert!((3..=4).contains(&sent), "{sent} deliveries");
+    for n in [&n1, &n2, &n3] {
         n.stop.cancel();
     }
     s.shutdown().await;

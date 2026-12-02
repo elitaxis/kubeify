@@ -125,6 +125,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(account::regenerate_recovery_codes))
         .routes(routes!(account::list_passkeys, account::register_passkey))
         .routes(routes!(account::passkey_registration_options))
+        .routes(routes!(account::reauth_passkey_options))
         .routes(routes!(account::rename_passkey, account::delete_passkey))
         .routes(routes!(account::list_identities))
         .routes(routes!(account::unlink_identity))
@@ -364,6 +365,7 @@ mod tests {
             "/api/v1/me/recovery-codes",
             "/api/v1/me/passkeys",
             "/api/v1/me/passkeys/options",
+            "/api/v1/me/reauth/passkey",
             "/api/v1/me/passkeys/{passkey_id}",
             "/api/v1/me/identities",
             "/api/v1/me/identities/{identity_id}",

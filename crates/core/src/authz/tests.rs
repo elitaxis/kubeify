@@ -481,6 +481,16 @@ fn api_tokens_are_limited_to_their_scopes() {
             .reason,
         DenyReason::TokenScope
     );
+    // What the actor holds anywhere is limited to the token's scopes too.
+    assert_eq!(
+        maintainer_token.held_anywhere(),
+        PermissionSet::from_slice(&[Permission::DeployCreate])
+    );
+    let session = user(vec![Grant::builtin(w.org_scope(), BuiltinRole::Maintainer)]);
+    assert_eq!(
+        session.held_anywhere(),
+        BuiltinRole::Maintainer.permissions()
+    );
 }
 
 #[test]

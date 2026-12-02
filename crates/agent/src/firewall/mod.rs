@@ -11,11 +11,17 @@
 //! **Never locking the admin out.** Interactive applies (`kubeify install`,
 //! `kubeify join`, `kubeify-agent firewall apply --confirm-within`) arm a
 //! revert timer first (a transient systemd timer, or a detached process
-//! without systemd) that restores the previous state unless
-//! `kubeify-agent firewall confirm` runs in time — e.g. because the SSH
-//! session that ran the installer died. SSH ports are detected from
-//! `sshd -T`, `sshd_config`, listening `sshd` sockets and the current
-//! `SSH_CONNECTION`, and always allowed.
+//! without systemd) that restores the previous policy (or, if there was
+//! none, the host's own rules) unless `kubeify-agent firewall confirm`
+//! runs in time — e.g. because the SSH session that ran the installer
+//! died. SSH ports are detected from `sshd -T`, `sshd_config`, listening
+//! `sshd` sockets, socket-activated sshd (`ssh.socket` / `sshd.socket`:
+//! `systemctl show -p Listen` and the units' `ListenStream=`) and the
+//! current `SSH_CONNECTION`, and always allowed. Once an apply is confirmed
+//! its SSH ports are stored in `agent.toml` (`firewall.confirmed_ssh_ports`)
+//! and every later apply — mesh changes, the boot-time re-apply — keeps
+//! them (and the ports of the last applied policy), even when detection
+//! finds less (no `SSH_CONNECTION` in a service, sshd not running yet).
 
 pub mod plan;
 
@@ -37,8 +43,50 @@ pub const REVERT_UNIT: &str = "kubeify-firewall-revert";
 
 /// Firewall failures.
 #[derive(Debug, thiserror::Error)]
-#[error("firewall: {0}")]
-pub struct FirewallError(pub String);
+#[non_exhaustive]
+pub enum FirewallError {
+    /// A host command failed (its output).
+    #[error("firewall: {0}")]
+    Command(String),
+    /// No supported firewall front end is installed.
+    #[error(
+        "firewall: no firewall tool found: install nftables (apt-get install nftables / dnf \
+         install nftables)"
+    )]
+    NoBackend,
+    /// The revert timer could not be armed (nothing was applied).
+    #[error("firewall: cannot arm the revert timer: {0}")]
+    RevertTimer(String),
+    /// The state file or `agent.toml` could not be written.
+    #[error("firewall: {0}")]
+    State(#[from] crate::AgentError),
+    /// The state could not be serialized.
+    #[error("firewall: {0}")]
+    Encode(#[from] serde_json::Error),
+}
+
+/// What [`Manager::revert`] reverts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevertMode<'a> {
+    /// The unconfirmed apply with this token, if it still is unconfirmed
+    /// (the revert timer).
+    Token(&'a str),
+    /// Whichever apply is unconfirmed (the installer rolling back).
+    Pending,
+    /// Everything Kubeify applied (uninstall, `firewall revert`).
+    All,
+}
+
+/// What [`Manager::revert`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reverted {
+    /// Nothing to revert (already confirmed, or nothing pending).
+    Nothing,
+    /// The policy applied before the unconfirmed one is back.
+    Restored,
+    /// Kubeify's rules are gone; the host's own rules are in effect.
+    Removed,
+}
 
 /// Runs host commands (replaced in tests).
 #[async_trait]
@@ -51,6 +99,11 @@ pub trait Exec: Send + Sync + std::fmt::Debug {
     fn read(&self, path: &str) -> Option<String>;
     /// An environment variable.
     fn env(&self, key: &str) -> Option<String>;
+    /// Files in a directory (full paths; empty if it does not exist).
+    fn list_dir(&self, dir: &str) -> Vec<String>;
+    /// Bridge interfaces of Docker's bridge networks (via the Docker API on
+    /// `socket`); `None` when Docker cannot be asked.
+    async fn docker_bridges(&self, socket: &str) -> Option<BTreeSet<String>>;
 }
 
 /// The real host.
@@ -106,6 +159,45 @@ impl Exec for HostExec {
     fn env(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
+
+    fn list_dir(&self, dir: &str) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().display().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    async fn docker_bridges(&self, socket: &str) -> Option<BTreeSet<String>> {
+        if !std::path::Path::new(socket).exists() {
+            return None;
+        }
+        let client =
+            bollard::Docker::connect_with_unix(socket, 10, bollard::API_DEFAULT_VERSION).ok()?;
+        let opts = bollard::query_parameters::ListNetworksOptions {
+            filters: Some([("driver".to_owned(), vec!["bridge".to_owned()])].into()),
+        };
+        let nets = tokio::time::timeout(Duration::from_secs(10), client.list_networks(Some(opts)))
+            .await
+            .ok()?
+            .ok()?;
+        Some(
+            nets.iter()
+                .filter(|n| n.driver.as_deref() == Some("bridge"))
+                .filter_map(|n| {
+                    plan::docker_bridge_name(
+                        n.id.as_deref().unwrap_or_default(),
+                        &n.options.clone().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Local firewall settings (`agent.toml`, `[firewall]`), written by the
@@ -126,6 +218,11 @@ pub struct Settings {
     /// SSH ports in addition to the detected ones.
     #[serde(default)]
     pub ssh_ports: Vec<u16>,
+    /// SSH ports of confirmed applies (detected ones included, e.g. the
+    /// port the installer's SSH session used). Every later apply keeps
+    /// them; remove one here by hand if sshd no longer listens on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_ssh_ports: Vec<u16>,
     /// Force a backend (`nftables`, `ufw`, `firewalld`); default: detect.
     #[serde(default)]
     pub backend: Option<String>,
@@ -146,6 +243,10 @@ struct Applied {
     table: bool,
     /// An unconfirmed apply's token (revert timer armed).
     pending: Option<String>,
+    /// What was applied before the unconfirmed apply (restored by the
+    /// revert timer); `None` = Kubeify managed nothing before.
+    #[serde(default)]
+    previous: Option<Box<Applied>>,
 }
 
 /// A plan ready to apply.
@@ -249,10 +350,32 @@ impl Manager {
 
     fn save(&self, a: &Applied) -> Result<(), FirewallError> {
         if let Some(d) = self.state_file.parent() {
-            crate::config::ensure_private_dir(d).map_err(|e| FirewallError(e.to_string()))?;
+            crate::config::ensure_private_dir(d)?;
         }
-        let b = serde_json::to_vec_pretty(a).map_err(|e| FirewallError(e.to_string()))?;
-        write_private(&self.state_file, &b).map_err(|e| FirewallError(e.to_string()))
+        let b = serde_json::to_vec_pretty(a)?;
+        Ok(write_private(&self.state_file, &b)?)
+    }
+
+    /// Adds `ports` to `firewall.confirmed_ssh_ports` in `agent.toml` (and
+    /// the in-memory settings).
+    fn persist_confirmed_ssh(&self, ports: &BTreeSet<u16>) -> Result<(), FirewallError> {
+        let Ok(mut c) = crate::config::AgentConfig::load(&self.paths) else {
+            return Ok(());
+        };
+        let mut all: BTreeSet<u16> = c.firewall.confirmed_ssh_ports.iter().copied().collect();
+        let before = all.len();
+        all.extend(ports.iter().copied().filter(|p| *p != 0));
+        if all.len() == before {
+            return Ok(());
+        }
+        c.firewall.confirmed_ssh_ports = all.into_iter().collect();
+        c.save(&self.paths)?;
+        if let Ok(mut s) = self.settings.try_lock() {
+            s.confirmed_ssh_ports
+                .clone_from(&c.firewall.confirmed_ssh_ports);
+        }
+        tracing::info!(ports = ?c.firewall.confirmed_ssh_ports, "stored the confirmed SSH ports");
+        Ok(())
     }
 
     /// The active firewall front end.
@@ -287,33 +410,40 @@ impl Manager {
         if self.exec.which("nft") {
             return Ok(Backend::Nftables);
         }
-        Err(FirewallError(
-            "no firewall tool found: install nftables (apt-get install nftables / dnf install \
-             nftables)"
-                .into(),
-        ))
+        Err(FirewallError::NoBackend)
     }
 
-    /// SSH ports to keep open: detected plus configured.
+    /// SSH ports to keep open: detected, configured, confirmed earlier and
+    /// (for the service) those of the last applied policy, so a background
+    /// re-apply never drops one.
     pub async fn ssh_ports(&self) -> BTreeSet<u16> {
-        let mut out: BTreeSet<u16> = self.settings().await.ssh_ports.iter().copied().collect();
+        let settings = self.settings().await;
+        let mut out: BTreeSet<u16> = settings.ssh_ports.iter().copied().collect();
+        out.extend(settings.confirmed_ssh_ports.iter().copied());
+        // The service never drops a port it applied before; an explicit
+        // apply by the admin (`kubeify-agent firewall apply`, settings given)
+        // starts from agent.toml and what is detected now.
+        if !self.pinned.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(p) = self.load().policy
+        {
+            out.extend(p.ssh_ports);
+        }
         if let Ok(t) = self.exec.run(&s(&["sshd", "-T"]), None).await {
             out.extend(plan::ssh_ports_from_sshd_t(&t));
         } else {
             if let Some(t) = self.exec.read("/etc/ssh/sshd_config") {
                 out.extend(plan::ssh_ports_from_config(&t));
             }
-            if let Ok(entries) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
-                for e in entries.flatten() {
-                    if let Some(t) = self.exec.read(&e.path().display().to_string()) {
-                        out.extend(plan::ssh_ports_from_config(&t));
-                    }
+            for f in self.exec.list_dir("/etc/ssh/sshd_config.d") {
+                if let Some(t) = self.exec.read(&f) {
+                    out.extend(plan::ssh_ports_from_config(&t));
                 }
             }
         }
         if let Ok(t) = self.exec.run(&s(&["ss", "-Hltnp"]), None).await {
             out.extend(plan::ssh_ports_from_ss(&t));
         }
+        out.extend(self.socket_activated_ssh_ports().await);
         if let Some(p) = self
             .exec
             .env("SSH_CONNECTION")
@@ -321,9 +451,62 @@ impl Manager {
         {
             out.insert(p);
         }
+        out.remove(&0);
         if out.is_empty() {
             out.insert(22);
         }
+        out
+    }
+
+    /// Ports of a socket-activated sshd: what systemd listens on for
+    /// `ssh.socket` / `sshd.socket`, and the units' `ListenStream=` (unit
+    /// files, drop-ins and the sshd socket generator's output).
+    async fn socket_activated_ssh_ports(&self) -> BTreeSet<u16> {
+        let mut out = BTreeSet::new();
+        for unit in ["ssh.socket", "sshd.socket"] {
+            if let Ok(t) = self
+                .exec
+                .run(
+                    &s(&["systemctl", "show", "-p", "Listen", "--value", unit]),
+                    None,
+                )
+                .await
+            {
+                out.extend(plan::ssh_ports_from_socket_listen(&t));
+            }
+            for dir in [
+                "/etc/systemd/system",
+                "/run/systemd/system",
+                "/run/systemd/generator",
+                "/usr/local/lib/systemd/system",
+                "/usr/lib/systemd/system",
+                "/lib/systemd/system",
+            ] {
+                if let Some(t) = self.exec.read(&format!("{dir}/{unit}")) {
+                    out.extend(plan::ssh_ports_from_socket_unit(&t));
+                }
+                for f in self.exec.list_dir(&format!("{dir}/{unit}.d")) {
+                    if f.ends_with(".conf")
+                        && let Some(t) = self.exec.read(&f)
+                    {
+                        out.extend(plan::ssh_ports_from_socket_unit(&t));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Docker's bridge interfaces: asked from Docker, else the ones of the
+    /// last applied policy (Docker not running yet at boot).
+    async fn bridges(&self) -> BTreeSet<String> {
+        let socket = crate::config::AgentConfig::load(&self.paths)
+            .map_or_else(|_| "/var/run/docker.sock".to_owned(), |c| c.docker_socket);
+        let mut out = match self.exec.docker_bridges(&socket).await {
+            Some(b) => b,
+            None => self.load().policy.map(|p| p.bridges).unwrap_or_default(),
+        };
+        out.insert(plan::DOCKER0.to_owned());
         out
     }
 
@@ -336,6 +519,7 @@ impl Manager {
             public_tcp: settings.public_tcp.iter().copied().collect(),
             public_udp: settings.public_udp.iter().copied().collect(),
             mesh: mesh.clone(),
+            bridges: self.bridges().await,
         }
         .normalized();
         let mut notes = Vec::new();
@@ -366,16 +550,17 @@ impl Manager {
         self.exec
             .run(&s(&["nft", "-f", "-"]), Some(script.as_bytes()))
             .await
-            .map_err(FirewallError)?;
+            .map_err(FirewallError::Command)?;
         self.exec
             .run(&s(&["nft", "list", "table", "inet", plan::TABLE]), None)
             .await
-            .map_err(FirewallError)
+            .map_err(FirewallError::Command)
     }
 
     /// Applies `plan`. With `revert_after`, a timer restores the previous
     /// state unless [`Self::confirm`] is called in time; the returned token
-    /// identifies that apply.
+    /// identifies that apply. Without it the apply counts as confirmed
+    /// (its SSH ports are stored, see the module docs).
     pub async fn apply(
         &self,
         plan: &Plan,
@@ -383,6 +568,19 @@ impl Manager {
     ) -> Result<Option<String>, FirewallError> {
         let _g = self.lock.lock().await;
         let mut st = self.load();
+        if revert_after.is_some() {
+            // What the revert timer restores: the last confirmed state.
+            st.previous = if st.pending.is_some() {
+                st.previous.take()
+            } else if st.backend.is_some() {
+                let mut prev = st.clone();
+                prev.previous = None;
+                prev.pending = None;
+                Some(Box::new(prev))
+            } else {
+                None
+            };
+        }
         // Switching backends: undo the old one first.
         if st.backend.is_some_and(|b| b != plan.backend) {
             self.undo(&mut st).await?;
@@ -404,6 +602,9 @@ impl Manager {
         st.applied_at = Some(now_unix());
         self.save(&st)?;
         r?;
+        if token.is_none() && st.pending.is_none() {
+            self.persist_confirmed_ssh(&plan.policy.ssh_ports)?;
+        }
         Ok(token)
     }
 
@@ -432,7 +633,11 @@ impl Manager {
                     }
                     let mut argv = vec!["ufw".to_owned()];
                     argv.extend(r.iter().cloned());
-                    let out = self.exec.run(&argv, None).await.map_err(FirewallError)?;
+                    let out = self
+                        .exec
+                        .run(&argv, None)
+                        .await
+                        .map_err(FirewallError::Command)?;
                     // Rules the admin already had are not ours to remove later.
                     if !out.contains("Skipping") {
                         st.added.push(r);
@@ -466,7 +671,7 @@ impl Manager {
                 self.exec
                     .run(&s(&["firewall-cmd", "--reload"]), None)
                     .await
-                    .map_err(FirewallError)?;
+                    .map_err(FirewallError::Command)?;
                 self.forward_table(plan, st).await?;
                 st.baseline = self
                     .exec
@@ -525,7 +730,7 @@ impl Manager {
             .run(&argv, None)
             .await
             .map(|_| ())
-            .map_err(FirewallError)
+            .map_err(FirewallError::Command)
     }
 
     async fn firewalld_query(&self, change: &[String]) -> bool {
@@ -598,14 +803,16 @@ impl Manager {
             .run(&s(&["setsid", "-f", "sh", "-c", &script]), None)
             .await
             .map(|_| ())
-            .map_err(|e| FirewallError(format!("cannot arm the revert timer: {e}")))
+            .map_err(FirewallError::RevertTimer)
     }
 
-    /// Confirms the pending apply (disarms the revert timer).
+    /// Confirms the pending apply (disarms the revert timer) and stores its
+    /// SSH ports as confirmed.
     pub async fn confirm(&self) -> Result<bool, FirewallError> {
         let _g = self.lock.lock().await;
         let mut st = self.load();
         let had = st.pending.take().is_some();
+        st.previous = None;
         self.save(&st)?;
         let _ = self
             .exec
@@ -614,22 +821,67 @@ impl Manager {
                 None,
             )
             .await;
+        if let Some(p) = &st.policy {
+            self.persist_confirmed_ssh(&p.ssh_ports)?;
+        }
         Ok(had)
     }
 
-    /// Restores the host to its state before Kubeify. With `only_if`, only
-    /// when that apply is still unconfirmed (the revert timer).
-    pub async fn revert(&self, only_if: Option<&str>) -> Result<bool, FirewallError> {
+    /// Reverts (see [`RevertMode`]). An unconfirmed apply is rolled back to
+    /// the policy applied before it (with the current mesh inputs and
+    /// every SSH port of both), or removed if there was none.
+    pub async fn revert(&self, mode: RevertMode<'_>) -> Result<Reverted, FirewallError> {
         let _g = self.lock.lock().await;
         let mut st = self.load();
-        if let Some(t) = only_if
-            && st.pending.as_deref() != Some(t)
-        {
-            return Ok(false);
+        match mode {
+            RevertMode::Token(t) if st.pending.as_deref() != Some(t) => {
+                return Ok(Reverted::Nothing);
+            }
+            RevertMode::Pending if st.pending.is_none() => return Ok(Reverted::Nothing),
+            RevertMode::All => {
+                self.undo(&mut st).await?;
+                self.save(&Applied::default())?;
+                return Ok(Reverted::Removed);
+            }
+            _ => {}
         }
-        self.undo(&mut st).await?;
-        self.save(&Applied::default())?;
-        Ok(true)
+        let previous = st.previous.take();
+        let Some(prev) = previous.filter(|p| p.backend.is_some() && p.policy.is_some()) else {
+            self.undo(&mut st).await?;
+            self.save(&Applied::default())?;
+            return Ok(Reverted::Removed);
+        };
+        let (Some(backend), Some(mut policy)) = (prev.backend, prev.policy.clone()) else {
+            return Ok(Reverted::Nothing);
+        };
+        if let Some(cur) = &st.policy {
+            policy.mesh = cur.mesh.clone();
+            policy.ssh_ports.extend(cur.ssh_ports.iter().copied());
+            policy.bridges.extend(cur.bridges.iter().cloned());
+        }
+        let policy = policy.normalized();
+        if st.backend.is_some_and(|b| b != backend) {
+            self.undo(&mut st).await?;
+        }
+        let plan = Plan {
+            backend,
+            ruleset: policy.describe(backend),
+            policy,
+            notes: Vec::new(),
+        };
+        let r = self.apply_rules(&plan, &mut st).await;
+        st.backend = Some(plan.backend);
+        st.policy = Some(plan.policy.clone());
+        st.ruleset.clone_from(&plan.ruleset);
+        st.applied_at = Some(now_unix());
+        st.pending = None;
+        self.save(&st)?;
+        r?;
+        tracing::info!(
+            backend = backend.as_str(),
+            "restored the previous firewall policy"
+        );
+        Ok(Reverted::Restored)
     }
 
     async fn undo(&self, st: &mut Applied) -> Result<(), FirewallError> {
@@ -657,7 +909,7 @@ impl Manager {
                 self.exec
                     .run(&s(&["nft", "delete", "table", "inet", plan::TABLE]), None)
                     .await
-                    .map_err(FirewallError)?;
+                    .map_err(FirewallError::Command)?;
             }
             st.table = false;
         }
@@ -682,6 +934,14 @@ impl Manager {
             "re-applied the firewall after a mesh change"
         );
         Ok(true)
+    }
+
+    /// Re-applies with the last mesh inputs if anything else changed (new
+    /// Docker networks, sshd ports, settings). Run periodically by the
+    /// service.
+    pub async fn refresh(&self) -> Result<bool, FirewallError> {
+        let mesh = self.last_mesh().unwrap_or_default();
+        self.update_mesh(&mesh).await
     }
 
     /// The last applied mesh inputs.
@@ -769,6 +1029,12 @@ pub struct FakeExec {
     pub vars: std::collections::HashMap<String, String>,
     /// `sshd -T` output.
     pub sshd_t: Option<String>,
+    /// Files (path → content) for `read` / `list_dir`.
+    pub files: std::collections::HashMap<String, String>,
+    /// `systemctl show -p Listen --value <unit>` output per unit.
+    pub socket_listen: std::collections::HashMap<String, String>,
+    /// Docker's bridge interfaces (`None`: Docker unreachable).
+    pub bridges: Option<BTreeSet<String>>,
 }
 
 #[async_trait]
@@ -813,6 +1079,9 @@ impl Exec for FakeExec {
                 }
                 Ok(String::new())
             }
+            ["systemctl", "show", "-p", "Listen", "--value", unit] => {
+                Ok(self.socket_listen.get(*unit).cloned().unwrap_or_default())
+            }
             ["systemd-run", ..] | ["systemctl", ..] | ["ss", ..] | ["setsid", ..] => {
                 Ok(String::new())
             }
@@ -823,11 +1092,25 @@ impl Exec for FakeExec {
     fn which(&self, prog: &str) -> bool {
         self.programs.iter().any(|p| p == prog)
     }
-    fn read(&self, _path: &str) -> Option<String> {
-        None
+    fn read(&self, path: &str) -> Option<String> {
+        self.files.get(path).cloned()
     }
     fn env(&self, key: &str) -> Option<String> {
         self.vars.get(key).cloned()
+    }
+    fn list_dir(&self, dir: &str) -> Vec<String> {
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let mut out: Vec<String> = self
+            .files
+            .keys()
+            .filter(|k| k.starts_with(&prefix) && !k[prefix.len()..].contains('/'))
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+    async fn docker_bridges(&self, _socket: &str) -> Option<BTreeSet<String>> {
+        self.bridges.clone()
     }
 }
 
@@ -910,9 +1193,16 @@ mod tests {
         assert!(st.drift_detail.contains("- "));
 
         // The revert timer only fires for its own, unconfirmed apply.
-        assert!(!m.revert(Some("other-token")).await.unwrap());
+        assert_eq!(
+            m.revert(RevertMode::Token("other-token")).await.unwrap(),
+            Reverted::Nothing
+        );
         let t = token.unwrap();
-        assert!(m.revert(Some(&t)).await.unwrap());
+        // Nothing was managed before this apply: the table goes away.
+        assert_eq!(
+            m.revert(RevertMode::Token(&t)).await.unwrap(),
+            Reverted::Removed
+        );
         assert!(exec.table.lock().unwrap().is_none(), "table removed");
         assert_eq!(m.status().await.backend, "");
     }
@@ -932,13 +1222,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(m.confirm().await.unwrap());
-        assert!(
-            !m.revert(Some(&t)).await.unwrap(),
+        assert_eq!(
+            m.revert(RevertMode::Token(&t)).await.unwrap(),
+            Reverted::Nothing,
             "confirmed: the timer does nothing"
         );
         assert!(exec.table.lock().unwrap().is_some());
         // An explicit revert (uninstall) still restores.
-        assert!(m.revert(None).await.unwrap());
+        assert_eq!(m.revert(RevertMode::All).await.unwrap(), Reverted::Removed);
         assert!(exec.table.lock().unwrap().is_none());
     }
 
@@ -960,7 +1251,7 @@ mod tests {
         // Docker coexistence through the forward-only table.
         let table = exec.table.lock().unwrap().clone().unwrap();
         assert!(table.contains("chain forward") && !table.contains("chain input"));
-        m.revert(None).await.unwrap();
+        m.revert(RevertMode::All).await.unwrap();
         let log = exec.log.lock().unwrap().join("\n");
         assert!(log.contains("ufw --force delete allow 22/tcp"));
         assert!(exec.table.lock().unwrap().is_none());
@@ -1011,6 +1302,190 @@ mod tests {
             settings(),
         );
         assert!(!svc.settings().await.managed);
+    }
+
+    fn agent_toml(p: &Paths) {
+        crate::config::AgentConfig {
+            server_id: "s".into(),
+            server_name: "n".into(),
+            join_address: "cp:443".into(),
+            control_endpoints: vec![],
+            control_server_name: "control.kubeify.internal".into(),
+            ca_fingerprint: String::new(),
+            docker_socket: "/var/run/docker.sock".into(),
+            mesh_endpoint: None,
+            mesh_listen_port: None,
+            firewall: settings(),
+        }
+        .save(p)
+        .unwrap();
+    }
+
+    fn table(exec: &FakeExec) -> String {
+        exec.table.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    /// The installer applies over SSH on a custom, socket-activated port;
+    /// later the service re-applies after a peer change and after a reboot,
+    /// where neither SSH_CONNECTION nor any sshd detection is available.
+    #[tokio::test]
+    async fn confirmed_ssh_ports_survive_later_reapplies() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        agent_toml(&p);
+        // Socket-activated sshd on 2200: no sshd -T, no sshd_config; only
+        // systemd's listener and the socket unit's drop-in know the port.
+        let installer = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            vars: [(
+                "SSH_CONNECTION".to_owned(),
+                "198.51.100.1 5000 203.0.113.7 2200".to_owned(),
+            )]
+            .into(),
+            socket_listen: [("ssh.socket".to_owned(), "[::]:2200 (Stream)\n".to_owned())].into(),
+            files: [(
+                "/etc/systemd/system/ssh.socket.d/port.conf".to_owned(),
+                "[Socket]\nListenStream=\nListenStream=2200\n".to_owned(),
+            )]
+            .into(),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, installer.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        assert!(
+            plan.policy.ssh_ports.contains(&2200),
+            "{:?}",
+            plan.policy.ssh_ports
+        );
+        m.apply(&plan, Some(Duration::from_secs(120)))
+            .await
+            .unwrap();
+        assert!(m.confirm().await.unwrap());
+        let cfg = crate::config::AgentConfig::load(&p).unwrap();
+        assert!(cfg.firewall.confirmed_ssh_ports.contains(&2200), "{cfg:?}");
+
+        // The service (no SSH_CONNECTION; here even sshd detection fails):
+        // a peer change re-applies and keeps 2200.
+        let service = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let svc = Manager::new(&p, service.clone(), Settings::default());
+        let mut more = mesh();
+        more.wg_sources.push("203.0.113.9".parse().unwrap());
+        assert!(svc.update_mesh(&more).await.unwrap());
+        let t = table(&service);
+        assert!(t.contains("203.0.113.9"), "{t}");
+        assert!(t.contains("tcp dport { 2200 } accept"), "{t}");
+
+        // A reboot (kubeify-network.service re-applies before sshd and
+        // Docker run); even with firewall.json lost, the confirmed ports
+        // come from agent.toml.
+        std::fs::remove_file(p.state_dir.join("firewall.json")).unwrap();
+        let boot = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let after_boot = Manager::new(&p, boot.clone(), Settings::default());
+        assert!(after_boot.update_mesh(&mesh()).await.unwrap());
+        assert!(table(&boot).contains("2200"), "{}", table(&boot));
+    }
+
+    /// The revert timer of a second apply restores the first (confirmed)
+    /// policy instead of disabling the firewall.
+    #[tokio::test]
+    async fn revert_restores_the_previous_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, exec.clone(), settings());
+        let first = m.plan(&mesh()).await.unwrap();
+        m.apply(&first, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        m.confirm().await.unwrap();
+        let confirmed = table(&exec);
+
+        // A new apply opening 9000 (unconfirmed), then the timer fires.
+        m.set_settings(Settings {
+            public_tcp: vec![80, 443, 8443, 9000],
+            ..settings()
+        })
+        .await;
+        let second = m.plan(&mesh()).await.unwrap();
+        let t = m
+            .apply(&second, Some(Duration::from_secs(60)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table(&exec).contains("9000"));
+        assert_eq!(
+            m.revert(RevertMode::Token(&t)).await.unwrap(),
+            Reverted::Restored
+        );
+        assert_eq!(table(&exec), confirmed, "the confirmed policy is back");
+        let st = m.status().await;
+        assert_eq!(st.backend, "nftables");
+        assert!(!st.drift);
+        // Rolled back once; nothing pending any more.
+        assert_eq!(
+            m.revert(RevertMode::Pending).await.unwrap(),
+            Reverted::Nothing
+        );
+
+        // Two unconfirmed applies in a row: the revert goes back to the
+        // last *confirmed* one, not to the first unconfirmed one.
+        let a = m
+            .apply(&second, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        assert!(a.is_some());
+        m.set_settings(Settings {
+            public_tcp: vec![80, 443, 8443, 9001],
+            ..settings()
+        })
+        .await;
+        let third = m.plan(&mesh()).await.unwrap();
+        m.apply(&third, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        assert_eq!(
+            m.revert(RevertMode::Pending).await.unwrap(),
+            Reverted::Restored
+        );
+        assert_eq!(table(&exec), confirmed);
+    }
+
+    /// Only Docker's own bridges are trusted; when Docker cannot be asked
+    /// the last known set is kept.
+    #[tokio::test]
+    async fn only_docker_bridges_are_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            bridges: Some(["docker0".to_owned(), "br-0123456789ab".to_owned()].into()),
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        assert!(
+            plan.ruleset
+                .contains("iifname { \"br-0123456789ab\", \"docker0\" } accept")
+        );
+        assert!(!plan.ruleset.contains("br-*"));
+        m.apply(&plan, None).await.unwrap();
+        // Docker down at boot: the known bridges stay trusted.
+        let boot = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m2 = Manager::new(&p, boot, settings());
+        let plan = m2.plan(&mesh()).await.unwrap();
+        assert!(plan.policy.bridges.contains("br-0123456789ab"));
     }
 
     #[test]

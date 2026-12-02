@@ -393,3 +393,40 @@ pub async fn applied_revisions<'e>(
         .map(|r| (r.server_id, r.applied_revision))
         .collect())
 }
+
+/// Another (non-removed) server that holds one of `keys` as its current or
+/// prepared WireGuard key (`mesh_keys`), if any.
+pub async fn wireguard_key_owner<'e>(
+    e: impl PgExecutor<'e>,
+    keys: &[Vec<u8>],
+    except: ServerId,
+) -> Result<Option<ServerId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT server_id AS "server_id: ServerId" FROM mesh_keys
+           WHERE public_key = ANY($1) AND server_id <> $2
+           LIMIT 1"#,
+        keys,
+        except as ServerId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Another server in the pool that reported `address` as its tailnet
+/// address, if any.
+pub async fn tailnet_address_owner<'e>(
+    e: impl PgExecutor<'e>,
+    address: &str,
+    except: ServerId,
+) -> Result<Option<ServerId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id: ServerId" FROM servers
+           WHERE removed_at IS NULL AND mesh->>'provider' = 'tailscale'
+             AND mesh->>'address' = $1 AND id <> $2
+           LIMIT 1"#,
+        address,
+        except as ServerId,
+    )
+    .fetch_optional(e)
+    .await?)
+}

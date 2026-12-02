@@ -1153,23 +1153,26 @@ pub async fn resend_verification(
     meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
-    if !throttle::allow_send(
-        &state,
+    let mut tx = state.pool.begin().await.map_err(db_err)?;
+    let Some(slot) = throttle::reserve_send(
+        &mut tx,
         throttle::SendKind::Verification,
         req.email.trim(),
         meta.ip,
     )
     .await?
-    {
+    else {
         return Ok(accepted("sent_if_applicable"));
-    }
-    let mut tx = state.pool.begin().await.map_err(db_err)?;
+    };
+    let mut mailed = false;
     if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
         && user.status == UserStatus::Active
         && user.email_verified_at.is_none()
     {
-        send_verification(&state, &mut tx, &user).await?;
+        mailed = send_verification(&state, &mut tx, &user).await?;
     }
+    // Counted once the mail is queued, in the same transaction.
+    slot.count(&mut tx, mailed).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(accepted("sent_if_applicable"))
 }
@@ -1187,17 +1190,18 @@ pub async fn forgot_password(
     meta: RequestMeta,
     ApiJson(req): ApiJson<EmailRequest>,
 ) -> Result<Response, ApiError> {
-    if !throttle::allow_send(
-        &state,
+    let mut tx = state.pool.begin().await.map_err(db_err)?;
+    let Some(slot) = throttle::reserve_send(
+        &mut tx,
         throttle::SendKind::PasswordReset,
         req.email.trim(),
         meta.ip,
     )
     .await?
-    {
+    else {
         return Ok(accepted("sent_if_applicable"));
-    }
-    let mut tx = state.pool.begin().await.map_err(db_err)?;
+    };
+    let mut mailed = false;
     if let Some(user) = tenancy::find_user_by_email(&mut *tx, req.email.trim()).await?
         && user.status == UserStatus::Active
     {
@@ -1238,7 +1242,10 @@ pub async fn forgot_password(
             .metadata(json!({"mailed": sent})),
         )
         .await?;
+        mailed = sent;
     }
+    // Counted once the mail is queued, in the same transaction.
+    slot.count(&mut tx, mailed).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(accepted("sent_if_applicable"))
 }
@@ -1339,6 +1346,10 @@ pub struct OAuthStartRequest {
     /// `link` only — re-authentication: a current TOTP code.
     #[serde(default)]
     pub totp_code: Option<String>,
+    /// `link` only — re-authentication: a passkey assertion (start with
+    /// `POST /me/reauth/passkey`).
+    #[serde(default)]
+    pub passkey: Option<login::PasskeyProof>,
 }
 
 /// Where to send the browser.
@@ -1395,6 +1406,7 @@ pub async fn oauth_start(
                 &Reauth {
                     current_password: req.current_password.clone(),
                     totp_code: req.totp_code.clone(),
+                    passkey: req.passkey.clone(),
                 },
                 &meta,
             )

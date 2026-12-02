@@ -120,7 +120,11 @@ pub async fn offer(
             .await
             .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))?;
     if let Err(e) = connected {
-        let _ = agent_cmd(al, vec!["firewall".into(), "revert".into()]).await;
+        let _ = agent_cmd(
+            al,
+            vec!["firewall".into(), "revert".into(), "--pending".into()],
+        )
+        .await;
         return Err(Error::Unhealthy {
             name: "firewall".into(),
             detail: format!(
@@ -137,7 +141,11 @@ pub async fn offer(
         )?,
     };
     if !keep {
-        agent_cmd(al, vec!["firewall".into(), "revert".into()]).await?;
+        agent_cmd(
+            al,
+            vec!["firewall".into(), "revert".into(), "--pending".into()],
+        )
+        .await?;
         ui::warn("the firewall change was reverted; the previous rules are back");
         return Ok(false);
     }

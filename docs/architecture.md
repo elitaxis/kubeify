@@ -272,16 +272,20 @@ install` (a token issued with `kubeify-server agent issue-join-token
 
 **Control channel.** The agent dials out (never listens), presents its
 certificate (mTLS, TLS 1.3, ALPN h2) and opens `AgentControl.Session`. The
-control listener verifies the chain, the trust domain and that the server
-is not removed *during the handshake*. `Hello` lists commands still
+control listener verifies the chain and the trust domain during the
+handshake; a removed server's RPCs are answered `PERMISSION_DENIED` after
+it. `Hello` lists commands still
 running from a previous stream; `Welcome` carries the heartbeat interval,
 the instance ID and current control endpoints. Heartbeats flow both ways;
 three missed ones end the stream. The agent reconnects with exponential
 backoff (1 s → 60 s) and ±50 % jitter, trying announced endpoints first and
 its join address last, and renews its certificate (new key) once half of its
-lifetime has passed. A removed server's agent gets `Decommission` (or a
-`certificate_revoked` alert / `PERMISSION_DENIED`), deletes its identity and
-exits with status 78, which systemd does not restart.
+lifetime has passed (only the current certificate may renew). A removed
+server's agent gets `Decommission` or `PERMISSION_DENIED` — both over the
+server-authenticated channel — deletes its identity and exits with status
+78, which systemd does not restart. A `certificate_revoked` alert during
+the handshake is unauthenticated: the agent only enters `suspended`
+(identity kept, long backoff) and reports it on its next connection.
 
 **Commands** (`agents::commands`): typed (`ping`, `host_facts`,
 `metrics_snapshot`, and a diagnostic `sleep`), with request IDs,
@@ -300,18 +304,26 @@ commands::queue_in(&mut tx, server_id, &cmd, &opts).await?; // inside a job's tr
 `dispatch` inserts a `pending` row and `NOTIFY kubeify_agent_commands`.
 Every instance `LISTEN`s; the one holding the agent's stream (its session
 registry, mirrored in `servers.session_instance`/`session_id`) claims the
-row (`pending → running`, `holder_instance`), sends the command, writes
-progress/output/result into the row and `NOTIFY`s
-`kubeify_agent_command_events`; waiters on any instance wake up (and poll
-every 2 s, since NOTIFY is best-effort). Cancellation flags the row and
-notifies the holder. Holders also rescan pending commands every 15 s. When
-an agent reconnects to another instance, that instance re-attaches the
-in-flight commands the agent reports and fails `running` ones the agent no
-longer has (`agent_lost_command`). Each instance heartbeats its
-`control_plane_instances` row every 5 s; the `agents` leader marks servers
-offline whose holder stopped heartbeating or that went silent, fails
-commands nobody can deliver (`agent_unavailable`) or whose holder died, and
-times out commands past their deadline. Removal is broadcast with
+row (`pending → running`, `holder_instance`, `holder_session`) — the claim
+only succeeds while that stream is the server's *current* one, so an
+instance still holding a stale stream cannot take work it cannot deliver —
+sends the command, writes progress/output/result into the row and
+`NOTIFY`s `kubeify_agent_command_events`; waiters on any instance wake up
+(and poll every 2 s, since NOTIFY is best-effort). Cancellation flags the
+row and notifies the holder. Holders also rescan pending commands every
+15 s. If the stream ends before the agent acknowledged a command (any
+frame for it), the command goes back to `pending`; an acknowledged one is
+marked detached. When an agent reconnects (to any instance), that instance
+re-attaches the in-flight commands the agent reports (also requeued ones)
+and fails `running` ones the agent no longer has (`agent_lost_command`);
+results the agent finished while disconnected arrive from its outbox and
+are still recorded. Each instance heartbeats its `control_plane_instances`
+row every 5 s; the `agents` leader marks servers offline whose holder
+stopped heartbeating or that went silent, fails commands nobody can
+deliver (`agent_unavailable`), whose holder died, or whose stream ended
+and that the agent did not re-attach within 150 s (`agent_disconnected`),
+and times out commands past their deadline. Every command except
+explicitly long-running kinds needs a timeout (at most one hour). Removal is broadcast with
 `NOTIFY kubeify_servers` so every instance revokes immediately (and
 re-reads the removed set every minute).
 

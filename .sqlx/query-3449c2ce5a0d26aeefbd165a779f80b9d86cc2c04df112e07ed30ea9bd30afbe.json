@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE agent_commands SET state = 'running', holder_instance = $2, started_at = now()\n           WHERE id = $1 AND state = 'pending' AND cancel_requested_at IS NULL\n             AND deliver_by > now()\n           RETURNING id AS \"id: AgentCommandId\", server_id AS \"server_id: ServerId\", kind, payload,\n           idempotency_key, state, holder_instance AS \"holder_instance: InstanceId\", requested_by,\n           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,\n           cancel_reason, progress_percent, progress_message, result, error_code, error_message,\n           log_bytes",
+  "query": "UPDATE agent_commands\n           SET state = 'running', holder_instance = $2, holder_session = $4, detached_at = NULL,\n               started_at = COALESCE(started_at, now())\n           WHERE server_id = $1 AND state IN ('running', 'pending') AND id = ANY($3)\n           RETURNING id AS \"id: AgentCommandId\", server_id AS \"server_id: ServerId\", kind, payload,\n           idempotency_key, state, holder_instance AS \"holder_instance: InstanceId\", requested_by,\n           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,\n           cancel_reason, progress_percent, progress_message, result, error_code, error_message,\n           log_bytes",
   "describe": {
     "columns": [
       {
@@ -238,6 +238,8 @@
     "parameters": {
       "Left": [
         "Uuid",
+        "Uuid",
+        "UuidArray",
         "Uuid"
       ]
     },
@@ -265,5 +267,5 @@
       false
     ]
   },
-  "hash": "1a8ed57df85aa891f5ea6f70438a32dc5065c566e76b5dd215589c30449d70b5"
+  "hash": "3449c2ce5a0d26aeefbd165a779f80b9d86cc2c04df112e07ed30ea9bd30afbe"
 }

@@ -533,6 +533,25 @@ impl Actor {
         }
     }
 
+    /// Org permissions held in at least one grant (any org, any scope),
+    /// restricted by token scopes: what the actor could use somewhere.
+    #[must_use]
+    pub fn held_anywhere(&self) -> PermissionSet {
+        match &self.principal {
+            Principal::System => PermissionSet::all(),
+            Principal::Identity(identity) => {
+                let held = self
+                    .grants
+                    .iter()
+                    .fold(PermissionSet::EMPTY, |s, g| s.union(g.permissions));
+                match identity {
+                    Identity::User { .. } => held,
+                    Identity::ApiToken { scopes, .. } => held.intersection(scopes.permissions),
+                }
+            }
+        }
+    }
+
     /// Effective instance permissions.
     #[must_use]
     pub fn instance_permissions(&self) -> InstanceScopes {

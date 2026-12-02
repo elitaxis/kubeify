@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::auth::{Browser, CSRF_COOKIE, MockIdp, SESSION_COOKIE};
+use common::auth::{Browser, CSRF_COOKIE, MockIdp, SESSION_COOKIE, SoftPasskey};
 use common::smtp::MockSmtp;
 use kubeify_core::UserId;
 use kubeify_core::authz::{BuiltinRole, Scope};
@@ -858,9 +858,10 @@ async fn the_default_org_needs_a_successor_before_deletion() {
     let all = owner.get("/api/v1/instance/orgs").await.expect(200);
     assert_eq!(all["items"][0]["id"], second_id.as_str());
     assert_eq!(all["items"][0]["is_default"], true);
+    // Both explicit changes and the one made by the deletion.
     assert_eq!(
         audit_rows(&db, "instance.default_org_change").await.len(),
-        2
+        3
     );
     env.server.shutdown().await;
 }
@@ -871,7 +872,36 @@ async fn the_default_org_needs_a_successor_before_deletion() {
 async fn reset_and_verification_mails_are_throttled() {
     let db = TestDatabase::migrated().await.unwrap();
     let env = start(&db).await;
-    let (_owner, _) = setup_owner(&env).await;
+    let (owner, _) = setup_owner(&env).await;
+    // Requests that queue no mail (mail not set up yet) use up nothing of
+    // the address's quota.
+    for _ in 0..3 {
+        env.browser()
+            .post(
+                "/api/v1/auth/password/forgot",
+                json!({"email": OWNER_EMAIL}),
+            )
+            .await
+            .expect(202);
+    }
+    let account: Vec<i32> =
+        sqlx::query_scalar("SELECT failures FROM auth_throttle WHERE key LIKE 'send:reset:%'")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert!(account.iter().all(|n| *n == 0), "{account:?}");
+    let smtp = MockSmtp::start().await;
+    owner
+        .put(
+            "/api/v1/instance/mail",
+            json!({
+                "provider": "smtp",
+                "from_address": "noreply@kubeify.test",
+                "smtp": {"host": "127.0.0.1", "port": smtp.port, "security": "none"},
+            }),
+        )
+        .await
+        .expect(200);
     tenancy::create_user(
         &db.pool,
         &NewUser {
@@ -884,6 +914,10 @@ async fn reset_and_verification_mails_are_throttled() {
     .await
     .unwrap();
     let anon = env.browser();
+    sqlx::query("DELETE FROM auth_throttle WHERE key LIKE 'send:ip:%'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     for _ in 0..8 {
         let r = anon
             .post(
@@ -900,10 +934,10 @@ async fn reset_and_verification_mails_are_throttled() {
         .await
         .expect(202);
     }
-    assert_eq!(
-        audit_rows(&db, "auth.password_reset_requested").await.len(),
-        5
-    );
+    let requested = audit_rows(&db, "auth.password_reset_requested").await;
+    // 3 before mail was set up (nothing sent), then 5 of the 8.
+    assert_eq!(requested.len(), 8, "{requested:?}");
+    assert_eq!(requested.iter().filter(|r| r["mailed"] == true).count(), 5);
     let verification_tokens: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM user_tokens t JOIN users u ON u.id = t.user_id
          WHERE u.email = 'unverified@example.com'",
@@ -974,5 +1008,607 @@ async fn custom_role_keys_are_immutable() {
     let errs = r.expect(422)["errors"].clone();
     assert_eq!(errs[0]["field"], "key");
     assert_eq!(errs[0]["code"], "key_immutable");
+    env.server.shutdown().await;
+}
+
+// ============================================== review round 2 (Phase 1)
+
+/// Makes every identity look like it was recorded before groups were
+/// tracked (the state right after upgrading): groups unknown.
+async fn forget_groups(db: &TestDatabase) {
+    sqlx::query("UPDATE user_identities SET groups = '{}', groups_synced_at = NULL")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+fn sso_settings(idp: &MockIdp, rules: Value) -> Value {
+    json!({
+        "issuer_url": format!("{}/.well-known/openid-configuration", idp.base),
+        "group_roles": rules,
+    })
+}
+
+async fn open_registration(owner: &Browser) {
+    owner
+        .patch(
+            "/api/v1/instance/settings",
+            json!({"registration_mode": "open"}),
+        )
+        .await
+        .expect(200);
+}
+
+/// Waits until the mock provider has received `n` token requests.
+async fn wait_for_token_requests(idp: &MockIdp, n: usize) {
+    for _ in 0..200 {
+        if idp.token_requests.load(std::sync::atomic::Ordering::SeqCst) >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the sign-in never reached the provider's token endpoint");
+}
+
+/// A benign provider change (or a mapping change the stored groups cannot
+/// judge) never takes away a managed membership whose groups are unknown;
+/// the next sign-in re-evaluates it, and disabling still removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_memberships_with_unknown_groups_survive_provider_changes() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    let rules = json!([
+        {"group": "devs", "role": "maintainer"},
+        {"group": "ops", "role": "admin"},
+    ]);
+    let provider = create_provider(&owner, &idp, rules).await;
+    let path = format!("/api/v1/instance/auth/providers/{provider}");
+    let ada = claims("s-ada", "ada@example.com", &["ops", "devs"]);
+    assert_eq!(
+        oauth_round(&env.browser(), &idp, json!({}), ada.clone()).await,
+        "/"
+    );
+    assert_eq!(
+        membership_of(&db, "ada@example.com").await.unwrap().0,
+        "admin"
+    );
+    forget_groups(&db).await;
+
+    // A name-only change reconciles nothing.
+    owner
+        .patch(&path, json!({"name": "Company SSO (EU)"}))
+        .await
+        .expect(200);
+    assert_eq!(
+        membership_of(&db, "ada@example.com").await.unwrap().0,
+        "admin"
+    );
+    // A mapping change cannot judge unknown groups: kept for now.
+    owner
+        .patch(
+            &path,
+            json!({"settings": sso_settings(&idp, json!([{"group": "devs", "role": "maintainer"}]))}),
+        )
+        .await
+        .expect(200);
+    assert_eq!(
+        membership_of(&db, "ada@example.com").await.unwrap().0,
+        "admin"
+    );
+    let updates = audit_rows(&db, "instance.auth_provider_update").await;
+    assert_eq!(updates.len(), 2);
+    assert!(
+        updates.iter().all(|u| u["memberships_synced"] == 0),
+        "{updates:?}"
+    );
+    assert!(audit_rows(&db, "member.sync_remove").await.is_empty());
+    assert!(audit_rows(&db, "member.sync_role_change").await.is_empty());
+
+    // The next sign-in applies the current mapping (ops → admin is gone).
+    oauth_round(&env.browser(), &idp, json!({}), ada.clone()).await;
+    assert_eq!(
+        membership_of(&db, "ada@example.com").await.unwrap().0,
+        "maintainer"
+    );
+
+    // Unreadable stored settings are an error, never "no rules".
+    let good: Value = sqlx::query_scalar("SELECT settings FROM auth_providers WHERE slug = 'sso'")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auth_providers SET settings = '{\"group_roles\": 5}'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    owner
+        .patch(&path, json!({"enabled": false}))
+        .await
+        .expect(500);
+    assert_eq!(
+        membership_of(&db, "ada@example.com").await.unwrap().0,
+        "maintainer"
+    );
+    sqlx::query("UPDATE auth_providers SET settings = $1")
+        .bind(&good)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Disabling removes it, groups known or not.
+    forget_groups(&db).await;
+    owner
+        .patch(&path, json!({"enabled": false}))
+        .await
+        .expect(200);
+    assert!(membership_of(&db, "ada@example.com").await.is_none());
+    let removed = audit_rows(&db, "member.sync_remove").await;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["reason"], "provider_disabled");
+    env.server.shutdown().await;
+}
+
+/// A rule removed while the user was at the provider is not applied when
+/// the sign-in completes (the mapping is re-read in its transaction).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mapping_removed_during_sign_in_is_not_applied() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    let provider = create_provider(&owner, &idp, json!([{"group": "ops", "role": "admin"}])).await;
+
+    let b = env.browser();
+    let start = b
+        .post("/api/v1/auth/oauth/sso/start", json!({}))
+        .await
+        .expect(200);
+    let (code, state) = idp.authorize(
+        start["authorize_url"].as_str().unwrap(),
+        claims("s-ada", "ada@example.com", &["ops"]),
+    );
+    // The callback loads the provider, then waits at the token endpoint.
+    let gate = idp.token_gate.write().await;
+    let callback = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.get(&format!(
+                "/api/v1/auth/oauth/sso/callback?code={code}&state={state}"
+            ))
+            .await
+            .location()
+        }
+    });
+    wait_for_token_requests(&idp, 1).await;
+    owner
+        .patch(
+            &format!("/api/v1/instance/auth/providers/{provider}"),
+            json!({"settings": sso_settings(&idp, json!([]))}),
+        )
+        .await
+        .expect(200);
+    drop(gate);
+    assert_eq!(callback.await.unwrap(), "/");
+    assert!(membership_of(&db, "ada@example.com").await.is_none());
+    assert!(audit_rows(&db, "member.sync_add").await.is_empty());
+    env.server.shutdown().await;
+}
+
+/// Deleting a provider by any route leaves none of its memberships behind
+/// (the foreign key cascades; the API removes and audits them first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_provider_never_leaves_managed_memberships() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    create_provider(
+        &owner,
+        &idp,
+        json!([{"group": "devs", "role": "maintainer"}]),
+    )
+    .await;
+    oauth_round(
+        &env.browser(),
+        &idp,
+        json!({}),
+        claims("s-ada", "ada@example.com", &["devs"]),
+    )
+    .await;
+    assert!(
+        membership_of(&db, "ada@example.com")
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+    sqlx::query("DELETE FROM auth_providers")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(membership_of(&db, "ada@example.com").await.is_none());
+    env.server.shutdown().await;
+}
+
+/// Deleting the default org with a successor records the default-org
+/// change and reconciles group mappings like `PUT /instance/default-org`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_default_org_audits_and_reconciles_the_change() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, default) = setup_owner(&env).await;
+    open_registration(&owner).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    create_provider(&owner, &idp, json!([{"group": "devs", "role": "viewer"}])).await;
+    oauth_round(
+        &env.browser(),
+        &idp,
+        json!({}),
+        claims("s-ada", "ada@example.com", &["devs"]),
+    )
+    .await;
+    assert!(membership_of(&db, "ada@example.com").await.is_some());
+    let second = owner
+        .post("/api/v1/orgs", json!({"name": "Second"}))
+        .await
+        .expect(201)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner
+        .delete(
+            &format!("/api/v1/orgs/{default}"),
+            Some(json!({"confirm": "acme-inc", "new_default_org_id": second})),
+        )
+        .await
+        .expect(204);
+    let changes: Vec<Value> = sqlx::query_scalar(
+        "SELECT changes FROM audit_log WHERE action = 'instance.default_org_change'",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0]["default_org_id"]["after"],
+        second.as_str(),
+        "{changes:?}"
+    );
+    let removed = audit_rows(&db, "member.sync_remove").await;
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["reason"], "default_org_changed");
+    env.server.shutdown().await;
+}
+
+/// `new_default_org_id` only applies to (and only then needs
+/// `instance:orgs` for) the default org.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_is_only_for_the_default_org() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, default) = setup_owner(&env).await;
+    let second = owner
+        .post("/api/v1/orgs", json!({"name": "Second"}))
+        .await
+        .expect(201)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // An owner of the second org who is not an instance admin.
+    let (plain, _) = member(
+        &env,
+        &db,
+        "co-owner@example.com",
+        Some((&second, BuiltinRole::Owner)),
+    )
+    .await;
+    let path = format!("/api/v1/orgs/{second}");
+    let r = plain
+        .delete(
+            &path,
+            Some(json!({"confirm": "second", "new_default_org_id": default})),
+        )
+        .await;
+    let errs = r.expect(422)["errors"].clone();
+    assert_eq!(errs[0]["field"], "new_default_org_id", "{errs}");
+    assert_eq!(errs[0]["code"], "not_default_org");
+    plain
+        .delete(&path, Some(json!({"confirm": "second"})))
+        .await
+        .expect(204);
+    // The last org: refused with a reason the dashboard can show.
+    let r = owner
+        .delete(
+            &format!("/api/v1/orgs/{default}"),
+            Some(json!({"confirm": "acme-inc"})),
+        )
+        .await;
+    assert_eq!(r.expect(409)["reason"], "only_org");
+    env.server.shutdown().await;
+}
+
+/// Two default-org changes racing: the loser gets `409`, not `500`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_default_org_changes_conflict() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    let mut ids = Vec::new();
+    for name in ["Second", "Third"] {
+        ids.push(
+            owner
+                .post("/api/v1/orgs", json!({"name": name}))
+                .await
+                .expect(201)["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    // Another change, not yet committed: Second becomes the default.
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE orgs SET is_default = FALSE WHERE is_default")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE orgs SET is_default = TRUE WHERE id = $1")
+        .bind(ids[0].parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let put = tokio::spawn({
+        let owner = owner.clone();
+        let third = ids[1].clone();
+        async move {
+            owner
+                .put("/api/v1/instance/default-org", json!({"org_id": third}))
+                .await
+        }
+    });
+    // Let the request queue behind the uncommitted change, then commit it.
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE NOT granted")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    other.commit().await.unwrap();
+    let r = put.await.unwrap();
+    r.expect(409);
+    env.server.shutdown().await;
+}
+
+/// `held_anywhere` through an API token is limited to the token's scopes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_anywhere_respects_token_scopes() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    let full = owner.get("/api/v1/me/permissions").await.expect(200)["held_anywhere"].clone();
+    assert!(full.as_array().unwrap().len() > 1);
+    let token = create_token(&owner, token_body("narrow")).await;
+    let narrow = owner
+        .with_bearer(&token)
+        .get("/api/v1/me/permissions")
+        .await
+        .expect(200);
+    assert_eq!(narrow["held_anywhere"], json!(["org:read"]), "{narrow}");
+    env.server.shutdown().await;
+}
+
+/// Linking an identity: refused when the provider's verified email is
+/// another account's, and when the account was disabled mid-flow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linking_refuses_other_accounts_and_disabled_users() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, org) = setup_owner(&env).await;
+    let idp = MockIdp::start("kubeify-client").await;
+    create_provider(&owner, &idp, json!([])).await;
+    let (ada, _) = member(
+        &env,
+        &db,
+        "ada@example.com",
+        Some((&org, BuiltinRole::Viewer)),
+    )
+    .await;
+    let link = json!({"mode": "link", "return_to": "/account/security"});
+
+    // The provider says this is the owner's address.
+    let back = oauth_round(&ada, &idp, link.clone(), claims("s-x", OWNER_EMAIL, &[])).await;
+    assert_eq!(
+        back,
+        "/account/security?error=identity_belongs_to_other_account"
+    );
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM user_identities")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, 0);
+
+    // Disabled while at the provider.
+    let start = ada
+        .post("/api/v1/auth/oauth/sso/start", link)
+        .await
+        .expect(200);
+    let (code, state) = idp.authorize(
+        start["authorize_url"].as_str().unwrap(),
+        claims("s-ada", "ada@corp.example", &[]),
+    );
+    let gate = idp.token_gate.write().await;
+    let callback = tokio::spawn({
+        let ada = ada.clone();
+        async move {
+            ada.get(&format!(
+                "/api/v1/auth/oauth/sso/callback?code={code}&state={state}"
+            ))
+            .await
+            .location()
+        }
+    });
+    wait_for_token_requests(&idp, 2).await;
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE email = 'ada@example.com'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    drop(gate);
+    assert_eq!(
+        callback.await.unwrap(),
+        "/account/security?error=account_disabled"
+    );
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM user_identities")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, 0);
+    env.server.shutdown().await;
+}
+
+/// Rotating a session that was revoked meanwhile fails (and clears the
+/// cookies) instead of handing out a token for a dead session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotating_a_revoked_session_fails_and_clears_cookies() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    let token = owner.cookie(SESSION_COOKIE).unwrap();
+    let row: (
+        uuid::Uuid,
+        uuid::Uuid,
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT id, user_id, created_at, expires_at FROM sessions WHERE token_hash = $1",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1")
+        .bind(row.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let ctx = kubeify_server::auth::session::SessionContext {
+        id: kubeify_core::SessionId::from_uuid(row.0),
+        user_id: UserId::from_uuid(row.1),
+        created_at: row.2,
+        expires_at: row.3,
+        csrf_token: String::new(),
+        two_factor_setup_required: false,
+    };
+    let mut conn = db.pool.acquire().await.unwrap();
+    let err = kubeify_server::auth::session::rotate(env.server.state(), &mut conn, &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().as_u16(), 401);
+    let response = axum::response::IntoResponse::into_response(err);
+    let cleared: Vec<&str> = response
+        .headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert!(
+        cleared
+            .iter()
+            .any(|c| c.starts_with(&format!("{SESSION_COOKIE}=;")) && c.contains("Max-Age=0")),
+        "{cleared:?}"
+    );
+    env.server.shutdown().await;
+}
+
+/// An account without a password or authenticator app confirms sensitive
+/// changes with a passkey (bound to the session, single use).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passkey_only_accounts_reauthenticate_with_a_passkey() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let env = start(&db).await;
+    let (owner, _) = setup_owner(&env).await;
+    let mut key = SoftPasskey::new("https://kubeify.test", "kubeify.test");
+    let opts = owner
+        .post("/api/v1/me/passkeys/options", json!({}))
+        .await
+        .expect(200);
+    let credential = key.register(&opts["options"]);
+    owner
+        .post(
+            "/api/v1/me/passkeys",
+            json!({"challenge_token": opts["challenge_token"], "name": "Laptop", "credential": credential}),
+        )
+        .await
+        .expect(201);
+    sqlx::query("DELETE FROM user_passwords")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    age_sessions(&db).await;
+    let r = owner.post("/api/v1/me/tokens", token_body("stale")).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_required");
+
+    let step_up = |b: &Browser| {
+        let b = b.clone();
+        async move {
+            b.post("/api/v1/me/reauth/passkey", json!({}))
+                .await
+                .expect(200)
+        }
+    };
+    let ch = step_up(&owner).await;
+    let assertion = key.assert(&ch["options"], false);
+    let mut body = token_body("with-passkey");
+    body["passkey"] = json!({"challenge_token": ch["challenge_token"], "credential": assertion});
+    owner
+        .post("/api/v1/me/tokens", body.clone())
+        .await
+        .expect(201);
+    // Single use.
+    body["name"] = json!("replayed");
+    let r = owner.post("/api/v1/me/tokens", body).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_failed");
+    // Bound to the session that started it.
+    let other = env.browser();
+    let ch = step_up(&owner).await;
+    let assertion = key.assert(&ch["options"], false);
+    let start = other
+        .post("/api/v1/auth/passkey/options", json!({}))
+        .await
+        .expect(200);
+    let signin = key.assert(&start["options"], false);
+    other
+        .post(
+            "/api/v1/auth/passkey/verify",
+            json!({"challenge_token": start["challenge_token"], "credential": signin}),
+        )
+        .await
+        .expect(200);
+    sqlx::query("UPDATE sessions SET created_at = now() - interval '1 hour'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut body = token_body("other-session");
+    body["passkey"] = json!({"challenge_token": ch["challenge_token"], "credential": assertion});
+    let r = other.post("/api/v1/me/tokens", body).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_failed");
+    // A tampered assertion is refused.
+    let ch = step_up(&owner).await;
+    let bad = key.assert(&ch["options"], true);
+    let mut body = token_body("tampered");
+    body["passkey"] = json!({"challenge_token": ch["challenge_token"], "credential": bad});
+    let r = owner.post("/api/v1/me/tokens", body).await;
+    assert_eq!(r.expect(403)["reason"], "reauthentication_failed");
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM api_tokens ORDER BY name")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(names, ["with-passkey"]);
     env.server.shutdown().await;
 }

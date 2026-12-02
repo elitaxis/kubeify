@@ -6,7 +6,9 @@
 //! address (`agent.enroll_rate_limit.*`) and every outcome is audited.
 //! The token is consumed atomically in the same transaction that creates
 //! the server, so it can never enroll two servers; invalid, expired,
-//! revoked, replayed and unknown tokens get the same answer.
+//! revoked, replayed and unknown tokens get the same answer. The CSR is
+//! only signed after the token was found valid (inside that transaction),
+//! so unauthenticated callers cannot make the CA do any work.
 
 use kubeify_core::ServerId;
 use kubeify_core::join_token::JoinToken;
@@ -18,6 +20,7 @@ use tonic::{Request, Response, Status};
 
 use super::AgentHub;
 use super::commands;
+use super::mesh::MeshError;
 use super::tls::PeerInfo;
 use crate::actor::RequestMeta;
 use crate::audit::{self, AuditEntry, AuditTarget};
@@ -122,6 +125,18 @@ impl pb::enrollment_server::Enrollment for EnrollService {
                 "the join token was issued by a different Kubeify installation (CA fingerprint mismatch)",
             ));
         }
+        let hash = secret_hash(token.secret().expose());
+        let mut tx = hub.pool().begin().await.map_err(internal)?;
+        let Some(row) = db::consume_join_token(&mut tx, &hash)
+            .await
+            .map_err(internal)?
+        else {
+            drop(tx);
+            self.audit_denied(&label, &meta, "invalid_token").await;
+            return Err(Status::permission_denied(DENIED));
+        };
+        // Sign only now that the token checked out; a bad CSR rolls the
+        // transaction back, so the token stays usable.
         let server_id = ServerId::generate();
         let now = time::OffsetDateTime::now_utc();
         let issued = match hub.ca().issue_node(
@@ -132,23 +147,13 @@ impl pb::enrollment_server::Enrollment for EnrollService {
         ) {
             Ok(i) => i,
             Err(crate::ca::CaError::BadCsr(m)) => {
+                drop(tx);
                 self.audit_denied(&label, &meta, "bad_csr").await;
                 return Err(Status::invalid_argument(format!(
                     "invalid certificate signing request: {m}"
                 )));
             }
             Err(e) => return Err(internal(e)),
-        };
-
-        let hash = secret_hash(token.secret().expose());
-        let mut tx = hub.pool().begin().await.map_err(internal)?;
-        let Some(row) = db::consume_join_token(&mut tx, &hash)
-            .await
-            .map_err(internal)?
-        else {
-            drop(tx);
-            self.audit_denied(&label, &meta, "invalid_token").await;
-            return Err(Status::permission_denied(DENIED));
         };
         let base = row
             .server_name
@@ -195,11 +200,28 @@ impl pb::enrollment_server::Enrollment for EnrollService {
         )
         .await
         .map_err(internal)?;
-        let mesh = hub
+        let mesh = match hub
             .mesh()
             .on_enroll(&mut tx, server_id, req.mesh.as_ref())
             .await
-            .map_err(internal)?;
+        {
+            Ok(m) => m,
+            Err(e @ MeshError::DuplicateKey { .. }) => {
+                drop(tx);
+                tracing::warn!(peer = %info.remote, error = %e, "refused an enrollment with a WireGuard key another server holds");
+                self.audit_denied(&label, &meta, "duplicate_mesh_key").await;
+                return Err(Status::already_exists(
+                    "this WireGuard key is already used by another server; generate a new key \
+                     (remove /etc/kubeify-agent/identity/mesh-keys.json) and join again",
+                ));
+            }
+            Err(e @ MeshError::MissingKey) => {
+                drop(tx);
+                self.audit_denied(&label, &meta, "missing_mesh_key").await;
+                return Err(Status::failed_precondition(e.to_string()));
+            }
+            Err(e) => return Err(internal(e)),
+        };
         db::insert_event(
             &mut *tx,
             server_id,

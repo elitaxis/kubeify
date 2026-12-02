@@ -9,13 +9,23 @@
 //!   key (`wireguard.public_key`) and candidate endpoints.
 //! - **Node state** (`servers.mesh`) is a [`WgNode`] plus `"provider":
 //!   "wireguard"`; every node's peer list is derived from all of them.
+//! - **Keys are unique**: an advertised (enrollment) or prepared (rotation)
+//!   key equal to any other node's current or prepared key is refused under
+//!   the `mesh_settings` lock; `mesh_keys` enforces it in the database and
+//!   peer lists drop (and flag) duplicates as a last resort.
+//! - **Endpoints** a node advertises are kept only if they are public, on
+//!   an address the control plane saw the node connect from, or inside
+//!   `agent.mesh.endpoint_networks`; others are dropped and recorded as a
+//!   `mesh_endpoint_rejected` server event, so a node cannot point its peers'
+//!   WireGuard traffic at arbitrary internal addresses.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use kubeify_core::ServerId;
 use kubeify_core::mesh::{
     self as core_mesh, MESH_CONTROL_PORT, PublicKey, RELAY_SERVER_NAME, RelayInfo, WgNode, keys,
@@ -41,18 +51,21 @@ pub struct Stored {
     /// The node.
     #[serde(flatten)]
     pub node: WgNode,
+    /// Advertised endpoints that were refused last time (flagged once per
+    /// change).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_endpoints: Vec<String>,
 }
 
 impl Stored {
     /// Parses `servers.mesh`.
     pub fn parse(v: &serde_json::Value) -> Result<Self, MeshError> {
-        serde_json::from_value(v.clone())
-            .map_err(|e| MeshError(format!("unreadable WireGuard node state: {e}")))
+        Ok(serde_json::from_value(v.clone())?)
     }
 
     /// JSON for `servers.mesh`.
     pub fn to_json(&self) -> Result<serde_json::Value, MeshError> {
-        serde_json::to_value(self).map_err(|e| MeshError(e.to_string()))
+        Ok(serde_json::to_value(self)?)
     }
 }
 
@@ -81,7 +94,10 @@ pub struct WireguardMesh {
     net: Ipv4Net,
     listen_port: u16,
     relay: Option<RelayInfo>,
+    endpoint_networks: Vec<IpNet>,
     endpoints: RwLock<Vec<String>>,
+    /// Nodes already flagged for sharing a key (one event per node).
+    flagged: Mutex<BTreeSet<String>>,
 }
 
 fn now_unix() -> i64 {
@@ -111,17 +127,71 @@ pub fn sanitize_endpoints<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<S
     out
 }
 
+/// Splits sanitized endpoints into the ones peers may use and the refused
+/// ones: an endpoint is usable if its address is public unicast, is an
+/// address the control plane saw the node connect from (`seen`), or lies
+/// in an explicitly allowed network (`agent.mesh.endpoint_networks`).
+#[must_use]
+pub fn screen_endpoints(
+    endpoints: Vec<String>,
+    seen: &[IpAddr],
+    allowed: &[IpNet],
+) -> (Vec<String>, Vec<String>) {
+    endpoints.into_iter().partition(|e| {
+        e.parse::<SocketAddr>().is_ok_and(|a| {
+            let ip = a.ip().to_canonical();
+            core_mesh::is_public(ip)
+                || seen.contains(&ip)
+                || allowed.iter().any(|n| n.contains(&ip))
+        })
+    })
+}
+
+/// Records refused endpoints as a server event when they changed.
+async fn flag_endpoints(
+    conn: &mut PgConnection,
+    server: ServerId,
+    stored: &mut Stored,
+    rejected: Vec<String>,
+) -> Result<bool, MeshError> {
+    if stored.rejected_endpoints == rejected {
+        return Ok(false);
+    }
+    if !rejected.is_empty() {
+        tracing::warn!(server = %server, endpoints = ?rejected,
+            "ignoring advertised WireGuard endpoints that are neither public, observed nor allowed");
+        kubeify_db::servers::insert_event(
+            &mut *conn,
+            server,
+            "mesh_endpoint_rejected",
+            &format!(
+                "ignored advertised WireGuard endpoints {} (not public, not the address the \
+                 server connects from, not in agent.mesh.endpoint_networks)",
+                rejected.join(", ")
+            ),
+            None,
+        )
+        .await?;
+    }
+    stored.rejected_endpoints = rejected;
+    Ok(true)
+}
+
 impl WireguardMesh {
     /// From the stored settings. `relay_endpoint` is the public relay
     /// address (the control plane's join address).
-    pub fn new(settings: &MeshSettings, relay_endpoint: Option<String>) -> Result<Self, MeshError> {
+    pub fn new(
+        settings: &MeshSettings,
+        relay_endpoint: Option<String>,
+        endpoint_networks: Vec<IpNet>,
+    ) -> Result<Self, MeshError> {
         let cidr = settings
             .overlay_cidr
             .as_deref()
             .unwrap_or(core_mesh::DEFAULT_OVERLAY_CIDR);
         let net: Ipv4Net = cidr
             .parse()
-            .map_err(|_| MeshError(format!("stored overlay CIDR '{cidr}' is invalid")))?;
+            .map_err(|_| MeshError::Settings(format!("stored overlay CIDR '{cidr}' is invalid")))?;
         Ok(Self {
             net,
             listen_port: u16::try_from(settings.listen_port)
@@ -130,7 +200,9 @@ impl WireguardMesh {
                 endpoint,
                 server_name: RELAY_SERVER_NAME.to_owned(),
             }),
+            endpoint_networks,
             endpoints: RwLock::new(Vec::new()),
+            flagged: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -172,12 +244,10 @@ impl WireguardMesh {
             return Ok(a);
         }
         match db::oldest_released(&mut *conn).await? {
-            Some(a) => a
-                .parse()
-                .map_err(|_| MeshError(format!("stored overlay address '{a}' is invalid"))),
-            None => Err(MeshError(format!(
-                "the overlay network {net} has no free address left; remove unused servers"
-            ))),
+            Some(a) => a.parse().map_err(|_| {
+                MeshError::Settings(format!("stored overlay address '{a}' is invalid"))
+            }),
+            None => Err(MeshError::Exhausted(net)),
         }
     }
 
@@ -194,6 +264,7 @@ impl WireguardMesh {
         let nodes = nodes_of(&members);
         self.set_endpoints(&nodes);
         let plain: Vec<WgNode> = nodes.iter().map(|(_, n)| n.clone()).collect();
+        self.flag_duplicates(conn, &plain).await;
         let me = server.to_string();
         let revision = u64::try_from(settings.revision).unwrap_or(0);
         let net = self.net_of(&settings);
@@ -201,7 +272,7 @@ impl WireguardMesh {
         else {
             return Ok(None);
         };
-        let json = serde_json::to_vec(&cfg).map_err(|e| MeshError(e.to_string()))?;
+        let json = serde_json::to_vec(&cfg)?;
         let mut provider_data = std::collections::HashMap::new();
         provider_data.insert(keys::WG_CONFIG.to_owned(), json);
         Ok(Some(Assignment {
@@ -214,13 +285,43 @@ impl WireguardMesh {
         }))
     }
 
+    /// Records (once per node) that nodes share a WireGuard key; they are
+    /// left out of every peer list ([`core_mesh::duplicate_key_nodes`]).
+    async fn flag_duplicates(&self, conn: &mut PgConnection, nodes: &[WgNode]) {
+        let dup = core_mesh::duplicate_key_nodes(nodes);
+        let new: Vec<String> = match self.flagged.lock() {
+            Ok(mut f) => {
+                f.retain(|id| dup.contains(id));
+                dup.iter()
+                    .filter(|id| f.insert((*id).clone()))
+                    .cloned()
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        for id in new {
+            tracing::error!(server = %id, "mesh nodes share a WireGuard key; left out of every peer list");
+            if let Ok(sid) = id.parse::<ServerId>() {
+                let _ = kubeify_db::servers::insert_event(
+                    &mut *conn,
+                    sid,
+                    "mesh_key_rejected",
+                    "this server's WireGuard key is also held by another server; both are left \
+                     out of every peer list until the duplicate is removed",
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
     /// Updates one node under its row lock. `f` returns whether it changed
     /// anything; then the node is stored and the revision bumped (returned).
     pub async fn update_node(
         &self,
         conn: &mut PgConnection,
         server: ServerId,
-        f: impl FnOnce(&mut WgNode) -> bool + Send,
+        f: impl FnOnce(&mut Stored) -> bool + Send,
     ) -> Result<Option<i64>, MeshError> {
         let Some(v) = db::lock_member(&mut *conn, server).await? else {
             return Ok(None);
@@ -229,11 +330,54 @@ impl WireguardMesh {
             return Ok(None);
         }
         let mut stored = Stored::parse(&v)?;
-        if !f(&mut stored.node) {
+        if !f(&mut stored) {
             return Ok(None);
         }
         db::set_member(&mut *conn, server, &stored.to_json()?).await?;
         Ok(Some(db::bump_revision(conn).await?))
+    }
+
+    /// Refuses `key` if any other node holds it as its current or prepared
+    /// key. Call with the `mesh_settings` row locked.
+    pub async fn ensure_unique_key(
+        &self,
+        conn: &mut PgConnection,
+        server: ServerId,
+        key: PublicKey,
+    ) -> Result<(), MeshError> {
+        if let Some(owner) = db::wireguard_key_owner(&mut *conn, &[key.0.to_vec()], server).await? {
+            return Err(MeshError::DuplicateKey { owner });
+        }
+        // Also nodes whose rows predate `mesh_keys` or were skipped by its
+        // backfill.
+        let members = db::members(&mut *conn, "wireguard").await?;
+        for (m, n) in nodes_of(&members) {
+            if m.server_id != server
+                && (n.public_key == Some(key) || n.next_public_key == Some(key))
+            {
+                return Err(MeshError::DuplicateKey { owner: m.server_id });
+            }
+        }
+        Ok(())
+    }
+
+    /// Addresses the control plane saw `server` connect from (enrollment
+    /// address and observed public addresses).
+    async fn seen_addresses(
+        conn: &mut PgConnection,
+        server: ServerId,
+        observed: &[IpAddr],
+    ) -> Result<Vec<IpAddr>, MeshError> {
+        let mut seen: Vec<IpAddr> = observed.iter().map(|ip| ip.to_canonical()).collect();
+        if let Some(ip) = db::enrolled_from(&mut *conn, server)
+            .await?
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        {
+            seen.push(ip);
+        }
+        Ok(seen)
     }
 }
 
@@ -255,20 +399,15 @@ impl MeshAllocator for WireguardMesh {
         server: ServerId,
         advertisement: Option<&MeshAdvertisement>,
     ) -> Result<Option<MeshAssignment>, MeshError> {
-        let key = advertised_key(advertisement).ok_or_else(|| {
-            MeshError(
-                "this installation uses the WireGuard mesh, but the agent offered no WireGuard \
-                 key; update kubeify-agent on the new server"
-                    .into(),
-            )
-        })?;
+        let key = advertised_key(advertisement).ok_or(MeshError::MissingKey)?;
         let settings = db::lock_settings(&mut *conn)
             .await?
-            .ok_or_else(|| MeshError("mesh settings missing".into()))?;
+            .ok_or_else(|| MeshError::Settings("mesh settings missing".into()))?;
+        self.ensure_unique_key(&mut *conn, server, key).await?;
         let net = self.net_of(&settings);
         let address = self.allocate(&mut *conn, net).await?;
         db::assign_address(&mut *conn, &address.to_string(), server).await?;
-        let endpoints = advertisement
+        let advertised = advertisement
             .and_then(|a| a.provider_data.get(keys::WG_ENDPOINTS))
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| sanitize_endpoints(s.split(',')))
@@ -285,9 +424,12 @@ impl MeshAllocator for WireguardMesh {
             .filter(|ip| core_mesh::is_public(*ip))
             .into_iter()
             .collect();
+        let seen = Self::seen_addresses(&mut *conn, server, &observed_ips).await?;
+        let (endpoints, rejected) = screen_endpoints(advertised, &seen, &self.endpoint_networks);
         let now = now_unix();
-        let stored = Stored {
+        let mut stored = Stored {
             provider: "wireguard".to_owned(),
+            rejected_endpoints: Vec::new(),
             node: WgNode {
                 server_id: server.to_string(),
                 name: String::new(),
@@ -305,6 +447,7 @@ impl MeshAllocator for WireguardMesh {
                 rotate_requested: false,
             },
         };
+        flag_endpoints(&mut *conn, server, &mut stored, rejected).await?;
         db::set_member(&mut *conn, server, &stored.to_json()?).await?;
         db::bump_revision(&mut *conn).await?;
         tracing::info!(server = %server, address = %address, "allocated a mesh address");
@@ -348,23 +491,37 @@ impl MeshAllocator for WireguardMesh {
         if status.provider != "wireguard" {
             return Ok(false);
         }
-        let endpoints = sanitize_endpoints(status.endpoints.iter().map(String::as_str));
+        let advertised = sanitize_endpoints(status.endpoints.iter().map(String::as_str));
         let port = u16::try_from(status.listen_port).unwrap_or(0);
-        let bumped = self
-            .update_node(conn, server, |n| {
-                let mut changed = false;
-                if !endpoints.is_empty() && n.endpoints != endpoints {
-                    n.endpoints.clone_from(&endpoints);
-                    changed = true;
-                }
-                if port != 0 && n.listen_port != port {
-                    n.listen_port = port;
-                    changed = true;
-                }
-                changed
-            })
-            .await?;
-        Ok(bumped.is_some())
+        let Some(v) = db::lock_member(&mut *conn, server).await? else {
+            return Ok(false);
+        };
+        if v.get("provider").and_then(|p| p.as_str()) != Some("wireguard") {
+            return Ok(false);
+        }
+        let mut stored = Stored::parse(&v)?;
+        let seen = Self::seen_addresses(&mut *conn, server, &stored.node.observed_ips).await?;
+        let (endpoints, rejected) = screen_endpoints(advertised, &seen, &self.endpoint_networks);
+        let flagged = flag_endpoints(&mut *conn, server, &mut stored, rejected).await?;
+        let mut changed = false;
+        let n = &mut stored.node;
+        if !endpoints.is_empty() && n.endpoints != endpoints {
+            n.endpoints.clone_from(&endpoints);
+            changed = true;
+        }
+        if port != 0 && n.listen_port != port {
+            n.listen_port = port;
+            changed = true;
+        }
+        if !(changed || flagged) {
+            return Ok(false);
+        }
+        db::set_member(&mut *conn, server, &stored.to_json()?).await?;
+        if !changed {
+            return Ok(false);
+        }
+        db::bump_revision(conn).await?;
+        Ok(true)
     }
 
     async fn observe_address(
@@ -377,7 +534,8 @@ impl MeshAllocator for WireguardMesh {
             return Ok(false);
         }
         let bumped = self
-            .update_node(conn, server, |n| {
+            .update_node(conn, server, |s| {
+                let n = &mut s.node;
                 if n.observed_ips.contains(&ip) {
                     return false;
                 }
@@ -427,6 +585,7 @@ mod tests {
     fn stored_roundtrip_keeps_the_provider_tag() {
         let s = Stored {
             provider: "wireguard".into(),
+            rejected_endpoints: Vec::new(),
             node: WgNode {
                 server_id: "x".into(),
                 name: String::new(),

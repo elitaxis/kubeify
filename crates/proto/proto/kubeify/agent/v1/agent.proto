@@ -167,6 +167,10 @@ message Hello {
   // Commands still running from a previous stream (after a reconnect), so the
   // control plane can re-attach instead of re-issuing them.
   repeated string in_flight_request_ids = 4;
+  // Things the agent noticed while it could not report them, recorded as
+  // server events (e.g. a certificate_revoked alert during a TLS handshake,
+  // which the agent does not trust and therefore only reports).
+  repeated string warnings = 5;
 }
 
 message Welcome {

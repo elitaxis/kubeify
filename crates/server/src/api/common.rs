@@ -24,7 +24,9 @@ pub struct OrgView {
     pub slug: String,
     /// Display name.
     pub name: String,
-    /// Whether this is the default org created at setup.
+    /// Whether this is the instance's default org: the one sign-in group
+    /// → role mappings apply to. The org created at setup starts as the
+    /// default; instance admins can move it (`PUT /instance/default-org`).
     pub is_default: bool,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_identities SET groups = $3, groups_synced_at = now()\n           WHERE user_id = $1 AND provider_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "17ba1872a83625a2f8a5fff9b7ab7fc22363bb4620db8d82ccaaece4c5f3614f"
+}

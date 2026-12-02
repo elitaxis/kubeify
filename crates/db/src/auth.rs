@@ -1272,7 +1272,8 @@ pub async fn set_identity_groups<'e>(
         .map(|g| clip(g, MAX_GROUP_LEN))
         .collect();
     sqlx::query!(
-        "UPDATE user_identities SET groups = $3 WHERE user_id = $1 AND provider_id = $2",
+        r#"UPDATE user_identities SET groups = $3, groups_synced_at = now()
+           WHERE user_id = $1 AND provider_id = $2"#,
         user as UserId,
         provider as AuthProviderId,
         &groups,
@@ -1280,6 +1281,81 @@ pub async fn set_identity_groups<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// A provider by ID, locked for update (configuration changes).
+pub async fn lock_provider(
+    conn: &mut PgConnection,
+    id: AuthProviderId,
+) -> Result<Option<ProviderRow>, DbError> {
+    Ok(sqlx::query_as!(
+        ProviderRow,
+        r#"SELECT id AS "id: AuthProviderId", kind, slug, name, enabled, client_id, client_secret,
+                  settings, created_at, updated_at
+           FROM auth_providers WHERE id = $1 FOR UPDATE"#,
+        id as AuthProviderId,
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// A provider by ID, share-locked: applying its group mapping. Holds off a
+/// concurrent configuration change (which locks it for update) until the
+/// caller's transaction ends, so the mapping applied is the current one.
+pub async fn share_lock_provider(
+    conn: &mut PgConnection,
+    id: AuthProviderId,
+) -> Result<Option<ProviderRow>, DbError> {
+    Ok(sqlx::query_as!(
+        ProviderRow,
+        r#"SELECT id AS "id: AuthProviderId", kind, slug, name, enabled, client_id, client_secret,
+                  settings, created_at, updated_at
+           FROM auth_providers WHERE id = $1 FOR SHARE"#,
+        id as AuthProviderId,
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Share-locks every provider (in ID order) before the default org
+/// changes: providers are always locked before orgs.
+pub async fn share_lock_all_providers(conn: &mut PgConnection) -> Result<(), DbError> {
+    sqlx::query_scalar!(
+        r#"SELECT id AS "id: AuthProviderId" FROM auth_providers ORDER BY id FOR SHARE"#
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(())
+}
+
+/// Orgs (in ID order) that hold memberships managed by `provider`.
+pub async fn managed_membership_orgs<'e>(
+    e: impl PgExecutor<'e>,
+    provider: AuthProviderId,
+) -> Result<Vec<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM memberships
+           WHERE managed_by_provider = $1 ORDER BY 1"#,
+        provider as AuthProviderId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Turns the memberships still managed by `provider` into manual ones
+/// (only the last owner of an org, which reconciliation keeps); returns
+/// their IDs.
+pub async fn unmanage_memberships<'e>(
+    e: impl PgExecutor<'e>,
+    provider: AuthProviderId,
+) -> Result<Vec<MembershipId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"UPDATE memberships SET managed_by_provider = NULL, updated_at = now()
+           WHERE managed_by_provider = $1 RETURNING id AS "id: MembershipId""#,
+        provider as AuthProviderId,
+    )
+    .fetch_all(e)
+    .await?)
 }
 
 /// A membership maintained by a provider's group mapping.
@@ -1297,12 +1373,14 @@ pub struct ManagedMembership {
     pub role_id: RoleId,
     /// Managing provider.
     pub provider_id: AuthProviderId,
-    /// Groups the provider reported at the member's last sign-in (empty if
-    /// unknown or no identity remains).
-    pub groups: Vec<String>,
+    /// Groups the provider reported at the member's last sign-in. `None`
+    /// when they are unknown (recorded before the groups were tracked);
+    /// empty when no identity through the provider remains.
+    pub groups: Option<Vec<String>>,
 }
 
-/// Every membership managed by `provider`, locked for update.
+/// Every membership managed by `provider`, locked for update. Lock the
+/// orgs they belong to (see [`managed_membership_orgs`]) first.
 pub async fn lock_managed_memberships(
     conn: &mut PgConnection,
     provider: AuthProviderId,
@@ -1312,7 +1390,9 @@ pub async fn lock_managed_memberships(
         r#"SELECT m.id AS "id: MembershipId", m.user_id AS "user_id: UserId", u.email,
                   m.org_id AS "org_id: OrgId", m.role_id AS "role_id: RoleId",
                   m.managed_by_provider AS "provider_id!: AuthProviderId",
-                  COALESCE(i.groups, '{}') AS "groups!"
+                  CASE WHEN i.id IS NULL THEN '{}'::text[]
+                       WHEN i.groups_synced_at IS NULL THEN NULL
+                       ELSE i.groups END AS "groups?: Vec<String>"
            FROM memberships m
            JOIN users u ON u.id = m.user_id
            LEFT JOIN user_identities i ON i.user_id = m.user_id AND i.provider_id = m.managed_by_provider

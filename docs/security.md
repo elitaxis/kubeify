@@ -112,6 +112,25 @@ server and the API).
   (`/etc/kubeify-agent/identity/mesh-keys.json`, 0600). Only public keys
   travel (enrollment advertisement, `MeshStatus`). The control plane never
   holds a WireGuard private key.
+- *Keys are unique*: WireGuard keeps one peer per public key, so a node
+  advertising another node's key could take over its overlay route. An
+  advertised (enrollment) or prepared (rotation) key equal to any other
+  node's current or prepared key is refused under the `mesh_settings` lock
+  (enrollment: `ALREADY_EXISTS`, audited `server.enroll_denied`; rotation:
+  `mesh_key_rejected` event, the node's next attempt postponed by a full
+  interval). The `mesh_keys` table (filled by a trigger on `servers.mesh`)
+  makes duplicates impossible in the database, and peer lists leave out
+  (and flag) any nodes sharing a key — on the control plane and again on
+  each agent.
+- *Endpoints*: peers dial a node at the address the control plane saw it
+  connect from (control stream, relay, enrollment; PROXY header or TCP
+  peer) when that address is public, else at an advertised endpoint.
+  Advertised endpoints are kept only if they are public unicast, equal an
+  address the node was seen connecting from, or lie in
+  `agent.mesh.endpoint_networks` (set it for a private network where
+  servers reach each other directly, e.g. a VPC). Others are dropped and
+  recorded (`mesh_endpoint_rejected`), so a node cannot make its peers
+  send WireGuard traffic to arbitrary internal addresses.
 - *Addresses*: allocated inside the enrollment transaction from the overlay
   CIDR (default `10.213.128.0/17`, validated against the internal Docker
   network and Docker's default pools; read-only once a node has an address);
@@ -158,12 +177,30 @@ the direct path every 15 minutes.
 **Tailscale / Headscale.** The auth key (and optional Headscale URL, tags
 default `tag:kubeify`) is stored encrypted by the keyring
 (`mesh.tailscale_auth_key`), write-only in the API, and sent to a node
-only inside its assignment until it reports a tailnet address. The agent
-passes it to `tailscale up --auth-key=file:...` through a 0600 file that
-is deleted right after; it is never persisted in the agent's assignment
-copy, logs or command lines. Tailscale handles NAT traversal and relaying
-(DERP); control-plane nodes' tailnet addresses become the control
-endpoints.
+inside its assignment **once per key window**: the window opens when the
+node enrolls (or an administrator re-keys it with
+`POST /servers/{id}/mesh/rotate`), lasts an hour, and closes after the
+first delivery; every delivery is audited (`server.mesh_auth_key_send`)
+and recorded (`mesh_auth_key_sent`). The agent passes it to `tailscale up
+--auth-key=file:...` through a 0600 file that is deleted right after; it
+is never persisted in the agent's assignment copy, logs or command lines.
+Reported tailnet addresses must lie in `agent.mesh.tailscale_prefixes`
+(100.64.0.0/10 by default) and be unique among servers (also a unique
+index); once a node reported an address, a different one is refused
+(`mesh_address_rejected`) until an administrator re-keys it — so a node
+cannot claim another node's or the control plane's tailnet address.
+Tailscale handles NAT traversal and relaying (DERP); control-plane nodes'
+tailnet addresses become the control endpoints.
+
+*What a compromised node can do with the auth key*: whatever the key
+allows on your tailnet — join more machines with the key's tags (as long
+as the key is reusable and unexpired), and reach whatever your tailnet ACLs
+let those tags reach. Use a **tagged, pre-approved** key limited to
+`tag:kubeify`, with ACLs that let `tag:kubeify` reach only
+`tag:kubeify`; prefer **ephemeral** keys (nodes vanish when they go
+offline) and, where you join servers one at a time, **single-use** keys
+replaced via `PATCH /api/v1/mesh` before each join; revoke the key in the
+Tailscale/Headscale admin when a server is compromised.
 
 ## Host firewall (Phase 2b)
 
@@ -172,10 +209,18 @@ install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
 
 - inbound **drop** by default, except: loopback, established/related,
   ICMP/ICMPv6, DHCP replies, **SSH** (every port from `sshd -T`,
-  `sshd_config`, listening `sshd` sockets and the installer's own
-  `SSH_CONNECTION` — never empty), the public TCP ports (Traefik 80/443,
-  the bootstrap and join ports), everything on the mesh interface, traffic
-  from Docker bridges to the host, WireGuard from known peers (above);
+  `sshd_config`, listening `sshd` sockets, socket-activated sshd
+  (`ssh.socket`/`sshd.socket`: systemd's listeners and the units'
+  `ListenStream=`) and the installer's own `SSH_CONNECTION` — never
+  empty; once confirmed, these ports are stored in `agent.toml`
+  (`firewall.confirmed_ssh_ports`) and no later re-apply — peer changes,
+  the boot-time re-apply — drops one), the public TCP ports (Traefik
+  80/443, the bootstrap and join ports), everything on the mesh interface,
+  traffic from **Docker's own bridges** to the host (the bridge interfaces
+  of Docker's bridge networks, enumerated through the Docker API and
+  matched by exact name — not any `br-*` interface, which could be a host
+  bridge carrying outside traffic; re-checked every 30 s), WireGuard from
+  known peers (above);
 - **Docker coexistence**: Docker-published ports are DNATed before
   `input` and normally bypass host rules. A `forward` chain at priority
   `filter - 5` (before Docker's chains; a drop in any base chain is final)
@@ -191,7 +236,9 @@ install` / `kubeify join` (`--yes` agrees, `--no-firewall` skips). Policy:
   are unit-tested but were not exercised on a real host yet.)
 - **Never locking the admin out**: interactive applies arm a revert timer
   first (`systemd-run` transient timer, or a detached process) that
-  restores the previous state after 180 s unless confirmed. `kubeify
+  restores the previous state after 180 s unless confirmed — the policy
+  applied before (with every SSH port of both), or the host's own rules if
+  Kubeify managed none. `kubeify
   install` / `join` confirm only after the agent reconnected through the
   new rules and — interactively — the admin confirmed a *new* SSH session
   works. If the installer's SSH session dies, the timer reverts.
@@ -261,7 +308,9 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
 - **Control**: the agent verifies the control endpoint against its CA bundle
   (`control.kubeify.internal`); the control plane verifies the agent's chain
   to a trusted root, client-auth EKU, the trust domain and the server ID in
-  the URI SAN, and refuses removed servers in the same verifier.
+  the URI SAN. Removed servers complete the handshake but every RPC
+  (session, renewal, relay) answers `PERMISSION_DENIED` — over the channel
+  whose server certificate the agent verified, so the agent can trust it.
 - The control plane authorizes agent requests by the server ID from the
   verified certificate only (`PeerInfo`); nothing in a request can claim
   another server.
@@ -276,7 +325,11 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   1 minute–24 hours), revocable (`server.join_token_revoke`). Invalid,
   expired, revoked, replayed and unknown tokens get the same answer;
   failures are audited (`server.enroll_denied`) and rate limited (10/min per
-  client address, burst 5; `agent.enroll_rate_limit.*`).
+  client address, burst 5; `agent.enroll_rate_limit.*`). The token is
+  checked before the CSR is signed (in the same transaction), so
+  unauthenticated callers cannot make the CA do work; the enrollment
+  listener holds at most 64 connections at a time (handshaking or
+  established) and closes each after 60 s.
 - The one-line command puts the token on the new server's command line
   (visible in its process list while `kubeify join` runs); it is single
   use and expires within minutes. `kubeify join` passes it to the agent
@@ -290,17 +343,34 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   lifetime has passed, generating a new key each time. A renewal writes the
   new key and certificate next to the old ones and renames them into place,
   so an interrupted renewal never leaves a mismatched pair.
+- **Only the current certificate renews.** The control plane looks up the
+  presented certificate (by fingerprint) and allows a renewal only with the
+  server's current certificate (`servers.cert_serial`) — or, for 30 minutes
+  after a renewal, with the certificate that renewal replaced (the agent
+  may not have stored the answer). Any older certificate is refused
+  (`FAILED_PRECONDITION`, never `PERMISSION_DENIED`), recorded as a
+  `cert_renew_refused` server event and audited
+  (`server.certificate_renew_denied`): a copy of a superseded certificate
+  cannot mint fresh ones. Renewals are rate limited per server (6 per hour,
+  burst 3).
 - The agents leader records `cert_expiring` events for certificates that
   expire within `agent.cert_expiry_warning` (3 days) — renewal should have
   happened at half-life, so this means the agent is down or cut off.
 - **Revocation is by server**: removing a server (`DELETE /servers/{id}`,
   type its name) marks it `removed`, marks its certificates revoked,
   `NOTIFY`s every instance (and each re-reads the set every minute) and
-  sends the connected agent `Decommission`. From then on every handshake
-  with any of its certificates fails with a `certificate_revoked` alert;
-  the agent deletes its identity and stops. A certificate superseded by a
-  renewal stays valid until it expires (at most 14 days by default);
-  revoking individual certificates is not needed for that.
+  sends the connected agent `Decommission`. From then on every RPC with any
+  of its certificates fails with `PERMISSION_DENIED`; the agent deletes its
+  identity, tears down its mesh and stops (exit 78). A superseded
+  certificate still authenticates the control stream until it expires (at
+  most 14 days by default) but can no longer renew.
+- **The agent only acts on authenticated signals.** A `certificate_revoked`
+  TLS alert during the handshake is unauthenticated (anyone on the path can
+  send one before the handshake completes), so the agent never deletes its
+  identity on it: it enters `suspended` (shown by `kubeify-agent status`
+  and `self-check`), retries every ~15 minutes with jitter, and reports the
+  alert as an `agent_warning` server event once it reaches the control
+  plane again.
 
 ### The agent on the host (D5)
 
@@ -312,7 +382,10 @@ Kubeify root CA          ECDSA P-256, 10 years, pathlen 1    SHA-256 pinned by e
   `UMask=0077`); the unit file documents what is left out and why.
 - Talks to Docker only through the local socket; never listens on a port.
 - Commands are a closed, typed set; unknown kinds are answered
-  `UNSUPPORTED`.
+  `UNSUPPORTED`. Every command has a deadline (at most an hour) unless its
+  kind is explicitly long-running, and it is only claimed by the
+  control-plane instance holding the agent's current stream, so no command
+  can stay `running` forever on a dead stream.
 
 ## Release signing and verification (D6)
 
@@ -695,7 +768,17 @@ decides. Everything below produces that identity.
   disabled or deleted (all removed), when its group rules change (removed,
   or downgraded to what the stored groups still justify; never upgraded:
   that waits for the next sign-in), and when another org becomes the
-  default (those in the old default org are removed). There is no
+  default (those in the old default org are removed). Other provider
+  changes (name, client, issuer) reconcile nothing. Groups recorded before
+  they were tracked are **unknown** (`groups_synced_at` is null): a rule
+  change never removes or downgrades such a membership (the next sign-in
+  re-evaluates it), while disabling or deleting the provider still removes
+  it; the database also cascades a provider's deletion to its managed
+  memberships. Sign-in applies the provider's rules as re-read, under a
+  share lock, in its own transaction, so a rule removed while the user is
+  at the provider is never applied, and a concurrent change waits for it
+  and reconciles its result (lock order: provider, orgs by ID,
+  memberships). There is no
   periodic sync: a user removed from a group at the identity provider
   keeps the role until their next sign-in or one of these changes.
 - **Linking** (one user, many identities; one identity per provider per
@@ -774,8 +857,14 @@ decides. Everything below produces that identity.
   verification. Forgot-password and resend-verification always answer
   `202`, and mail at most 5 times per address (per kind) and 30 times per
   client network per hour (counters in `auth_throttle`, keyed like the
-  lockout; unknown addresses count too); beyond that they still answer
-  `202` and send nothing, so throttling reveals nothing either. Sign-up never signs in and answers the same status and body for
+  lockout, updated in the request's transaction: every request counts for
+  the network, unknown addresses included, and only a mail actually
+  queued counts for the address); beyond that they still answer
+  `202` and send nothing, so throttling reveals nothing either. The
+  per-address limit is a deliberate trade-off: anyone can use up an
+  address's hourly quota (sending it at most 5 mails), delaying that
+  person's own reset or verification mail by up to an hour, in exchange
+  for capping mail bombing of any one inbox. Sign-up never signs in and answers the same status and body for
   new and existing addresses in every registration mode (`202`,
   `verification_required` or `sign_in`, decided only by the instance's
   settings and the invite). Token comparisons
@@ -893,7 +982,7 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 | Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
 | Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only) | explicitly published app ports (Phase 3/5) |
 | Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint | Phase 7: CA in self-backups |
-| Mesh relay | single-instance pairing; no per-node bandwidth limit | cross-instance forwarding with HA control planes |
+| Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
 | Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
 | Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |

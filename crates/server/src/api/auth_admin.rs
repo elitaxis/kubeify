@@ -176,16 +176,26 @@ pub struct ProviderView {
     pub updated_at: OffsetDateTime,
 }
 
-fn provider_view(state: &AppState, r: &ProviderRow) -> Option<ProviderView> {
-    Some(ProviderView {
+fn provider_kind(r: &ProviderRow) -> Result<ProviderKind, ApiError> {
+    ProviderKind::parse(&r.kind).ok_or_else(|| {
+        CoreError::internal(std::io::Error::other(format!(
+            "sign-in provider {} has an unknown kind {:?}",
+            r.slug, r.kind
+        )))
+        .into()
+    })
+}
+
+fn provider_view(state: &AppState, r: &ProviderRow) -> Result<ProviderView, ApiError> {
+    Ok(ProviderView {
         id: r.id.as_uuid(),
-        kind: ProviderKind::parse(&r.kind)?,
+        kind: provider_kind(r)?,
         slug: r.slug.clone(),
         name: r.name.clone(),
         enabled: r.enabled,
         client_id: r.client_id.clone(),
         client_secret_set: r.client_secret.is_some(),
-        settings: serde_json::from_value(r.settings.clone()).unwrap_or_default(),
+        settings: oauth::stored_settings(r)?,
         redirect_uri: oauth::redirect_uri(state, &r.slug),
         created_at: r.created_at,
         updated_at: r.updated_at,
@@ -209,21 +219,23 @@ pub async fn list_providers(
         db::list_providers(&state.pool)
             .await?
             .iter()
-            .filter_map(|r| provider_view(&state, r))
-            .collect(),
+            .map(|r| provider_view(&state, r))
+            .collect::<Result<_, _>>()?,
     ))
+}
+
+fn not_found(id: Uuid) -> ApiError {
+    CoreError::NotFound {
+        kind: "sign-in provider",
+        id: id.to_string(),
+    }
+    .into()
 }
 
 async fn load(state: &AppState, id: Uuid) -> Result<ProviderRow, ApiError> {
     db::get_provider(&state.pool, AuthProviderId::from_uuid(id))
         .await?
-        .ok_or_else(|| {
-            CoreError::NotFound {
-                kind: "sign-in provider",
-                id: id.to_string(),
-            }
-            .into()
-        })
+        .ok_or_else(|| not_found(id))
 }
 
 /// One provider.
@@ -242,13 +254,7 @@ pub async fn get_provider(
 ) -> Result<Json<ProviderView>, ApiError> {
     caller.authorize_instance(InstancePermission::AuthProviders)?;
     let row = load(&state, id).await?;
-    provider_view(&state, &row).map(Json).ok_or_else(|| {
-        CoreError::NotFound {
-            kind: "sign-in provider",
-            id: id.to_string(),
-        }
-        .into()
-    })
+    provider_view(&state, &row).map(Json)
 }
 
 /// Configure a new provider.
@@ -403,8 +409,7 @@ pub async fn create_provider(
     let saved = db::get_provider(&mut *m.conn(), id)
         .await?
         .ok_or_else(|| CoreError::internal(std::io::Error::other("provider vanished")))?;
-    let view = provider_view(&state, &saved)
-        .ok_or_else(|| CoreError::internal(std::io::Error::other("bad provider kind")))?;
+    let view = provider_view(&state, &saved)?;
     m.commit(
         AuditEntry::new(
             "instance.auth_provider_create",
@@ -436,10 +441,16 @@ pub async fn update_provider(
     ApiJson(req): ApiJson<UpdateProviderRequest>,
 ) -> Result<Json<ProviderView>, ApiError> {
     caller.authorize_instance(InstancePermission::AuthProviders)?;
-    let current = load(&state, id).await?;
-    let before = provider_view(&state, &current);
-    let kind = ProviderKind::parse(&current.kind)
-        .ok_or_else(|| CoreError::internal(std::io::Error::other("bad provider kind")))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Locked for the whole change: a sign-in applying the group mapping
+    // (which share-locks the provider) finishes first, and what it did is
+    // reconciled below against the new configuration.
+    let current = db::lock_provider(m.conn(), AuthProviderId::from_uuid(id))
+        .await?
+        .ok_or_else(|| not_found(id))?;
+    let before = provider_view(&state, &current)?;
+    let kind = provider_kind(&current)?;
+    let current_settings = oauth::stored_settings(&current)?;
     let mut next = current.clone();
     if let Some(s) = &req.slug {
         s.trim().clone_into(&mut next.slug);
@@ -453,10 +464,10 @@ pub async fn update_provider(
     if let Some(c) = &req.client_id {
         c.trim().clone_into(&mut next.client_id);
     }
-    let settings: ProviderSettings = match &req.settings {
-        Some(s) => s.clone(),
-        None => serde_json::from_value(current.settings.clone()).unwrap_or_default(),
-    };
+    let settings = req
+        .settings
+        .clone()
+        .unwrap_or_else(|| current_settings.clone());
     let mut fields = Fields::default();
     validate(
         &mut fields,
@@ -479,34 +490,45 @@ pub async fn update_provider(
     if let Some(secret) = &req.client_secret {
         next.client_secret = Some(seal_secret(&state, current.id, secret).await?);
     }
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::upsert_provider(m.conn(), &next, caller.user_id())
         .await
         .map_err(|e| slug_conflict(e, &next.slug))?;
     let saved = db::get_provider(&mut *m.conn(), current.id)
         .await?
         .ok_or_else(|| CoreError::internal(std::io::Error::other("provider vanished")))?;
-    let after = provider_view(&state, &saved)
-        .ok_or_else(|| CoreError::internal(std::io::Error::other("bad provider kind")))?;
+    let after = provider_view(&state, &saved)?;
     // Disabling the provider or changing its group rules takes effect on
     // the memberships it manages now, not at each member's next sign-in.
-    let (mapping, reason) = if next.enabled {
-        (
-            oauth::MappingState::Active(kind, &settings),
-            "mapping_changed",
-        )
+    // Any other change (name, client, issuer, ...) leaves them alone.
+    let reason = if current.enabled != next.enabled {
+        Some(if next.enabled {
+            "provider_enabled"
+        } else {
+            "provider_disabled"
+        })
+    } else if current_settings.group_roles != settings.group_roles {
+        Some("mapping_changed")
     } else {
-        (oauth::MappingState::Gone, "provider_disabled")
+        None
     };
-    let synced =
-        oauth::reconcile_managed_memberships(m.conn(), current.id, &next.slug, mapping, reason)
-            .await?;
+    let synced = match reason {
+        Some(reason) => {
+            let mapping = if next.enabled {
+                oauth::MappingState::Active(kind, &settings)
+            } else {
+                oauth::MappingState::Gone
+            };
+            oauth::reconcile_managed_memberships(m.conn(), current.id, &next.slug, mapping, reason)
+                .await?
+        }
+        None => Vec::new(),
+    };
     let mut entries = vec![
         AuditEntry::new(
             "instance.auth_provider_update",
             AuditTarget::instance("auth_provider", Some(current.id.to_string()), &next.slug),
         )
-        .diff(before.as_ref(), Some(&after))
+        .diff(Some(&before), Some(&after))
         .metadata(serde_json::json!({"rekeyed": rekeyed, "memberships_synced": synced.len()})),
     ];
     entries.extend(synced);
@@ -534,12 +556,14 @@ pub async fn delete_provider(
     ApiJson(req): ApiJson<ConfirmRequest>,
 ) -> Result<StatusCode, ApiError> {
     caller.authorize_instance(InstancePermission::AuthProviders)?;
-    let current = load(&state, id).await?;
-    check_confirm(&req.confirm, &current.slug)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let current = db::lock_provider(m.conn(), AuthProviderId::from_uuid(id))
+        .await?
+        .ok_or_else(|| not_found(id))?;
+    check_confirm(&req.confirm, &current.slug)?;
     // In the same transaction: grants that only the mapping justified must
-    // not outlive it (the foreign key alone would turn them into manual
-    // memberships).
+    // not outlive it. Removed here, one audit entry each (the foreign key
+    // would remove them silently).
     let removed = oauth::reconcile_managed_memberships(
         m.conn(),
         current.id,
@@ -548,13 +572,19 @@ pub async fn delete_provider(
         "provider_deleted",
     )
     .await?;
+    // What reconciliation kept (an org's last owner) stays, as a manual
+    // membership, instead of being cascaded away with the provider.
+    let kept = db::unmanage_memberships(m.conn(), current.id).await?;
     db::delete_provider(m.conn(), current.id).await?;
     let mut entries = vec![
         AuditEntry::new(
             "instance.auth_provider_delete",
             AuditTarget::instance("auth_provider", Some(current.id.to_string()), &current.slug),
         )
-        .metadata(serde_json::json!({"memberships_removed": removed.len()})),
+        .metadata(serde_json::json!({
+            "memberships_removed": removed.len(),
+            "memberships_kept_as_manual": kept,
+        })),
     ];
     entries.extend(removed);
     m.commit_many(entries).await?;

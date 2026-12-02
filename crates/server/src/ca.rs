@@ -73,7 +73,7 @@ pub enum CaError {
     Db(#[from] DbError),
     /// Certificate generation or parsing failed.
     #[error("certificate error: {0}")]
-    Cert(String),
+    Cert(#[from] CertError),
     /// The certificate signing request is unacceptable.
     #[error("invalid certificate signing request: {0}")]
     BadCsr(String),
@@ -82,9 +82,24 @@ pub enum CaError {
     Missing,
 }
 
+/// Why a certificate could not be generated or read.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CertError {
+    /// Generating or signing failed.
+    #[error("cannot generate the certificate: {0}")]
+    Generate(#[from] rcgen::Error),
+    /// A DER certificate could not be parsed.
+    #[error("cannot parse certificate: {0}")]
+    Parse(#[from] x509_parser::error::X509Error),
+    /// A validity period or timestamp is out of range.
+    #[error("certificate validity out of range")]
+    Validity,
+}
+
 impl From<rcgen::Error> for CaError {
     fn from(e: rcgen::Error) -> Self {
-        Self::Cert(e.to_string())
+        Self::Cert(CertError::Generate(e))
     }
 }
 
@@ -221,7 +236,7 @@ fn new_trust_domain() -> Result<String, CaError> {
 }
 
 fn ia5(s: &str) -> Result<rcgen::string::Ia5String, CaError> {
-    rcgen::string::Ia5String::try_from(s.to_owned()).map_err(|e| CaError::Cert(e.to_string()))
+    Ok(rcgen::string::Ia5String::try_from(s.to_owned())?)
 }
 
 impl Authority {
@@ -347,7 +362,7 @@ impl Authority {
         let s = self.snapshot();
         let not_before = whole_seconds(now - BACKDATE);
         let mut not_after = whole_seconds(
-            now + time::Duration::try_from(validity).map_err(|e| CaError::Cert(e.to_string()))?,
+            now + time::Duration::try_from(validity).map_err(|_| CertError::Validity)?,
         );
         if not_after > s.intermediate.not_after {
             not_after = s.intermediate.not_after;
@@ -660,8 +675,12 @@ pub struct CertFacts {
 
 /// Parses the facts Kubeify needs from a DER certificate.
 pub fn cert_facts(der: &[u8]) -> Result<CertFacts, CaError> {
-    let (_, cert) = x509_parser::parse_x509_certificate(der)
-        .map_err(|e| CaError::Cert(format!("cannot parse certificate: {e}")))?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|e| match e {
+        x509_parser::nom::Err::Error(e) | x509_parser::nom::Err::Failure(e) => CertError::Parse(e),
+        x509_parser::nom::Err::Incomplete(_) => {
+            CertError::Parse(x509_parser::error::X509Error::InvalidCertificate)
+        }
+    })?;
     let mut identity = None;
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for name in &san.value.general_names {
@@ -674,7 +693,7 @@ pub fn cert_facts(der: &[u8]) -> Result<CertFacts, CaError> {
         }
     }
     let not_after = OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp())
-        .map_err(|e| CaError::Cert(e.to_string()))?;
+        .map_err(|_| CertError::Validity)?;
     Ok(CertFacts {
         identity,
         not_after,

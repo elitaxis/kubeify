@@ -32,7 +32,7 @@ use super::auth::{Accepted, PasskeyOptions, SessionUser, StatusReply};
 use super::common::Fields;
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditExempt, AuditTarget, Mutation};
-use crate::auth::login::{self, Reauth};
+use crate::auth::login::{self, PasskeyProof, Reauth};
 use crate::auth::session::{self, SessionCaller};
 use crate::auth::{self, paths, tokens, totp};
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
@@ -238,6 +238,10 @@ pub struct ChangePasswordRequest {
     /// A TOTP code (accounts without a password).
     #[serde(default)]
     pub totp_code: Option<String>,
+    /// A passkey assertion (accounts without a password; start with
+    /// `POST /me/reauth/passkey`).
+    #[serde(default)]
+    pub passkey: Option<PasskeyProof>,
     /// The new password.
     #[schema(value_type = String, format = Password)]
     pub new_password: SecretString,
@@ -296,6 +300,7 @@ pub async fn change_password(
         &Reauth {
             current_password: req.current_password.clone(),
             totp_code: req.totp_code.clone(),
+            passkey: req.passkey.clone(),
         },
         &caller.meta,
     )
@@ -652,6 +657,34 @@ pub async fn list_passkeys(
             .map(PasskeyView::from)
             .collect(),
     ))
+}
+
+/// Starts a passkey step-up: confirming a sensitive account change with a
+/// passkey instead of the password or an authenticator code. Send the
+/// assertion as `passkey: {challenge_token, credential}` with the change
+/// (single use, bound to this session, 10 minutes).
+#[utoipa::path(
+    post, path = "/api/v1/me/reauth/passkey", tag = "account", operation_id = "reauthPasskeyOptions",
+    responses(
+        (status = 200, description = "Options for navigator.credentials.get().", body = PasskeyOptions),
+        (status = 412, description = "No passkeys, or passkeys unavailable.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn reauth_passkey_options(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let (options, token, expires_at) = login::start_reauth_passkey(&state, &user, &session).await?;
+    // Starting a ceremony changes nothing worth auditing.
+    let mut response = Json(PasskeyOptions {
+        challenge_token: Some(token.expose().to_owned()),
+        options,
+        expires_at,
+    })
+    .into_response();
+    response.extensions_mut().insert(AuditExempt);
+    Ok(response)
 }
 
 /// Starts registering a passkey. Re-authentication required (current
@@ -1301,6 +1334,10 @@ pub struct CreateTokenRequest {
     /// Re-authentication: a current TOTP code.
     #[serde(default)]
     pub totp_code: Option<String>,
+    /// Re-authentication: a passkey assertion (start with
+    /// `POST /me/reauth/passkey`).
+    #[serde(default)]
+    pub passkey: Option<PasskeyProof>,
 }
 
 /// A new token: `token` is shown once.
@@ -1341,6 +1378,7 @@ pub async fn create_token(
         &Reauth {
             current_password: req.current_password.clone(),
             totp_code: req.totp_code.clone(),
+            passkey: req.passkey.clone(),
         },
         &caller.meta,
     )
