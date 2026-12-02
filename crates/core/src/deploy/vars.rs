@@ -19,7 +19,7 @@
 //! |---|---|
 //! | `${{ NAME }}` | `NAME` in the effective set of the resource being resolved (falling back to the defining group or environment when that resource has no `NAME`) |
 //! | `${{ environment.NAME }}` | the environment-level `NAME` (bypasses overrides) |
-//! | `${{ shared.GROUP.NAME }}` | `NAME` from the shared group with slug `GROUP` (project group first, then org group) |
+//! | `${{ shared.GROUP.NAME }}` | `NAME` from the shared group with slug `GROUP` (project group first, then org group); the group must be attached to the resource being resolved |
 //! | `${{ RESOURCE.NAME }}` | `NAME` in the effective set of another resource of the environment, e.g. `${{ api.PORT }}` or `${{ api.KUBEIFY_HOSTNAME }}` |
 //!
 //! `$${{` produces a literal `${{`. References are resolved at deploy time
@@ -28,6 +28,11 @@
 //! deploying resource's `NAME`. Cycles (`A=${{ B }}`, `B=${{ A }}`), unknown
 //! names and references to unknown resources or groups are errors that
 //! name the chain. A value that uses a secret becomes secret itself.
+//!
+//! `${{ shared.GROUP.NAME }}` resolves only when `GROUP` is attached to the
+//! resource being resolved: attaching is what checks that the person
+//! wiring the group in may read it, so a reference alone never reaches a
+//! group (`reference_group_not_attached` otherwise).
 //!
 //! Built-ins every resource has: `KUBEIFY_RESOURCE` (slug),
 //! `KUBEIFY_HOSTNAME` (the name other resources in the environment reach it
@@ -302,6 +307,19 @@ pub enum ResolveError {
         /// The reference.
         reference: String,
     },
+    /// A `shared.GROUP.NAME` reference to a group that is not attached to
+    /// the resource being resolved.
+    #[error("{name}: {reference} needs the shared group '{group}' attached to {resource}")]
+    NotAttached {
+        /// Variable.
+        name: String,
+        /// The reference.
+        reference: String,
+        /// Group slug.
+        group: String,
+        /// The resource being resolved.
+        resource: String,
+    },
     /// A reference cycle.
     #[error("{name}: reference cycle {}", .chain.join(" → "))]
     Cycle {
@@ -327,6 +345,7 @@ impl ResolveError {
         match self {
             Self::Template { .. } => "reference_invalid",
             Self::Unknown { .. } => "reference_unknown",
+            Self::NotAttached { .. } => "reference_group_not_attached",
             Self::Cycle { .. } => "reference_cycle",
             Self::TooLarge { .. } => "reference_too_large",
         }
@@ -338,6 +357,7 @@ impl ResolveError {
         match self {
             Self::Template { name, .. }
             | Self::Unknown { name, .. }
+            | Self::NotAttached { name, .. }
             | Self::Cycle { name, .. }
             | Self::TooLarge { name, .. } => name,
         }
@@ -531,6 +551,22 @@ impl<'a> Resolver<'a> {
                                 .ok_or_else(unknown)?,
                         ),
                         Reference::Shared { group, name } => {
+                            let attached = self
+                                .scope
+                                .resources
+                                .get(ctx)
+                                .is_some_and(|rv| rv.groups.iter().any(|g| g == group));
+                            if !attached && self.scope.groups.contains_key(group.as_str()) {
+                                return Err(ResolveError::NotAttached {
+                                    name: top.to_owned(),
+                                    reference: r.to_string(),
+                                    group: group.clone(),
+                                    resource: ctx.to_owned(),
+                                });
+                            }
+                            if !attached {
+                                return Err(unknown());
+                            }
                             let (gkey, defs) = self
                                 .scope
                                 .groups
@@ -744,7 +780,6 @@ mod tests {
                     VarDef::plain("PORT", "3000"),
                     VarDef::plain("API", "http://api:${{ api.PORT }}"),
                     VarDef::plain("API_URL", "${{ api.URL }}"),
-                    VarDef::plain("DB", "${{ shared.db.DATABASE_URL }}"),
                 ],
                 &[],
                 "web",
@@ -768,9 +803,52 @@ mod tests {
         assert_eq!(get(&web, "API_URL").value, "http://api:8080");
         // web's own URL: its own hostname and port.
         assert_eq!(get(&web, "URL").value, "http://web:3000");
-        assert!(get(&web, "DB").secret);
         assert_eq!(get(&web, "LOG").value, "info", "group not attached to web");
         assert!(web.windows(2).all(|w| w[0].name < w[1].name), "sorted");
+    }
+
+    #[test]
+    fn shared_references_need_the_group_attached() {
+        let mut scope = Scope::default();
+        scope
+            .groups
+            .insert("db".into(), vec![secret("PASSWORD", "s3cret")]);
+        scope.environment = vec![VarDef::plain("ENV_PW", "${{ shared.db.PASSWORD }}")];
+        scope.resources.insert(
+            "api".into(),
+            res(
+                vec![VarDef::plain("PW", "${{ shared.db.PASSWORD }}")],
+                &["db"],
+                "api",
+            ),
+        );
+        scope.resources.insert(
+            "web".into(),
+            res(
+                vec![VarDef::plain("PW", "${{ shared.db.PASSWORD }}")],
+                &[],
+                "web",
+            ),
+        );
+        let api = resolve(&scope, "api").unwrap();
+        assert_eq!(get(&api, "PW").value, "s3cret");
+        assert_eq!(get(&api, "ENV_PW").value, "s3cret");
+        let errs = resolve(&scope, "web").unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(
+            errs.iter()
+                .all(|e| e.code() == "reference_group_not_attached"),
+            "{errs:?}"
+        );
+        // Another resource's variable is evaluated in that resource's
+        // context, so web reaching api's PW goes through api's attachment.
+        scope.resources.insert(
+            "web".into(),
+            res(vec![VarDef::plain("VIA", "${{ api.PW }}")], &[], "web"),
+        );
+        scope.environment.clear();
+        let web = resolve(&scope, "web").unwrap();
+        assert_eq!(get(&web, "VIA").value, "s3cret");
     }
 
     #[test]

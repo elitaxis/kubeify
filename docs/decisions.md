@@ -66,3 +66,60 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   switch, an agent that lost its way uses the stable public join endpoint
   only to *look up* the control endpoints (`LocateControl`, node
   certificate required), never to carry the control stream.
+- **2026-12-02, D11 / spec §5 (after the Phase 3 backend review): build
+  isolation is per org on a shared build server.** Each org builds on its
+  own BuildKit daemon (`kubeify-buildkitd-<org>`) with its own state
+  volume, so the layer cache and `RUN --mount=type=cache` mounts never
+  cross orgs; daemons start on demand, stop after 15 minutes idle and the
+  least recently used orgs' state is dropped beyond 8 per server. Build
+  caches are one volume per resource, and the build context and Dockerfile
+  must resolve (`realpath`, symlinks followed) inside the checkout. What
+  orgs still share on one build server: kernel, CPU/memory/disk and
+  privileged daemons (BuildKit needs privileges) — untrusted tenants get
+  their own build servers (`build.server_id`, labels); rootless and
+  network-less builds stay later work. RUN steps share the daemon's
+  network (the labelled `kubeify-build` system network): they reach the
+  internet, and the private mesh only on the managed registry's port,
+  which BuildKit pushes to. Workload networks never reach the mesh (host
+  firewall, `docs/security.md`).
+- **2026-12-02, spec §6 (Phase 5 pending): published-port changes still
+  blip the server's other raw ports.** The edge router holds every
+  published host port in one Traefik container, and Docker cannot add a
+  port binding to a running container, so adding or removing a published
+  port recreates it: the server's other published ports are interrupted
+  for the restart (about a second). Since this review the change can no
+  longer take the edge *down*: new ports are test-bound first (a port
+  another program holds fails only that deploy, `host_port_in_use`), the
+  allocator skips ports the agent reports as listening plus the WireGuard
+  and registry ports, and a recreate that still fails restores the last
+  working route set and edge. Phase 5 moves raw ports to long-lived
+  entrypoints and removes the blip. Deploys that only change backends
+  never recreate the edge.
+- **2026-12-02, spec §5 variables (after the Phase 3 backend review):
+  `shared.GROUP.NAME` resolves only through attachment.** A reference
+  reaches a group only when the group is attached to the resource being
+  resolved (attaching requires `env:read` on the group); otherwise it is
+  `reference_group_not_attached` (a warning when written, a refused
+  deploy). Writing a reference to a group the author cannot read is
+  refused (`reference_group_forbidden`). Groups attach to resources only —
+  there is no environment-level attachment, so environment variables that
+  reference a group resolve for the resources that attach it. Accepted
+  consequence: whoever controls a resource can read the groups attached to
+  it (through its own variables or the running container).
+- **2026-12-02 (after the Phase 3 backend review): deviations kept.**
+  (1) Git and registry host checks resolve names on the build server right
+  before use; git and BuildKit resolve again themselves, so DNS rebinding
+  between the two lookups is not prevented (the check narrows probing; it
+  does not pin addresses). Image pulls by the Engine are not resolved by
+  the agent — only never-allowed IP literals (loopback, link-local,
+  metadata) are refused when an image reference is saved — because local
+  registries such as `localhost:5000` are a legitimate pattern for pulls.
+  (2) The certificate-renewal rate limiter stays in memory per
+  control-plane instance; the database bound on renewals of an unconfirmed
+  chain (3 within 24 h) is what holds across instances (documented in
+  `docs/security.md`). (3) The host firewall's mesh guard covers Kubeify's
+  labelled workload networks; `docker0`, the control-plane stack's network
+  and other software's bridges are left as they were. (4) `kubeify
+  uninstall --purge` recognises Kubeify's objects by `kubeify.managed=true`
+  plus a resource/environment UUID or a Kubeify system role — a label
+  check, not a cryptographic one.

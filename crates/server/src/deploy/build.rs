@@ -542,6 +542,7 @@ pub async fn run(
         let cmd = AgentCommand::BuildImage(Box::new(pb::BuildImage {
             build_id: d.id.as_uuid().simple().to_string(),
             resource_id: resource.id.to_string(),
+            org_id: resource.org_id.to_string(),
             source: Some(src),
             images: builds
                 .iter()
@@ -754,10 +755,20 @@ async fn pin_compose_images(
         let Some(image) = svc["image"].as_str().map(str::to_owned) else {
             continue;
         };
+        let name = svc["name"].as_str().unwrap_or_default().to_owned();
+        match registry::check_pull_scope(state, d.org_id, d.resource_id, &image, "image").await {
+            Ok(()) => {}
+            Err(e @ CoreError::InvalidInput(_)) => {
+                return Ok(Err((
+                    "registry_repository_not_owned".to_owned(),
+                    format!("service {name}: {}", super::registry_refusal(&e)),
+                )));
+            }
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        }
         if ImageRef::parse(&image).is_ok_and(|r| r.is_pinned()) {
             continue;
         }
-        let name = svc["name"].as_str().unwrap_or_default().to_owned();
         let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
             image: image.clone(),
             auth: None,
@@ -798,7 +809,7 @@ pub async fn pull_auth(
     image: &str,
     own: Option<pb::RegistryAuth>,
 ) -> Result<Option<pb::RegistryAuth>, CoreError> {
-    if let Some(a) = registry::pull_auth(state, image).await? {
+    if let Some(a) = registry::pull_auth(state, resource.org_id, resource.id, image).await? {
         return Ok(Some(a));
     }
     if let (Ok(r), Some(org)) = (
@@ -1084,9 +1095,17 @@ pub async fn rollout_compose(
                 done.is_empty(),
             ));
         };
-        let auth = pull_auth(state, resource, &image, None)
-            .await
-            .map_err(|e| JobError::retryable(e.to_string()))?;
+        let auth = match pull_auth(state, resource, &image, None).await {
+            Ok(a) => a,
+            Err(e @ CoreError::InvalidInput(_)) => {
+                return Ok(End::failed(
+                    "registry_repository_not_owned",
+                    format!("service {name}: {}", super::registry_refusal(&e)),
+                    done.is_empty(),
+                ));
+            }
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        };
         let replicas = if stopping { 0 } else { spec.replicas };
         let workload = service_workload(resource, d, svc, &spec, bundle, &image, &ports, replicas);
         let cmd = AgentCommand::DockerRollout(Box::new(pb::DockerRollout {

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mesh_addresses (address, server_id) VALUES ($1::text::inet, $2)\n           ON CONFLICT (address) DO UPDATE\n               SET server_id = EXCLUDED.server_id,\n                   allocated_at = CASE WHEN mesh_addresses.released_at IS NULL\n                                       THEN mesh_addresses.allocated_at ELSE now() END,\n                   released_at = NULL\n               WHERE mesh_addresses.released_at IS NOT NULL\n                  OR mesh_addresses.server_id = EXCLUDED.server_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "228646c731921245fd7b9a2f7fabbe1ac4c0001cce194d2cba9d0bf6e6642b93"
+}

@@ -249,6 +249,22 @@ install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
   `filter - 5` (before Docker's chains; a drop in any base chain is final)
   drops DNATed connections from outside whose original destination port is
   not public. Docker's own tables are never modified.
+- **Workloads never reach the mesh**: Kubeify's workload networks
+  (environment and compose-stack networks — labelled
+  `kubeify.managed=true` with an environment or resource ID) are told apart
+  from its system networks by their labels. From their bridges, traffic to
+  the mesh overlay (the WireGuard overlay CIDR, or Tailscale's
+  `100.64.0.0/10` and `fd7a:115c:a1e0::/48`) is dropped in `input` (so the
+  host's own mesh address and the services bound to it — the managed
+  registry, the control endpoint — are out of reach) and in `forward` (with
+  anything leaving through the mesh interface), before Docker's bridges
+  are trusted. Kubeify's labelled system build network (`kubeify-build`,
+  role `buildkit`) may reach the overlay only on the managed registry's TCP
+  port (BuildKit pushes there). New workload and build networks are created
+  and classified before a rollout, job or build starts a container on
+  them. With ufw or firewalld the same drops live in an accept-by-default
+  `input` chain of the `inet kubeify` table. Other bridges (`docker0`, the
+  control-plane stack's network, other software's) are left as they were.
 - **Backends**: nftables — one table `inet kubeify`, replaced atomically
   (`nft -f`), other tables untouched; ufw when active — `ufw allow ...
   comment 'kubeify: ...'`, only rules Kubeify added are recorded and
@@ -1090,8 +1106,27 @@ always files: written under the agent's state directory
 the configured mode and owner, default 0400) and bind-mounted read-only;
 `docker inspect` shows only the source path. They survive reboots (the
 containers' restart policy needs them); they are removed with the
-container. The agent masks secret values (environment, secret files,
-registry password) in the hook and rollout output it reports.
+container. The agent masks secret values (environment, secret files —
+whole and line by line, so a key file a hook prints is masked too —
+registry password and pull token) in the hook output and the log tails of
+failed replicas it reports; the control plane masks the deployment's
+secret values again before it stores deployment log lines, the stored
+agent command output and the failure message. Volume file contents read or
+written through the API are cleared from `agent_commands` as soon as the
+command ends — by the request, by a guard when the request is dropped
+first, or by housekeeping after a crash.
+
+**Shared variable groups.** `${{ shared.GROUP.NAME }}` resolves only
+through a group attached to the resource being resolved (attaching needs
+`env:read` on the group); otherwise it is `reference_group_not_attached`
+(a warning when written, a refused deploy). Writing a reference to a group
+the author cannot read is refused outright (`reference_group_forbidden`,
+on create, update and `.env` import), so a later attachment by someone
+else does not hand the author a group they were never allowed to see. An
+attached group is visible to whoever controls the resource it is attached
+to (they can reference it from the resource's own variables and read the
+running container's environment): attach a group only where its readers
+should be.
 
 **Workload isolation.** Each environment gets its own Docker bridge
 network; Docker isolates bridge networks from each other, so projects and
@@ -1101,7 +1136,13 @@ bound to its own loopback) and `kubeify-probe` (busybox, read-only root
 filesystem, no capabilities, nobody user, 32 MiB) are attached to every
 environment network that needs them; they do not forward between networks.
 Replicas never publish host ports; only the edge does, and only ports a
-user explicitly published. Where Kubeify manages the host firewall, those
+user explicitly published. The allocator never hands out a port the
+server's agent reports as listening (another program, the bootstrap port,
+the registry, the mesh), the WireGuard port, or the registry's port; a
+port taken after it was allocated fails only the deploy that needs it
+(`host_port_in_use`, test-bound before the edge changes) and the edge
+keeps serving every other port (a failed edge recreate goes back to the
+last working set). Where Kubeify manages the host firewall, those
 ports are added to the policy (the `forward` chain otherwise drops
 Docker-published ports).
 
@@ -1166,17 +1207,54 @@ not masked). Non-secret build variables become build arguments, which are
 visible in the image's history by design. The integration test checks the
 secret is neither in the logs nor in `docker history`/`inspect`.
 
-**BuildKit.** `kubeify-buildkitd` runs privileged (BuildKit needs it to
-create build containers); it is Kubeify's own pinned image, never a user
-workload, and is reachable only through a unix socket on a volume mounted
-into build containers — not a TCP port, because RUN steps share the
-daemon's network namespace (the `kubeify-build` bridge) and must not be
-able to drive the daemon. RUN steps can reach the internet and the build
-server's addresses like any container. Build servers are shared by every
-org that builds there and BuildKit's cache is content-addressed; give
-untrusted tenants their own build servers (`build.server_id`, labels).
-Builds never run on the app's (production) server unless the resource or
-the environment allows it.
+**BuildKit: one daemon per org.** Each org builds on its own daemon,
+`kubeify-buildkitd-<org>`, with its own state volume: the layer cache and
+`RUN --mount=type=cache` mounts never cross orgs (the integration test
+writes a cache mount in one org and reads it back as empty in another;
+inside one org, resources share them, as with any BuildKit). The daemon is
+started on the org's first build, stopped after 15 minutes without one
+(its state is kept), and beyond 8 orgs per build server the least recently
+used org's daemon and state are removed; each daemon garbage-collects its
+cache to `deploy.builder_cache_gb`. Daemons run privileged (BuildKit needs
+it to create build containers); they are Kubeify's own pinned image, never
+a user workload, and each is reachable only through a unix socket on the
+org's own volume, mounted into that org's build containers — not a TCP
+port, because RUN steps share the daemon's network namespace (the
+`kubeify-build` bridge) and must not be able to drive it. RUN steps can
+reach the internet and the build server's public addresses like any
+container, and the private mesh only on the managed registry's port (see
+"Host firewall"). What orgs still share on a build server: its kernel, CPU,
+memory and disk, and the privileged daemons' host access — give untrusted
+tenants their own build servers (`build.server_id`, labels). Builds never
+run on the app's (production) server unless the resource or the
+environment allows it.
+
+**Build context.** The build context and the Dockerfile are resolved inside
+the build container (`realpath`, following every symbolic link the
+repository commits) and must stay under the checkout (`/workspace`); only
+the resolved paths reach BuildKit. A repository that commits
+`ctx -> /cache` or `ctx -> /run/kubeify` (or a Dockerfile linked there) is
+refused with `build_context_outside`. Build caches are one volume per
+resource (`kubeify-build-cache-<resource>`, a directory per branch inside),
+and a build container mounts only its own resource's; the deploy key,
+token, registry credentials and BuildKit secrets live in a tmpfs
+(`/run/kubeify`) that no context path can reach.
+
+**Git servers and registries on internal addresses.** Git hosts and the
+registries builds push to are resolved on the build server right before
+use; loopback, link-local (cloud metadata, `169.254.0.0/16`,
+`fe80::/10`, `fd00:ec2::/32`) and non-unicast addresses are always
+refused, and so are the private mesh (overlay, tailnet ranges) and the
+control plane's internal Docker network (`agent.mesh.avoid_cidrs`) unless
+an instance admin lists the host in `deploy.allowed_internal_hosts`
+(`host_not_allowed`). Ordinary LAN and private Git servers outside those
+networks keep working. IP literals are refused when the resource or org
+registry is saved. Git errors shown to users are one short line, never the
+remote's own output (`remote: ...`), and scrubbed. *Residual*: a name can
+resolve differently between the check and git's own lookup (DNS
+rebinding); the agent's check narrows probing, it does not pin addresses.
+Image pulls (`docker pull` by the Engine) are not resolved by the agent;
+registry IP literals in the never-allowed ranges are refused when saved.
 
 **Registry.** The managed registry is published only on its server's mesh
 address (D7; never on a public address — `ss -lntp` on the host shows the
@@ -1186,7 +1264,12 @@ JWTs signed with a dedicated key (encrypted with the instance key) whose
 self-signed certificate is the registry's only token trust root — node
 certificates and the internal CA cannot mint tokens. Push tokens cover only
 the repositories of one build (valid for the build timeout + 30 min); pull
-tokens cover one repository for an hour. Tokens travel only in sealed
+tokens cover one repository for an hour, and only one of the resource's
+own repositories (`<org>/<resource>[-<service>]`): an image reference
+pointing at another resource's repository — another org's, or another
+project's in the same org — is refused when the resource is saved, when a
+deploy is requested and when the deploy job asks for pull credentials
+(`registry_repository_not_owned`, 422). Tokens travel only in sealed
 commands and are scrubbed from output. External registry passwords are
 encrypted with the org key. Images are deployed by digest; garbage
 collection deletes only images no current, in-flight or kept release runs.
@@ -1267,9 +1350,13 @@ command), as the app's image user, on the app's network — the same
 privileges as the app itself; creating them needs `resource:update`,
 running them `resource:operate`.
 
-**Uninstall purge.** Only objects labelled `kubeify.managed=true` are
-listed and removed; data volumes need a separate confirmation (`--yes`
-never gives it).
+**Uninstall purge.** Only objects labelled `kubeify.managed=true` that
+also carry a resource or environment ID (UUID) or a Kubeify system role are
+listed and removed — a foreign container that copies the managed label is
+left alone; data volumes need a separate confirmation (`--yes` never gives
+it). MongoDB backup/restore hooks hand the password over in a private
+temporary config file (`--config`), never as `-p` on a command line (like
+`MYSQL_PWD` / `REDISCLI_AUTH` for the other engines).
 
 ## Not yet built
 
@@ -1279,16 +1366,16 @@ never gives it).
 | Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
 | Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
 | Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only; real-host tests pending) | explicitly published app ports (Phase 3/5) |
-| Rate limits | per control-plane instance (enrollment, renewal, ping, control lookup) | a shared limiter only if multi-instance deployments need one |
+| Rate limits | per control-plane instance and in memory (enrollment, renewal, ping, control lookup): N instances allow N times the rate, a restart resets them. The bound on certificate renewals that matters is in the database (an unconfirmed chain renews at most 3 times within 24 h, across instances) | a shared limiter only if multi-instance deployments need one |
 | Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint | Phase 7: CA in self-backups |
 | Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
 | Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
 | Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
-| Build isolation | shared BuildKit daemon per build server; RUN steps have network access | per-org build servers through `build.server_id`/labels; network-less builds and rootless BuildKit later |
+| Build isolation | one BuildKit daemon (layer cache, cache mounts) per org per build server; contexts confined to the checkout; per-resource build caches; RUN steps reach the internet but the mesh only on the registry port | per-org build servers through `build.server_id`/labels for full isolation; network-less builds and rootless BuildKit later |
 | Registry access for people | none (tokens are minted for builds and pulls only) | a token endpoint (`docker login` with an API token) later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |
 | Terminal relay across instances | Postgres `NOTIFY` (best effort, 256 KiB/s); tested by unit tests only | a direct instance-to-instance channel if HA control planes need more |
-| Log scrubbing | exact matches of secret values (≥ 4 bytes) | encoded variants (base64/URL) if needed |
+| Log scrubbing | exact matches of secret values (≥ 4 bytes; multi-line values line by line) on the agent, again on the control plane before deployment logs and stored command output | encoded variants (base64/URL) if needed |
 | Database backups | the hook only (`backup.hook`) | Phase 7 |
 
 A full security review (auth flows, RBAC bypass, secret leakage, SSRF,

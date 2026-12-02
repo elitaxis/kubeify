@@ -1277,3 +1277,81 @@ async fn superseded_certificates_lost_renewals_and_control_lookup() {
     assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
     s.shutdown().await;
 }
+
+/// A certificate whose replacements were never confirmed too many times
+/// can no longer renew; the agent treats that refusal like a superseded
+/// certificate (suspended, slow retries) instead of reconnecting at full
+/// speed forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_pending_renewal_suspends_the_agent() {
+    use kubeify_agent::status::{State, Status};
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let key = common::master_key();
+    let s = server(&db, &key, &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+    let token = create_token(&api, json!({"server_name": "pending"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    let (stop, task) = spawn_agent(&p);
+    wait_for("online", Duration::from_secs(30), || async {
+        let s = db::get_server(&db.pool, server_id).await.unwrap().unwrap();
+        let c = db::cert_state(&db.pool, server_id).await.unwrap().unwrap();
+        s.status == db::ServerStatus::Online && c.acked_serial == s.cert_serial
+    })
+    .await;
+    stop.cancel();
+    assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
+
+    // Renewals whose responses never arrive, until the acknowledged
+    // certificate may not renew any more.
+    for _ in 0..3 {
+        let mut client = control_client(&control_ep, &p).await;
+        let (_key, csr) = kubeify_agent::identity::new_key_and_csr("pending").unwrap();
+        client
+            .renew_certificate(kubeify_proto::agent::v1::RenewCertificateRequest { csr_der: csr })
+            .await
+            .unwrap();
+    }
+    // The in-memory rate limit of this instance would answer first; a
+    // fresh instance (as after a restart or on another replica) reaches
+    // the database rule.
+    s.shutdown().await;
+    let s = server(&db, &key, &ports, &control_ep).await;
+    let mut client = control_client(&control_ep, &p).await;
+    let err = control::renew(
+        &mut client,
+        &p,
+        &kubeify_agent::identity::Identity::load(&p).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, kubeify_agent::AgentError::RenewalRefused(_)),
+        "{err:?}"
+    );
+
+    let (stop, task) = spawn_agent(&p);
+    wait_for("suspended", Duration::from_secs(20), || async {
+        Status::load(&p).is_ok_and(|s| s.state == State::Suspended)
+    })
+    .await;
+    let st = Status::load(&p).unwrap();
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("can no longer renew")),
+        "{st:?}"
+    );
+    assert!(!task.is_finished(), "the agent keeps running");
+    assert!(kubeify_agent::identity::Identity::exists(&p));
+    stop.cancel();
+    assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
+    s.shutdown().await;
+}

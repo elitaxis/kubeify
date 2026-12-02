@@ -544,6 +544,77 @@ async fn store_files(
     Ok(())
 }
 
+/// Refuses images in the managed registry that belong to another resource
+/// (`registry_repository_not_owned`, 422): the image of an image source
+/// and the `image:` of every service of an inline compose file. The deploy
+/// job checks the pinned images again (authoritative).
+pub(crate) async fn check_registry_images(
+    state: &AppState,
+    org: kubeify_core::OrgId,
+    resource: ResourceId,
+    spec: &ResourceSpec,
+) -> Result<(), ApiError> {
+    if let Some(image) = spec.image() {
+        crate::deploy::registry::check_pull_scope(state, org, resource, image, "spec/source/image")
+            .await?;
+        // A registry given as an internal IP literal (the managed one is
+        // checked above and allowed).
+        let managed = kubeify_db::builds::managed_registry(&state.pool)
+            .await?
+            .address;
+        if let Ok(r) = ImageRef::parse(image)
+            && managed.as_deref() != Some(r.registry())
+        {
+            let (host, port) = match r.registry().rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
+                _ => (r.registry().to_owned(), 443),
+            };
+            crate::deploy::git::check_host_literal(state, "spec/source/image", &host, port).await?;
+        }
+    }
+    {
+        use kubeify_core::deploy::spec::{Repository, Source};
+        let url = match &spec.source {
+            Some(Source::Git(g)) => Some(("spec/source/url", g.url.as_str())),
+            Some(Source::Dockerfile(d)) => match &d.repository {
+                Repository::Git { url, .. } => Some(("spec/source/repository/url", url.as_str())),
+                Repository::Github(_) => None,
+            },
+            Some(Source::Compose(c)) => match &c.repository {
+                Some(Repository::Git { url, .. }) => {
+                    Some(("spec/source/repository/url", url.as_str()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((field, url)) = url
+            && let Ok(g) = kubeify_core::deploy::build::GitUrl::parse(url)
+        {
+            crate::deploy::git::check_host_literal(state, field, &g.host, g.port).await?;
+        }
+    }
+    if let Some(kubeify_core::deploy::spec::Source::Compose(c)) = &spec.source
+        && let Some(text) = &c.inline
+        && let Ok(doc) = kubeify_core::deploy::compose::yaml_to_json(text)
+        && let Some(services) = doc["services"].as_object()
+    {
+        for (name, svc) in services {
+            if let Some(image) = svc["image"].as_str() {
+                crate::deploy::registry::check_pull_scope(
+                    state,
+                    org,
+                    resource,
+                    image,
+                    &format!("spec/source/inline/services/{name}/image"),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn seal_registry(
     state: &AppState,
     r: &Resource,
@@ -644,9 +715,10 @@ pub async fn create_resource(
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(internal(std::io::Error::other("validated input missing")));
     };
+    let id = ResourceId::generate();
+    check_registry_images(&state, env.org_id, id, &spec).await?;
     let spec_json = serde_json::to_value(&spec).map_err(internal)?;
     let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;
-    let id = ResourceId::generate();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let server = placement::pick(m.conn(), &req.placement, &spec).await?;
     let r = db::insert_resource(
@@ -795,6 +867,7 @@ pub async fn update_resource(
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(internal(std::io::Error::other("validated input missing")));
     };
+    check_registry_images(&state, r.org_id, r.id, &spec).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let locked = db::lock_resource(m.conn(), r.id)
         .await?

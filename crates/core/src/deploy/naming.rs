@@ -57,12 +57,44 @@ pub const LABEL_CRON_JOB: &str = "kubeify.cron-job";
 /// Run a job container executes.
 pub const LABEL_CRON_RUN: &str = "kubeify.cron-run";
 
-/// The BuildKit daemon on a build server.
-pub const BUILDKIT_CONTAINER: &str = "kubeify-buildkitd";
-/// The BuildKit daemon's state (its own layer cache).
-pub const BUILDKIT_STATE_VOLUME: &str = "kubeify-buildkit-state";
-/// Per resource/branch build caches (exported by the build client).
-pub const BUILD_CACHE_VOLUME: &str = "kubeify-build-cache";
+/// The single, shared BuildKit daemon of earlier releases (removed by the
+/// agent; builds now run on one daemon per org, [`buildkit_container`]).
+pub const LEGACY_BUILDKIT_CONTAINER: &str = "kubeify-buildkitd";
+/// The shared daemon's state volume of earlier releases.
+pub const LEGACY_BUILDKIT_STATE_VOLUME: &str = "kubeify-buildkit-state";
+/// The shared daemon's socket volume of earlier releases.
+pub const LEGACY_BUILDKIT_SOCKET_VOLUME: &str = "kubeify-buildkit-run";
+/// The shared build cache volume of earlier releases (now one per
+/// resource, [`build_cache_volume`]).
+pub const LEGACY_BUILD_CACHE_VOLUME: &str = "kubeify-build-cache";
+/// Label naming the org a BuildKit daemon or build container serves.
+pub const LABEL_BUILD_ORG: &str = "kubeify.build-org";
+
+/// The BuildKit daemon of one org on a build server (layer cache and
+/// `RUN --mount=type=cache` mounts never cross orgs).
+#[must_use]
+pub fn buildkit_container(org: Uuid) -> String {
+    format!("kubeify-buildkitd-{}", org.simple())
+}
+
+/// The state volume (layer and cache-mount store) of an org's daemon.
+#[must_use]
+pub fn buildkit_state_volume(org: Uuid) -> String {
+    format!("kubeify-buildkit-state-{}", org.simple())
+}
+
+/// The volume carrying an org's daemon socket to its build containers.
+#[must_use]
+pub fn buildkit_socket_volume(org: Uuid) -> String {
+    format!("kubeify-buildkit-run-{}", org.simple())
+}
+
+/// The build cache exports of one resource (per branch inside; only this
+/// volume is mounted into the resource's build containers).
+#[must_use]
+pub fn build_cache_volume(resource: Uuid) -> String {
+    format!("kubeify-build-cache-{}", resource.simple())
+}
 /// The bridge network of the BuildKit daemon and build containers.
 pub const BUILD_NETWORK: &str = "kubeify-build";
 /// The managed registry container.
@@ -130,6 +162,20 @@ pub fn registry_repository(org: Uuid, resource: Uuid, component: &str) -> String
     }
 }
 
+/// Whether `repository` (a path in the managed registry) is one of the
+/// resource's own repositories (`<org>/<resource>` or
+/// `<org>/<resource>-<component>`). A resource may pull only these from the
+/// managed registry.
+#[must_use]
+pub fn owns_registry_repository(org: Uuid, resource: Uuid, repository: &str) -> bool {
+    let base = registry_repository(org, resource, "");
+    match repository.strip_prefix(base.as_str()) {
+        Some("") => true,
+        Some(rest) => rest.len() > 1 && rest.starts_with('-') && !rest.contains('/'),
+        None => false,
+    }
+}
+
 /// The name prefix of a workload's containers: the resource slug, plus the
 /// compose service.
 #[must_use]
@@ -161,6 +207,43 @@ pub fn replica_container(slug: &str, generation: &str, index: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_repository_ownership() {
+        let org = Uuid::from_u128(1);
+        let other_org = Uuid::from_u128(2);
+        let res = Uuid::from_u128(3);
+        let other_res = Uuid::from_u128(4);
+        assert!(owns_registry_repository(
+            org,
+            res,
+            &registry_repository(org, res, "")
+        ));
+        assert!(owns_registry_repository(
+            org,
+            res,
+            &registry_repository(org, res, "web")
+        ));
+        assert!(!owns_registry_repository(
+            org,
+            res,
+            &registry_repository(other_org, res, "")
+        ));
+        assert!(!owns_registry_repository(
+            org,
+            res,
+            &registry_repository(org, other_res, "")
+        ));
+        let base = registry_repository(org, res, "");
+        for bad in [
+            format!("{base}-"),
+            format!("{base}x"),
+            format!("{base}/x"),
+            format!("{base}-a/b"),
+        ] {
+            assert!(!owns_registry_repository(org, res, &bad), "{bad}");
+        }
+    }
 
     #[test]
     fn names() {

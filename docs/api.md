@@ -547,7 +547,7 @@ for Phase 4 (`422 source_not_supported`). Errors: `git_url_*`,
 |---|---|
 | `${{ NAME }}` | `NAME` in the effective set of the resource being deployed (falls back to the defining group/environment) |
 | `${{ environment.NAME }}` | the environment-level `NAME` |
-| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group) |
+| `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read is refused (`reference_group_forbidden`) |
 | `${{ RESOURCE.NAME }}` | `NAME` of another resource in the environment, e.g. `${{ api.PORT }}`, `${{ api.KUBEIFY_HOSTNAME }}` |
 | `$${{` | a literal `${{` |
 

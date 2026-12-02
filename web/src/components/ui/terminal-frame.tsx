@@ -8,12 +8,14 @@ export interface TerminalFrameProps {
   connection: { tone: StatusTone; label: string }
   actions?: ReactNode
   height?: string
+  // A quiet line about auditing or recording ("Audited · recorded"); omitted when empty.
+  note?: string
   // xterm.js mounts into the element carrying data-terminal-host; children are the pre-connect placeholder.
   children?: ReactNode
   hostRef?: (element: HTMLDivElement | null) => void
 }
 
-export function TerminalFrame({ target, connection, actions, height, children, hostRef }: TerminalFrameProps) {
+export function TerminalFrame({ target, connection, actions, height, note, children, hostRef }: TerminalFrameProps) {
   const style = height ? ({ "--terminal-height": height } as CSSProperties) : undefined
   return (
     <section className={styles.frame} style={style} aria-label={`Terminal: ${target.join(", ")}`}>
@@ -32,7 +34,7 @@ export function TerminalFrame({ target, connection, actions, height, children, h
         </span>
         <Status tone={connection.tone} label={connection.label} />
         <span className={styles.spacer} />
-        <span className={styles.audit}>Recorded to Activity</span>
+        {note ? <span className={styles.audit}>{note}</span> : null}
         {actions ? <div className={styles.actions}>{actions}</div> : null}
       </div>
       <div className={styles.host} data-terminal-host="" ref={hostRef} tabIndex={0} aria-label="Terminal output">

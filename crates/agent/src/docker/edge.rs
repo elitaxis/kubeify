@@ -23,6 +23,12 @@
 //! entrypoints). Phase 5 adds the `web`/`websecure` entrypoints, HTTP
 //! routers for domains and certificates to the same container and
 //! configuration directory.
+//!
+//! A change never leaves the edge down: host ports that are new to it are
+//! test-bound first (a port another program holds fails that change with
+//! `host_port_in_use` before anything is touched), and if the recreated
+//! edge still does not start, the changed resource's routes go back to
+//! what they were and the edge is recreated with the last working set.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -531,6 +537,46 @@ async fn current_ports(docker: &Docker) -> Option<(String, bool, String)> {
     Some((label, running, cfg.image.unwrap_or_default()))
 }
 
+/// Host ports in `ports` that cannot be bound now (something else holds
+/// them). Only meaningful for ports the edge does not hold itself.
+#[must_use]
+pub fn unavailable_ports(ports: &BTreeSet<(u16, String)>) -> Vec<(u16, String)> {
+    ports
+        .iter()
+        .filter(|(port, proto)| {
+            if proto == "udp" {
+                std::net::UdpSocket::bind(("0.0.0.0", *port)).is_err()
+            } else {
+                std::net::TcpListener::bind(("0.0.0.0", *port)).is_err()
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The ports the running edge was created with (its label).
+fn parse_ports_label(label: &str) -> BTreeSet<(u16, String)> {
+    label
+        .split(',')
+        .filter_map(|p| {
+            let (port, proto) = p.split_once('/')?;
+            Some((port.parse().ok()?, proto.to_owned()))
+        })
+        .collect()
+}
+
+/// Puts a resource's routes back to `previous` (or forgets them).
+fn restore(edge_dir: &Path, resource_id: &str, previous: Option<&ResourceRoutes>) {
+    match previous {
+        Some(p) => {
+            let _ = save(edge_dir, p);
+        }
+        None => {
+            let _ = std::fs::remove_file(routes_dir(edge_dir).join(format!("{resource_id}.json")));
+        }
+    }
+}
+
 /// Applies a resource's routes (new backends, new or removed ports) and
 /// waits until the edge serves them.
 pub async fn apply(
@@ -555,7 +601,45 @@ pub async fn apply(
         *running && *label == ports_label(&ports) && *image == settings.image
     });
     if !up_to_date {
-        recreate(docker, settings, &ports, &all, report).await?;
+        // Ports the running edge does not hold yet must be free on the
+        // host: otherwise only this change fails.
+        let held = match &current {
+            Some((label, true, _)) => parse_ports_label(label),
+            _ => BTreeSet::new(),
+        };
+        let fresh: BTreeSet<(u16, String)> = ports.difference(&held).cloned().collect();
+        let busy = unavailable_ports(&fresh);
+        if !busy.is_empty() {
+            restore(edge_dir, &routes.resource_id, previous.as_ref());
+            let list: Vec<String> = busy
+                .iter()
+                .map(|(p, proto)| format!("{p}/{proto}"))
+                .collect();
+            return Err(RuntimeError::new(
+                "host_port_in_use",
+                format!(
+                    "host port {} is already in use on this server by another program; the other published ports keep working",
+                    list.join(", ")
+                ),
+            ));
+        }
+        if let Err(e) = recreate(docker, settings, &ports, &all, report).await {
+            // Never leave the edge down: back to the last working set.
+            restore(edge_dir, &routes.resource_id, previous.as_ref());
+            let last: Vec<ResourceRoutes> = load_all(edge_dir)
+                .into_iter()
+                .filter(|r| !r.ports.is_empty())
+                .collect();
+            let last_ports = published(&last);
+            report.log(
+                pb::log_chunk::Stream::System,
+                "[edge] the new port set did not start; restoring the previous edge router",
+            );
+            if let Err(e2) = recreate(docker, settings, &last_ports, &last, report).await {
+                tracing::error!(error = %e2.message, "cannot restore the edge router");
+            }
+            return Err(e);
+        }
         if ports.is_empty() {
             return Ok(());
         }
@@ -680,6 +764,36 @@ mod tests {
         let long = format!("/{}/file.yml", "d".repeat(120));
         let t = tar(&[(long, Vec::new(), 0o600)]);
         assert_eq!(&t[..8], b"file.yml");
+    }
+
+    #[test]
+    fn busy_ports_are_detected() {
+        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let free = {
+            let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let want = BTreeSet::from([(port, "tcp".to_owned()), (free, "tcp".to_owned())]);
+        assert_eq!(unavailable_ports(&want), vec![(port, "tcp".to_owned())]);
+        assert_eq!(
+            parse_ports_label("20000/tcp,20001/udp"),
+            BTreeSet::from([(20000, "tcp".to_owned()), (20001, "udp".to_owned())])
+        );
+        assert!(parse_ports_label("").is_empty());
+    }
+
+    #[test]
+    fn restoring_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &routes()).unwrap();
+        restore(dir.path(), "0190-abc", None);
+        assert_eq!(load(dir.path(), "0190-abc"), None);
+        let mut changed = routes();
+        changed.ports.pop();
+        save(dir.path(), &changed).unwrap();
+        restore(dir.path(), "0190-abc", Some(&routes()));
+        assert_eq!(load(dir.path(), "0190-abc"), Some(routes()));
     }
 
     #[test]

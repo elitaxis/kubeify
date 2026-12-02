@@ -232,9 +232,9 @@ test("sample servers list and server overview", async ({ page }) => {
   await expect(confirm).toBeHidden()
 
   for (const [tab, text] of [
-    ["Workloads", "Phase 3"],
+    ["Workloads", "shown on a real server"],
     ["Updates", "Phase 8"],
-    ["Terminal", "Phase 3"],
+    ["Terminal", "shown on a real server"],
   ] as const) {
     await page.getByRole("tab", { name: tab }).click()
     await expect(page.getByText(text)).toBeVisible()

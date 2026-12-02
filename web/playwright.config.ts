@@ -26,7 +26,16 @@ export default defineConfig({
     {
       name: "chromium",
       dependencies: ["first-run"],
-      testIgnore: /first-run\.setup\.ts$/,
+      testIgnore: [/first-run\.setup\.ts$/, /phase-3\//],
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 3 adds a (fake, agentless) server to the pool so resources can be placed; it runs after the
+    // suite above, whose empty-pool checks would otherwise see it.
+    {
+      name: "phase-3",
+      // E2E_PHASE3_ONLY=1 with --project=phase-3 skips the main suite while iterating on these tests.
+      dependencies: process.env.E2E_PHASE3_ONLY ? ["first-run"] : ["chromium"],
+      testMatch: /phase-3\/.*\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
     },
   ],

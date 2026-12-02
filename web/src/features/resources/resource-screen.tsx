@@ -1,0 +1,392 @@
+"use client"
+
+import { FileText, Play, RotateCw, SquareTerminal, Undo2 } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
+import { createContext, use, useMemo, useState, type ReactNode } from "react"
+import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
+import { FormField, NumberField } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader, type TrailItem } from "@/components/ui/page-header"
+import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-tabs"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import type { DatabaseView, Deployment, DeploymentList, DeployPreview, Environment, Project, ProjectDetail, Resource, Server } from "@/lib/api/types"
+import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
+import { usePermissions, type Permissions } from "@/lib/workspace"
+import { ConfigDiff, countChanges } from "./config-diff"
+import { canRollBackTo, deploymentHref, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
+import styles from "./resources.module.css"
+
+export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "settings"
+
+export interface ResourceContextValue {
+  resource: Resource
+  project?: Project
+  environment?: Environment
+  database?: DatabaseView
+  perms: Permissions
+  servers: Server[]
+  deployments: Deployment[]
+  preview?: DeployPreview
+  reload: () => Promise<void>
+}
+
+const ResourceContext = createContext<ResourceContextValue | null>(null)
+
+export function useResource(): ResourceContextValue {
+  const value = use(ResourceContext)
+  if (!value) throw new Error("useResource needs the resource screen above it.")
+  return value
+}
+
+export function ResourceProvider({ value, children }: { value: ResourceContextValue; children: ReactNode }) {
+  return <ResourceContext value={value}>{children}</ResourceContext>
+}
+
+export function resourceTrail(project: Project | undefined, environment: Environment | undefined): TrailItem[] {
+  return [
+    { label: "Projects", href: "/projects" as Route },
+    ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : []),
+    ...(project && environment
+      ? [{ label: environment.name, href: `/projects/${project.id}?environment=${encodeURIComponent(environment.slug)}` as Route, locked: environment.protected }]
+      : []),
+  ]
+}
+
+export function serverName(servers: readonly Server[], id: string | null | undefined): string | undefined {
+  return id ? servers.find((server) => server.id === id)?.name : undefined
+}
+
+// Loads everything the resource's tabs share: the resource, its place in the project, permissions,
+// recent deployments (for rollback targets and in-flight deploys) and the dry-run preview.
+export function useResourceData(resourceId: string) {
+  const key = `/resources/${resourceId}`
+  const detail = useApi<Resource>(key)
+  const resource = detail.data
+  const projectDetail = useApi<ProjectDetail>(resource ? `/projects/${resource.project_id}` : null)
+  const perms = usePermissions({ orgId: resource?.org_id, projectId: resource?.project_id, environmentId: resource?.environment_id })
+  const servers = useApi<Server[]>("/servers")
+  const deploymentsKey = resource && resource.kind !== "volume" ? apiKey(`${key}/deployments`, { limit: 25 }) : null
+  const deployments = useApi<DeploymentList>(deploymentsKey)
+  const previewKey = resource && resource.kind !== "volume" ? `${key}/deploy/preview` : null
+  const preview = useApi<DeployPreview>(previewKey)
+  const database = useApi<DatabaseView>(resource?.kind === "database" ? `/databases/${resourceId}` : null)
+  const busy = deployments.data?.items.some((item) => inFlight(item.state)) ?? false
+  usePolling(key, busy ? 3000 : 10_000)
+  usePolling(deploymentsKey, busy ? 3000 : 30_000)
+
+  const value = useMemo<ResourceContextValue | null>(
+    () =>
+      resource
+        ? {
+            resource,
+            project: projectDetail.data?.project,
+            environment: projectDetail.data?.environments.find((env) => env.id === resource.environment_id),
+            database: database.data,
+            perms,
+            servers: servers.data ?? [],
+            deployments: deployments.data?.items ?? [],
+            preview: preview.data,
+            reload: () => invalidate(key, `/databases/${resourceId}`),
+          }
+        : null,
+    [resource, projectDetail.data, database.data, perms, servers.data, deployments.data, preview.data, key, resourceId],
+  )
+  return { detail, value }
+}
+
+export function ResourceScreen({ resourceId, tab, children }: { resourceId: string; tab: ResourceTab; children: ReactNode }) {
+  const { detail, value } = useResourceData(resourceId)
+
+  if (!value) {
+    const missing = detail.error instanceof ApiError && detail.error.status === 404
+    return (
+      <>
+        <PageHeader title={detail.error ? (missing ? "Resource not found" : "Resource") : "Loading…"} trail={[{ label: "Projects", href: "/projects" as Route }]} />
+        {missing ? (
+          <Notice title="This resource doesn’t exist, or you don’t have access to it." action={<Link href={"/projects" as Route} className="link">Go to Projects</Link>} />
+        ) : detail.error ? (
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this resource" />
+        ) : (
+          <SkeletonLines lines={6} label="Loading resource…" />
+        )}
+      </>
+    )
+  }
+
+  return (
+    <ResourceFrame value={value} tab={tab} hrefBase={`/resources/${resourceId}`}>
+      {(current) => (current === tab ? children : null)}
+    </ResourceFrame>
+  )
+}
+
+// Header, palette commands and tabs around a resource's data. Tabs are links on the real page; the gallery
+// switches them in place.
+export function ResourceFrame({
+  value,
+  tab,
+  hrefBase,
+  onTabChange,
+  topbarEnd,
+  children,
+}: {
+  value: ResourceContextValue
+  tab: string
+  hrefBase?: string
+  onTabChange?: (tab: string) => void
+  topbarEnd?: ReactNode
+  children: (tab: string) => ReactNode
+}) {
+  return (
+    <ResourceProvider value={value}>
+      <ResourceHeader topbarEnd={topbarEnd} />
+      <ResourceCommands />
+      <ResourceTabs label={value.resource.name} tabs={tabsFrom(RESOURCE_TABS, hrefBase)} value={tab} onValueChange={onTabChange}>
+        {children}
+      </ResourceTabs>
+    </ResourceProvider>
+  )
+}
+
+type HeaderDialog = "deploy" | "rollback" | "scale" | "stop" | null
+
+export function previousRelease(deployments: readonly Deployment[]): Deployment | undefined {
+  return deployments.find(canRollBackTo)
+}
+
+function ResourceHeader({ topbarEnd }: { topbarEnd?: ReactNode }) {
+  const { resource, project, environment, database, perms, servers, deployments, preview, reload } = useResource()
+  const [dialog, setDialog] = useState<HeaderDialog>(null)
+  const status = resourceStatus(resource)
+  const current = deployments.find((item) => item.current)
+  const target = previousRelease(deployments)
+  const changes = current && preview?.changed ? countChanges(preview.diff) : 0
+  const canDeploy = perms.can("deploy:create") && resource.kind !== "volume"
+  const canOperate = perms.can("resource:operate") && resource.kind !== "volume"
+  const server = serverName(servers, resource.server_id)
+  const compose = resource.spec.source?.type === "compose"
+
+  const operate = async (action: "restart" | "start" | "stop") => {
+    try {
+      const deployment = await api.post<Deployment>(`/resources/${resource.id}/${action}`, {})
+      notify.success(`${action === "restart" ? "Restarting" : action === "start" ? "Starting" : "Stopping"} ${resource.name}`, {
+        description: `Recorded as #${deployment.number}.`,
+      })
+      await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
+    } catch (caught) {
+      notify.error(`Couldn’t ${action} ${resource.name}`, { description: errorMessage(caught) })
+    }
+  }
+
+  const menu = canOperate
+    ? [
+        { id: "restart", label: "Restart", onSelect: () => void operate("restart") },
+        resource.desired_state === "stopped"
+          ? { id: "start", label: "Start", onSelect: () => void operate("start") }
+          : { id: "stop", label: "Stop…", onSelect: () => setDialog("stop") },
+        ...(compose ? [] : [{ id: "scale", label: "Scale…", onSelect: () => setDialog("scale") }]),
+      ]
+    : []
+
+  return (
+    <>
+      <PageHeader
+        title={resource.name}
+        trail={resourceTrail(project, environment)}
+        topbarEnd={topbarEnd}
+        status={<Status tone={status.tone} label={status.label} />}
+        meta={
+          <>
+            <span>{database ? `${database.engine} ${database.version}` : kindLabel[resource.kind]}</span>
+            {resource.kind !== "volume" && resource.kind !== "database" ? <span className="mono hide-narrow">{sourceSummary(resource.spec)}</span> : null}
+            {server ? <span className="hide-narrow">on {server}</span> : null}
+            {changes > 0 ? <span className={styles.warning}>{changes === 1 ? "1 change not deployed" : `${changes} changes not deployed`}</span> : null}
+          </>
+        }
+        actions={
+          canDeploy || canOperate ? (
+            <>
+              {menu.length > 0 ? <ActionMenu label={`More actions for ${resource.name}`} items={menu} /> : null}
+              {perms.can("deploy:rollback") && target ? (
+                <Button onClick={() => setDialog("rollback")}>
+                  <Undo2 aria-hidden="true" />
+                  Roll back to #{target.number}
+                </Button>
+              ) : null}
+              {canDeploy ? (
+                <Button variant="primary" onClick={() => setDialog("deploy")}>
+                  {current ? <RotateCw aria-hidden="true" /> : <Play aria-hidden="true" />}
+                  {!current ? "Deploy" : changes > 0 ? "Deploy changes" : "Redeploy"}
+                </Button>
+              ) : null}
+            </>
+          ) : undefined
+        }
+      />
+      <DeployDialog open={dialog === "deploy"} onOpenChange={(open) => setDialog(open ? "deploy" : null)} />
+      {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
+      <ScaleDialog open={dialog === "scale"} onOpenChange={(open) => setDialog(open ? "scale" : null)} />
+      <ConfirmDialog
+        open={dialog === "stop"}
+        onOpenChange={(open) => setDialog(open ? "stop" : null)}
+        title={`Stop ${resource.name}?`}
+        description="Its containers stop and it stops serving traffic until you start it again. Volumes and settings are kept."
+        confirmLabel="Stop"
+        tone="danger"
+        onConfirm={() => operate("stop")}
+      />
+    </>
+  )
+}
+
+// Deploy (or redeploy) with the dry run first: what changes against the running release (spec §10).
+export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { resource, deployments, preview } = useResource()
+  const router = useRouter()
+  const current = deployments.find((item) => item.current)
+  const changed = !current || Boolean(preview?.changed)
+  const commit = preview?.diff && typeof preview.diff === "object" ? (preview.diff as Record<string, { before?: unknown; after?: unknown }>).commit : undefined
+
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      size="lg"
+      title={!current ? `Deploy ${resource.name}` : changed ? `Deploy changes to ${resource.name}` : `Redeploy ${resource.name}`}
+      description={
+        !current
+          ? "Starts the first release with the configuration below."
+          : changed
+            ? "These changes go live with this deploy. The current release keeps serving until the new one is healthy."
+            : `Nothing changed since #${current.number}. Redeploying starts it again from the same image.`
+      }
+      submitLabel={!current ? "Deploy" : changed ? "Deploy changes" : "Redeploy"}
+      onSubmit={async () => {
+        const path = changed ? "deploy" : "redeploy"
+        const deployment = await api.post<Deployment>(`/resources/${resource.id}/${path}`, { idempotency_key: crypto.randomUUID() })
+        notify.success(`Deploy #${deployment.number} started`)
+        await invalidate(`/resources/${resource.id}`)
+        router.push(deploymentHref(resource.id, deployment.id))
+      }}
+    >
+      {commit && typeof commit === "object" ? (
+        <p className="mono">
+          {shortCommit(String(commit.before ?? "")) ?? "—"} → {shortCommit(String(commit.after ?? "")) ?? "—"}
+        </p>
+      ) : null}
+      {preview?.commit_error ? <Notice tone="warning" title="Couldn’t check the latest commit">{preview.commit_error}</Notice> : null}
+      {current && changed && preview ? <ConfigDiff diff={preview.diff} label={`Changes since #${current.number}`} /> : null}
+    </TaskDialog>
+  )
+}
+
+function RollbackDialog({ target, open, onOpenChange }: { target: Deployment; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { resource } = useResource()
+  const router = useRouter()
+  return (
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Roll back ${resource.name} to #${target.number}?`}
+      description={`Uses the image and configuration of #${target.number} again; nothing is rebuilt. Variables changed since then go back to their values from that release.`}
+      confirmLabel={`Roll back to #${target.number}`}
+      onConfirm={async () => {
+        const deployment = await api.post<Deployment>(`/resources/${resource.id}/rollback`, { deployment_id: target.id, idempotency_key: crypto.randomUUID() })
+        notify.success(`Rolling back to #${target.number}`, { description: `Recorded as #${deployment.number}.` })
+        await invalidate(`/resources/${resource.id}`)
+        router.push(deploymentHref(resource.id, deployment.id))
+      }}
+    />
+  )
+}
+
+function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { resource, reload } = useResource()
+  const [replicas, setReplicas] = useState<number | null>(resource.spec.replicas ?? 1)
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Scale ${resource.name}`}
+      description="Replicas all run on this resource’s server. Scaling to 0 stops it without removing anything."
+      submitLabel="Scale"
+      submitDisabled={replicas === null || replicas === (resource.spec.replicas ?? 1)}
+      onSubmit={async () => {
+        await api.post(`/resources/${resource.id}/scale`, { replicas: replicas ?? 1, idempotency_key: crypto.randomUUID() })
+        notify.success(`Scaling ${resource.name} to ${replicas}`)
+        await Promise.all([reload(), invalidate(`/resources/${resource.id}/deployments`)])
+      }}
+    >
+      <FormField label="Replicas">
+        <NumberField value={replicas} onValueChange={(value: number | null) => setReplicas(value)} min={0} max={50} />
+      </FormField>
+    </TaskDialog>
+  )
+}
+
+function ResourceCommands() {
+  const { resource, perms } = useResource()
+  const group = useMemo<PaletteGroup>(
+    () => ({
+      id: "resource",
+      label: resource.name,
+      order: 5,
+      commands: [
+        { kind: "link", id: "resource:overview", label: `Open ${resource.name}`, href: resourceHref(resource.id), keywords: ["overview", resource.slug] },
+        { kind: "link", id: "resource:deployments", label: `${resource.name} deployments`, href: resourceHref(resource.id, "deployments"), keywords: ["deploy", "history", "rollback"] },
+        ...(perms.can("log:read") ? [{ kind: "link" as const, id: "resource:logs", label: `${resource.name} logs`, href: resourceHref(resource.id, "logs"), icon: FileText, keywords: ["tail", "output"] }] : []),
+        ...(perms.can("terminal:open")
+          ? [{ kind: "link" as const, id: "resource:terminal", label: `Open a terminal in ${resource.name}`, href: resourceHref(resource.id, "terminal"), icon: SquareTerminal, keywords: ["shell", "exec", "console"] }]
+          : []),
+        { kind: "link", id: "resource:environment", label: `${resource.name} variables`, href: resourceHref(resource.id, "environment"), keywords: ["env", "secrets", "variables"] },
+        { kind: "link", id: "resource:settings", label: `${resource.name} settings`, href: resourceHref(resource.id, "settings") },
+      ],
+    }),
+    [resource.id, resource.name, resource.slug, perms],
+  )
+  useRegisterCommands(group)
+  return <DeployCommands />
+}
+
+// Deploy and roll back from the palette open the same dialogs as the header, so the dry run is never skipped.
+function DeployCommands() {
+  const { resource, perms, deployments } = useResource()
+  const [dialog, setDialog] = useState<"deploy" | "rollback" | null>(null)
+  const target = previousRelease(deployments)
+  const group = useMemo<PaletteGroup | null>(
+    () =>
+      resource.kind === "volume"
+        ? null
+        : {
+            id: "resource-actions",
+            label: "Deploy",
+            order: 4,
+            commands: [
+              ...(perms.can("deploy:create")
+                ? [{ kind: "action" as const, id: "resource:deploy", label: `Deploy or redeploy ${resource.name}…`, icon: RotateCw, keywords: ["redeploy", "release"], run: () => setDialog("deploy") }]
+                : []),
+              ...(perms.can("deploy:rollback") && target
+                ? [{ kind: "action" as const, id: "resource:rollback", label: `Roll back ${resource.name} to #${target.number}…`, icon: Undo2, keywords: ["rollback", "revert"], run: () => setDialog("rollback") }]
+                : []),
+            ],
+          },
+    [resource.kind, resource.name, perms, target],
+  )
+  useRegisterCommands(group)
+  return (
+    <>
+      <DeployDialog open={dialog === "deploy"} onOpenChange={(open) => setDialog(open ? "deploy" : null)} />
+      {target ? <RollbackDialog target={target} open={dialog === "rollback"} onOpenChange={(open) => setDialog(open ? "rollback" : null)} /> : null}
+    </>
+  )
+}

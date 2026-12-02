@@ -140,6 +140,34 @@ pub struct SecretBundle {
     pub services: BTreeMap<String, ServiceEnv>,
 }
 
+impl SecretBundle {
+    /// Every secret value in the bundle (secret runtime and build
+    /// variables, secret files, compose services' secret variables), for
+    /// scrubbing output.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<Zeroizing<String>> {
+        let pick = |env: &BTreeMap<String, String>, names: &[String]| -> Vec<Zeroizing<String>> {
+            names
+                .iter()
+                .filter_map(|n| env.get(n))
+                .map(|v| Zeroizing::new(v.clone()))
+                .collect()
+        };
+        let mut out = pick(&self.env, &self.secret_env);
+        out.extend(pick(&self.build_env, &self.build_secret));
+        for svc in self.services.values() {
+            out.extend(pick(&svc.env, &svc.secret_env));
+        }
+        out.extend(
+            self.files
+                .iter()
+                .filter(|f| f.secret)
+                .map(|f| Zeroizing::new(String::from_utf8_lossy(&f.content).into_owned())),
+        );
+        out
+    }
+}
+
 impl Drop for SecretBundle {
     fn drop(&mut self) {
         for v in self.env.values_mut() {
@@ -620,6 +648,34 @@ pub fn b64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_secret_values_scrub_logs() {
+        let mut b = SecretBundle::default();
+        b.env.insert("TOKEN".into(), "env-secret-1".into());
+        b.env.insert("PLAIN".into(), "plain-value".into());
+        b.secret_env.push("TOKEN".into());
+        b.build_env.insert("NPM".into(), "build-secret-2".into());
+        b.build_secret.push("NPM".into());
+        let mut svc = ServiceEnv::default();
+        svc.env.insert("PW".into(), "svc-secret-3".into());
+        svc.secret_env.push("PW".into());
+        b.services.insert("db".into(), svc);
+        b.files.push(BundleFile {
+            path: "/k".into(),
+            content: b"line-one-secret\nline-two-secret\n".to_vec(),
+            mode: 0o400,
+            uid: 0,
+            gid: 0,
+            secret: true,
+        });
+        let values = b.secret_values();
+        let s = kubeify_core::deploy::build::Scrubber::new(values.iter().map(|v| v.as_str()));
+        assert_eq!(
+            s.scrub("env-secret-1 build-secret-2 svc-secret-3 line-two-secret plain-value"),
+            "[redacted] [redacted] [redacted] [redacted] plain-value"
+        );
+    }
 
     #[test]
     fn diffs_hide_secret_values() {

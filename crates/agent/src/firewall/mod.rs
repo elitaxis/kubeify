@@ -146,7 +146,56 @@ pub trait Exec: Send + Sync + std::fmt::Debug {
     /// Bridge interfaces of Docker's bridge networks (via the Docker API on
     /// `socket`); `None` when Docker cannot be asked.
     async fn docker_bridges(&self, socket: &str) -> Option<BTreeSet<String>>;
+    /// Bridge interfaces of Kubeify's own networks: `(workload, build)` —
+    /// environment/compose-stack networks, and the labelled system build
+    /// network. `None` when Docker cannot be asked.
+    async fn kubeify_bridges(&self, socket: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+        let _ = socket;
+        None
+    }
 }
+
+/// Splits Kubeify's bridge networks into workload and build bridges by
+/// their labels (`(id, labels, options)`).
+#[must_use]
+pub fn classify_bridges<'a>(
+    nets: impl IntoIterator<
+        Item = (
+            &'a str,
+            &'a std::collections::HashMap<String, String>,
+            &'a std::collections::HashMap<String, String>,
+        ),
+    >,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    use kubeify_core::deploy::naming;
+    let mut workload = BTreeSet::new();
+    let mut build = BTreeSet::new();
+    for (id, labels, options) in nets {
+        if labels.get(naming::LABEL_MANAGED).map(String::as_str) != Some("true") {
+            continue;
+        }
+        let Some(name) = plan::docker_bridge_name(id, options) else {
+            continue;
+        };
+        match labels.get(naming::LABEL_ROLE).map(String::as_str) {
+            Some(naming::ROLE_BUILDKIT) => {
+                build.insert(name);
+            }
+            Some(_) => {}
+            None if labels.contains_key(naming::LABEL_ENVIRONMENT)
+                || labels.contains_key(naming::LABEL_RESOURCE) =>
+            {
+                workload.insert(name);
+            }
+            None => {}
+        }
+    }
+    (workload, build)
+}
+
+/// File (agent state directory) recording the managed registry's port as
+/// builds last pushed to it (the build network may reach the mesh on it).
+pub const REGISTRY_PORT_FILE: &str = "registry-push-port";
 
 /// The real host.
 #[derive(Debug, Clone, Default)]
@@ -239,6 +288,51 @@ impl Exec for HostExec {
                 })
                 .collect(),
         )
+    }
+
+    async fn kubeify_bridges(&self, socket: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+        if !std::path::Path::new(socket).exists() {
+            return None;
+        }
+        let client =
+            bollard::Docker::connect_with_unix(socket, 10, bollard::API_DEFAULT_VERSION).ok()?;
+        let opts = bollard::query_parameters::ListNetworksOptions {
+            filters: Some(
+                [
+                    ("driver".to_owned(), vec!["bridge".to_owned()]),
+                    (
+                        "label".to_owned(),
+                        vec![format!(
+                            "{}=true",
+                            kubeify_core::deploy::naming::LABEL_MANAGED
+                        )],
+                    ),
+                ]
+                .into(),
+            ),
+        };
+        let nets = tokio::time::timeout(Duration::from_secs(10), client.list_networks(Some(opts)))
+            .await
+            .ok()?
+            .ok()?;
+        let rows: Vec<(
+            String,
+            std::collections::HashMap<String, String>,
+            std::collections::HashMap<String, String>,
+        )> = nets
+            .into_iter()
+            .filter(|n| n.driver.as_deref() == Some("bridge"))
+            .map(|n| {
+                (
+                    n.id.unwrap_or_default(),
+                    n.labels.unwrap_or_default(),
+                    n.options.unwrap_or_default(),
+                )
+            })
+            .collect();
+        Some(classify_bridges(
+            rows.iter().map(|(i, l, o)| (i.as_str(), l, o)),
+        ))
     }
 }
 
@@ -620,6 +714,21 @@ impl Manager {
         out
     }
 
+    /// Kubeify's workload and build bridges: asked from Docker, else the
+    /// ones of the last applied policy.
+    async fn kubeify_bridges(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let socket = crate::config::AgentConfig::load(&self.paths)
+            .map_or_else(|_| "/var/run/docker.sock".to_owned(), |c| c.docker_socket);
+        match self.exec.kubeify_bridges(&socket).await {
+            Some(b) => b,
+            None => self
+                .load()
+                .policy
+                .map(|p| (p.workload_bridges, p.build_bridges))
+                .unwrap_or_default(),
+        }
+    }
+
     /// Builds the plan for the current settings and mesh.
     pub async fn plan(&self, mesh: &MeshInputs) -> Result<Plan, FirewallError> {
         let backend = self.detect_backend().await?;
@@ -637,12 +746,29 @@ impl Manager {
                 public_tcp.insert(port);
             }
         }
+        let (workload_bridges, build_bridges) = self.kubeify_bridges().await;
+        let registry_ports: BTreeSet<u16> = self
+            .exec
+            .read(
+                &self
+                    .paths
+                    .state_dir
+                    .join(REGISTRY_PORT_FILE)
+                    .to_string_lossy(),
+            )
+            .and_then(|t| t.trim().parse().ok())
+            .into_iter()
+            .chain([plan::DEFAULT_REGISTRY_PORT])
+            .collect();
         let policy = Policy {
             ssh_ports: self.ssh_ports().await,
             public_tcp,
             public_udp,
             mesh: mesh.clone(),
             bridges: self.bridges().await,
+            workload_bridges,
+            build_bridges,
+            registry_ports,
         }
         .normalized();
         let mut notes = Vec::new();
@@ -1511,7 +1637,36 @@ mod tests {
             wg_port: Some(51820),
             wg_sources: vec!["203.0.113.5".parse().unwrap()],
             wg_open: false,
+            overlay: Vec::new(),
         }
+    }
+
+    #[test]
+    fn kubeify_bridges_are_classified_by_label() {
+        use std::collections::HashMap;
+        let l = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let none = HashMap::new();
+        let env = l(&[("kubeify.managed", "true"), ("kubeify.environment", "e")]);
+        let stack = l(&[("kubeify.managed", "true"), ("kubeify.resource", "r")]);
+        let build = l(&[("kubeify.managed", "true"), ("kubeify.role", "buildkit")]);
+        let foreign = l(&[("kubeify.environment", "e")]);
+        let plain = l(&[("kubeify.managed", "true")]);
+        let (w, b) = classify_bridges([
+            ("aaaaaaaaaaaa0000", &env, &none),
+            ("bbbbbbbbbbbb0000", &stack, &none),
+            ("cccccccccccc0000", &build, &none),
+            ("dddddddddddd0000", &foreign, &none),
+            ("eeeeeeeeeeee0000", &plain, &none),
+        ]);
+        assert_eq!(
+            w,
+            ["br-aaaaaaaaaaaa".to_owned(), "br-bbbbbbbbbbbb".to_owned()].into()
+        );
+        assert_eq!(b, ["br-cccccccccccc".to_owned()].into());
     }
 
     fn settings() -> Settings {

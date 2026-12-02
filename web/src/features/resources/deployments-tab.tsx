@@ -1,0 +1,418 @@
+"use client"
+
+import { X } from "lucide-react"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
+import { useCallback, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from "react"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { Ref } from "@/components/ui/copyable"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { DeployStages } from "@/components/ui/deploy-stages"
+import { ConfirmDialog } from "@/components/ui/dialog"
+import { Tag } from "@/components/ui/environment-band"
+import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api, apiFetch } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import type { Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
+import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
+import { formatDateTime, formatRelative } from "@/lib/format"
+import { socketUrl, useJsonStream } from "@/lib/stream"
+import { ConfigDiff } from "./config-diff"
+import {
+  canRollBackTo,
+  deploymentDuration,
+  deploymentHref,
+  deploymentLogLine,
+  deploymentStatus,
+  deployStages,
+  formatDuration,
+  inFlight,
+  resourceHref,
+  shortCommit,
+  shortDigest,
+  sourceTypeLabel,
+  triggerLabel,
+  triggerPast,
+} from "./model"
+import { resourceTrail, useResource } from "./resource-screen"
+import styles from "./resources.module.css"
+
+const PAGE = 25
+
+export function DeploymentsTab() {
+  const { resource, deployments } = useResource()
+  const [older, setOlder] = useState<Deployment[]>([])
+  const [cursor, setCursor] = useState<number | null | undefined>(undefined)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const first = useApi<DeploymentList>(apiKey(`/resources/${resource.id}/deployments`, { limit: PAGE }))
+  const next = cursor === undefined ? first.data?.next_before : cursor
+  const rows = useMemo(() => {
+    const seen = new Set(deployments.map((item) => item.id))
+    return [...deployments, ...older.filter((item) => !seen.has(item.id))]
+  }, [deployments, older])
+
+  if (resource.kind === "volume") return <p className={styles.later}>Volumes aren’t deployed; apps that mount them are.</p>
+
+  return (
+    <DeploymentTable
+      rows={rows}
+      loading={first.loading && !first.data}
+      footer={
+        next ? (
+          <Button
+            size="sm"
+            disabled={loadingMore}
+            onClick={async () => {
+              setLoadingMore(true)
+              try {
+                const page = await apiFetch<DeploymentList>(`/resources/${resource.id}/deployments`, { query: { before: next, limit: PAGE } })
+                setOlder((current) => [...current, ...page.items])
+                setCursor(page.next_before ?? null)
+              } catch (caught) {
+                notify.error("Couldn’t load older deployments", { description: errorMessage(caught) })
+              } finally {
+                setLoadingMore(false)
+              }
+            }}
+          >
+            Load older
+          </Button>
+        ) : rows.length > 0 ? (
+          <span>{rows.length === 1 ? "1 deployment" : `${rows.length} deployments`}</span>
+        ) : undefined
+      }
+    />
+  )
+}
+
+export function DeploymentTable({ rows, loading = false, footer }: { rows: readonly Deployment[]; loading?: boolean; footer?: ReactNode }) {
+  const { resource, perms } = useResource()
+  const [rollback, setRollback] = useState<Deployment | null>(null)
+  const now = useNow(5000)
+  const router = useRouter()
+  const canRollback = perms.can("deploy:rollback")
+
+  const columns: Column<Deployment>[] = [
+    { key: "number", header: "Deploy", cell: (row) => `#${row.number}`, sortValue: (row) => row.number, width: "6rem" },
+    {
+      key: "state",
+      header: "State",
+      cell: (row) => {
+        const status = deploymentStatus(row)
+        return (
+          <span className={styles.inline}>
+            <Status tone={status.tone} label={status.label} />
+            {row.current ? <Tag>Current</Tag> : null}
+          </span>
+        )
+      },
+      width: "11rem",
+    },
+    {
+      key: "what",
+      header: "Change",
+      cell: (row) => (
+        <StackedCell
+          primary={
+            <span className={styles.inline}>
+              {triggerLabel[row.trigger] ?? row.trigger}
+              {row.source_deployment_id && row.trigger === "rollback" ? <span className={styles.muted}>uses an earlier image</span> : null}
+            </span>
+          }
+          secondary={shortCommit(row.commit) ? `${shortCommit(row.commit)} · ${sourceTypeLabel(row.source_type)}` : (shortDigest(row.image_digest) ?? row.image ?? undefined)}
+          mono
+          hideSecondaryOnNarrow
+        />
+      ),
+    },
+    { key: "by", header: "By", cell: (row) => row.requested_label, muted: true, hideOnNarrow: true, sortValue: (row) => row.requested_label },
+    { key: "when", header: "When", cell: (row) => formatRelative(row.created_at, now || undefined), muted: true, sortValue: (row) => row.created_at, hideOnNarrow: true },
+    { key: "took", header: "Took", cell: (row) => formatDuration(deploymentDuration(row, now)), align: "end", muted: true, width: "6rem" },
+    ...(canRollback
+      ? [
+          {
+            key: "actions",
+            header: "",
+            align: "end" as const,
+            width: "3rem",
+            cell: (row: Deployment) =>
+              canRollBackTo(row) ? <ActionMenu label={`Actions for deploy #${row.number}`} items={[{ id: "rollback", label: `Roll back to #${row.number}…`, onSelect: () => setRollback(row) }]} /> : null,
+          },
+        ]
+      : []),
+  ]
+
+  return (
+    <>
+      <DataTable
+        label={`Deployments of ${resource.name}`}
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => row.id}
+        rowHref={(row) => deploymentHref(resource.id, row.id)}
+        loading={loading}
+        empty="No deployments yet. Deploy from the top of the page."
+        footer={footer}
+      />
+      {rollback ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setRollback(null))}
+          title={`Roll back ${resource.name} to #${rollback.number}?`}
+          description={`Uses the image and configuration of #${rollback.number}; nothing is rebuilt.`}
+          confirmLabel={`Roll back to #${rollback.number}`}
+          onConfirm={async () => {
+            const deployment = await api.post<Deployment>(`/resources/${resource.id}/rollback`, { deployment_id: rollback.id, idempotency_key: crypto.randomUUID() })
+            notify.success(`Rolling back to #${rollback.number}`)
+            await invalidate(`/resources/${resource.id}`)
+            router.push(deploymentHref(resource.id, deployment.id))
+          }}
+        />
+      ) : null}
+    </>
+  )
+}
+
+// Collects a deployment's log: the stored lines first, then the live stream until it finishes.
+function useDeploymentLog(deploymentId: string, live: boolean, canRead: boolean) {
+  const [lines, setLines] = useState<LogLine[]>([])
+  const [after, setAfter] = useState<number | null>(null)
+  const [error, setError] = useState<unknown>(null)
+  const append = useCallback((incoming: LogLine[]) => {
+    setLines((current) => {
+      const seen = new Set(current.map((line) => line.id))
+      const fresh = incoming.filter((line) => !seen.has(line.id))
+      return fresh.length ? [...current, ...fresh] : current
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!canRead) return
+    let cancelled = false
+    void (async () => {
+      try {
+        let cursor = 0
+        for (let page = 0; page < 40; page += 1) {
+          const result = await apiFetch<DeploymentLogPage>(`/deployments/${deploymentId}/logs`, { query: { after: cursor, limit: 1000 } })
+          if (cancelled) return
+          append(result.items.map(deploymentLogLine))
+          if (result.items.length === 0 || result.next_after === cursor) break
+          cursor = result.next_after
+        }
+        if (!cancelled) setAfter(cursor)
+      } catch (caught) {
+        if (!cancelled) setError(caught)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [deploymentId, canRead, append])
+
+  return { lines, append, ready: after !== null || !canRead, error, live }
+}
+
+export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
+  const { resource, project, environment, perms } = useResource()
+  const key = `/deployments/${deploymentId}`
+  const detail = useApi<DeploymentDetail>(key)
+  const deployment = detail.data?.deployment
+  const live = deployment ? inFlight(deployment.state) : false
+  const canLogs = perms.can("log:read")
+  const log = useDeploymentLog(deploymentId, live, canLogs)
+  const [progress, setProgress] = useState<string | null>(null)
+
+  const streamState = useJsonStream<DeploymentStreamMessage>(live ? socketUrl(`/deployments/${deploymentId}/events`) : null, (message) => {
+    if (message.type === "snapshot") {
+      setCached(key, { ...(detail.data ?? { config: null }), deployment: message.deployment })
+      if (!inFlight(message.deployment.state)) void invalidate(`/resources/${resource.id}`)
+    } else if (message.type === "logs") {
+      log.append(message.lines.map(deploymentLogLine))
+    } else if (message.message) {
+      setProgress(message.message)
+    }
+  })
+
+  const trail = [...resourceTrail(project, environment), { label: resource.name, href: resourceHref(resource.id) }, { label: "Deployments", href: resourceHref(resource.id, "deployments") }]
+
+  if (!deployment) {
+    return (
+      <>
+        <PageHeader title="Deploy" trail={trail} />
+        {detail.error ? <LoadError error={detail.error} onRetry={() => detail.reload()} what="this deployment" /> : <SkeletonLines lines={6} label="Loading deployment…" />}
+      </>
+    )
+  }
+
+  return (
+    <DeploymentView
+      deployment={deployment}
+      trail={trail}
+      lines={log.lines}
+      logsAllowed={canLogs}
+      logError={log.error}
+      streaming={live && streamState === "open"}
+      progress={live ? progress : null}
+    />
+  )
+}
+
+export function DeploymentView({
+  deployment,
+  trail,
+  lines,
+  logsAllowed,
+  logError,
+  streaming,
+  progress,
+  sampleDiff,
+  topbarEnd,
+}: {
+  deployment: Deployment
+  trail: ComponentProps<typeof PageHeader>["trail"]
+  lines: readonly LogLine[]
+  logsAllowed: boolean
+  logError?: unknown
+  streaming: boolean
+  progress?: string | null
+  // The gallery passes its diff instead of fetching one.
+  sampleDiff?: DeploymentDiff
+  topbarEnd?: ReactNode
+}) {
+  const { resource, perms } = useResource()
+  const [dialog, setDialog] = useState<"cancel" | "rollback" | null>(null)
+  const router = useRouter()
+  const now = useNow(1000)
+  const status = deploymentStatus(deployment)
+  const live = inFlight(deployment.state)
+  const elapsed = formatDuration(deploymentDuration(deployment, now))
+  const commit = shortCommit(deployment.commit)
+  const fetched = useApi<DeploymentDiff>(sampleDiff ? null : `/deployments/${deployment.id}/diff`)
+  const diff = sampleDiff ? { data: sampleDiff, error: undefined, reload: fetched.reload } : fetched
+
+  return (
+    <>
+      <PageHeader
+        title={`Deploy #${deployment.number}`}
+        crumb={`#${deployment.number}`}
+        trail={trail}
+        topbarEnd={topbarEnd}
+        status={<Status tone={status.tone} label={status.label} detail={live ? `${elapsed} elapsed` : `took ${elapsed}`} />}
+        meta={
+          <>
+            <span>
+              {triggerPast[deployment.trigger] ?? deployment.trigger} by {deployment.requested_label}
+            </span>
+            {commit ? (
+              <span>
+                <Ref>{commit}</Ref>
+              </span>
+            ) : null}
+            <span className="hide-narrow">{formatDateTime(deployment.created_at)}</span>
+            {deployment.current ? (
+              <span>
+                <Tag>Current</Tag>
+              </span>
+            ) : null}
+          </>
+        }
+        actions={
+          live && perms.can("deploy:cancel") ? (
+            <Button onClick={() => setDialog("cancel")}>
+              <X aria-hidden="true" />
+              Cancel deploy
+            </Button>
+          ) : canRollBackTo(deployment) && perms.can("deploy:rollback") ? (
+            <Button onClick={() => setDialog("rollback")}>Roll back to #{deployment.number}</Button>
+          ) : undefined
+        }
+      />
+      <div className={styles.panel}>
+        <div>
+          <DeployStages label={`Deploy #${deployment.number} stages`} stages={deployStages(deployment.stages, now)} layout={live ? "steps" : "proportional"} />
+          {live && (progress || deployment.stages.find((stage) => stage.state === "running" || stage.state === "pending")?.message) ? (
+            <p className={`${styles.note} ${styles.after}`} aria-live="polite">
+              {progress || deployment.stages.find((stage) => stage.state === "running" || stage.state === "pending")?.message}
+            </p>
+          ) : null}
+        </div>
+        {deployment.state === "failed" ? (
+          <Notice tone="danger" title={deployment.error_message || "The deploy failed."}>
+            {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
+          </Notice>
+        ) : null}
+        {deployment.trigger === "rollback" && deployment.source_deployment_id ? (
+          <p className={styles.muted}>A rollback: it reuses an earlier release’s image, so nothing was built.</p>
+        ) : null}
+        <Section id="deploy-log" title="Log">
+          {!logsAllowed ? (
+            <p className={styles.muted}>Reading logs needs the log:read permission.</p>
+          ) : logError ? (
+            <Notice tone="danger" title="Couldn’t load the log">{errorMessage(logError)}</Notice>
+          ) : (
+            <LogViewer
+              label={`Log for deploy #${deployment.number}`}
+              lines={lines}
+              height="36rem"
+              live={streaming}
+              status={streaming ? "Streaming live · times in UTC" : live ? "Connecting… · times in UTC" : "Times in UTC"}
+              fileName={`${resource.slug}-deploy-${deployment.number}`}
+            />
+          )}
+        </Section>
+        <Section id="deploy-diff" title="Configuration changes" description={diff.data?.from ? "against the release before it" : undefined}>
+          {diff.error ? (
+            <LoadError error={diff.error} onRetry={() => diff.reload()} what="the changes" />
+          ) : diff.data ? (
+            diff.data.from ? (
+              <ConfigDiff diff={diff.data.diff} label={`Changes in #${deployment.number}`} />
+            ) : (
+              <p className={styles.muted}>The first release: nothing to compare against.</p>
+            )
+          ) : (
+            <SkeletonLines lines={3} label="Loading changes…" />
+          )}
+        </Section>
+      </div>
+      <ConfirmDialog
+        open={dialog === "cancel"}
+        onOpenChange={(open) => setDialog(open ? "cancel" : null)}
+        title={`Cancel deploy #${deployment.number}?`}
+        description="It stops at the next safe point. The current release keeps serving."
+        confirmLabel="Cancel deploy"
+        tone="danger"
+        onConfirm={async () => {
+          await api.post(`/deployments/${deployment.id}/cancel`)
+          notify.success(`Cancelling deploy #${deployment.number}`)
+          await invalidate(`/deployments/${deployment.id}`, `/resources/${resource.id}`)
+        }}
+      />
+      <ConfirmDialog
+        open={dialog === "rollback"}
+        onOpenChange={(open) => setDialog(open ? "rollback" : null)}
+        title={`Roll back ${resource.name} to #${deployment.number}?`}
+        description={`Uses the image and configuration of #${deployment.number}; nothing is rebuilt.`}
+        confirmLabel={`Roll back to #${deployment.number}`}
+        onConfirm={async () => {
+          const created = await api.post<Deployment>(`/resources/${resource.id}/rollback`, { deployment_id: deployment.id, idempotency_key: crypto.randomUUID() })
+          notify.success(`Rolling back to #${deployment.number}`)
+          await invalidate(`/resources/${resource.id}`)
+          router.push(deploymentHref(resource.id, created.id))
+        }}
+      />
+      <p className={styles.note}>
+        <Link href={resourceHref(resource.id, "deployments")} className="link muted">
+          All deployments of {resource.name}
+        </Link>
+      </p>
+    </>
+  )
+}

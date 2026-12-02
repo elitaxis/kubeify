@@ -9,7 +9,7 @@ use kubeify_proto::agent::v1 as pb;
 use tokio_util::sync::CancellationToken;
 
 use super::rollout::{base_labels, container_body, remove_files, write_files};
-use super::{Report, Runtime, RuntimeError, mask};
+use super::{Report, Runtime, RuntimeError};
 
 /// Most output lines reported per job.
 pub const MAX_OUTPUT_LINES: usize = 10_000;
@@ -46,17 +46,7 @@ pub async fn run_job(
             "invalid job container name",
         ));
     }
-    let secrets: Vec<String> = w
-        .secret_env
-        .iter()
-        .filter_map(|k| w.env.get(k).cloned())
-        .chain(
-            w.files
-                .iter()
-                .filter(|f| f.secret)
-                .map(|f| String::from_utf8_lossy(&f.content).into_owned()),
-        )
-        .collect();
+    let scrub = super::workload_scrubber(w, None);
     let docker = rt.client()?;
     if !w.host_network {
         let mut labels = base_labels(w);
@@ -139,7 +129,7 @@ pub async fn run_job(
     let follower = {
         let docker = docker.clone();
         let name = cmd.name.clone();
-        let secrets = secrets.clone();
+        let scrub = scrub.clone();
         async move {
             let mut s = docker.logs(
                 &name,
@@ -157,7 +147,7 @@ pub async fn run_job(
                     _ => pb::log_chunk::Stream::Stdout,
                 };
                 for l in String::from_utf8_lossy(&chunk.into_bytes()).lines() {
-                    lines.push((stream, mask(l, &secrets)));
+                    lines.push((stream, scrub.scrub(l)));
                 }
                 if lines.len() >= MAX_OUTPUT_LINES {
                     break;

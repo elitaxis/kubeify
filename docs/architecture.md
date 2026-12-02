@@ -425,7 +425,12 @@ are stored encrypted beside it.
 /servers/{id}/port-range`) or an explicit one; `port_allocations` (primary
 key server/protocol/port) records the owner of every port and makes
 conflicts impossible; reserved ports (22, 53, 80, 443, 5432, 6443,
-8443–8446, 10250, 51820, …) are never assigned.
+8443–8446, 10250, 51820, …) are never assigned, and neither are the ports
+the server's agent reports as listening on the host (host facts
+`listening_ports`), the configured WireGuard port, or the managed
+registry's port on the server that runs it. The edge router test-binds
+ports that are new to it before recreating; a failed recreate restores the
+last working route set, so one bad port fails only its own deploy.
 
 **Variables** (`kubeify_core::deploy::vars`): environment variables, shared
 groups (org- or project-level, attached to resources in order) and resource
@@ -433,7 +438,10 @@ variables layer into each resource's effective set; `${{ NAME }}`,
 `${{ environment.NAME }}`, `${{ shared.GROUP.NAME }}` and
 `${{ RESOURCE.NAME }}` reference other variables, resolved at deploy time in
 the deploying resource's context, with cycle detection naming the chain,
-secret taint, and size/depth limits. See `docs/api.md` for the syntax table.
+secret taint, and size/depth limits. `shared.GROUP` resolves only through a
+group attached to that resource, and references to groups the author
+cannot read are refused when written. See `docs/api.md` for the syntax
+table.
 
 **Deployments.** A deployment is an immutable snapshot (non-secret
 `config` + `config_hash`; the resolved runtime environment and file
@@ -542,10 +550,10 @@ container uses them.
 ```text
  deploy (source dockerfile/git/compose)       build server (agent)
  ─────────────────────────────────────        ──────────────────────────────────────────
- queued ─▶ build: choose the build server     kubeify-buildkitd   BuildKit daemon (privileged,
-   compose from a repo: git_resolve ─────────▶                    pinned image, unix socket on a
-     (commit + compose file, host keys TOFU)                      volume — never TCP), own layer
-   build_image (sealed) ─────────────────────▶ kubeify-build-<id> cache GC'd to deploy.builder_cache_gb
+ queued ─▶ build: choose the build server     kubeify-buildkitd-<org>  one BuildKit daemon per org
+   compose from a repo: git_resolve ─────────▶                    (privileged, pinned image, unix
+     (commit + compose file, host keys TOFU)                      socket on the org's volume — never
+   build_image (sealed) ─────────────────────▶ kubeify-build-<id> TCP), cache GC'd to builder_cache_gb
      deploy key / HTTPS token, BuildKit         git fetch at the pinned commit (deploy key in a
      secrets, push token                        tmpfs, strict known_hosts) ─▶ buildctl build
    ◀─ progress build → push, scrubbed logs      --secret, build args, target, platforms,
@@ -577,17 +585,26 @@ set — the app's server. Otherwise the deploy fails with `no_build_server`.
 **Builder choice: an agent-managed `buildkitd` container**, not `docker
 buildx`. The agent only speaks the Docker Engine API (no Docker CLI or
 buildx plugin is assumed on hosts), so it runs the pinned BuildKit image
-twice: once as `kubeify-buildkitd` (the daemon; its unix socket is shared
-with build containers through a volume — never a TCP port, because RUN
+twice: once **per org** as `kubeify-buildkitd-<org>` (the daemon, with
+the org's own state volume — layer cache and `RUN --mount=type=cache`
+mounts never cross orgs; its unix socket is shared with that org's build
+containers through the org's own volume — never a TCP port, because RUN
 steps share the daemon's network) and once per build as
 `kubeify-build-<deployment>` (git, ssh and `buildctl`), with a scratch
-workspace volume and a tmpfs for credentials. Cancellation or a timeout
-removes the build container, which ends BuildKit's session and the build.
+workspace volume and a tmpfs for credentials. A daemon starts on its org's
+first build and stops after 15 minutes idle (the agent's builder sweeper
+also drops the least recently used orgs' daemons and state beyond 8 per
+server, and the single shared daemon of earlier releases). The build
+context and Dockerfile are resolved with `realpath` in the build container
+and must stay inside the checkout (`build_context_outside`). Cancellation
+or a timeout removes the build container, which ends BuildKit's session
+and the build.
 
-**Cache.** Two layers: the daemon's own content store (garbage-collected
-to `deploy.builder_cache_gb`) and per resource and branch exports
-(`--export-cache type=local,mode=max` into `/cache/<resource>/<branch
-hash>/<service>` on the `kubeify-build-cache` volume, imported on the next
+**Cache.** Two layers: each org daemon's own content store
+(garbage-collected to `deploy.builder_cache_gb`) and per resource and
+branch exports (`--export-cache type=local,mode=max` into `/cache/<branch
+hash>/<service>` on the resource's own `kubeify-build-cache-<resource>`
+volume — the only cache a build container mounts —, imported on the next
 build). After each build the agent evicts the least recently used branch
 caches of the resource beyond `build.cache_mb` (0 disables the cache).
 `POST /resources/{id}/build-cache/clear` removes them.
@@ -797,9 +814,10 @@ secure. Compression is left to Postgres (TOAST for long lines).
 ### Uninstall purge
 
 `kubeify uninstall --purge` lists every object labelled
-`kubeify.managed=true` on the host (app/database/job containers, edge,
-probe and file helpers, build and registry containers, environment and
-build networks, volumes), asks before removing containers and networks,
+`kubeify.managed=true` on the host that also carries what Kubeify puts on
+its own objects — a resource or environment ID, or a Kubeify system role
+(app/database/job containers, edge, probe and file helpers, build and
+registry containers, environment and build networks, volumes), asks before removing containers and networks,
 and deletes volumes only after a separate confirmation that `--yes` never
 gives (or `--delete-workload-volumes`). Without `--purge` they are listed
 and kept. Objects without the label are never touched. Decommissioning a

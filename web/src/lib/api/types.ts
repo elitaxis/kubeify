@@ -65,3 +65,108 @@ export type RotationRequested = S["RotationRequested"]
 export interface ItemList<T> {
   items: T[]
 }
+
+// Phase 3: resources, deployments, builds and operations.
+export type Resource = S["Resource"]
+export type ResourceKind = S["ResourceKind"]
+export type ResourceSpec = S["ResourceSpec"]
+export type ResourceStatus = S["ResourceStatusView"]
+export type ResourceSource = S["Source"]
+export type Repository = S["Repository"]
+export type PortConfig = S["PortConfig"]
+export type HealthCheck = S["HealthCheck"]
+export type Probe = S["Probe"]
+export type VolumeMount = S["VolumeMount"]
+export type FileMount = S["FileMount"]
+export type Hook = S["Hook"]
+export type RestartPolicy = S["RestartPolicy"]
+export type BuildSettings = S["BuildSettings"]
+export type CreateResourceRequest = S["CreateResourceRequest"]
+export type Deployment = S["Deployment"]
+export type DeploymentState = S["DeploymentState"]
+export type DeploymentDetail = S["DeploymentDetail"]
+export type DeploymentList = S["DeploymentList"]
+export type DeploymentDiff = S["DeploymentDiff"]
+export type DeployPreview = S["DeployPreview"]
+export type StageView = S["StageView"]
+export type ContainerView = S["ContainerView"]
+export type ContainerList = S["ContainerList"]
+export type ServerContainer = S["ServerContainerView"]
+export type ServerContainers = S["ServerContainers"]
+export type ServerPorts = S["ServerPorts"]
+export type Variable = S["Variable"]
+export type VariableWriteResult = S["VariableWriteResult"]
+export type RevealedVariable = S["RevealedVariable"]
+export type ResolvedVariables = S["ResolvedVariables"]
+export type ResolvedVariable = S["ResolvedVariableView"]
+export type VariableHistory = S["VariableHistory"]
+export type VariableChangeView = S["VariableChangeView"]
+export type VariableGroup = S["VariableGroup"]
+export type ExportResult = S["ExportResult"]
+export type ComposeValidation = S["ComposeValidation"]
+export type ComposeService = S["ComposeServiceView"]
+export type GitStatus = S["GitStatusView"]
+export type GitCheck = S["GitCheckView"]
+export type DeployKey = S["DeployKeyView"]
+export type HostKey = S["HostKeyView"]
+export type Catalogue = S["Catalogue"]
+export type CatalogueEngine = S["CatalogueEngine"]
+export type Engine = S["Engine"]
+export type DatabaseView = S["DatabaseView"]
+export type ExposureResult = S["ExposureResult"]
+export type CronJob = S["CronJobView"]
+export type CronJobRequest = S["CronJobRequest"]
+export type CronRun = S["CronRunView"]
+export type CronRunLogs = S["CronRunLogs"]
+export type Concurrency = S["Concurrency"]
+export type VolumeList = S["VolumeList"]
+export type FileListing = S["FileListing"]
+export type FileEntry = S["FileEntry"]
+export type OrgRegistry = S["OrgRegistryView"]
+export type ManagedRegistry = S["ManagedRegistryView"]
+export type RegistryGcPlan = S["RegistryGcPlan"]
+export type OperationsSettings = S["OperationsSettings"]
+export type TerminalSession = S["TerminalSessionView"]
+export type HostShellTicket = S["HostShellTicket"]
+export type LogUsage = S["LogUsage"]
+export type EnvironmentBuildSettings = S["EnvironmentBuildSettings"]
+export type QueuedJob = S["QueuedJob"]
+
+// Deployment log lines (`GET /deployments/{id}/logs` and the events stream).
+export type DeploymentLogLine = S["LogLineView"]
+export type DeploymentLogPage = S["LogPage"]
+
+// The OpenAPI document names two different types LogLineView/LogPage (deployments and resource logs), so the
+// resource log shapes below are written by hand from crates/server/src/api/logs.rs.
+export type LogLevel = "unknown" | "debug" | "info" | "warn" | "error"
+
+export interface ResourceLogLine {
+  seq: number
+  at: string
+  container: string
+  replica: number
+  deployment_id?: string | null
+  role: string
+  stream: string
+  level: LogLevel
+  line: string
+}
+
+export interface ResourceLogPage {
+  items: ResourceLogLine[]
+  next_before?: string | null
+  scanned: number
+  scan_limited: boolean
+}
+
+export type LogStreamMessage = { type: "lines"; lines: ResourceLogLine[] } | { type: "gap"; skipped: number }
+
+export type DeploymentStreamMessage =
+  | { type: "snapshot"; deployment: Deployment }
+  | { type: "logs"; lines: DeploymentLogLine[] }
+  | { type: "progress"; percent?: number | null; message?: string | null }
+
+export type TerminalServerMessage =
+  | { type: "opened"; session_id: string; recorded: boolean; idle_timeout_seconds: number; max_session_seconds: number }
+  | { type: "closed"; exit_code?: number | null; reason?: string | null }
+  | { type: "error"; message: string }

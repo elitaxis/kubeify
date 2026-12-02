@@ -209,22 +209,34 @@ pub async fn active_address_count<'e>(e: impl PgExecutor<'e>) -> Result<i64, DbE
 }
 
 /// Hands `address` to `server`. A retired address being reused is taken
-/// over.
+/// over; assigning a server the address it already holds is a no-op. An
+/// address another server still holds is a [`DbError::Conflict`] (never a
+/// silent success that leaves two servers believing they own it).
 pub async fn assign_address(
     conn: &mut PgConnection,
     address: &str,
     server: ServerId,
 ) -> Result<(), DbError> {
-    sqlx::query!(
+    let affected = sqlx::query!(
         r#"INSERT INTO mesh_addresses (address, server_id) VALUES ($1::text::inet, $2)
            ON CONFLICT (address) DO UPDATE
-               SET server_id = EXCLUDED.server_id, allocated_at = now(), released_at = NULL
-               WHERE mesh_addresses.released_at IS NOT NULL"#,
+               SET server_id = EXCLUDED.server_id,
+                   allocated_at = CASE WHEN mesh_addresses.released_at IS NULL
+                                       THEN mesh_addresses.allocated_at ELSE now() END,
+                   released_at = NULL
+               WHERE mesh_addresses.released_at IS NOT NULL
+                  OR mesh_addresses.server_id = EXCLUDED.server_id"#,
         address,
         server as ServerId,
     )
     .execute(conn)
-    .await?;
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Err(DbError::Conflict(format!(
+            "the mesh address {address} is held by another server"
+        )));
+    }
     Ok(())
 }
 

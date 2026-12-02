@@ -767,11 +767,20 @@ fn check_container_path(p: &mut Problems, field: &str, path: &str) {
     if path.split('/').any(|s| s == "..") {
         p.push(field, "path_parent", "must not contain '..'");
     }
-    if path == "/" {
+    // Checked on the normalized form: `//sys/x`, `/./dev/x` and `/proc/`
+    // are the same places as `/sys/x`, `/dev/x` and `/proc`.
+    let normalized = format!(
+        "/{}",
+        path.split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    if normalized == "/" {
         p.push(field, "path_root", "cannot mount over '/'");
     }
     for forbidden in ["/proc", "/sys", "/dev"] {
-        if path == forbidden || path.starts_with(&format!("{forbidden}/")) {
+        if normalized == forbidden || normalized.starts_with(&format!("{forbidden}/")) {
             p.push(
                 field,
                 "path_forbidden",
@@ -1522,6 +1531,26 @@ mod tests {
                 serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "/proc/x"}]}),
                 "spec/volumes/0/path",
                 "path_forbidden",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "//sys/x"}]}),
+                "spec/volumes/0/path",
+                "path_forbidden",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "files": [{"path": "/./dev/x"}]}),
+                "spec/files/0/path",
+                "path_forbidden",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "/proc/"}]}),
+                "spec/volumes/0/path",
+                "path_forbidden",
+            ),
+            (
+                serde_json::json!({"source": {"type": "image", "image": "nginx"}, "volumes": [{"name": "data", "path": "//./"}]}),
+                "spec/volumes/0/path",
+                "path_root",
             ),
             (
                 serde_json::json!({"source": {"type": "image", "image": "nginx"}, "files": [{"path": "/a/../b"}]}),

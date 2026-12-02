@@ -286,6 +286,18 @@ async fn docker_deployments_end_to_end() {
     let server_id = enrolled.server_id.clone();
     let cfg = AgentConfig::load(&p).unwrap();
     assert!(!cfg.docker_socket.is_empty());
+    // A private port window so the test never collides with the host:
+    // every port of it must be free right now. Below 49152: Docker Desktop
+    // forwards published ports to the Windows host, where Hyper-V reserves
+    // blocks of the dynamic range that a bind here cannot see.
+    let base = (0..200)
+        .map(|_| 30000 + (free_port() % 19) * 1000)
+        .find(|b| (*b..*b + 1000).all(|p| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()))
+        .expect("a free 1000-port window in 30000-48999");
+    // Another program's listener in it, there before the agent reports its
+    // first host facts.
+    let held = base + 900;
+    let squatter = std::net::TcpListener::bind(("0.0.0.0", held)).unwrap();
     let stop = CancellationToken::new();
     let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
         control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
@@ -299,8 +311,7 @@ async fn docker_deployments_end_to_end() {
         },
     )
     .await;
-    // A private port window so the test never collides with the host.
-    let base = 40000 + (free_port() % 20) * 1000;
+
     expect(
         &api.put(
             &format!("/api/v1/servers/{server_id}/port-range"),
@@ -598,6 +609,114 @@ async fn docker_deployments_end_to_end() {
     .await;
     assert!(probe(&client, host_port).await.unwrap().contains("1.28"));
 
+    // A host port another program holds. The allocator skips listeners the
+    // agent reported ...
+    wait_for(
+        "the listener in the host facts",
+        Duration::from_secs(30),
+        || async {
+            let v = expect(&api.get(&format!("/api/v1/servers/{server_id}")).await, 200);
+            v["facts"]["listening_ports"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|p| p["port"] == held && p["protocol"] == "tcp")
+            })
+        },
+    )
+    .await;
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({"name": "Squat", "slug": format!("squat{suffix}"), "kind": "app",
+                   "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "image", "image": NGINX_OLD},
+                            "ports": [{"container_port": 80, "publish": {"host_port": held}}]}}),
+        )
+        .await,
+        409,
+    );
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("another program"),
+        "{refused}"
+    );
+    drop(squatter);
+    // ... and a deploy that meets one anyway (taken after the port was
+    // allocated) fails alone: the edge keeps every other port serving.
+    let late = base + 901;
+    let created = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({"name": "Late", "slug": format!("late{suffix}"), "kind": "app",
+                   "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "image", "image": NGINX_OLD},
+                            "ports": [{"container_port": 80, "publish": {"host_port": late}}]}}),
+        )
+        .await,
+        201,
+    );
+    let late_id = created["id"].as_str().unwrap().to_owned();
+    let squatter = std::net::TcpListener::bind(("0.0.0.0", late)).unwrap();
+    let dl = expect(
+        &api.post(&format!("/api/v1/resources/{late_id}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dl = wait_deployment(&api, dl["id"].as_str().unwrap()).await;
+    assert_eq!(dl["state"], "failed", "{dl}");
+    assert_eq!(dl["error_code"], "host_port_in_use", "{dl}");
+    assert!(
+        probe(&client, host_port).await.unwrap().contains("1.28"),
+        "the other published port keeps serving"
+    );
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.State.Running}}", "kubeify-edge"]),
+        "true"
+    );
+    assert!(
+        containers(&format!("kubeify.resource={late_id}")).is_empty(),
+        "the failed deploy's replicas are gone"
+    );
+    // Once the port is free the same resource deploys.
+    drop(squatter);
+    let dl = expect(
+        &api.post(&format!("/api/v1/resources/{late_id}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dl = wait_deployment(&api, dl["id"].as_str().unwrap()).await;
+    assert_eq!(dl["state"], "succeeded", "{dl}");
+    wait_for("the late port serves", Duration::from_secs(30), || async {
+        probe(&client, late).await.is_ok()
+    })
+    .await;
+    assert!(probe(&client, host_port).await.unwrap().contains("1.28"));
+    expect(
+        &api.delete(
+            &format!("/api/v1/resources/{late_id}"),
+            Some(json!({"confirm": format!("late{suffix}")})),
+        )
+        .await,
+        200,
+    );
+    // Its teardown recreates the edge without the port: let that finish
+    // before the probe loops below.
+    wait_for(
+        "the edge without the late port",
+        Duration::from_secs(60),
+        || async {
+            let ports = docker(&[
+                "inspect",
+                "-f",
+                "{{index .Config.Labels \"kubeify.edge.ports\"}}",
+                "kubeify-edge",
+            ]);
+            !ports.contains(&format!("{late}/tcp")) && probe(&client, host_port).await.is_ok()
+        },
+    )
+    .await;
+
     // Secrets never reach `docker inspect`; files are mounted read-only.
     let replicas = containers(&format!("kubeify.resource={rid}"));
     assert_eq!(replicas.len(), 1, "{replicas:?}");
@@ -673,7 +792,10 @@ async fn docker_deployments_end_to_end() {
     assert_eq!(containers(&format!("kubeify.resource={rid}")).len(), 2);
     let mut spec = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200)["spec"].clone();
     spec["source"]["image"] = json!(NGINX_NEW);
-    spec["pre_deploy"] = json!({"command": ["sh", "-c", "echo migrating $GREETING"]});
+    // The hook prints secret values: they reach neither the deployment
+    // log nor the stored agent command output.
+    spec["pre_deploy"] = json!({"command": ["sh", "-c",
+        "echo migrating $GREETING; echo \"hook-sees $(cat /run/secrets/API_TOKEN)\"; cat /etc/app/token.txt"]});
     expect(
         &api.patch(&format!("/api/v1/resources/{rid}"), json!({"spec": spec}))
             .await,
@@ -699,11 +821,25 @@ async fn docker_deployments_end_to_end() {
         "{d2} {}",
         logs(&api, &d2_id).await
     );
+    let d2_log = logs(&api, &d2_id).await;
     assert!(
-        logs(&api, &d2_id)
-            .await
-            .contains(&format!("migrating hello {slug}"))
+        d2_log.contains(&format!("migrating hello {slug}")),
+        "{d2_log}"
     );
+    assert!(d2_log.contains("hook-sees [redacted]"), "{d2_log}");
+    assert!(
+        !d2_log.contains("env-secret-0xBADC0DE") && !d2_log.contains("file-secret-0xC0FFEE"),
+        "{d2_log}"
+    );
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_command_logs
+         WHERE position('env-secret-0xBADC0DE' in convert_from(data, 'UTF8')) > 0
+            OR position('file-secret-0xC0FFEE' in convert_from(data, 'UTF8')) > 0",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0, "secret values in stored agent command output");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (ok, failed, servers, errors) = probes.finish().await;
     eprintln!("rolling update probe loop: {ok} ok, {failed} failed, servers {servers:?}");
@@ -1085,13 +1221,30 @@ async fn variables_groups_import_export_history() {
         w["warnings"][0].as_str().unwrap().contains("NOT_YET"),
         "{w}"
     );
-    expect(
+    // A shared reference resolves only through a group attached to the
+    // resource: unattached, it is a warning at write time.
+    let w = expect(
         &api.post(
             &format!("/api/v1/resources/{web_id}/variables"),
             json!({"name": "DB", "value": "${{ shared.db.URL }}"}),
         )
         .await,
         201,
+    );
+    assert!(
+        w["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("needs the shared group 'db' attached"),
+        "{w}"
+    );
+    expect(
+        &api.put(
+            &format!("/api/v1/resources/{web_id}/variable-groups"),
+            json!({"group_ids": [proj_db_id]}),
+        )
+        .await,
+        200,
     );
     let r = expect(
         &api.get(&format!("/api/v1/resources/{web_id}/variables/resolved"))

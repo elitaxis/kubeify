@@ -52,6 +52,13 @@ use crate::state::AppState;
 
 pub use job::{DeployHandler, DeployJob, TeardownHandler, TeardownJob};
 
+/// The user-facing message of a refused managed-registry image.
+pub(crate) fn registry_refusal(e: &kubeify_core::Error) -> String {
+    e.field_errors()
+        .first()
+        .map_or_else(|| e.to_string(), |f| f.message.clone())
+}
+
 /// Registers the deployment job handlers.
 pub fn register(
     registry: &mut JobRegistry,
@@ -362,6 +369,47 @@ pub fn workload(
     }
 }
 
+/// Hard-deletes resources whose recovery window passed and, in the same
+/// transaction, queues the removal of their volumes and records the audit
+/// entries: either a resource is gone and its teardown is queued, or
+/// nothing changed (a failure leaves every row for the next run). Returns
+/// how many were purged.
+pub async fn purge_due(state: &AppState) -> Result<usize, DbError> {
+    use kubeify_db::deploy as db;
+    let mut tx = state.pool.begin().await?;
+    let purged = db::purge_resources(&mut *tx, 100).await?;
+    for p in &purged {
+        if let Some(server) = p.server_id {
+            // Volumes are found by their resource label on the server.
+            let job = TeardownJob {
+                resource_id: p.id,
+                server_id: server,
+                remove_volumes: true,
+                volumes: Vec::new(),
+                network: String::new(),
+            };
+            state
+                .queue
+                .enqueue_in(
+                    &mut tx,
+                    &job,
+                    EnqueueOptions::new().idempotency_key(format!("teardown:{}:volumes", p.id)),
+                )
+                .await?;
+        }
+        crate::audit::record_system(
+            &mut tx,
+            crate::audit::AuditEntry::new(
+                "resource.purge",
+                crate::audit::AuditTarget::org(p.org_id, "resource", p.id, &p.slug),
+            ),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(purged.len())
+}
+
 /// Housekeeping run by the maintenance leader: tears down resources whose
 /// recovery window passed (and those of deleted projects/environments),
 /// and fails deployments whose job ended without finishing them.
@@ -389,36 +437,13 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
         tx.commit().await?;
     }
     // Resources past their recovery window.
-    let purged = db::purge_resources(&state.pool, 100).await?;
-    for p in purged {
-        let mut tx = state.pool.begin().await?;
-        if let Some(server) = p.server_id {
-            // Volumes are found by their resource label on the server.
-            let job = TeardownJob {
-                resource_id: p.id,
-                server_id: server,
-                remove_volumes: true,
-                volumes: Vec::new(),
-                network: String::new(),
-            };
-            state
-                .queue
-                .enqueue_in(
-                    &mut tx,
-                    &job,
-                    EnqueueOptions::new().idempotency_key(format!("teardown:{}:volumes", p.id)),
-                )
-                .await?;
-        }
-        crate::audit::record_system(
-            &mut tx,
-            crate::audit::AuditEntry::new(
-                "resource.purge",
-                crate::audit::AuditTarget::org(p.org_id, "resource", p.id, &p.slug),
-            ),
-        )
-        .await?;
-        tx.commit().await?;
+    purge_due(state).await?;
+    // Volume file contents left in finished commands (a crash or a dropped
+    // request before the API cleared them).
+    match kubeify_db::ops::forget_finished_file_commands(&state.pool).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(commands = n, "cleared leftover volume file command data"),
+        Err(e) => tracing::warn!(error = %e, "cannot clear leftover volume file command data"),
     }
     if let Err(e) = self::registry::maybe_schedule_gc(state).await {
         tracing::warn!(error = %e, "cannot schedule registry garbage collection");

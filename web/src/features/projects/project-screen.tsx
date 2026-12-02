@@ -4,6 +4,7 @@ import { Lock, Plus, UserPlus } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
+import { buttonClass } from "@/components/ui/button-class"
 import { useMemo, useState } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Button } from "@/components/ui/button"
@@ -16,7 +17,6 @@ import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
-import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
@@ -25,7 +25,9 @@ import { errorMessage, fieldErrors } from "@/lib/api/messages"
 import type { Environment, ItemList, Membership, Project, ProjectDetail, Role } from "@/lib/api/types"
 import { apiKey, invalidate, useApi } from "@/lib/data"
 import { formatDate, formatRelative, plural, slugify } from "@/lib/format"
+import { useLocationParams } from "@/lib/location"
 import { usePermissions } from "@/lib/workspace"
+import { newResourceHref, ProjectOverview } from "./project-overview"
 import styles from "@/features/shared/screens.module.css"
 
 type EnvAction = { kind: "rename" | "delete"; env: Environment } | { kind: "create" } | null
@@ -39,6 +41,8 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
     project && perms.can("environment:delete") ? apiKey(`/projects/${projectId}/environments`, { deleted: true }) : null,
   )
   const [action, setAction] = useState<EnvAction>(null)
+  const { query } = useLocationParams()
+  const wanted = query.get("environment")
 
   const refresh = () => invalidate(`/projects/${projectId}`, (key) => key.startsWith(`/orgs/${project?.org_id}/projects`))
 
@@ -74,7 +78,6 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         sortValue: (env) => env.name,
       },
       { key: "slug", header: "Slug", cell: (env) => env.slug, mono: true, muted: true, hideOnNarrow: true },
-      { key: "status", header: "Status", cell: () => <Status tone="idle" label="No resources yet" /> },
       { key: "created", header: "Created", cell: (env) => formatRelative(env.created_at), align: "end", muted: true, hideOnNarrow: true, sortValue: (env) => env.created_at },
       {
         key: "actions",
@@ -124,6 +127,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
   }
 
   const canCreateEnv = perms.can("environment:create")
+  const selected = environments.find((env) => env.slug === wanted) ?? environments[0]
 
   return (
     <>
@@ -138,16 +142,22 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
           </>
         }
         description={project.description || undefined}
+        actions={selected ? <NewResourceAction projectId={project.id} orgId={project.org_id} environment={selected} /> : undefined}
+      />
+      {selected ? <ProjectOverview project={project} environments={environments} selected={selected} /> : null}
+      <Section
+        id="environments"
+        title="Environments"
+        description={environments.length ? String(environments.length) : undefined}
         actions={
           canCreateEnv && environments.length > 0 ? (
-            <Button variant="primary" onClick={() => setAction({ kind: "create" })}>
+            <Button size="sm" onClick={() => setAction({ kind: "create" })}>
               <Plus aria-hidden="true" />
               New environment
             </Button>
           ) : undefined
         }
-      />
-      <Section id="environments" title="Environments" description={environments.length ? String(environments.length) : undefined}>
+      >
         {environments.length === 0 ? (
           <EmptyState
             id="environments-empty"
@@ -215,6 +225,17 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         }}
       />
     </>
+  )
+}
+
+function NewResourceAction({ projectId, orgId, environment }: { projectId: string; orgId: string; environment: Environment }) {
+  const perms = usePermissions({ orgId, projectId, environmentId: environment.id })
+  if (!perms.can("resource:create")) return null
+  return (
+    <Link href={newResourceHref(projectId, environment)} className={buttonClass({ variant: "primary" })}>
+      <Plus aria-hidden="true" />
+      New resource
+    </Link>
   )
 }
 

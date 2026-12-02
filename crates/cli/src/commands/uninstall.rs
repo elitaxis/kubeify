@@ -368,7 +368,7 @@ mod tests {
             delete_workload_volumes: false,
         };
         purge_workloads(&f, &keep).await.unwrap();
-        assert_eq!(f.containers.lock().unwrap().len(), 4, "nothing removed");
+        assert_eq!(f.containers.lock().unwrap().len(), 5, "nothing removed");
         let purge = UninstallArgs {
             yes: true,
             purge: true,
@@ -382,10 +382,10 @@ mod tests {
             .iter()
             .map(|c| c.0.clone())
             .collect();
-        assert_eq!(left, vec!["kubeify-server", "my-own-nginx"]);
+        assert_eq!(left, vec!["impostor", "kubeify-server", "my-own-nginx"]);
         assert_eq!(
             f.volumes.lock().unwrap().len(),
-            2,
+            3,
             "--yes never deletes data"
         );
         let all = UninstallArgs {
@@ -401,7 +401,7 @@ mod tests {
             .iter()
             .map(|v| v.0.clone())
             .collect();
-        assert_eq!(vols, vec!["my-data"]);
+        assert_eq!(vols, vec!["my-data", "impostor-data"]);
     }
 
     #[tokio::test]

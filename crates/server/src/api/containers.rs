@@ -436,6 +436,35 @@ pub struct FileListing {
     pub truncated: bool,
 }
 
+/// Clears a volume file command's data once it finishes when the request
+/// waiting for it is dropped (or gave up) first.
+struct ForgetFileCommand {
+    state: AppState,
+    id: kubeify_core::AgentCommandId,
+    armed: bool,
+}
+
+impl Drop for ForgetFileCommand {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let state = self.state.clone();
+        let id = self.id;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Some(hub) = state.agents.as_ref() {
+                let _ = hub.wait(id, Duration::from_secs(300)).await;
+            }
+            if let Err(e) = kubeify_db::ops::forget_command_data(&state.pool, id.as_uuid()).await {
+                tracing::warn!(error = %e, "cannot clear a file command's data");
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn volume_op(
     state: &AppState,
@@ -461,24 +490,52 @@ async fn volume_op(
             "the resource is not placed on a server".into(),
         ))
     })?;
-    let out = run(
-        state,
-        server,
-        &AgentCommand::DockerVolumeFiles(Box::new(pb::DockerVolumeFiles {
-            volume: v.docker_name,
-            resource_id: r.id.to_string(),
-            op: op.to_owned(),
-            path: path.to_owned(),
-            limit,
-            data,
-            helper_image: state.config.deploy.probe_image.clone(),
-            mode: 0,
-        })),
-        Duration::from_secs(120),
-        caller,
-    )
-    .await?;
-    // File contents never stay in the command history.
+    let hub = state
+        .agents
+        .as_ref()
+        .ok_or_else(|| unavailable("agents are disabled"))?;
+    let timeout = Duration::from_secs(120);
+    let opts = DispatchOptions {
+        deliver_within: Duration::from_secs(15),
+        timeout: Some(timeout),
+        idempotency_key: None,
+        requested_by: caller
+            .user_id()
+            .map_or_else(|| "api".to_owned(), |u| format!("user:{u}")),
+    };
+    let rec = hub
+        .dispatch(
+            server,
+            &AgentCommand::DockerVolumeFiles(Box::new(pb::DockerVolumeFiles {
+                volume: v.docker_name,
+                resource_id: r.id.to_string(),
+                op: op.to_owned(),
+                path: path.to_owned(),
+                limit,
+                data,
+                helper_image: state.config.deploy.probe_image.clone(),
+                mode: 0,
+            })),
+            &opts,
+        )
+        .await
+        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+    // File contents never stay in the command history: cleared below, or
+    // by the guard when this request is dropped first (the client went
+    // away), or by housekeeping after a crash.
+    let mut guard = ForgetFileCommand {
+        state: state.clone(),
+        id: rec.id,
+        armed: true,
+    };
+    let out = hub
+        .wait(
+            rec.id,
+            timeout + opts.deliver_within + Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| unavailable(format!("the server did not answer: {e}")))?;
+    guard.armed = false;
     if let Err(e) = kubeify_db::ops::forget_command_data(&state.pool, out.id.as_uuid()).await {
         tracing::warn!(error = %e, "cannot clear a file command's data");
     }

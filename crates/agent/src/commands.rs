@@ -469,6 +469,14 @@ impl Executor {
                 | pb::command::Kind::DockerStopResource(_)
                 | pb::command::Kind::DockerRemoveResource(_)
         );
+        // New workload or build networks: the firewall classifies their
+        // bridges (workloads never reach the mesh) before containers start.
+        if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall)
+            && crate::docker::prepare_networks(rt, &kind).await
+            && let Err(e) = fw.refresh().await
+        {
+            tracing::warn!(error = %e, "cannot update the firewall for new networks");
+        }
         let r = self.run_docker(request_id, kind, cancel).await;
         if changes_ports
             && let Some(fw) = &self.firewall

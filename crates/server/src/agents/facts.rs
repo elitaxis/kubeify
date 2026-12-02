@@ -104,6 +104,19 @@ pub struct HostFactsView {
     pub time_sync: TimeSyncState,
     /// Time service (e.g. `systemd-timesyncd`).
     pub time_sync_service: String,
+    /// Ports something listens on (TCP) or is bound to (UDP); never handed
+    /// out as published host ports.
+    #[serde(default)]
+    pub listening_ports: Vec<ListeningPortView>,
+}
+
+/// A port in use on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ListeningPortView {
+    /// Port.
+    pub port: u16,
+    /// `tcp` or `udp`.
+    pub protocol: String,
 }
 
 fn duration_secs(d: Option<&prost_types::Duration>) -> u64 {
@@ -156,6 +169,16 @@ impl From<&pb::HostFacts> for HostFactsView {
                 _ => TimeSyncState::Unknown,
             },
             time_sync_service: ts.service,
+            listening_ports: f
+                .listening_ports
+                .iter()
+                .filter_map(|p| {
+                    Some(ListeningPortView {
+                        port: u16::try_from(p.port).ok()?,
+                        protocol: if p.protocol == "udp" { "udp" } else { "tcp" }.to_owned(),
+                    })
+                })
+                .collect(),
         }
     }
 }

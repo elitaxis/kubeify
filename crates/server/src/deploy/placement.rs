@@ -68,6 +68,40 @@ pub async fn pick(
         .map_err(|e| conflict(format!("cannot place the resource: {e}")))
 }
 
+/// Ports in use on a server's host outside Kubeify's allocations: what its
+/// agent last reported as listening, the WireGuard port and, on the server
+/// that runs it, the managed registry's port.
+pub async fn host_ports_in_use(
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<BTreeSet<(String, u16)>, ApiError> {
+    let mut out = BTreeSet::new();
+    if let Some(s) = servers_db::get_server(&mut *conn, server).await?
+        && let Some(facts) = s.facts
+    {
+        for p in facts["listening_ports"].as_array().into_iter().flatten() {
+            if let (Some(port), Some(proto)) = (
+                p["port"].as_u64().and_then(|v| u16::try_from(v).ok()),
+                p["protocol"].as_str(),
+            ) {
+                out.insert((proto.to_owned(), port));
+            }
+        }
+    }
+    if let Some(m) = kubeify_db::mesh::settings(&mut *conn).await?
+        && let Ok(port) = u16::try_from(m.listen_port)
+    {
+        out.insert(("udp".to_owned(), port));
+    }
+    let reg = kubeify_db::builds::managed_registry(&mut *conn).await?;
+    if (reg.running_on == Some(server) || reg.server_id == Some(server))
+        && let Ok(port) = u16::try_from(reg.port)
+    {
+        out.insert(("tcp".to_owned(), port));
+    }
+    Ok(out)
+}
+
 /// Makes the resource's host port allocations match its spec on
 /// `server` (keeping ports it already holds), all inside the caller's
 /// transaction. Conflicts are `409`.
@@ -131,6 +165,18 @@ pub async fn sync_ports(
         .iter()
         .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
         .collect();
+    // What is in use on the host itself; ports this resource held here
+    // before are its own (the edge router listens on them for it).
+    let own: BTreeSet<(String, u16)> = current
+        .iter()
+        .filter(|a| a.server_id == server)
+        .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
+        .collect();
+    let in_use: BTreeSet<(String, u16)> = host_ports_in_use(&mut *conn, server)
+        .await?
+        .into_iter()
+        .filter(|p| !own.contains(p))
+        .collect();
     for (cp, proto, host) in wanted {
         if keep
             .iter()
@@ -143,9 +189,14 @@ pub async fn sync_ports(
             .filter(|(p, _)| p == proto)
             .map(|(_, port)| *port)
             .collect();
+        let host_proto: BTreeSet<u16> = in_use
+            .iter()
+            .filter(|(p, _)| p == proto)
+            .map(|(_, port)| *port)
+            .collect();
         let port = match host {
-            Some(h) => core_ports::check_explicit(h, &same_proto).map(|()| h),
-            None => core_ports::pick(start, end, &same_proto),
+            Some(h) => core_ports::check_explicit_on_host(h, &same_proto, &host_proto).map(|()| h),
+            None => core_ports::pick_on_host(start, end, &same_proto, &host_proto),
         }
         .map_err(|e| match e {
             PortAllocError::Taken(p) => conflict(format!(

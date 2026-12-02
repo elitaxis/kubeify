@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use kubeify_core::deploy::build::Scrubber;
 use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger};
 use kubeify_core::{AgentCommandId, DeploymentId, ResourceId, ServerId};
 use kubeify_db::deploy::{self as db, Deployment, DeploymentOutcome};
@@ -269,6 +270,7 @@ pub(crate) async fn relay(
     mode: Relay,
 ) -> Result<CommandOutcome, JobError> {
     let mut rx = hub.subscribe();
+    let scrub = scrubber(state, d).await;
     let mut seq = 0;
     let mut partial = String::new();
     let mut last_progress: Option<String> = None;
@@ -280,11 +282,24 @@ pub(crate) async fn relay(
             .map_err(|e| JobError::retryable(e.to_string()))?
         {
             seq = chunk.seq;
-            partial.push_str(&String::from_utf8_lossy(&chunk.data));
+            let text = String::from_utf8_lossy(&chunk.data);
+            let clean = scrub.scrub(&text);
+            if clean != text {
+                // The agent masks secrets already; this is the second line
+                // of defence, for the stored chunk too.
+                let mut conn = state
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(kubeify_db::DbError::from)?;
+                kubeify_db::servers::replace_log_chunk(&mut conn, cmd, chunk.seq, clean.as_bytes())
+                    .await?;
+            }
+            partial.push_str(&clean);
             let mut lines: Vec<(String, String)> = Vec::new();
             while let Some(i) = partial.find('\n') {
                 let line: String = partial.drain(..=i).collect();
-                lines.push((chunk.stream.clone(), line.trim_end().to_owned()));
+                lines.push((chunk.stream.clone(), scrub.scrub(line.trim_end())));
             }
             if !lines.is_empty() {
                 let refs: Vec<(&str, &str)> = lines
@@ -332,8 +347,10 @@ pub(crate) async fn relay(
         }
         if outcome.state.is_terminal() {
             if !partial.trim().is_empty() {
-                log(state, d.id, "system", partial.trim_end()).await;
+                log(state, d.id, "system", &scrub.scrub(partial.trim_end())).await;
             }
+            let mut outcome = outcome;
+            outcome.error_message = outcome.error_message.map(|m| scrub.scrub(&m));
             return Ok(outcome);
         }
         tokio::select! {
@@ -354,6 +371,21 @@ pub(crate) async fn relay(
                 Err(RecvError::Closed) => tokio::time::sleep(Duration::from_millis(500)).await,
             },
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+/// A scrubber for the deployment's secret values (from its sealed
+/// snapshot; empty when there is none or it cannot be opened).
+pub(crate) async fn scrubber(state: &AppState, d: &Deployment) -> Scrubber {
+    let Some(ct) = d.secrets_ciphertext.as_deref() else {
+        return Scrubber::default();
+    };
+    match snapshot::open_bundle(&state.keyring, d.org_id, d.resource_id, ct).await {
+        Ok(b) => Scrubber::new(b.secret_values().iter().map(|v| v.as_str())),
+        Err(e) => {
+            tracing::warn!(deployment = %d.id, error = %e, "cannot open the snapshot to scrub logs");
+            Scrubber::default()
         }
     }
 }
@@ -578,9 +610,20 @@ impl DeployHandler {
             .ok_or_else(|| JobError::permanent("no pinned image"))?;
         let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
         // Built images live in the managed (or the org's external) registry.
-        let auth = super::build::pull_auth(state, &resource, &image, auth)
-            .await
-            .map_err(|e| JobError::retryable(e.to_string()))?;
+        let auth = match super::build::pull_auth(state, &resource, &image, auth).await {
+            Ok(a) => a,
+            Err(e @ kubeify_core::Error::InvalidInput(_)) => {
+                let msg = super::registry_refusal(&e);
+                return finish(
+                    state,
+                    &d,
+                    &mut stages,
+                    End::failed("registry_repository_not_owned", msg, true),
+                )
+                .await;
+            }
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        };
 
         // The pre-start runtime policy check (authoritative).
         if let Err(e) = super::policy::enforce(

@@ -445,6 +445,15 @@ message HostFacts {
   TimeSync time_sync = 11;
   // cgroup version of the host (1 or 2; 0 = unknown).
   uint32 cgroup_version = 12;
+  // Ports something listens on (TCP) or is bound to (UDP), any address:
+  // the control plane never hands these out as published host ports.
+  repeated ListeningPort listening_ports = 13;
+}
+
+message ListeningPort {
+  uint32 port = 1;
+  // "tcp" or "udp".
+  string protocol = 2;
 }
 
 message DockerFacts {
@@ -956,6 +965,13 @@ message GitSourceSpec {
   repeated string known_hosts = 7;
   // Helper image with git and ssh (the BuildKit image).
   string helper_image = 8;
+  // Networks (CIDRs) a Git host or the registry a build pushes to must not
+  // resolve to (the mesh overlay, the control plane's internal network);
+  // loopback, link-local and metadata addresses are always refused.
+  repeated string internal_networks = 9;
+  // Hosts (`host` or `host:port`) allowed anyway (an admin's explicit
+  // choice: `deploy.allowed_internal_hosts`).
+  repeated string allowed_hosts = 10;
 }
 
 // Resolves `ref` to a commit, scans host keys when none are recorded, and
@@ -1021,6 +1037,9 @@ message BuildImage {
   string buildkit_image = 10;
   // Size the BuildKit daemon's own cache is garbage-collected down to.
   uint64 builder_keep_bytes = 11;
+  // The org the build runs for: each org builds on its own BuildKit daemon
+  // (layer cache and cache mounts never cross orgs).
+  string org_id = 12;
 }
 
 message BuiltImage {

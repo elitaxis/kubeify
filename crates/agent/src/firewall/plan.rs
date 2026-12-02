@@ -12,6 +12,13 @@
 //!   carries outside traffic), and the WireGuard UDP port **only from known
 //!   peer addresses** (or, when some peer has no known address, open with a
 //!   rate limit);
+//! - **workloads never reach the mesh**: from the bridges of Kubeify's
+//!   workload networks (environment and compose-stack networks, labelled
+//!   with an environment or resource) traffic to the mesh overlay — the
+//!   host's own mesh address included — is dropped in `input` and
+//!   `forward` (and out of the mesh interface), before the bridges are
+//!   trusted. Kubeify's labelled system build network reaches the overlay
+//!   only on the managed registry's port (BuildKit pushes there);
 //! - **Docker coexistence**: Docker-published container ports are DNATed in
 //!   `prerouting` and never traverse `input`, so a `forward` chain (priority
 //!   before Docker's own chains; a drop in any base chain is final) drops
@@ -88,6 +95,51 @@ pub struct MeshInputs {
     /// Some peer has no known address: open the port, rate limited.
     #[serde(default)]
     pub wg_open: bool,
+    /// Overlay networks (CIDRs) workloads must never reach.
+    #[serde(default)]
+    pub overlay: Vec<String>,
+}
+
+/// The network (CIDR) of an address with prefix (`10.213.128.2/17` →
+/// `10.213.128.0/17`).
+#[must_use]
+pub fn network_of(addr: &str) -> Option<String> {
+    let (ip, len) = addr.split_once('/')?;
+    let ip: IpAddr = ip.parse().ok()?;
+    let len: u32 = len.parse().ok()?;
+    match ip {
+        IpAddr::V4(a) if len <= 32 => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            Some(format!(
+                "{}/{len}",
+                std::net::Ipv4Addr::from(u32::from(a) & mask)
+            ))
+        }
+        IpAddr::V6(a) if len <= 128 => {
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            Some(format!(
+                "{}/{len}",
+                std::net::Ipv6Addr::from(u128::from(a) & mask)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `cidr` is a plain IPv4/IPv6 network (safe to render).
+fn valid_cidr(cidr: &str) -> Option<bool> {
+    let (ip, len) = cidr.split_once('/')?;
+    let ip: IpAddr = ip.parse().ok()?;
+    let len: u32 = len.parse().ok()?;
+    match ip {
+        IpAddr::V4(_) if len <= 32 => Some(true),
+        IpAddr::V6(_) if len <= 128 => Some(false),
+        _ => None,
+    }
 }
 
 /// The complete policy for one host.
@@ -106,7 +158,20 @@ pub struct Policy {
     /// [`Policy::normalized`] (`docker0`).
     #[serde(default)]
     pub bridges: BTreeSet<String>,
+    /// Bridges of Kubeify's workload networks: never reach the mesh.
+    #[serde(default)]
+    pub workload_bridges: BTreeSet<String>,
+    /// Bridges of Kubeify's system build network: reach the mesh only on
+    /// [`Policy::registry_ports`].
+    #[serde(default)]
+    pub build_bridges: BTreeSet<String>,
+    /// The managed registry's TCP port(s) on the mesh.
+    #[serde(default)]
+    pub registry_ports: BTreeSet<u16>,
 }
+
+/// Default port of the managed registry on the mesh.
+pub const DEFAULT_REGISTRY_PORT: u16 = 8447;
 
 /// Bridge name of the default Docker network.
 pub const DOCKER0: &str = "docker0";
@@ -181,7 +246,67 @@ impl Policy {
         if self.bridges.is_empty() {
             self.bridges.insert(DOCKER0.to_owned());
         }
+        self.workload_bridges.retain(|b| safe_ifname(b));
+        self.build_bridges.retain(|b| safe_ifname(b));
+        self.mesh.overlay.retain(|c| valid_cidr(c).is_some());
+        self.mesh.overlay.sort();
+        self.mesh.overlay.dedup();
+        self.registry_ports.remove(&0);
+        if self.registry_ports.is_empty() {
+            self.registry_ports.insert(DEFAULT_REGISTRY_PORT);
+        }
         self
+    }
+
+    fn set_of(names: &BTreeSet<String>) -> String {
+        let names: Vec<String> = names.iter().map(|b| format!("\"{b}\"")).collect();
+        format!("{{ {} }}", names.join(", "))
+    }
+
+    /// Drops that keep containers off the mesh (rendered before the
+    /// bridges are trusted). `forward` also drops leaving through the mesh
+    /// interface.
+    fn mesh_guard(&self, out: &mut String, forward: bool) {
+        let overlay: Vec<(bool, &str)> = self
+            .mesh
+            .overlay
+            .iter()
+            .filter_map(|c| valid_cidr(c).map(|v4| (v4, c.as_str())))
+            .collect();
+        let fam = |v4: bool| if v4 { "ip" } else { "ip6" };
+        if !self.build_bridges.is_empty() && (!overlay.is_empty() || forward) {
+            let set = Self::set_of(&self.build_bridges);
+            for (v4, c) in &overlay {
+                let _ = writeln!(
+                    out,
+                    "\t\tiifname {set} {} daddr {c} tcp dport {{ {} }} accept comment \"kubeify: builds push to the registry\"",
+                    fam(*v4),
+                    ports(&self.registry_ports)
+                );
+                let _ = writeln!(
+                    out,
+                    "\t\tiifname {set} {} daddr {c} drop comment \"kubeify: builds never reach the mesh\"",
+                    fam(*v4)
+                );
+            }
+        }
+        if self.workload_bridges.is_empty() {
+            return;
+        }
+        let set = Self::set_of(&self.workload_bridges);
+        for (v4, c) in &overlay {
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} {} daddr {c} drop comment \"kubeify: workloads never reach the mesh\"",
+                fam(*v4)
+            );
+        }
+        if forward && let Some(i) = &self.mesh.interface {
+            let _ = writeln!(
+                out,
+                "\t\tiifname {set} oifname \"{i}\" drop comment \"kubeify: workloads never reach the mesh\""
+            );
+        }
     }
 
     /// `{ "docker0", "br-..." }` for nft.
@@ -206,6 +331,7 @@ impl Policy {
         if let Some(i) = &self.mesh.interface {
             let _ = writeln!(out, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
         }
+        self.mesh_guard(out, true);
         let _ = writeln!(
             out,
             "\t\tiifname {} accept comment \"kubeify: from containers\"",
@@ -278,6 +404,7 @@ impl Policy {
         if let Some(i) = &self.mesh.interface {
             let _ = writeln!(o, "\t\tiifname \"{i}\" accept comment \"kubeify: mesh\"");
         }
+        self.mesh_guard(&mut o, false);
         let _ = writeln!(
             o,
             "\t\tiifname {} accept comment \"kubeify: containers to host\"",
@@ -319,11 +446,26 @@ impl Policy {
         o
     }
 
-    /// The `forward`-only table (ufw / firewalld backends).
+    /// The `forward`-only table (ufw / firewalld backends), plus an
+    /// accept-by-default `input` chain carrying only the drops that keep
+    /// containers off the host's mesh address (a drop in any base chain is
+    /// final, whatever ufw or firewalld accept).
     #[must_use]
     pub fn nft_forward_table(&self) -> String {
         let mut o = String::new();
         let _ = writeln!(o, "table inet {TABLE} {{");
+        let mut guard = String::new();
+        self.mesh_guard(&mut guard, false);
+        if !guard.is_empty() {
+            let _ = writeln!(o, "\tchain input {{");
+            let _ = writeln!(
+                o,
+                "\t\ttype filter hook input priority filter - 5; policy accept;"
+            );
+            let _ = writeln!(o, "\t\tct state established,related accept");
+            o.push_str(&guard);
+            let _ = writeln!(o, "\t}}");
+        }
         self.forward_chain(&mut o);
         let _ = writeln!(o, "}}");
         o
@@ -607,8 +749,10 @@ mod tests {
                     "203.0.113.5".parse().unwrap(),
                 ],
                 wg_open: false,
+                overlay: Vec::new(),
             },
             bridges: ["docker0".to_owned(), "br-0123456789ab".to_owned()].into(),
+            ..Policy::default()
         }
         .normalized()
     }
@@ -645,6 +789,66 @@ mod tests {
             "iifname { \"br-0123456789ab\", \"docker0\" } accept comment \"kubeify: containers to host\""
         ));
         assert!(!t.contains("br-*"), "no wildcard bridge match");
+    }
+
+    #[test]
+    fn workloads_never_reach_the_mesh() {
+        let mut p = policy();
+        p.mesh.overlay = vec![
+            "10.213.128.0/17".into(),
+            "fd7a:115c:a1e0::/48".into(),
+            "bad".into(),
+        ];
+        p.workload_bridges = ["br-0123456789ab".to_owned()].into();
+        p.build_bridges = ["br-bbbbbbbbbbbb".to_owned()].into();
+        p.registry_ports = BTreeSet::new();
+        let p = p.normalized();
+        assert_eq!(p.registry_ports, [DEFAULT_REGISTRY_PORT].into());
+        let t = p.nft_table();
+        let input = &t[t.find("chain input").unwrap()..t.find("chain forward").unwrap()];
+        let forward = &t[t.find("chain forward").unwrap()..];
+        for chain in [input, forward] {
+            let drop = chain
+                .find("iifname { \"br-0123456789ab\" } ip daddr 10.213.128.0/17 drop")
+                .unwrap_or_else(|| panic!("{chain}"));
+            assert!(
+                chain
+                    .contains("iifname { \"br-0123456789ab\" } ip6 daddr fd7a:115c:a1e0::/48 drop")
+            );
+            // Before the bridges are trusted.
+            assert!(
+                drop < chain
+                    .find("iifname { \"br-0123456789ab\", \"docker0\" } accept")
+                    .unwrap()
+            );
+            // The build network: the registry port, nothing else.
+            let push = chain
+                .find("iifname { \"br-bbbbbbbbbbbb\" } ip daddr 10.213.128.0/17 tcp dport { 8447 } accept")
+                .unwrap();
+            assert!(
+                push < chain
+                    .find("iifname { \"br-bbbbbbbbbbbb\" } ip daddr 10.213.128.0/17 drop")
+                    .unwrap()
+            );
+        }
+        assert!(forward.contains("iifname { \"br-0123456789ab\" } oifname \"kubeify0\" drop"));
+        assert!(!input.contains("oifname"));
+        assert!(!t.contains("bad"));
+        // ufw / firewalld: the same drops in the Kubeify table's input chain.
+        let f = p.nft_forward_table();
+        assert!(f.contains("type filter hook input priority filter - 5; policy accept;"));
+        assert!(f.contains("iifname { \"br-0123456789ab\" } ip daddr 10.213.128.0/17 drop"));
+        // Without a mesh there is nothing to guard.
+        let mut none = policy();
+        none.workload_bridges = ["br-0123456789ab".to_owned()].into();
+        let none = none.normalized();
+        assert!(!none.nft_forward_table().contains("chain input"));
+        assert_eq!(
+            network_of("10.213.128.2/17").as_deref(),
+            Some("10.213.128.0/17")
+        );
+        assert_eq!(network_of("fd00::5/64").as_deref(), Some("fd00::/64"));
+        assert_eq!(network_of("10.0.0.1"), None);
     }
 
     #[test]
