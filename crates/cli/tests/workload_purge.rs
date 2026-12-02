@@ -45,13 +45,15 @@ async fn purge_lists_and_removes_only_managed_objects() {
         eprintln!("docker unavailable; skipping");
         return;
     }
-    let id = format!("purge{}", std::process::id());
+    let tag = format!("purge{}", std::process::id());
+    // Kubeify's objects carry a real environment (or resource) ID.
+    let id = format!("01900000-0000-7000-8000-{:012x}", std::process::id());
     let scope = format!("kubeify.environment={id}");
-    let (net, vol) = (format!("kubeify-env-{id}"), format!("kubeify-r{id}-data"));
+    let (net, vol) = (format!("kubeify-env-{tag}"), format!("kubeify-r{tag}-data"));
     let (managed_a, managed_b, unrelated) = (
-        format!("{id}-web-0"),
-        format!("{id}-job"),
-        format!("{id}-unrelated"),
+        format!("{tag}-web-0"),
+        format!("{tag}-job"),
+        format!("{tag}-unrelated"),
     );
     let _guard = Cleanup(
         vec![managed_a.clone(), managed_b.clone(), unrelated.clone()],

@@ -11,6 +11,9 @@
 #   - first-admin setup; the control-plane host's agent comes online;
 #   - a project and an nginx app with a published port and an HTTP health
 #     check; deploy; reachable from this machine through the host firewall;
+#   - app replicas cannot reach the mesh (control endpoint) through the host
+#     firewall; a published port another program holds fails only its own
+#     deploy while the edge keeps serving the others;
 #   - scale to 2;
 #   - rolling update to a new image under two probe loops (on the server and
 #     from this machine), counting failed requests;
@@ -165,6 +168,44 @@ curl -sSI -m 5 "http://$PUBLIC_HOST:$APP_PORT/" | grep -i '^server:'
 on "docker ps --filter label=kubeify.resource=$RID --format '{{.Names}} {{.Image}} {{.Status}}'"
 on "docker inspect \$(docker ps -q --filter label=kubeify.resource=$RID) --format '{{range .Config.Env}}{{println .}}{{end}}'" | grep -E '^(GREETING|API_TOKEN)='
 on "docker logs kubeify-edge 2>&1 | tail -n 5" || true
+
+say "workloads never reach the mesh (host firewall)"
+MESH=$(on "ip -4 -o addr show dev kubeify0" | awk '{print $4}' | cut -d / -f 1)
+[ -n "$MESH" ] || fail "no mesh address on kubeify0"
+REPLICA=$(on "docker ps -q --filter label=kubeify.resource=$RID | head -n 1")
+on "nft list table inet kubeify" | grep "never reach the mesh" | sed 's/^/   /'
+on "nc -z -w 3 $MESH 8445" || fail "the host cannot reach the control endpoint on its own mesh address"
+echo "the host reaches the control endpoint on $MESH:8445"
+OUT=$(on "docker exec $REPLICA sh -c 'nc -w 3 $PUBLIC_HOST $APP_PORT </dev/null >/dev/null 2>&1; echo rc=\$?'")
+echo "replica -> $PUBLIC_HOST:$APP_PORT (control): $OUT"
+[ "$OUT" = rc=0 ] || fail "the replica cannot open TCP connections at all ($OUT)"
+OUT=$(on "docker exec $REPLICA sh -c 'nc -w 3 $MESH 8445 </dev/null >/dev/null 2>&1; echo rc=\$?'")
+echo "replica -> $MESH:8445 (mesh control endpoint): $OUT"
+[ "$OUT" != rc=0 ] || fail "an app replica reached the control endpoint on the mesh"
+
+say "a published port another program holds fails only its own deploy"
+BUSY=$((APP_PORT + 7))
+on "ss -ltnH | awk '{print \$4}' | grep -q ':$BUSY\$'" && fail "port $BUSY is already in use on the server"
+LATE=$(api POST "/environments/$ENV_ID/resources" "{\"name\":\"Late\",\"slug\":\"late\",\"kind\":\"app\",\"spec\":{\"source\":{\"type\":\"image\",\"image\":\"$NGINX_OLD\"},\"ports\":[{\"container_port\":80,\"publish\":{\"host_port\":$BUSY}}]}}" | py "print(d['id'])")
+# shellcheck disable=SC2016 # expanded remotely
+on "nohup python3 -c 'import socket, time; s = socket.socket(); s.bind((\"0.0.0.0\", $BUSY)); s.listen(); time.sleep(300)' >/dev/null 2>&1 & echo \$! > $R/squatter.pid"
+sleep 1
+DL=$(api POST "/resources/$LATE/deploy" '{}' | py "print(d['id'])")
+i=0
+while :; do
+  STATE=$(api GET "/deployments/$DL" | py "print(d['deployment']['state'])")
+  case $STATE in succeeded | failed | cancelled) break ;; esac
+  i=$((i + 1)); [ "$i" -lt 300 ] || fail "deployment $DL stuck in $STATE"; sleep 1
+done
+api GET "/deployments/$DL" | py "x = d['deployment']; print('late deploy:', x['state'], x['error_code'], x['error_message']); sys.exit(0 if x['state'] == 'failed' and x['error_code'] == 'host_port_in_use' else 1)" || fail "the occupied port did not fail its deploy cleanly"
+[ "$(on "docker inspect -f '{{.State.Running}}' kubeify-edge")" = true ] || fail "the edge router is down"
+curl -fsS -o /dev/null -m 5 "http://$PUBLIC_HOST:$APP_PORT/" || fail "the other published port stopped serving"
+echo "the edge router keeps serving $APP_PORT"
+on "kill \$(cat $R/squatter.pid) 2>/dev/null; rm -f $R/squatter.pid"
+api DELETE "/resources/$LATE" '{"confirm":"late"}' >/dev/null
+edge_without_busy() { ! on "docker inspect -f '{{index .Config.Labels \"kubeify.edge.ports\"}}' kubeify-edge" | grep -q "$BUSY/tcp"; }
+wait_for "the edge router without port $BUSY" 120 edge_without_busy
+wait_for "nginx through the edge router again" 60 curl -fsS -o /dev/null -m 5 "http://$PUBLIC_HOST:$APP_PORT/"
 
 say "scale to 2"
 D2=$(api POST "/resources/$RID/scale" '{"replicas":2}' | py "print(d['deployment']['id'])")

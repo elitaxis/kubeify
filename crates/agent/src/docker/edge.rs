@@ -770,12 +770,21 @@ mod tests {
     fn busy_ports_are_detected() {
         let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        let free = {
-            let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let want = BTreeSet::from([(port, "tcp".to_owned()), (free, "tcp".to_owned())]);
-        assert_eq!(unavailable_ports(&want), vec![(port, "tcp".to_owned())]);
+        assert_eq!(
+            unavailable_ports(&BTreeSet::from([(port, "tcp".to_owned())])),
+            vec![(port, "tcp".to_owned())]
+        );
+        // A released ephemeral port is free — unless another test grabbed
+        // it in between, so try a few.
+        let free_reported_free = (0..20).any(|_| {
+            let free = std::net::TcpListener::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            unavailable_ports(&BTreeSet::from([(free, "tcp".to_owned())])).is_empty()
+        });
+        assert!(free_reported_free);
         assert_eq!(
             parse_ports_label("20000/tcp,20001/udp"),
             BTreeSet::from([(20000, "tcp".to_owned()), (20001, "udp".to_owned())])

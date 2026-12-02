@@ -451,17 +451,10 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
                     port.to_string(),
                 );
             }
-            let labels = HashMap::from([
-                (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
-                (
-                    naming::LABEL_ROLE.to_owned(),
-                    naming::ROLE_BUILDKIT.to_owned(),
-                ),
-            ]);
-            return ensure_network(&docker, naming::BUILD_NETWORK, labels)
-                .await
-                .is_ok();
+            return ensure_build_network(&docker).await;
         }
+        // Git lookups run in a helper container on the build network too.
+        Kind::GitResolve(_) => return ensure_build_network(&docker).await,
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
@@ -479,6 +472,21 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
         ok &= ensure_network(&docker, &n.name, l).await.is_ok();
     }
     ok
+}
+
+/// Ensures Kubeify's system build network exists (labelled, so the host
+/// firewall treats it as the build network).
+async fn ensure_build_network(docker: &Docker) -> bool {
+    let labels = HashMap::from([
+        (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+        (
+            naming::LABEL_ROLE.to_owned(),
+            naming::ROLE_BUILDKIT.to_owned(),
+        ),
+    ]);
+    ensure_network(docker, naming::BUILD_NETWORK, labels)
+        .await
+        .is_ok()
 }
 
 /// Ensures a user-defined bridge network exists.

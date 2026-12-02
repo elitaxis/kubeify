@@ -273,19 +273,22 @@ impl Policy {
             .iter()
             .filter_map(|c| valid_cidr(c).map(|v4| (v4, c.as_str())))
             .collect();
+        // The connection's *original* destination: services Docker publishes
+        // on the mesh address (the control endpoint, the registry) are
+        // DNATed to a container before `forward` sees the packet.
         let fam = |v4: bool| if v4 { "ip" } else { "ip6" };
-        if !self.build_bridges.is_empty() && (!overlay.is_empty() || forward) {
+        if !self.build_bridges.is_empty() {
             let set = Self::set_of(&self.build_bridges);
             for (v4, c) in &overlay {
                 let _ = writeln!(
                     out,
-                    "\t\tiifname {set} {} daddr {c} tcp dport {{ {} }} accept comment \"kubeify: builds push to the registry\"",
+                    "\t\tiifname {set} ct original {} daddr {c} meta l4proto tcp ct original proto-dst {{ {} }} accept comment \"kubeify: builds push to the registry\"",
                     fam(*v4),
                     ports(&self.registry_ports)
                 );
                 let _ = writeln!(
                     out,
-                    "\t\tiifname {set} {} daddr {c} drop comment \"kubeify: builds never reach the mesh\"",
+                    "\t\tiifname {set} ct original {} daddr {c} drop comment \"kubeify: builds never reach the mesh\"",
                     fam(*v4)
                 );
             }
@@ -297,7 +300,7 @@ impl Policy {
         for (v4, c) in &overlay {
             let _ = writeln!(
                 out,
-                "\t\tiifname {set} {} daddr {c} drop comment \"kubeify: workloads never reach the mesh\"",
+                "\t\tiifname {set} ct original {} daddr {c} drop comment \"kubeify: workloads never reach the mesh\"",
                 fam(*v4)
             );
         }
@@ -809,12 +812,11 @@ mod tests {
         let forward = &t[t.find("chain forward").unwrap()..];
         for chain in [input, forward] {
             let drop = chain
-                .find("iifname { \"br-0123456789ab\" } ip daddr 10.213.128.0/17 drop")
+                .find("iifname { \"br-0123456789ab\" } ct original ip daddr 10.213.128.0/17 drop")
                 .unwrap_or_else(|| panic!("{chain}"));
-            assert!(
-                chain
-                    .contains("iifname { \"br-0123456789ab\" } ip6 daddr fd7a:115c:a1e0::/48 drop")
-            );
+            assert!(chain.contains(
+                "iifname { \"br-0123456789ab\" } ct original ip6 daddr fd7a:115c:a1e0::/48 drop"
+            ));
             // Before the bridges are trusted.
             assert!(
                 drop < chain
@@ -823,11 +825,13 @@ mod tests {
             );
             // The build network: the registry port, nothing else.
             let push = chain
-                .find("iifname { \"br-bbbbbbbbbbbb\" } ip daddr 10.213.128.0/17 tcp dport { 8447 } accept")
+                .find("iifname { \"br-bbbbbbbbbbbb\" } ct original ip daddr 10.213.128.0/17 meta l4proto tcp ct original proto-dst { 8447 } accept")
                 .unwrap();
             assert!(
                 push < chain
-                    .find("iifname { \"br-bbbbbbbbbbbb\" } ip daddr 10.213.128.0/17 drop")
+                    .find(
+                        "iifname { \"br-bbbbbbbbbbbb\" } ct original ip daddr 10.213.128.0/17 drop"
+                    )
                     .unwrap()
             );
         }
@@ -837,7 +841,9 @@ mod tests {
         // ufw / firewalld: the same drops in the Kubeify table's input chain.
         let f = p.nft_forward_table();
         assert!(f.contains("type filter hook input priority filter - 5; policy accept;"));
-        assert!(f.contains("iifname { \"br-0123456789ab\" } ip daddr 10.213.128.0/17 drop"));
+        assert!(
+            f.contains("iifname { \"br-0123456789ab\" } ct original ip daddr 10.213.128.0/17 drop")
+        );
         // Without a mesh there is nothing to guard.
         let mut none = policy();
         none.workload_bridges = ["br-0123456789ab".to_owned()].into();
