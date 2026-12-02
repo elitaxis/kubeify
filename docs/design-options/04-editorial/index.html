@@ -1,0 +1,963 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubeify — editorial</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script>
+  (function () {
+    var p = new URLSearchParams(location.search), t = p.get('theme');
+    if (!t) { try { t = localStorage.getItem('k-theme'); } catch (e) {} }
+    if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    if (p.has('shot')) document.documentElement.classList.add('shot');
+  })();
+</script>
+<style>
+:root {
+  --bg: #FFFFFF;
+  --bg-2: #F7F7F5;
+  --hover: #F2F2EF;
+  --ink: #111318;
+  --ink-2: #4B5058;
+  --ink-3: #6A6F78;
+  --rule: #E8E8E5;
+  --rule-2: #D3D3CF;
+  --accent: #D13B1D;
+  --accent-ink: #FFFFFF;
+  --accent-text: #C4361A;
+  --accent-soft: #FBEAE5;
+  --ok: #1E7F47;
+  --warn: #A16207;
+  --warn-soft: #FBF3E1;
+  --err: #B4233C;
+  --info: #1D4ED8;
+  --log-bg: #F7F7F5;
+  --meter: #E3E3DF;
+  --meter-fill: #4B5058;
+
+  --sans: "Schibsted Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* one type scale, 1.2-ish, fixed rem */
+  --t-xs: 0.75rem;   /* 12 */
+  --t-sm: 0.8125rem; /* 13 */
+  --t-md: 0.875rem;  /* 14 body */
+  --t-lg: 1rem;      /* 16 */
+  --t-xl: 1.25rem;   /* 20 */
+  --t-2xl: 1.75rem;  /* 28 */
+
+  /* 4px spacing rhythm */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px; --s8: 64px;
+  --r-sm: 4px; --r-md: 6px;
+
+  --side: 232px;
+  --margin-col: 184px;
+  color-scheme: light;
+}
+[data-theme="dark"] {
+  --bg: #0F1115;
+  --bg-2: #15181D;
+  --hover: #1A1E24;
+  --ink: #ECEDEF;
+  --ink-2: #A8ADB5;
+  --ink-3: #8D939C;
+  --rule: #22262D;
+  --rule-2: #31363E;
+  --accent: #F0582F;
+  --accent-ink: #0F1115;
+  --accent-text: #FF6B47;
+  --accent-soft: #2B1812;
+  --ok: #4CC07E;
+  --warn: #E3A33B;
+  --warn-soft: #2A2214;
+  --err: #F2707F;
+  --info: #6EA8F0;
+  --log-bg: #0B0D10;
+  --meter: #2A2F36;
+  --meter-fill: #A8ADB5;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 var(--t-md)/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+::selection { background: var(--accent-soft); color: var(--ink); }
+a { color: inherit; text-decoration: none; }
+a.link { color: var(--ink); text-decoration: underline; text-decoration-color: var(--rule-2); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+a.link:hover { text-decoration-color: var(--ink); }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.mono { font-family: var(--mono); font-size: 0.92em; font-feature-settings: normal; letter-spacing: -0.01em; }
+.muted { color: var(--ink-3); }
+.num, .mini .v, .feed time, .stagebar .mono { font-variant-numeric: tabular-nums; }
+.ink2 { color: var(--ink-2); }
+h1, h2, h3, p { margin: 0; }
+svg.i { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+* { scrollbar-color: var(--rule-2) transparent; scrollbar-width: thin; }
+
+/* ---------- buttons & controls ---------- */
+.btn {
+  display: inline-flex; align-items: center; gap: var(--s2);
+  height: 32px; padding: 0 var(--s3);
+  border-radius: var(--r-sm);
+  font-size: var(--t-md); font-weight: 500; white-space: nowrap;
+  border: 1px solid var(--rule-2); background: var(--bg); color: var(--ink);
+  transition: background-color .15s ease, border-color .15s ease;
+}
+.btn:hover { background: var(--hover); border-color: var(--ink-3); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.primary:hover { filter: brightness(0.94); }
+[data-theme="dark"] .btn.primary:hover { filter: brightness(1.08); }
+.btn.quiet { border-color: transparent; color: var(--ink-2); padding: 0 var(--s2); }
+.btn.quiet:hover { background: var(--hover); color: var(--ink); }
+.btn kbd, kbd {
+  font: 500 11px/1 var(--mono); color: var(--ink-3);
+  border: 1px solid var(--rule-2); border-radius: 3px; padding: 2px 4px;
+}
+.input {
+  display: flex; align-items: center; gap: var(--s2);
+  height: 32px; padding: 0 var(--s3);
+  border: 1px solid var(--rule-2); border-radius: var(--r-sm);
+  background: var(--bg); color: var(--ink-3);
+}
+.input input { border: 0; outline: 0; background: transparent; font: inherit; color: var(--ink); width: 100%; }
+.input input::placeholder { color: var(--ink-3); }
+.input:focus-within { border-color: var(--ink-2); outline: 2px solid var(--accent-soft); }
+
+/* status: small dot + plain label */
+.st { display: inline-flex; align-items: center; gap: var(--s2); color: var(--ink); white-space: nowrap; }
+.st .sub { color: var(--ink-3); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); flex: none; }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+.dot.info { background: var(--info); box-shadow: 0 0 0 0 var(--info); animation: pulse 1.8s ease-out infinite; }
+.dot.idle { background: transparent; border: 1.5px solid var(--ink-3); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--info) 45%, transparent); } 100% { box-shadow: 0 0 0 6px transparent; } }
+@media (prefers-reduced-motion: reduce) { .dot.info { animation: none; } * { transition: none !important; } }
+
+/* ---------- shell ---------- */
+.app { display: grid; grid-template-columns: var(--side) minmax(0, 1fr); min-height: 100vh; }
+.side { border-right: 1px solid var(--rule); background: var(--bg); }
+.side-in {
+  position: sticky; top: 0; height: 100vh;
+  display: flex; flex-direction: column;
+  padding: var(--s4) var(--s3);
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px var(--s2) var(--s4); font-weight: 700; font-size: var(--t-lg); letter-spacing: -0.02em; }
+.mark { width: 10px; height: 10px; background: var(--accent); border-radius: 1px; }
+.search-trigger {
+  display: flex; align-items: center; gap: var(--s2); width: 100%;
+  height: 32px; padding: 0 var(--s2);
+  border: 1px solid var(--rule); border-radius: var(--r-sm);
+  color: var(--ink-3); text-align: left;
+}
+.search-trigger:hover { border-color: var(--rule-2); color: var(--ink-2); }
+.search-trigger span { flex: 1; }
+.nav { margin-top: var(--s5); display: grid; gap: 1px; }
+.nav a {
+  display: flex; align-items: center; justify-content: space-between;
+  height: 32px; padding: 0 var(--s2); border-radius: var(--r-sm);
+  color: var(--ink-2); font-weight: 500;
+}
+.nav a:hover { background: var(--hover); color: var(--ink); }
+.nav a[aria-current="page"] { color: var(--ink); background: var(--hover); font-weight: 600; }
+.nav .count { font-size: var(--t-sm); color: var(--ink-3); font-weight: 400; display: inline-flex; align-items: center; gap: 6px; }
+.side .side-h { margin: var(--s6) var(--s2) var(--s2); font-size: var(--t-xs); font-weight: 500; color: var(--ink-3); }
+.recent { display: grid; gap: 1px; }
+.recent a { display: flex; align-items: center; gap: var(--s2); height: 28px; padding: 0 var(--s2); border-radius: var(--r-sm); color: var(--ink-2); font-size: var(--t-sm); }
+.recent a:hover { background: var(--hover); color: var(--ink); }
+.recent .path { color: var(--ink-3); }
+.account {
+  margin-top: auto; display: flex; align-items: center; gap: 10px;
+  padding: var(--s3) var(--s2) 0; border-top: 1px solid var(--rule);
+}
+.avatar { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-2); border: 1px solid var(--rule); font-size: var(--t-xs); font-weight: 600; color: var(--ink-2); }
+.account .who { line-height: 1.3; min-width: 0; flex: 1; }
+.account .who b { display: block; font-weight: 500; font-size: var(--t-sm); }
+.account .who span { font-size: var(--t-xs); color: var(--ink-3); }
+.topbar { display: none; }
+
+/* ---------- page grid ---------- */
+.screen { display: none; }
+.screen.on { display: block; }
+.page { padding: var(--s6) var(--s7) var(--s8); max-width: 1200px; }
+.crumbs { display: flex; gap: 6px; align-items: center; font-size: var(--t-sm); color: var(--ink-3); margin-bottom: var(--s2); }
+.crumbs a:hover { color: var(--ink); }
+.crumbs .sep { color: var(--rule-2); }
+.head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s5); padding-bottom: var(--s5); }
+.head h1 { font-size: var(--t-2xl); line-height: 1.15; font-weight: 600; letter-spacing: -0.025em; }
+.head .meta { margin-top: var(--s2); display: flex; flex-wrap: wrap; gap: 6px var(--s4); color: var(--ink-2); font-size: var(--t-md); }
+.head .meta .sep { color: var(--rule-2); }
+.actions { display: flex; gap: var(--s2); flex: none; }
+
+/* margin-label section: the organizing device */
+.sec {
+  display: grid; grid-template-columns: var(--margin-col) minmax(0, 1fr); gap: 0 var(--s6);
+  padding: var(--s5) 0 var(--s6);
+  border-top: 1px solid var(--rule);
+}
+.sec > header h2 { font-size: var(--t-md); font-weight: 600; line-height: 1.5; }
+.sec > header p { font-size: var(--t-sm); color: var(--ink-3); margin-top: 2px; }
+.sec.attn { border-top: 2px solid var(--accent); }
+.sec.attn > header h2 { color: var(--accent-text); }
+
+/* tables: rules, no boxes, a hard left edge */
+.t { width: 100%; border-collapse: collapse; }
+.t th { text-align: left; font-size: var(--t-xs); font-weight: 500; color: var(--ink-3); padding: 0 var(--s4) var(--s2) 0; border-bottom: 1px solid var(--rule-2); white-space: nowrap; }
+.t td { padding: 11px var(--s4) 11px 0; border-bottom: 1px solid var(--rule); vertical-align: middle; }
+.t th:last-child, .t td:last-child { padding-right: 0; }
+.t .num { text-align: right; }
+.t tbody tr { transition: background-color .12s ease; }
+.t tbody tr.click { cursor: pointer; }
+.t tbody tr.click:hover { background: var(--hover); box-shadow: -12px 0 0 var(--hover), 12px 0 0 var(--hover); }
+.t .name { font-weight: 600; }
+.t .chev { width: 16px; color: var(--ink-3); }
+
+.dl { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px var(--s5); margin: 0; }
+.dl dt { color: var(--ink-3); }
+.dl dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* ---------- projects list ---------- */
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s4) 0; border-top: 1px solid var(--rule); }
+.toolbar .input { width: 280px; }
+.seg { display: inline-flex; gap: 2px; }
+.seg button { height: 28px; padding: 0 10px; border-radius: var(--r-sm); color: var(--ink-3); font-size: var(--t-sm); font-weight: 500; }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed="true"] { color: var(--ink); background: var(--hover); }
+.plist .row {
+  display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.7fr) 88px 190px 16px;
+  gap: var(--s5); align-items: center;
+  padding: var(--s4) 0; border-top: 1px solid var(--rule); cursor: pointer;
+}
+.plist .row.th { cursor: default; padding: 0 0 var(--s2); border-top: 0; border-bottom: 1px solid var(--rule-2); font-size: var(--t-xs); color: var(--ink-3); font-weight: 500; }
+.plist .row.th + .row { border-top: 0; }
+.plist .row:not(.th):hover { background: var(--hover); box-shadow: -12px 0 0 var(--hover), 12px 0 0 var(--hover); }
+.plist .pname { font-size: var(--t-lg); font-weight: 600; letter-spacing: -0.01em; }
+.plist .envs { margin-top: 2px; color: var(--ink-3); font-size: var(--t-sm); }
+.plist .envs span + span::before { content: " · "; color: var(--rule-2); }
+.plist .num { text-align: right; }
+.plist .when { color: var(--ink-2); }
+.plist .when small { display: block; color: var(--ink-3); font-size: var(--t-sm); }
+.plist .chev { color: var(--ink-3); }
+.footnote { padding-top: var(--s4); border-top: 1px solid var(--rule); color: var(--ink-3); font-size: var(--t-sm); }
+
+/* ---------- project overview ---------- */
+.approval { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s5); align-items: start; }
+.approval h3 { font-size: var(--t-lg); font-weight: 600; letter-spacing: -0.01em; }
+.approval .by { margin-top: 2px; color: var(--ink-2); }
+.changes { margin-top: var(--s4); display: grid; grid-template-columns: max-content max-content; gap: 6px var(--s6); font-family: var(--mono); font-size: var(--t-sm); }
+.changes .from { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--rule-2); }
+.changes .arrow { color: var(--ink-3); padding: 0 6px; text-decoration: none; display: inline-block; }
+.changes .to { color: var(--ink); font-weight: 500; }
+.approval .note { margin-top: var(--s4); color: var(--ink-3); font-size: var(--t-sm); }
+
+.envs-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s5); }
+.env { text-align: left; padding-top: var(--s3); border-top: 2px solid var(--rule); display: grid; gap: 4px; }
+.env:hover { border-top-color: var(--rule-2); }
+.env[aria-pressed="true"] { border-top-color: var(--ink); }
+.env .n { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-lg); font-weight: 600; letter-spacing: -0.01em; }
+.env .tag { display: inline-flex; align-items: center; gap: 4px; font-size: var(--t-xs); font-weight: 500; color: var(--ink-3); }
+.env .tag svg { width: 12px; height: 12px; }
+.env .c { color: var(--ink-3); font-size: var(--t-sm); }
+
+.feed { display: grid; grid-template-columns: 64px minmax(0, 1fr); }
+.feed .day { grid-column: 1 / -1; font-size: var(--t-xs); color: var(--ink-3); font-weight: 500; padding: var(--s4) 0 var(--s2); }
+.feed .day:first-child { padding-top: 0; }
+.feed time { font-family: var(--mono); font-size: var(--t-sm); color: var(--ink-3); padding: 9px 0; border-top: 1px solid var(--rule); }
+.feed .ev { padding: 8px 0; border-top: 1px solid var(--rule); display: flex; gap: var(--s3); align-items: baseline; }
+.feed .day + time, .feed .day + time + .ev { border-top-color: var(--rule-2); }
+.feed .ev .dot { position: relative; top: -1px; }
+.feed .ev b { font-weight: 600; }
+.feed .ev .x { color: var(--ink-3); }
+
+/* ---------- resource page ---------- */
+.tabs { display: flex; gap: var(--s5); border-bottom: 1px solid var(--rule); overflow-x: auto; scrollbar-width: none; }
+.tabs a { padding: var(--s2) 0 10px; color: var(--ink-3); font-weight: 500; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.tabs a:hover { color: var(--ink); }
+.tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+.notice {
+  display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap;
+  margin: var(--s5) 0; padding: 10px var(--s3);
+  background: var(--bg-2); border-radius: var(--r-sm); color: var(--ink-2);
+}
+.notice b { color: var(--ink); font-weight: 600; }
+.notice .grow { flex: 1; min-width: 200px; }
+.notice + .sec { border-top: 0; padding-top: var(--s3); }
+
+.stages { margin-top: var(--s5); }
+.stagebar { display: grid; gap: 3px; }
+.stagebar .seg-bar { height: 6px; background: var(--ink-2); border-radius: 1px; }
+.stagebar .seg-bar.first { opacity: .45; }
+.stagebar .lbl { padding-top: var(--s2); font-size: var(--t-sm); color: var(--ink-2); white-space: nowrap; }
+.stagebar .lbl .mono { color: var(--ink-3); margin-left: 4px; }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s6); }
+.meter-block .big { font-size: var(--t-xl); font-weight: 600; letter-spacing: -0.015em; }
+.meter-block .big small { font-size: var(--t-md); font-weight: 400; color: var(--ink-3); letter-spacing: 0; }
+.meter { margin-top: var(--s2); height: 4px; background: var(--meter); border-radius: 2px; overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--meter-fill); border-radius: 2px; }
+.meter-block .cap { margin-top: var(--s2); font-size: var(--t-sm); color: var(--ink-3); }
+
+/* ---------- deploy log ---------- */
+.subhead { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s5); padding: var(--s5) 0 var(--s4); }
+.back { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-sm); color: var(--ink-3); margin-bottom: var(--s2); }
+.back:hover { color: var(--ink); }
+.subhead h2 { font-size: var(--t-xl); font-weight: 600; letter-spacing: -0.015em; }
+.subhead .meta { margin-top: 4px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 4px var(--s4); }
+.progress { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--s3); margin-bottom: var(--s5); }
+.progress .p { border-top: 2px solid var(--rule); padding-top: var(--s2); font-size: var(--t-sm); }
+.progress .p b { display: block; font-weight: 600; font-size: var(--t-md); }
+.progress .p span { color: var(--ink-3); }
+.progress .p.done { border-top-color: var(--ink-2); }
+.progress .p.run { border-top-color: var(--info); }
+.progress .p.run span { color: var(--info); }
+.logbar { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) 0; }
+.logbar .input { width: 300px; }
+.logbar .hits { font-size: var(--t-sm); color: var(--ink-3); }
+.logbar .grow { flex: 1; }
+.switch { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--t-sm); font-weight: 500; color: var(--ink-2); }
+.switch .track { width: 28px; height: 16px; border-radius: 8px; background: var(--rule-2); position: relative; transition: background-color .15s ease; }
+.switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--bg); transition: transform .15s ease; }
+.switch[aria-checked="true"] .track { background: var(--ink); }
+.switch[aria-checked="true"] .track::after { transform: translateX(12px); }
+.log {
+  background: var(--log-bg); border-radius: var(--r-md);
+  font: 400 12.5px/1.7 var(--mono); font-feature-settings: normal;
+  padding: var(--s3) 0; overflow-x: auto;
+}
+.log .l { display: grid; grid-template-columns: 48px 64px minmax(0, 1fr); padding: 0 var(--s4) 0 0; white-space: pre; }
+.log .l .n { color: var(--ink-3); text-align: right; padding-right: var(--s4); user-select: none; opacity: .75; }
+.log .l .ts { color: var(--ink-3); }
+.log .l .m { color: var(--ink-2); }
+.log .l.step .m { color: var(--ink); }
+.log .l.done .m { color: var(--ink-3); }
+.log .l.cached .m b { color: var(--ok); font-weight: 400; }
+.log .l.warn { background: var(--warn-soft); }
+.log .l.warn .m { color: var(--warn); }
+.log .l.hit .m mark { background: var(--accent-soft); color: var(--ink); border-radius: 2px; }
+.log .l.tail .m::after { content: ""; display: inline-block; width: 7px; height: 13px; background: var(--ink-3); vertical-align: -2px; margin-left: 2px; animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+/* ---------- servers ---------- */
+.mini { display: flex; align-items: center; gap: var(--s2); }
+.mini .meter { width: 56px; margin: 0; height: 3px; }
+.mini .v { width: 34px; text-align: right; }
+.mini.warn .meter i { background: var(--warn); }
+.mini.warn .v { color: var(--warn); font-weight: 600; }
+
+/* ---------- sign in ---------- */
+.signin { min-height: 100vh; display: none; grid-template-rows: auto 1fr auto; padding: var(--s6) var(--s7); }
+.signin.on { display: grid; }
+.signin .wrap { align-self: center; justify-self: center; width: 100%; max-width: 760px; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 0 var(--s7); }
+.signin .lead { padding-top: 6px; }
+.signin .lead h1 { font-size: var(--t-2xl); font-weight: 600; letter-spacing: -0.025em; line-height: 1.15; }
+.signin .lead p { margin-top: var(--s3); color: var(--ink-2); }
+.signin .lead .mono { color: var(--ink-3); }
+.signin form { border-left: 1px solid var(--rule); padding-left: var(--s7); display: grid; gap: var(--s4); max-width: 420px; }
+.field { display: grid; gap: 6px; }
+.field label, .field .lab { display: flex; justify-content: space-between; font-size: var(--t-sm); font-weight: 500; }
+.field .lab a { color: var(--ink-3); font-weight: 400; }
+.field .lab a:hover { color: var(--ink); }
+.field .input { height: 38px; }
+.signin .btn { height: 38px; justify-content: center; width: 100%; }
+.or { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: var(--s3); color: var(--ink-3); font-size: var(--t-sm); }
+.or::before, .or::after { content: ""; height: 1px; background: var(--rule); }
+.alt { display: grid; gap: var(--s2); }
+.signin footer { display: flex; justify-content: space-between; color: var(--ink-3); font-size: var(--t-sm); }
+
+/* ---------- command palette ---------- */
+dialog.palette { padding: 0; border: 1px solid var(--rule-2); border-radius: 8px; width: min(560px, calc(100vw - 32px)); background: var(--bg); color: var(--ink); box-shadow: 0 16px 48px rgba(0,0,0,.16), 0 2px 6px rgba(0,0,0,.06); margin-top: 14vh; }
+dialog.palette::backdrop { background: rgba(10, 12, 15, .32); }
+.palette .q { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s4); height: 48px; border-bottom: 1px solid var(--rule); color: var(--ink-3); }
+.palette .q input { flex: 1; border: 0; outline: 0; background: none; font: inherit; font-size: var(--t-lg); color: var(--ink); }
+.palette .grp { padding: var(--s2); }
+.palette .grp .gh { margin: 0; padding: 6px var(--s2); font-size: var(--t-xs); font-weight: 500; color: var(--ink-3); }
+.palette .it { display: flex; justify-content: space-between; align-items: center; padding: 7px var(--s2); border-radius: var(--r-sm); }
+.palette .it[aria-selected="true"] { background: var(--hover); }
+.palette .it .muted { font-size: var(--t-sm); }
+
+/* ---------- prototype switcher (not part of the design) ---------- */
+.proto { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 50; display: flex; gap: 2px; padding: 4px; background: #111318; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.24); font-size: 12px; max-width: calc(100vw - 16px); overflow-x: auto; }
+.proto button { color: #A8ADB5; padding: 6px 10px; border-radius: 5px; white-space: nowrap; font-weight: 500; }
+.proto button:hover { color: #fff; }
+.proto button[aria-pressed="true"] { background: #2A2F36; color: #fff; }
+.proto .div { width: 1px; background: #31363E; margin: 4px 2px; }
+html.shot .proto { display: none; }
+html.shot .side-in { position: static; }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1100px) {
+  :root { --margin-col: 150px; }
+  .page { padding: var(--s6) var(--s6) var(--s8); }
+  .plist .row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.6fr) 80px 16px; }
+  .plist .row > .c-when { display: none; }
+}
+@media (max-width: 860px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .side { display: none; }
+  .topbar { display: flex; align-items: center; gap: var(--s2); height: 52px; padding: 0 var(--s2) 0 var(--s4); border-bottom: 1px solid var(--rule); position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  .topbar .brand { padding: 0; flex: 1; }
+  .topbar .icon-btn { width: 36px; height: 36px; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--ink-2); }
+  .page { padding: var(--s5) var(--s4) 96px; }
+  .head { flex-direction: column; align-items: stretch; gap: var(--s4); }
+  .head h1 { font-size: var(--t-xl); }
+  .actions .btn { flex: 1; justify-content: center; }
+  .sec { grid-template-columns: minmax(0, 1fr); padding: var(--s4) 0 var(--s5); }
+  .sec > header { display: flex; align-items: baseline; gap: var(--s2); justify-content: space-between; margin-bottom: var(--s3); }
+  .sec > header p { margin: 0; }
+  .envs-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .env { grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: var(--s3) 0; border-top-width: 1px; gap: 2px var(--s3); }
+  .env .n { grid-column: 1; }
+  .env .c { grid-column: 2; grid-row: 1; }
+  .env[aria-pressed="true"] { border-top-color: var(--rule); background: var(--hover); margin: 0 calc(-1 * var(--s3)); padding: var(--s3); border-radius: var(--r-sm); }
+  .env[aria-pressed="true"] + .env { border-top-color: transparent; }
+  .head .repo { display: none; }
+  .approval { grid-template-columns: minmax(0, 1fr); }
+  .approval .actions { order: 2; }
+  .hide-sm { display: none; }
+  .t td { padding: var(--s3) var(--s3) var(--s3) 0; }
+  .toolbar .input { width: 100%; flex: 1; }
+  .plist .row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px var(--s3); }
+  .plist .row > .c-env, .plist .row > .chev, .plist .row.th { display: none; }
+  .plist .row > .c-res { text-align: right; }
+  .plist .row > .c-st { grid-column: 1 / -1; grid-row: 2; }
+  .two { grid-template-columns: minmax(0, 1fr); gap: var(--s5); }
+  .progress { grid-template-columns: repeat(5, minmax(84px, 1fr)); overflow-x: auto; }
+  .logbar { flex-wrap: wrap; }
+  .logbar .input { width: 100%; }
+  .signin { padding: var(--s5) var(--s4); }
+  .signin .wrap { grid-template-columns: minmax(0, 1fr); gap: var(--s6); }
+  .signin form { border-left: 0; padding-left: 0; border-top: 1px solid var(--rule); padding-top: var(--s6); }
+  .tbl-wrap { overflow-x: auto; }
+  .subhead { flex-direction: column; }
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></symbol>
+  <symbol id="i-left" viewBox="0 0 16 16"><path d="M13 8H3.5M7.5 4 3.5 8l4 4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 16 16"><path d="M9.5 3h3.5v3.5M13 3 7.5 8.5M11 9.5V13H3V5h3.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 16 16"><path d="M2.5 5h11M2.5 8h11M2.5 11h11"/></symbol>
+  <symbol id="i-down-arrow" viewBox="0 0 16 16"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"/></symbol>
+  <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.5" cy="10.5" r="3"/><path d="m7.6 8.4 5.4-5.4M11 5l1.5 1.5M9.5 6.5 11 8"/></symbol>
+  <symbol id="i-sso" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M5.5 8h5M8.5 6l2 2-2 2"/></symbol>
+  <symbol id="i-commit" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.5"/><path d="M1.5 8h4M10.5 8h4"/></symbol>
+  <symbol id="i-github" viewBox="0 0 16 16"><path style="fill:currentColor;stroke:none" d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 .2Z"/></symbol>
+</svg>
+
+<!-- =============================== APP SHELL =============================== -->
+<div class="app" id="app">
+  <aside class="side" aria-label="Primary"><div class="side-in">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>kubeify</div>
+    <button class="search-trigger" data-palette>
+      <svg class="i"><use href="#i-search"/></svg><span>Search</span><kbd class="kbd-k">⌘K</kbd>
+    </button>
+    <nav class="nav" aria-label="Main">
+      <a href="#projects" data-nav="projects" aria-current="page">Projects <span class="count">4</span></a>
+      <a href="#servers" data-nav="servers">Servers <span class="count"><span class="dot warn" aria-hidden="true"></span>3</span></a>
+      <a href="#backups" data-nav="backups">Backups</a>
+      <a href="#settings" data-nav="settings">Settings</a>
+    </nav>
+    <div class="side-h">Recent</div>
+    <div class="recent">
+      <a href="#resource"><span class="path">larchwood /</span> api</a>
+      <a href="#project"><span class="path">larchwood /</span> production</a>
+      <a href="#projects"><span class="path">billing /</span> staging</a>
+    </div>
+    <div class="account">
+      <span class="avatar" aria-hidden="true">AB</span>
+      <div class="who"><b>Ade Bello</b><span>Larchwood Labs</span></div>
+      <svg class="i muted"><use href="#i-down"/></svg>
+    </div>
+  </div></aside>
+
+  <main>
+    <div class="topbar">
+      <button class="icon-btn" aria-label="Open navigation"><svg class="i"><use href="#i-menu"/></svg></button>
+      <div class="brand"><span class="mark" aria-hidden="true"></span>kubeify</div>
+      <button class="icon-btn" aria-label="Search" data-palette><svg class="i"><use href="#i-search"/></svg></button>
+      <span class="avatar" aria-label="Account">AB</span>
+    </div>
+
+    <!-- ============ 1. PROJECTS ============ -->
+    <section class="screen" data-screen="projects">
+      <div class="page">
+        <div class="head">
+          <div>
+            <h1>Projects</h1>
+            <div class="meta"><span>4 projects</span><span class="sep">/</span><span>24 resources</span><span class="sep">/</span><span class="st"><span class="dot warn"></span>1 needs attention</span></div>
+          </div>
+          <div class="actions"><button class="btn primary"><svg class="i"><use href="#i-plus"/></svg>New project</button></div>
+        </div>
+
+        <div class="toolbar">
+          <label class="input"><svg class="i"><use href="#i-search"/></svg><input placeholder="Filter projects" aria-label="Filter projects"></label>
+          <div class="seg" role="group" aria-label="Show">
+            <button aria-pressed="true">All</button><button aria-pressed="false">Needs attention</button>
+          </div>
+        </div>
+
+        <div class="plist" role="list">
+          <div class="row th" aria-hidden="true"><span>Project</span><span class="c-st">Status</span><span class="num c-res">Resources</span><span class="c-when">Last activity</span><span></span></div>
+
+          <a class="row" href="#project" role="listitem">
+            <div class="c-name"><div class="pname">larchwood</div><div class="envs"><span>production</span><span>staging</span><span>preview-482</span></div></div>
+            <div class="c-st"><span class="st"><span class="dot warn"></span>Production degraded <span class="sub">1 of 5 resources</span></span></div>
+            <div class="num c-res">12</div>
+            <div class="when c-when">7 min ago<small>mira requested a deploy</small></div>
+            <svg class="i chev"><use href="#i-chev"/></svg>
+          </a>
+          <a class="row" href="#project" role="listitem">
+            <div class="c-name"><div class="pname">billing</div><div class="envs"><span>production</span><span>staging</span></div></div>
+            <div class="c-st"><span class="st"><span class="dot info"></span>Deploying to staging <span class="sub">invoice-api, step 2 of 5</span></span></div>
+            <div class="num c-res">4</div>
+            <div class="when c-when">Just now<small>lin started a deploy</small></div>
+            <svg class="i chev"><use href="#i-chev"/></svg>
+          </a>
+          <a class="row" href="#project" role="listitem">
+            <div class="c-name"><div class="pname">harbor-api</div><div class="envs"><span>production</span><span>staging</span></div></div>
+            <div class="c-st"><span class="st"><span class="dot ok"></span>All healthy</span></div>
+            <div class="num c-res">6</div>
+            <div class="when c-when">2 h ago<small>tomasz deployed gateway</small></div>
+            <svg class="i chev"><use href="#i-chev"/></svg>
+          </a>
+          <a class="row" href="#project" role="listitem">
+            <div class="c-name"><div class="pname">atlas-docs</div><div class="envs"><span>production</span></div></div>
+            <div class="c-st"><span class="st"><span class="dot ok"></span>All healthy</span></div>
+            <div class="num c-res">2</div>
+            <div class="when c-when">3 d ago<small>ade deployed site</small></div>
+            <svg class="i chev"><use href="#i-chev"/></svg>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 2. PROJECT OVERVIEW ============ -->
+    <section class="screen" data-screen="project">
+      <div class="page">
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects">Projects</a><span class="sep">/</span><span>larchwood</span></nav>
+        <div class="head">
+          <div>
+            <h1>larchwood</h1>
+            <div class="meta"><span>3 environments</span><span class="sep">/</span><span>12 resources</span><span class="sep repo">/</span><span class="mono muted repo">github.com/larchwood/platform</span></div>
+          </div>
+          <div class="actions"><button class="btn"><svg class="i"><use href="#i-plus"/></svg>New resource</button></div>
+        </div>
+
+        <section class="sec attn" aria-labelledby="h-appr">
+          <header><h2 id="h-appr">Awaiting approval</h2><p>1 request</p></header>
+          <div class="approval">
+            <div>
+              <h3>Deploy api 4.12.1 to production</h3>
+              <p class="by">Requested by mira, 7 min ago. Needs 1 Maintainer approval.</p>
+              <div class="changes" aria-label="Variable changes">
+                <span>WORKER_CONCURRENCY</span><span><span class="from">4</span><span class="arrow">→</span><span class="to">8</span></span>
+                <span>DATABASE_POOL_SIZE</span><span><span class="from">10</span><span class="arrow">→</span><span class="to">20</span></span>
+              </div>
+              <p class="note">Build #1483 is running. Roll out starts once approved. <a class="link" href="#log">View build log</a></p>
+            </div>
+            <div class="actions">
+              <button class="btn">Reject</button>
+              <button class="btn primary">Approve deploy</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-env">
+          <header><h2 id="h-env">Environments</h2><p>3 environments</p></header>
+          <div class="envs-row">
+            <button class="env" aria-pressed="true">
+              <span class="n">production <span class="tag"><svg class="i"><use href="#i-lock"/></svg>Protected</span></span>
+              <span class="st"><span class="dot warn"></span>1 of 5 degraded</span>
+              <span class="c">5 resources</span>
+            </button>
+            <button class="env" aria-pressed="false">
+              <span class="n">staging</span>
+              <span class="st"><span class="dot ok"></span>All healthy</span>
+              <span class="c">5 resources</span>
+            </button>
+            <button class="env" aria-pressed="false">
+              <span class="n">preview-482</span>
+              <span class="st"><span class="dot info"></span>Deploying from pull request #482</span>
+              <span class="c">2 resources</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-res">
+          <header><h2 id="h-res">Resources</h2><p>production</p></header>
+          <div class="tbl-wrap">
+          <table class="t">
+            <thead><tr><th>Name</th><th class="hide-sm">Type</th><th>Status</th><th class="hide-sm">Version</th><th class="num hide-sm">Deployed</th><th class="chev hide-sm"></th></tr></thead>
+            <tbody>
+              <tr class="click" onclick="go('resource')"><td class="name">api</td><td class="hide-sm ink2">App</td><td><span class="st"><span class="dot ok"></span>Running <span class="sub">3 of 3 healthy</span></span></td><td class="hide-sm mono ink2">4.12.1</td><td class="num hide-sm ink2">42 min ago</td><td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td></tr>
+              <tr class="click"><td class="name">web</td><td class="hide-sm ink2">App</td><td><span class="st"><span class="dot ok"></span>Running <span class="sub">2 of 2 healthy</span></span></td><td class="hide-sm mono ink2">2.8.0</td><td class="num hide-sm ink2">3 h ago</td><td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td></tr>
+              <tr class="click"><td class="name">worker</td><td class="hide-sm ink2">App</td><td><span class="st"><span class="dot warn"></span>Degraded <span class="sub">1 of 2 healthy</span></span></td><td class="hide-sm mono ink2">4.12.1</td><td class="num hide-sm ink2">42 min ago</td><td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td></tr>
+              <tr class="click"><td class="name">postgres</td><td class="hide-sm ink2">Database</td><td><span class="st"><span class="dot ok"></span>Running <span class="sub">primary + 1 replica</span></span></td><td class="hide-sm mono ink2">16.4</td><td class="num hide-sm ink2">14 days ago</td><td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td></tr>
+              <tr class="click"><td class="name">nightly-report</td><td class="hide-sm ink2">Cron job</td><td><span class="st"><span class="dot idle"></span>Idle <span class="sub">next run 02:00 UTC</span></span></td><td class="hide-sm mono ink2">1.3.0</td><td class="num hide-sm ink2">6 days ago</td><td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td></tr>
+            </tbody>
+          </table>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-act">
+          <header><h2 id="h-act">Activity</h2><p>Last 2 days</p></header>
+          <div class="feed">
+            <div class="day">Today</div>
+            <time>14:21</time><div class="ev"><span class="dot info"></span><span><b>mira</b> requested a deploy of api 4.12.1 to production</span></div>
+            <time>13:58</time><div class="ev"><span class="dot warn"></span><span><b>worker</b> marked degraded in production <span class="x">— 1 of 2 replicas failing health checks</span></span></div>
+            <time>13:40</time><div class="ev"><span class="dot ok"></span><span><b>tomasz</b> deployed api 4.12.1 to staging</span></div>
+            <time>13:31</time><div class="ev"><span class="dot"></span><span><b>ade</b> changed 2 variables on api in staging</span></div>
+            <div class="day">Yesterday</div>
+            <time>18:12</time><div class="ev"><span class="dot err"></span><span><b>lin</b>’s deploy of web 2.8.1 to production failed at build <a class="link x" href="#log">View log</a></span></div>
+            <time>02:14</time><div class="ev"><span class="dot ok"></span><span>postgres backup restored into staging and verified</span></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ============ 3. RESOURCE: api / Overview ============ -->
+    <section class="screen" data-screen="resource">
+      <div class="page">
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects">Projects</a><span class="sep">/</span><a href="#project">larchwood</a><span class="sep">/</span><a href="#project">production</a></nav>
+        <div class="head">
+          <div>
+            <h1>api</h1>
+            <div class="meta"><span class="st"><span class="dot ok"></span>Running, 3 of 3 healthy</span><span class="sep">/</span><span>App</span><span class="sep">/</span><a class="link" href="#resource">api.larchwood.example</a></div>
+          </div>
+          <div class="actions"><button class="btn">Roll back to #1481</button><button class="btn primary">Redeploy</button></div>
+        </div>
+        <nav class="tabs" aria-label="Resource">
+          <a href="#resource" aria-current="page">Overview</a><a href="#log">Deployments</a><a href="#resource">Logs</a><a href="#resource">Terminal</a><a href="#resource">Environment</a><a href="#resource">Domains</a><a href="#resource">Settings</a>
+        </nav>
+
+        <div class="notice" role="status">
+          <span class="dot info"></span>
+          <span class="grow"><b>Deploy #1483 is waiting for approval.</b> It changes <span class="mono">WORKER_CONCURRENCY</span> and <span class="mono">DATABASE_POOL_SIZE</span>.</span>
+          <a class="link" href="#project">Review</a>
+        </div>
+
+        <section class="sec" aria-labelledby="h-cur">
+          <header><h2 id="h-cur">Current deploy</h2><p>#1482</p></header>
+          <div>
+            <dl class="dl">
+              <dt>Image</dt><dd class="mono">ghcr.io/larchwood/api:4.12.1</dd>
+              <dt>Commit</dt><dd><span class="mono">9c1e4b2</span>&ensp;Cache tenant lookups for 30 s</dd>
+              <dt>Deployed</dt><dd>by tomasz, 42 min ago, took 3m 53s</dd>
+            </dl>
+            <div class="stages" aria-label="Deploy stages">
+              <div class="stagebar" style="grid-template-columns: minmax(88px,2fr) minmax(88px,108fr) minmax(88px,21fr) minmax(88px,72fr) minmax(88px,30fr);">
+                <span class="seg-bar first"></span><span class="seg-bar"></span><span class="seg-bar"></span><span class="seg-bar"></span><span class="seg-bar"></span>
+                <span class="lbl">Queued<span class="mono">0:02</span></span><span class="lbl">Build<span class="mono">1:48</span></span><span class="lbl">Push<span class="mono">0:21</span></span><span class="lbl">Roll out<span class="mono">1:12</span></span><span class="lbl">Healthy<span class="mono">0:30</span></span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-rep">
+          <header><h2 id="h-rep">Replicas</h2><p>3 of 3 ready</p></header>
+          <div class="tbl-wrap">
+          <table class="t">
+            <thead><tr><th>Name</th><th>Server</th><th>Status</th><th class="num">Restarts</th><th class="num">Memory</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">api-7f9c4-2xk8q</td><td>ams-1</td><td><span class="st"><span class="dot ok"></span>Ready</span></td><td class="num">0</td><td class="num">312 MB</td></tr>
+              <tr><td class="mono">api-7f9c4-9wmtn</td><td>ams-2</td><td><span class="st"><span class="dot ok"></span>Ready</span></td><td class="num">0</td><td class="num">298 MB</td></tr>
+              <tr><td class="mono">api-7f9c4-r4j1d</td><td>ams-2</td><td><span class="st"><span class="dot ok"></span>Ready</span></td><td class="num">1</td><td class="num">305 MB</td></tr>
+            </tbody>
+          </table>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-use">
+          <header><h2 id="h-use">Usage</h2><p>Last 15 minutes</p></header>
+          <div class="two">
+            <div class="meter-block">
+              <div class="muted">CPU</div>
+              <div class="big">38% <small>of 1.5 cores</small></div>
+              <div class="meter"><i style="width:38%"></i></div>
+            </div>
+            <div class="meter-block">
+              <div class="muted">Memory</div>
+              <div class="big">0.9 GB <small>of 1.5 GB</small></div>
+              <div class="meter"><i style="width:60%"></i></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="h-net">
+          <header><h2 id="h-net">Networking</h2><p>Edit in Domains</p></header>
+          <dl class="dl">
+            <dt>Public URL</dt><dd><a class="link" href="#resource">https://api.larchwood.example</a></dd>
+            <dt>Internal</dt><dd class="mono">http://api.production.internal:8080</dd>
+            <dt>Health check</dt><dd><span class="mono">GET /healthz</span> every 10 s</dd>
+          </dl>
+        </section>
+      </div>
+    </section>
+
+    <!-- ============ 4. DEPLOY LOG ============ -->
+    <section class="screen" data-screen="log">
+      <div class="page">
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects">Projects</a><span class="sep">/</span><a href="#project">larchwood</a><span class="sep">/</span><a href="#project">production</a></nav>
+        <div class="head">
+          <div>
+            <h1>api</h1>
+            <div class="meta"><span class="st"><span class="dot ok"></span>Running, 3 of 3 healthy</span><span class="sep">/</span><span>App</span><span class="sep">/</span><a class="link" href="#resource">api.larchwood.example</a></div>
+          </div>
+          <div class="actions"><button class="btn">Roll back to #1481</button><button class="btn primary">Redeploy</button></div>
+        </div>
+        <nav class="tabs" aria-label="Resource">
+          <a href="#resource">Overview</a><a href="#log" aria-current="page">Deployments</a><a href="#resource">Logs</a><a href="#resource">Terminal</a><a href="#resource">Environment</a><a href="#resource">Domains</a><a href="#resource">Settings</a>
+        </nav>
+
+        <div class="subhead">
+          <div>
+            <a class="back" href="#log"><svg class="i"><use href="#i-left"/></svg>All deployments</a>
+            <h2>Deploy #1483</h2>
+            <div class="meta"><span class="st"><span class="dot info"></span>Building, 1:24 elapsed</span><span><span class="mono">3d7a9e0</span> Tune worker concurrency and pool size</span><span class="muted">by mira</span></div>
+          </div>
+          <button class="btn">Cancel deploy</button>
+        </div>
+
+        <div class="progress" aria-label="Stages">
+          <div class="p done"><b>Queued</b><span class="mono">0:02</span></div>
+          <div class="p run"><b>Build</b><span>Running, <span class="mono">1:22</span></span></div>
+          <div class="p"><b>Push</b><span>Pending</span></div>
+          <div class="p"><b>Roll out</b><span>Needs approval</span></div>
+          <div class="p"><b>Healthy</b><span>Pending</span></div>
+        </div>
+
+        <div class="logbar">
+          <label class="input"><svg class="i"><use href="#i-search"/></svg><input value="pnpm" aria-label="Search log"></label>
+          <span class="hits">4 matches</span>
+          <span class="grow"></span>
+          <button class="switch" role="switch" aria-checked="true"><span class="track"></span>Follow</button>
+          <button class="btn quiet"><svg class="i"><use href="#i-down-arrow"/></svg>Download</button>
+        </div>
+        <div class="log" id="log" role="log" aria-label="Build output"></div>
+      </div>
+    </section>
+
+    <!-- ============ 5. SERVERS ============ -->
+    <section class="screen" data-screen="servers">
+      <div class="page">
+        <div class="head">
+          <div>
+            <h1>Servers</h1>
+            <div class="meta"><span>3 servers</span><span class="sep">/</span><span>29 workloads</span><span class="sep">/</span><span class="st"><span class="dot warn"></span>1 warning</span></div>
+          </div>
+          <div class="actions"><button class="btn primary"><svg class="i"><use href="#i-plus"/></svg>Add server</button></div>
+        </div>
+        <div class="tbl-wrap">
+        <table class="t servers">
+          <thead><tr><th>Server</th><th>Status</th><th>CPU</th><th>Memory</th><th>Disk</th><th class="num">Workloads</th><th class="hide-sm">Docker</th><th class="hide-sm">Updates</th><th class="chev hide-sm"></th></tr></thead>
+          <tbody>
+            <tr class="click">
+              <td><div class="name">ams-1</div><div class="muted" style="font-size:var(--t-sm)">Amsterdam · 4 vCPU · 16 GB</div></td>
+              <td><span class="st"><span class="dot ok"></span>Healthy</span></td>
+              <td><span class="mini"><span class="meter"><i style="width:31%"></i></span><span class="v">31%</span></span></td>
+              <td><span class="mini"><span class="meter"><i style="width:58%"></i></span><span class="v">58%</span></span></td>
+              <td><span class="mini"><span class="meter"><i style="width:41%"></i></span><span class="v">41%</span></span></td>
+              <td class="num">14</td>
+              <td class="hide-sm mono ink2">29.9.3</td>
+              <td class="hide-sm muted">Up to date</td>
+              <td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td>
+            </tr>
+            <tr class="click">
+              <td><div class="name">ams-2</div><div class="muted" style="font-size:var(--t-sm)">Amsterdam · 4 vCPU · 16 GB</div></td>
+              <td><span class="st"><span class="dot ok"></span>Healthy</span></td>
+              <td><span class="mini"><span class="meter"><i style="width:47%"></i></span><span class="v">47%</span></span></td>
+              <td><span class="mini"><span class="meter"><i style="width:71%"></i></span><span class="v">71%</span></span></td>
+              <td><span class="mini"><span class="meter"><i style="width:63%"></i></span><span class="v">63%</span></span></td>
+              <td class="num">11</td>
+              <td class="hide-sm mono ink2">29.9.3</td>
+              <td class="hide-sm muted">Up to date</td>
+              <td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td>
+            </tr>
+            <tr class="click">
+              <td><div class="name">fra-1</div><div class="muted" style="font-size:var(--t-sm)">Frankfurt · 2 vCPU · 8 GB</div></td>
+              <td><span class="st"><span class="dot warn"></span>Disk 88% full</span></td>
+              <td><span class="mini"><span class="meter"><i style="width:12%"></i></span><span class="v">12%</span></span></td>
+              <td><span class="mini"><span class="meter"><i style="width:34%"></i></span><span class="v">34%</span></span></td>
+              <td><span class="mini warn"><span class="meter"><i style="width:88%"></i></span><span class="v">88%</span></span></td>
+              <td class="num">4</td>
+              <td class="hide-sm mono ink2">29.9.3</td>
+              <td class="hide-sm"><a class="link" href="#servers">2 available</a></td>
+              <td class="chev hide-sm"><svg class="i"><use href="#i-chev"/></svg></td>
+            </tr>
+          </tbody>
+        </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- placeholders so the four nav items resolve -->
+    <section class="screen" data-screen="backups"><div class="page"><div class="head"><div><h1>Backups</h1><div class="meta">Not part of this mock.</div></div></div></div></section>
+    <section class="screen" data-screen="settings"><div class="page"><div class="head"><div><h1>Settings</h1><div class="meta">Not part of this mock.</div></div></div></div></section>
+  </main>
+</div>
+
+<!-- ============ 6. SIGN IN ============ -->
+<section class="signin screen" data-screen="signin">
+  <div class="brand" style="padding:0"><span class="mark" aria-hidden="true"></span>kubeify</div>
+  <div class="wrap">
+    <div class="lead">
+      <h1>Sign in</h1>
+      <p>Larchwood Labs</p>
+      <p class="mono">kubeify.larchwood.example</p>
+    </div>
+    <form onsubmit="event.preventDefault()">
+      <div class="field"><label for="em">Email</label><span class="input"><input id="em" type="email" autocomplete="username" value="ade@larchwood.example"></span></div>
+      <div class="field"><span class="lab"><label for="pw">Password</label><a href="#signin">Forgot password?</a></span><span class="input"><input id="pw" type="password" autocomplete="current-password" placeholder="Password"></span></div>
+      <button class="btn primary" type="submit">Sign in</button>
+      <div class="or">or</div>
+      <div class="alt">
+        <button class="btn" type="button"><svg class="i"><use href="#i-key"/></svg>Sign in with a passkey</button>
+        <button class="btn" type="button"><svg class="i"><use href="#i-github"/></svg>Continue with GitHub</button>
+        <button class="btn" type="button"><svg class="i"><use href="#i-sso"/></svg>Continue with SSO</button>
+      </div>
+    </form>
+  </div>
+  <footer><span>Kubeify 0.4.2</span><a class="link" href="#signin" style="color:var(--ink-3)">Trouble signing in?</a></footer>
+</section>
+
+<!-- command palette -->
+<dialog class="palette" id="palette" aria-label="Search">
+  <div class="q"><svg class="i"><use href="#i-search"/></svg><input placeholder="Jump to a project, resource, server or action" aria-label="Search"><kbd>esc</kbd></div>
+  <div class="grp"><div class="gh">Resources</div>
+    <div class="it" aria-selected="true"><span>api <span class="muted">larchwood / production</span></span><span class="muted">↵</span></div>
+    <div class="it"><span>worker <span class="muted">larchwood / production</span></span></div>
+  </div>
+  <div class="grp"><div class="gh">Actions</div>
+    <div class="it"><span>Redeploy api</span><span class="muted">R</span></div>
+    <div class="it"><span>Review pending approvals</span><span class="muted">1 waiting</span></div>
+  </div>
+</dialog>
+
+<!-- prototype switcher -->
+<div class="proto" role="toolbar" aria-label="Prototype">
+  <button data-go="projects">Projects</button>
+  <button data-go="project">Project</button>
+  <button data-go="resource">Resource</button>
+  <button data-go="log">Deploy log</button>
+  <button data-go="servers">Servers</button>
+  <button data-go="signin">Sign in</button>
+  <span class="div"></span>
+  <button id="theme">Dark</button>
+</div>
+
+<script>
+// ---- log content ----
+var LOG = [
+  ['0:00','Queued on builder ams-1','step'],
+  ['0:02','Build started · BuildKit v0.17.2 · linux/amd64','step'],
+  ['0:02','#1 [internal] load build definition from Dockerfile','step'],
+  ['0:02','#1 transferring dockerfile: 1.42kB done',''],
+  ['0:02','#1 DONE 0.0s','done'],
+  ['0:02','WARN: FromAsCasing: \'as\' and \'FROM\' keywords\' casing do not match (line 14)','warn'],
+  ['0:03','#2 [internal] load metadata for docker.io/library/node:22-bookworm-slim','step'],
+  ['0:03','#2 DONE 0.6s','done'],
+  ['0:03','#3 [internal] load .dockerignore','step'],
+  ['0:03','#3 transferring context: 214B done',''],
+  ['0:03','#3 DONE 0.0s','done'],
+  ['0:04','#4 [base 1/3] FROM docker.io/library/node:22-bookworm-slim@sha256:5c3e…a91f','step'],
+  ['0:04','#4 <b>CACHED</b>','cached'],
+  ['0:04','#5 [internal] load build context','step'],
+  ['0:04','#5 transferring context: 3.81MB 0.2s done',''],
+  ['0:04','#5 DONE 0.3s','done'],
+  ['0:04','#6 [base 2/3] WORKDIR /app','step'],
+  ['0:04','#6 <b>CACHED</b>','cached'],
+  ['0:04','#7 [deps 1/2] COPY package.json pnpm-lock.yaml ./','step'],
+  ['0:04','#7 <b>CACHED</b>','cached'],
+  ['0:04','#8 [deps 2/2] RUN corepack enable && pnpm install --frozen-lockfile','step'],
+  ['0:04','#8 <b>CACHED</b>','cached'],
+  ['0:05','#9 [build 1/3] COPY . .','step'],
+  ['0:05','#9 DONE 0.4s','done'],
+  ['0:05','#10 [build 2/3] RUN pnpm run build','step'],
+  ['0:06','#10 0.912 > api@4.12.1 build /app',''],
+  ['0:06','#10 0.913 > tsc -p tsconfig.build.json && node scripts/bundle.mjs',''],
+  ['0:21','#10 14.207 compiled 412 files in 13.2s',''],
+  ['0:22','#10 15.031 tenant cache: using in-memory LRU (max 10000 entries, ttl 30s)',''],
+  ['0:38','#10 31.884 bundle  dist/server.js  1.84 MB',''],
+  ['0:38','#10 32.019 bundle  dist/worker.js  612 kB',''],
+  ['0:38','#10 DONE 32.4s','done'],
+  ['0:38','#11 [build 3/3] RUN pnpm prune --prod','step'],
+  ['0:41','#11 2.118 Lockfile is up to date, resolution step is skipped',''],
+  ['0:43','#11 4.503 Packages: -214',''],
+  ['0:44','#11 DONE 5.1s','done'],
+  ['0:44','#12 [runtime 1/2] COPY --from=build /app/dist ./dist','step'],
+  ['0:44','#12 DONE 0.3s','done'],
+  ['0:44','#13 [runtime 2/2] COPY --from=build /app/node_modules ./node_modules','step'],
+  ['1:21','#13 DONE 36.8s','done'],
+  ['1:21','#14 exporting to image','step'],
+  ['1:22','#14 exporting layers 0.9s done',''],
+  ['1:23','#14 writing image sha256:e81d2c07b4…','tail'],
+];
+(function () {
+  var el = document.getElementById('log'), html = '';
+  LOG.forEach(function (r, i) {
+    var m = r[1].replace(/pnpm/g, '<mark>pnpm</mark>');
+    var hit = /<mark>/.test(m) ? ' hit' : '';
+    html += '<div class="l ' + r[2] + hit + '"><span class="n">' + (i + 1) + '</span><span class="ts">' + r[0] + '</span><span class="m">' + m + '</span></div>';
+  });
+  el.innerHTML = html;
+})();
+
+// ---- routing ----
+var SCREENS = ['projects','project','resource','log','servers','signin','backups','settings'];
+var NAVMAP = { projects:'projects', project:'projects', resource:'projects', log:'projects', servers:'servers', backups:'backups', settings:'settings' };
+function go(s) { if (location.hash !== '#' + s) location.hash = s; else render(); }
+function render() {
+  var s = location.hash.slice(1) || 'projects';
+  if (SCREENS.indexOf(s) < 0) s = 'projects';
+  document.querySelectorAll('.screen').forEach(function (el) { el.classList.toggle('on', el.dataset.screen === s); });
+  document.getElementById('app').style.display = s === 'signin' ? 'none' : '';
+  document.querySelectorAll('[data-nav]').forEach(function (a) { a.toggleAttribute('aria-current', false); if (a.dataset.nav === NAVMAP[s]) a.setAttribute('aria-current', 'page'); });
+  document.querySelectorAll('[data-go]').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.go === s); });
+  window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', render);
+document.querySelectorAll('[data-go]').forEach(function (b) { b.onclick = function () { go(b.dataset.go); }; });
+render();
+
+// ---- theme ----
+var tb = document.getElementById('theme');
+function syncTheme() { tb.textContent = document.documentElement.dataset.theme === 'dark' ? 'Light' : 'Dark'; }
+tb.onclick = function () {
+  var t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('k-theme', t); } catch (e) {}
+  syncTheme();
+};
+syncTheme();
+
+// ---- platform shortcut label ----
+if (!/Mac|iPhone|iPad/.test(navigator.platform)) document.querySelectorAll('.kbd-k').forEach(function (k) { k.textContent = 'Ctrl K'; });
+
+// ---- small interactions ----
+document.querySelectorAll('.env').forEach(function (b) { b.onclick = function () { document.querySelectorAll('.env').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); }; });
+document.querySelectorAll('.seg button').forEach(function (b) { b.onclick = function () { b.parentNode.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); }; });
+document.querySelectorAll('.switch').forEach(function (b) { b.onclick = function () { b.setAttribute('aria-checked', b.getAttribute('aria-checked') !== 'true'); }; });
+var pal = document.getElementById('palette');
+document.querySelectorAll('[data-palette]').forEach(function (b) { b.onclick = function () { pal.showModal(); pal.querySelector('input').focus(); }; });
+document.addEventListener('keydown', function (e) { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); pal.open ? pal.close() : (pal.showModal(), pal.querySelector('input').focus()); } });
+pal.addEventListener('click', function (e) { if (e.target === pal) pal.close(); });
+</script>
+</body>
+</html>

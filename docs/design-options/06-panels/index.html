@@ -1,0 +1,1224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubeify · Panels</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+  // Theme before paint: hash (#screen/dark) > stored choice > system.
+  (function () {
+    var h = location.hash.slice(1).split('/');
+    var t = h[1];
+    if (!t) { try { t = localStorage.getItem('k-theme'); } catch (e) {} }
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+<style>
+/* ---------- Tokens ---------- */
+:root {
+  --canvas: #F3F3F1;
+  --panel: #FFFFFF;
+  --sub: #F9F9F8;
+  --hover: #F4F4F2;
+  --border: #E3E2DE;
+  --border-strong: #CFCDC7;
+  --text: #1A1A18;
+  --text-2: #57564F;
+  --text-3: #6B6A63;
+  --accent: #F0A818;
+  --accent-hover: #E39C0B;
+  --on-accent: #1F1600;
+  --accent-text: #8A5800;
+  --accent-soft: #FDF3DC;
+  --ok: #187A41;
+  --warn: #C2560E;
+  --warn-text: #A34405;
+  --warn-soft: #FDF0E7;
+  --err: #C8372F;
+  --err-text: #B02E27;
+  --info: #2E6BD3;
+  --idle: #9C9A93;
+  --meter: #E8E7E3;
+  --meter-fill: #57564F;
+  --log-bg: #FBFBFA;
+  --focus: #C98A00;
+  --shadow-pop: 0 8px 24px -8px rgba(30, 28, 20, .18), 0 2px 6px -2px rgba(30, 28, 20, .08);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --canvas: #0E0E0D;
+    --panel: #161615;
+    --sub: #1B1B1A;
+    --hover: #1F1F1D;
+    --border: #282826;
+    --border-strong: #3A3936;
+    --text: #EDECE8;
+    --text-2: #AAA8A0;
+    --text-3: #8E8C85;
+    --accent: #F4B232;
+    --accent-hover: #F7C055;
+    --on-accent: #1A1200;
+    --accent-text: #F2B947;
+    --accent-soft: #2A2212;
+    --ok: #4CC07D;
+    --warn: #F08A4B;
+    --warn-text: #F49A62;
+    --warn-soft: #2B1D14;
+    --err: #F06B62;
+    --err-text: #F38078;
+    --info: #6C9CF0;
+    --idle: #77756E;
+    --meter: #2A2A27;
+    --meter-fill: #B9B7AF;
+    --log-bg: #121211;
+    --focus: #F4B232;
+    --shadow-pop: 0 10px 30px -8px rgba(0, 0, 0, .6);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --canvas: #0E0E0D;
+  --panel: #161615;
+  --sub: #1B1B1A;
+  --hover: #1F1F1D;
+  --border: #282826;
+  --border-strong: #3A3936;
+  --text: #EDECE8;
+  --text-2: #AAA8A0;
+  --text-3: #8E8C85;
+  --accent: #F4B232;
+  --accent-hover: #F7C055;
+  --on-accent: #1A1200;
+  --accent-text: #F2B947;
+  --accent-soft: #2A2212;
+  --ok: #4CC07D;
+  --warn: #F08A4B;
+  --warn-text: #F49A62;
+  --warn-soft: #2B1D14;
+  --err: #F06B62;
+  --err-text: #F38078;
+  --info: #6C9CF0;
+  --idle: #77756E;
+  --meter: #2A2A27;
+  --meter-fill: #B9B7AF;
+  --log-bg: #121211;
+  --focus: #F4B232;
+  --shadow-pop: 0 10px 30px -8px rgba(0, 0, 0, .6);
+  color-scheme: dark;
+}
+
+/* Scale: 4 8 12 16 20 24 32. Gutter = 16. Radius: 4 / 6 / 8. */
+:root {
+  --sans: "Onest", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --gutter: 16px;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --sidebar: 232px;
+}
+
+/* ---------- Base ---------- */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--canvas);
+  color: var(--text);
+  font: 400 13px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+h1, h2, h3, p { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button, input { font: inherit; color: inherit; }
+::selection { background: color-mix(in srgb, var(--accent) 38%, transparent); color: var(--text); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--r-sm); }
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+.mono { font-family: var(--mono); font-size: 12px; letter-spacing: 0; }
+.num { font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+.t2 { color: var(--text-2); }
+.t3 { color: var(--text-3); }
+.ic { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.ic-sm { width: 14px; height: 14px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.link { color: var(--accent-text); font-weight: 500; }
+.link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---------- Shell ---------- */
+.app { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); min-height: 100vh; }
+.sidebar {
+  position: sticky; top: 0; height: 100vh;
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 12px 12px 12px;
+}
+.org {
+  display: flex; align-items: center; gap: 10px;
+  height: 40px; padding: 0 8px; margin-bottom: 4px;
+  border-radius: var(--r-md); background: none; border: 0; cursor: pointer; text-align: left;
+}
+.org:hover { background: var(--hover); }
+.mark {
+  width: 22px; height: 22px; border-radius: 5px; flex: none;
+  background: var(--accent); color: var(--on-accent);
+  display: grid; place-items: center;
+}
+.mark svg { width: 14px; height: 14px; stroke-width: 2.25; }
+.org-name { font-weight: 600; font-size: 14px; line-height: 1.2; }
+.org-sub { font-size: 12px; color: var(--text-3); line-height: 1.2; }
+.org .ic { margin-left: auto; color: var(--text-3); }
+.search {
+  display: flex; align-items: center; gap: 8px;
+  height: 32px; padding: 0 8px 0 10px; margin-bottom: 12px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-md);
+  color: var(--text-3); cursor: pointer; width: 100%; text-align: left;
+}
+.search:hover { border-color: var(--border-strong); }
+.kbd {
+  margin-left: auto; font: 500 11px/1 var(--sans); color: var(--text-3);
+  padding: 3px 5px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--sub);
+}
+.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav a {
+  display: flex; align-items: center; gap: 10px;
+  height: 32px; padding: 0 10px; border-radius: var(--r-md);
+  color: var(--text-2); font-weight: 500;
+}
+.nav a:hover { background: var(--hover); color: var(--text); }
+.nav a[aria-current="page"] { background: var(--panel); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+.nav a[aria-current="page"] .ic { color: var(--accent-text); }
+.nav .count { margin-left: auto; font-size: 12px; color: var(--text-3); font-weight: 400; }
+.side-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; }
+.me { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-md); }
+.me:hover { background: var(--hover); }
+.avatar {
+  width: 26px; height: 26px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; font-size: 11px; font-weight: 600;
+  background: var(--sub); border: 1px solid var(--border-strong); color: var(--text-2);
+}
+.me-name { font-weight: 500; line-height: 1.25; }
+.me-role { font-size: 12px; color: var(--text-3); line-height: 1.25; }
+.me .ic { margin-left: auto; color: var(--text-3); }
+
+.main { min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); }
+.topbar {
+  display: flex; align-items: center; gap: 12px;
+  height: 52px; padding: 0 32px;
+  border-bottom: 1px solid var(--border);
+  background: var(--canvas);
+  position: sticky; top: 0; z-index: 5;
+}
+.crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-2); }
+.crumbs a:hover { color: var(--text); }
+.crumbs .sep { color: var(--border-strong); }
+.crumbs [aria-current] { color: var(--text); font-weight: 500; }
+.topbar .tb-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.mobile-only { display: none !important; }
+
+.page { padding: 24px 32px 48px; max-width: 1312px; width: 100%; }
+.page-head { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 20px; }
+.page-head h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.3; display: flex; align-items: center; gap: 10px; }
+.page-head .meta { margin-top: 4px; color: var(--text-2); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.page-head .actions { margin-left: auto; display: flex; gap: 8px; flex: none; }
+.tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 20px; padding: 0 6px; border-radius: var(--r-sm);
+  font-size: 12px; font-weight: 500; color: var(--text-2);
+  background: var(--sub); border: 1px solid var(--border);
+  letter-spacing: 0;
+}
+.tag .ic { width: 12px; height: 12px; }
+
+/* ---------- Buttons & inputs ---------- */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 12px; border-radius: var(--r-md);
+  font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--border-strong); color: var(--text);
+  transition: background-color .12s ease-out, border-color .12s ease-out;
+}
+.btn:hover { background: var(--hover); }
+.btn-primary { background: var(--accent); border-color: transparent; color: var(--on-accent); font-weight: 600; }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-ghost { background: none; border-color: transparent; color: var(--text-2); }
+.btn-ghost:hover { background: var(--hover); color: var(--text); }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+.btn-icon { width: 28px; padding: 0; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.input {
+  display: flex; align-items: center; gap: 8px;
+  height: 28px; padding: 0 8px; border-radius: var(--r-md);
+  background: var(--panel); border: 1px solid var(--border); color: var(--text-3);
+}
+.input input { border: 0; outline: 0; background: none; width: 100%; color: var(--text); font-size: 12px; }
+.input input::placeholder { color: var(--text-3); }
+.input:focus-within { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+
+/* ---------- Status ---------- */
+.st { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.st i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+.st.warn i { background: var(--warn); }
+.st.err i { background: var(--err); }
+.st.info i { background: var(--info); box-shadow: 0 0 0 3px color-mix(in srgb, var(--info) 22%, transparent); }
+.st.idle i { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle); }
+.st.warn b { color: var(--warn-text); font-weight: 500; }
+.st b { font-weight: 500; }
+
+/* ---------- Summary row ---------- */
+.summary {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
+  gap: 1px; background: var(--border);
+  border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden;
+  margin-bottom: var(--gutter);
+}
+.stat { background: var(--panel); padding: 12px 16px 14px; min-width: 0; }
+.stat .l { font-size: 12px; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+.stat .v { font-size: 20px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.3; margin-top: 4px; display: flex; align-items: baseline; gap: 6px; }
+.stat .v small { font-size: 13px; font-weight: 400; color: var(--text-2); letter-spacing: 0; }
+.stat .s { font-size: 12px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat .v.warn { color: var(--warn-text); }
+.stat .meter { margin-top: 8px; }
+
+/* ---------- Grid & panels ---------- */
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gutter); align-items: stretch; }
+.panel.fill { display: flex; flex-direction: column; }
+.panel.fill > .pb { flex: 1; display: flex; flex-direction: column; }
+.panel.fill > .pf { margin-top: auto; }
+.push { margin-top: auto; }
+.c12 { grid-column: span 12; } .c8 { grid-column: span 8; } .c6 { grid-column: span 6; } .c4 { grid-column: span 4; }
+.stack { display: grid; gap: var(--gutter); }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; min-width: 0; }
+.ph {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 56px; padding: 10px 12px 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.ph-text { min-width: 0; }
+.ph h2 { font-size: 13px; font-weight: 600; line-height: 1.35; }
+.ph p { font-size: 12px; color: var(--text-2); line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph .pa { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+.pb { padding: 16px; }
+.pf { padding: 10px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-2); display: flex; align-items: center; gap: 8px; }
+
+/* ---------- Tables ---------- */
+.tbl { width: 100%; border-collapse: collapse; }
+.tbl th {
+  text-align: left; font-size: 12px; font-weight: 500; color: var(--text-2);
+  padding: 8px 16px; background: var(--sub); border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.tbl td { padding: 11px 16px; border-top: 1px solid var(--border); vertical-align: middle; }
+.tbl tr:first-child td { border-top: 0; }
+.tbl tbody tr { cursor: pointer; transition: background-color .1s ease-out; }
+.tbl tbody tr:hover td { background: var(--hover); }
+.tbl .r { text-align: right; white-space: nowrap; }
+.tbl .chev { width: 32px; padding-left: 0; color: var(--text-3); }
+.tbl .name { font-weight: 600; }
+.tbl .sub { font-size: 12px; color: var(--text-3); margin-top: 1px; }
+.tbl.compact td { padding: 9px 16px; }
+
+/* ---------- Meters ---------- */
+.meter { height: 4px; border-radius: 2px; background: var(--meter); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--meter-fill); border-radius: 2px; }
+.meter.warn span { background: var(--warn); }
+.mcell { display: flex; align-items: center; gap: 10px; }
+.mcell .meter { width: 56px; flex: none; }
+.mcell .n { width: 34px; text-align: right; }
+.mcell.warn .n { color: var(--warn-text); font-weight: 600; }
+
+/* ---------- Definition rows ---------- */
+.dl { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 10px 16px; align-items: baseline; }
+.dl dt { color: var(--text-2); }
+.dl dd { margin: 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.dl dd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy { color: var(--text-3); background: none; border: 0; padding: 2px; border-radius: var(--r-sm); cursor: pointer; display: inline-grid; }
+.copy:hover { color: var(--text); background: var(--hover); }
+
+/* ---------- Lists ---------- */
+.rows > * { display: flex; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border); }
+.rows > *:first-child { border-top: 0; }
+.group-label { font-size: 12px; font-weight: 500; color: var(--text-3); padding: 10px 16px 6px; border-top: 1px solid var(--border); background: var(--sub); }
+.rows .group-label { display: block; }
+.feed-item { align-items: baseline; }
+.feed-item .time { margin-left: auto; color: var(--text-3); font-size: 12px; flex: none; }
+.feed-lead .time { margin-left: 0; width: 40px; order: -1; }
+.feed-lead .what { flex: 1; }
+.feed-item .ctx { font-size: 12px; color: var(--text-3); width: 96px; text-align: right; flex: none; }
+.feed-item .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--idle); flex: none; transform: translateY(-1px); }
+.feed-item .dot.warn { background: var(--warn); }
+.feed-item .dot.err { background: var(--err); }
+.feed-item .dot.ok { background: var(--ok); }
+.feed-item .dot.info { background: var(--info); }
+.feed-item b { font-weight: 600; }
+.feed-item .what { min-width: 0; }
+
+/* ---------- Tabs ---------- */
+.tabs { display: flex; gap: 20px; border-bottom: 1px solid var(--border); margin: -4px 0 20px; overflow-x: auto; scrollbar-width: none; }
+.tabs a { padding: 8px 0 10px; color: var(--text-2); font-weight: 500; white-space: nowrap; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs a:hover { color: var(--text); }
+.tabs a[aria-current="page"] { color: var(--text); border-bottom-color: var(--accent); }
+
+/* ---------- Notice ---------- */
+.notice {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px 10px 14px; margin-bottom: var(--gutter);
+  background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r-lg);
+}
+.notice .ic { color: var(--accent-text); }
+.notice .btn { margin-left: auto; }
+
+/* ---------- Screen-specific ---------- */
+/* Environments strip */
+.envs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.env { padding: 14px 16px 16px; border-left: 1px solid var(--border); display: grid; gap: 6px; position: relative; cursor: pointer; }
+.env:first-child { border-left: 0; }
+.env:hover { background: var(--hover); }
+.env[aria-current="true"] { background: var(--sub); }
+.env[aria-current="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--accent); }
+.env-name { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+.env-name .ic { color: var(--text-3); width: 14px; height: 14px; }
+.env-meta { font-size: 12px; color: var(--text-3); }
+
+/* Approval */
+.approval-title { font-weight: 600; font-size: 14px; }
+.diff { margin: 12px 0 14px; border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
+.diff div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding: 7px 10px; font-family: var(--mono); font-size: 12px; border-top: 1px solid var(--border); background: var(--sub); }
+.diff div:first-child { border-top: 0; }
+.diff .old { color: var(--text-3); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--text-3) 60%, transparent); }
+.diff .new { color: var(--text); font-weight: 500; }
+.need { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); margin-bottom: 12px; }
+.need .ic { color: var(--text-3); }
+.btn-row { display: flex; gap: 8px; }
+.btn-row .btn { flex: 1; }
+
+/* Stage bar */
+.stages { margin-top: 18px; }
+.stagebar { display: flex; gap: 2px; height: 8px; }
+.stagebar span { border-radius: 2px; background: var(--ok); opacity: .85; }
+.stagebar span:nth-child(2n) { opacity: .55; }
+.stage-legend { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 10px; }
+.stage-legend div { font-size: 12px; color: var(--text-2); }
+.stage-legend b { display: block; font-weight: 500; color: var(--text); font-size: 13px; }
+
+/* Stage strip (deploy log) */
+.stage-cell .l .ic { width: 14px; height: 14px; }
+.stage-cell.done .l .ic { color: var(--ok); }
+.stage-cell.run .l { color: var(--text); font-weight: 500; }
+.stage-cell.run { box-shadow: inset 0 -2px 0 var(--info); }
+.stage-cell.wait .v { color: var(--text-3); }
+.spin { width: 12px; height: 12px; border-radius: 50%; border: 1.75px solid color-mix(in srgb, var(--info) 30%, transparent); border-top-color: var(--info); animation: spin 1s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
+/* Log */
+.log { background: var(--log-bg); font-family: var(--mono); font-size: 12px; line-height: 20px; padding: 10px 0; max-height: none; overflow-x: auto; }
+.log .ln { display: grid; grid-template-columns: 52px 76px minmax(0, 1fr); padding-right: 16px; white-space: pre; }
+.log .ln:hover { background: var(--hover); }
+.log .no { color: var(--text-3); text-align: right; padding-right: 16px; user-select: none; opacity: .8; }
+.log .ts { color: var(--text-3); user-select: none; }
+.log .m { color: var(--text); }
+.log .dim { color: var(--text-2); }
+.log .ok { color: var(--ok); }
+.log .ln.w { background: var(--warn-soft); }
+.log .ln.w .m { color: var(--warn-text); }
+.log .ln.cur .m::after { content: ""; display: inline-block; width: 7px; height: 14px; background: var(--text-2); vertical-align: -2px; margin-left: 4px; animation: blink 1.1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .log .ln.cur .m::after { animation: none; } }
+mark { background: color-mix(in srgb, var(--accent) 40%, transparent); color: inherit; border-radius: 2px; }
+.switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; color: var(--text-2); cursor: pointer; padding: 0 6px; height: 28px; border-radius: var(--r-md); border: 0; background: none; }
+.switch:hover { color: var(--text); background: var(--hover); }
+.switch .track { width: 26px; height: 16px; border-radius: 8px; background: var(--border-strong); position: relative; transition: background-color .15s ease-out; }
+.switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform .15s ease-out; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+.switch[aria-checked="true"] .track { background: var(--accent); }
+.switch[aria-checked="true"] .track::after { transform: translateX(10px); background: var(--on-accent); }
+
+/* Attention list */
+.att { align-items: flex-start; }
+.att .ic { margin-top: 2px; }
+.att .ic.warn { color: var(--warn); }
+.att .ic.info { color: var(--info); }
+.att .ic.acc { color: var(--accent-text); }
+.att-title { font-weight: 500; }
+.att-sub { font-size: 12px; color: var(--text-3); margin-top: 1px; }
+.att .go { margin-left: auto; color: var(--text-3); align-self: center; }
+
+/* Sign in */
+.signin { min-height: 100vh; display: grid; place-items: center; padding: 48px 16px; }
+.signin-inner { width: 100%; max-width: 384px; }
+.signin-brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; margin-bottom: 20px; letter-spacing: -0.01em; }
+.signin .pb { display: grid; gap: 12px; padding: 20px; }
+.field { display: grid; gap: 6px; }
+.field label { font-weight: 500; display: flex; justify-content: space-between; }
+.field input {
+  height: 36px; padding: 0 10px; border-radius: var(--r-md);
+  border: 1px solid var(--border-strong); background: var(--panel); outline: 0; font-size: 14px;
+}
+.field input::placeholder { color: var(--text-3); }
+.field input:focus { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.signin .btn { height: 36px; width: 100%; }
+.or { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; color: var(--text-3); font-size: 12px; margin: 4px 0; }
+.or::before, .or::after { content: ""; height: 1px; background: var(--border); }
+.signin-foot { margin-top: 16px; font-size: 12px; color: var(--text-3); text-align: center; }
+
+/* ---------- Screens ---------- */
+[hidden] { display: none !important; }
+
+/* ---------- Prototype switcher (not part of the product) ---------- */
+.proto {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 50;
+  display: flex; align-items: center; gap: 2px; padding: 4px;
+  background: #1A1A18; color: #EDECE8; border-radius: 10px; box-shadow: 0 10px 30px -10px rgba(0,0,0,.5);
+  font-size: 12px; max-width: calc(100vw - 24px); overflow-x: auto;
+}
+.proto button { background: none; border: 0; color: #B9B7AF; height: 28px; padding: 0 10px; border-radius: 7px; cursor: pointer; white-space: nowrap; font-weight: 500; }
+.proto button:hover { color: #fff; background: #2A2A27; }
+.proto button[aria-pressed="true"] { background: #33322F; color: #fff; }
+.proto .sep { width: 1px; height: 16px; background: #3A3936; margin: 0 4px; flex: none; }
+.shot .proto { display: none; }
+
+/* ---------- Responsive ---------- */
+@media (max-width: 1100px) {
+  .c8, .c4, .c6 { grid-column: span 12; }
+}
+@media (max-width: 900px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { display: none; }
+  .mobile-only { display: inline-flex !important; }
+  .desktop-only { display: none !important; }
+  .topbar { padding: 0 8px 0 4px; gap: 4px; }
+  .page { padding: 16px 16px 96px; }
+  .page-head { flex-wrap: wrap; align-items: flex-start; }
+  .page-head .actions { margin-left: 0; width: 100%; }
+  .page-head .actions .btn { flex: 1; }
+  .summary { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .summary .stat:last-child:nth-child(odd) { grid-column: span 2; }
+  .envs { grid-template-columns: minmax(0, 1fr); }
+  .env { border-left: 0; border-top: 1px solid var(--border); }
+  .env:first-child { border-top: 0; }
+  .hide-sm { display: none; }
+  .main { border-left: 0; }
+  .dl { grid-template-columns: 76px minmax(0, 1fr); }
+  .dl dd > span:last-child:not(.mono) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tbl .chev { display: none; }
+  .tbl .st { white-space: normal; align-items: baseline; }
+  .tbl .st i { transform: translateY(-1px); }
+  .o-env { order: -2; } .o-first { order: -1; }
+  .stat { padding: 10px 12px 12px; }
+  .stat .v { font-size: 17px; margin-top: 2px; }
+  .tbl .name { white-space: nowrap; }
+  .tbl .sub { white-space: nowrap; }
+  .tbl th, .tbl td { padding-left: 12px; padding-right: 12px; }
+  .ph { padding-left: 12px; }
+  .rows > * { padding-left: 12px; padding-right: 12px; }
+  .pb { padding: 12px; }
+}
+@media (min-width: 901px) { .show-sm { display: none; } }
+</style>
+</head>
+<body>
+
+<!-- Icon set: one stroke weight, 24px grid -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-projects" viewBox="0 0 24 24"><path d="M12 3 3 7.5l9 4.5 9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></symbol>
+  <symbol id="i-servers" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+  <symbol id="i-backups" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9"/><path d="M10 13h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-chev-ud" viewBox="0 0 24 24"><path d="m8 15 4 4 4-4M8 9l4-4 4 4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-redeploy" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7"/><path d="m16.5 6.5 3 3"/></symbol>
+  <symbol id="i-building" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="1.5"/><path d="M9 7h1M14 7h1M9 11h1M14 11h1M10 21v-4h4v4"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.3 4.3 2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/><path d="M12 10v4M12 17h.01"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></symbol>
+  <symbol id="i-commit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><path d="M3 12h5.5M15.5 12H21"/></symbol>
+  <symbol id="i-user-check" viewBox="0 0 24 24"><circle cx="10" cy="8" r="4"/><path d="M3 20a7 7 0 0 1 11-5.7"/><path d="m16 18 2 2 4-4"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></symbol>
+  <symbol id="i-k" viewBox="0 0 24 24"><path d="M8 5v14M8 14l8-8M11 11.2 16.5 19"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></symbol>
+</svg>
+
+<!-- ================= APP SHELL ================= -->
+<div class="app" id="app">
+  <aside class="sidebar" aria-label="Main">
+    <button class="org" type="button" aria-label="Switch organization">
+      <span class="mark"><svg class="ic"><use href="#i-k"/></svg></span>
+      <span><span class="org-name" style="display:block">halden</span><span class="org-sub">Kubeify · 3 servers</span></span>
+      <svg class="ic"><use href="#i-chev-ud"/></svg>
+    </button>
+    <button class="search" type="button">
+      <svg class="ic"><use href="#i-search"/></svg>
+      <span>Search or jump to</span>
+      <span class="kbd" id="kbd">Ctrl K</span>
+    </button>
+    <nav class="nav">
+      <a href="#projects" data-nav="projects"><svg class="ic"><use href="#i-projects"/></svg>Projects<span class="count">4</span></a>
+      <a href="#servers" data-nav="servers"><svg class="ic"><use href="#i-servers"/></svg>Servers<span class="count">3</span></a>
+      <a href="#projects" data-nav="backups"><svg class="ic"><use href="#i-backups"/></svg>Backups</a>
+      <a href="#projects" data-nav="settings"><svg class="ic"><use href="#i-settings"/></svg>Settings</a>
+    </nav>
+    <div class="side-foot">
+      <a class="me" href="#signin">
+        <span class="avatar">AM</span>
+        <span><span class="me-name" style="display:block">Ade Mensah</span><span class="me-role">Maintainer</span></span>
+        <svg class="ic"><use href="#i-chev-ud"/></svg>
+      </a>
+    </div>
+  </aside>
+
+  <div class="main">
+
+    <!-- ========== 1. PROJECTS ========== -->
+    <section class="screen" data-screen="projects" data-nav-active="projects">
+      <header class="topbar">
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <nav class="crumbs" aria-label="Breadcrumb"><span aria-current="page">Projects</span></nav>
+        <div class="tb-right"><button class="btn btn-ghost btn-icon mobile-only" aria-label="Search"><svg class="ic"><use href="#i-search"/></svg></button></div>
+      </header>
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <h1>Projects</h1>
+            <div class="meta">4 projects in halden</div>
+          </div>
+          <div class="actions"><button class="btn btn-primary"><svg class="ic"><use href="#i-plus"/></svg>New project</button></div>
+        </div>
+
+        <div class="summary">
+          <div class="stat"><div class="l">Projects</div><div class="v">4</div><div class="s">8 environments</div></div>
+          <div class="stat"><div class="l">Resources</div><div class="v">24</div><div class="s">Across 3 servers</div></div>
+          <div class="stat"><div class="l">Healthy</div><div class="v">23 <small>of 24</small></div><div class="s">1 degraded in larchwood</div></div>
+          <div class="stat"><div class="l">Deploying</div><div class="v">1</div><div class="s">billing · production</div></div>
+          <div class="stat"><div class="l">Awaiting approval</div><div class="v">1</div><div class="s">larchwood · production</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="panel c8">
+            <div class="ph">
+              <div class="ph-text"><h2>All projects</h2><p>Sorted by recent activity</p></div>
+              <div class="pa"><label class="input" style="width:200px"><svg class="ic ic-sm"><use href="#i-search"/></svg><span class="sr">Filter projects</span><input placeholder="Filter projects"></label></div>
+            </div>
+            <table class="tbl">
+              <thead><tr><th>Project</th><th class="r hide-sm">Resources</th><th>Status</th><th class="hide-sm">Last deploy</th><th class="chev"></th></tr></thead>
+              <tbody>
+                <tr data-go="project">
+                  <td><div class="name">larchwood</div><div class="sub">production, staging, preview-482</div></td>
+                  <td class="r hide-sm">12</td>
+                  <td><span class="st warn"><i></i><span><b>Degraded</b><span class="t2">, 1 of 5 in production</span></span></span></td>
+                  <td class="hide-sm t2 nowrap">42 min ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">billing</div><div class="sub">production, staging</div></td>
+                  <td class="r hide-sm">4</td>
+                  <td><span class="st info"><i></i><span>Deploying to production</span></span></td>
+                  <td class="hide-sm t2 nowrap">In progress</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">harbor-api</div><div class="sub">production, staging</div></td>
+                  <td class="r hide-sm">6</td>
+                  <td><span class="st"><i></i><span>Healthy, 6 of 6</span></span></td>
+                  <td class="hide-sm t2 nowrap">2 h ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">atlas-docs</div><div class="sub">production</div></td>
+                  <td class="r hide-sm">2</td>
+                  <td><span class="st"><i></i><span>Healthy, 2 of 2</span></span></td>
+                  <td class="hide-sm t2 nowrap">3 days ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel c4">
+            <div class="ph">
+              <div class="ph-text"><h2>Needs attention</h2><p>3 items across 2 projects</p></div>
+            </div>
+            <div class="rows">
+              <a class="att" href="#project">
+                <svg class="ic warn"><use href="#i-warn"/></svg>
+                <div><div class="att-title">worker is degraded</div><div class="att-sub">larchwood · production · 1 of 2 healthy</div></div>
+                <svg class="ic go"><use href="#i-chev-r"/></svg>
+              </a>
+              <a class="att" href="#project">
+                <svg class="ic acc"><use href="#i-user-check"/></svg>
+                <div><div class="att-title">Deploy api 4.12.1 awaits approval</div><div class="att-sub">larchwood · production · mira, 7 min ago</div></div>
+                <svg class="ic go"><use href="#i-chev-r"/></svg>
+              </a>
+              <a class="att" href="#deploy">
+                <span class="spin" style="margin-top:3px;margin-right:2px;margin-left:2px"></span>
+                <div><div class="att-title">Deploy in progress</div><div class="att-sub">billing · production · started 2 min ago</div></div>
+                <svg class="ic go"><use href="#i-chev-r"/></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 2. PROJECT OVERVIEW ========== -->
+    <section class="screen" data-screen="project" data-nav-active="projects" hidden>
+      <header class="topbar">
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects">Projects</a><span class="sep">/</span><span aria-current="page">larchwood</span></nav>
+        <div class="tb-right"><button class="btn btn-ghost btn-icon mobile-only" aria-label="Search"><svg class="ic"><use href="#i-search"/></svg></button></div>
+      </header>
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <h1>larchwood</h1>
+            <div class="meta"><span class="mono">halden/larchwood</span><span>3 environments</span><span>Owner: tomasz</span></div>
+          </div>
+          <div class="actions"><button class="btn btn-primary"><svg class="ic"><use href="#i-plus"/></svg>New resource</button></div>
+        </div>
+
+        <div class="summary">
+          <div class="stat"><div class="l">Resources</div><div class="v">12</div><div class="s">3 environments</div></div>
+          <div class="stat"><div class="l">Healthy</div><div class="v">11 <small>of 12</small></div><div class="s">Across all environments</div></div>
+          <div class="stat"><div class="l">Degraded</div><div class="v warn">1</div><div class="s">worker · production</div></div>
+          <div class="stat"><div class="l">Deploying</div><div class="v">1</div><div class="s">preview-482</div></div>
+          <div class="stat"><div class="l">Awaiting approval</div><div class="v">1</div><div class="s">api · production</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="panel c12 o-env">
+            <div class="ph">
+              <div class="ph-text"><h2>Environments</h2><p>Select one to see its resources</p></div>
+              <div class="pa"><button class="btn btn-ghost btn-sm"><svg class="ic ic-sm"><use href="#i-plus"/></svg>Add environment</button></div>
+            </div>
+            <div class="envs" role="list">
+              <div class="env" role="listitem" aria-current="true">
+                <div class="env-name">production <span class="tag"><svg class="ic"><use href="#i-lock"/></svg>Protected</span></div>
+                <span class="st warn"><i></i><span><b>Degraded</b><span class="t2">, 1 of 5 resources</span></span></span>
+                <div class="env-meta">5 resources · last deploy 42 min ago</div>
+              </div>
+              <div class="env" role="listitem">
+                <div class="env-name">staging</div>
+                <span class="st"><i></i><span>Healthy, 5 of 5 resources</span></span>
+                <div class="env-meta">5 resources · last deploy 41 min ago</div>
+              </div>
+              <div class="env" role="listitem">
+                <div class="env-name">preview-482</div>
+                <span class="st info"><i></i><span>Deploying from pull request #482</span></span>
+                <div class="env-meta">2 resources · expires when #482 closes</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel c8">
+            <div class="ph">
+              <div class="ph-text"><h2>Production resources</h2><p>5 resources · 1 degraded</p></div>
+              <div class="pa desktop-only"><label class="input" style="width:180px"><svg class="ic ic-sm"><use href="#i-search"/></svg><span class="sr">Filter resources</span><input placeholder="Filter"></label></div>
+            </div>
+            <table class="tbl">
+              <thead><tr><th>Name</th><th class="hide-sm">Type</th><th>Status</th><th class="hide-sm">Deployed</th><th class="chev"></th></tr></thead>
+              <tbody>
+                <tr data-go="resource">
+                  <td><div class="name">api</div><div class="sub show-sm">App · 42 min ago</div></td>
+                  <td class="hide-sm t2">App</td>
+                  <td><span class="st"><i></i>Running, 3 of 3 healthy</span></td>
+                  <td class="hide-sm t2">42 min ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">web</div><div class="sub show-sm">App · 3 h ago</div></td>
+                  <td class="hide-sm t2">App</td>
+                  <td><span class="st"><i></i>Running, 2 of 2 healthy</span></td>
+                  <td class="hide-sm t2">3 h ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">worker</div><div class="sub show-sm">App · 42 min ago</div></td>
+                  <td class="hide-sm t2">App</td>
+                  <td><span class="st warn"><i></i><span><b>Degraded</b><span class="t2">, 1 of 2 healthy</span></span></span></td>
+                  <td class="hide-sm t2">42 min ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">postgres</div><div class="sub show-sm">Database · 14 days ago</div></td>
+                  <td class="hide-sm t2">Database</td>
+                  <td><span class="st"><i></i>Running, primary + 1 replica</span></td>
+                  <td class="hide-sm t2">14 days ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">nightly-report</div><div class="sub show-sm">Cron job</div></td>
+                  <td class="hide-sm t2">Cron job</td>
+                  <td><span class="st idle"><i></i>Idle, next run 02:00 UTC</span></td>
+                  <td class="hide-sm t2">6 days ago</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel fill c4 o-first">
+              <div class="ph">
+                <div class="ph-text"><h2>Pending approval</h2><p>Production is protected</p></div>
+                <div class="pa"><a class="btn btn-ghost btn-sm" href="#deploy">Details</a></div>
+              </div>
+              <div class="pb">
+                <div class="approval-title">Deploy api 4.12.1 to production</div>
+                <div class="t2" style="font-size:12px;margin-top:2px">Requested by mira · 7 min ago</div>
+                <div class="diff" aria-label="Variable changes">
+                  <div><span>WORKER_CONCURRENCY</span><span><span class="old">4</span> → <span class="new">8</span></span></div>
+                  <div><span>DATABASE_POOL_SIZE</span><span><span class="old">10</span> → <span class="new">20</span></span></div>
+                </div>
+                <div class="need"><svg class="ic ic-sm"><use href="#i-user-check"/></svg>Needs 1 approval from a Maintainer</div>
+                <div class="btn-row push"><button class="btn">Reject</button><button class="btn" style="font-weight:600"><svg class="ic"><use href="#i-check"/></svg>Approve</button></div>
+              </div>
+            </div>
+
+          <div class="panel c12">
+              <div class="ph">
+                <div class="ph-text"><h2>Activity</h2><p>Deploys, approvals and changes</p></div>
+                <div class="pa"><button class="btn btn-ghost btn-sm">View all</button></div>
+              </div>
+              <div class="rows feed-lead">
+                <div class="group-label">Today</div>
+                <div class="feed-item"><span class="dot"></span><span class="what"><b>mira</b> requested a deploy of api to production</span><span class="time">14:21</span><span class="ctx hide-sm">production</span></div>
+                <div class="feed-item"><span class="dot warn"></span><span class="what"><b>worker</b> marked degraded</span><span class="time">13:58</span><span class="ctx hide-sm">production</span></div>
+                <div class="feed-item"><span class="dot ok"></span><span class="what"><b>tomasz</b> deployed api 4.12.1 to staging</span><span class="time">13:40</span><span class="ctx hide-sm">staging</span></div>
+                <div class="feed-item"><span class="dot"></span><span class="what"><b>ade</b> changed 2 variables on api in staging</span><span class="time">13:31</span><span class="ctx hide-sm">staging</span></div>
+                <div class="group-label">Yesterday</div>
+                <div class="feed-item"><span class="dot err"></span><span class="what"><b>lin</b>’s deploy of web 2.8.1 to production failed at build</span><span class="time">18:12</span><span class="ctx hide-sm">production</span></div>
+                <div class="feed-item"><span class="dot ok"></span><span class="what"><b>postgres</b> backup restored into staging and verified</span><span class="time">02:14</span><span class="ctx hide-sm">staging</span></div>
+              </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 3. RESOURCE (api) ========== -->
+    <section class="screen" data-screen="resource" data-nav-active="projects" hidden>
+      <header class="topbar">
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects" class="hide-sm">Projects</a><span class="sep hide-sm">/</span><a href="#project">larchwood</a><span class="sep">/</span><a href="#project">production</a><span class="sep">/</span><span aria-current="page">api</span></nav>
+        <div class="tb-right"><button class="btn btn-ghost btn-icon mobile-only" aria-label="Search"><svg class="ic"><use href="#i-search"/></svg></button></div>
+      </header>
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <h1>api <span class="tag">App</span></h1>
+            <div class="meta"><span class="st"><i></i>Running, 3 of 3 healthy</span><span class="mono t2">ghcr.io/larchwood/api:4.12.1</span></div>
+          </div>
+          <div class="actions">
+            <button class="btn"><svg class="ic"><use href="#i-undo"/></svg>Roll back to #1481</button>
+            <button class="btn btn-primary"><svg class="ic"><use href="#i-redeploy"/></svg>Redeploy</button>
+          </div>
+        </div>
+
+        <nav class="tabs" aria-label="Resource">
+          <a href="#resource" aria-current="page">Overview</a>
+          <a href="#deploy">Deployments</a>
+          <a href="#resource">Logs</a>
+          <a href="#resource">Terminal</a>
+          <a href="#resource">Environment</a>
+          <a href="#resource">Domains</a>
+          <a href="#resource">Settings</a>
+        </nav>
+
+        <div class="notice" role="status">
+          <svg class="ic"><use href="#i-user-check"/></svg>
+          <span>A newer deploy, <b>#1483</b>, is waiting for approval. It changes 2 variables.</span>
+          <a class="btn btn-sm" href="#project">Review</a>
+        </div>
+
+        <div class="summary">
+          <div class="stat"><div class="l">Replicas</div><div class="v">3 <small>of 3 ready</small></div><div class="s">ams-1, ams-2</div></div>
+          <div class="stat"><div class="l">CPU</div><div class="v">38% <small>of 1.5 cores</small></div><div class="meter"><span style="width:38%"></span></div></div>
+          <div class="stat"><div class="l">Memory</div><div class="v">0.9 <small>of 1.5 GB</small></div><div class="meter"><span style="width:60%"></span></div></div>
+          <div class="stat"><div class="l">Restarts</div><div class="v">1</div><div class="s">api-7f9c4-r4j1d, 3 h ago</div></div>
+          <div class="stat"><div class="l">Health check</div><div class="v">Passing</div><div class="s">GET /healthz every 10 s</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="panel c8">
+            <div class="ph">
+              <div class="ph-text"><h2>Current deploy</h2><p>#1482 by tomasz · 42 min ago</p></div>
+              <div class="pa"><a class="btn btn-ghost btn-sm" href="#deploy">View log</a></div>
+            </div>
+            <div class="pb">
+              <dl class="dl">
+                <dt>Image</dt><dd><span class="mono">ghcr.io/larchwood/api:4.12.1</span><button class="copy" aria-label="Copy image"><svg class="ic ic-sm"><use href="#i-copy"/></svg></button></dd>
+                <dt>Commit</dt><dd><span class="mono t2">9c1e4b2</span><span>Cache tenant lookups for 30 s</span></dd>
+                <dt>Duration</dt><dd class="num">3m 53s</dd>
+              </dl>
+              <div class="stages" aria-label="Deploy stages">
+                <div class="stagebar">
+                  <span style="flex:2" title="Queued 0:02"></span>
+                  <span style="flex:108" title="Build 1:48"></span>
+                  <span style="flex:21" title="Push 0:21"></span>
+                  <span style="flex:72" title="Roll out 1:12"></span>
+                  <span style="flex:30" title="Healthy 0:30"></span>
+                </div>
+                <div class="stage-legend">
+                  <div><b>0:02</b>Queued</div>
+                  <div><b>1:48</b>Build</div>
+                  <div><b>0:21</b>Push</div>
+                  <div><b>1:12</b>Roll out</div>
+                  <div><b>0:30</b>Healthy</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel c4">
+            <div class="ph">
+              <div class="ph-text"><h2>Endpoints</h2><p>1 public, 1 internal</p></div>
+              <div class="pa"><a class="btn btn-ghost btn-sm" href="#resource">Domains</a></div>
+            </div>
+            <div class="pb">
+              <dl class="dl" style="grid-template-columns:72px minmax(0,1fr)">
+                <dt>Public</dt><dd><a class="link" href="#resource" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">api.larchwood.example</a><svg class="ic ic-sm t3"><use href="#i-ext"/></svg></dd>
+                <dt>Internal</dt><dd><span class="mono">http://api.production.internal:8080</span><button class="copy" aria-label="Copy internal URL"><svg class="ic ic-sm"><use href="#i-copy"/></svg></button></dd>
+                <dt>Health</dt><dd><span class="mono">GET /healthz</span><span class="t3">· 10 s</span></dd>
+              </dl>
+            </div>
+          </div>
+
+          <div class="panel c8">
+            <div class="ph">
+              <div class="ph-text"><h2>Replicas</h2><p>3 of 3 ready on 2 servers</p></div>
+              <div class="pa"><a class="btn btn-ghost btn-sm" href="#resource">Logs</a></div>
+            </div>
+            <table class="tbl compact">
+              <thead><tr><th>Replica</th><th class="hide-sm">Server</th><th>Status</th><th class="r hide-sm">Restarts</th><th class="r">Memory</th></tr></thead>
+              <tbody>
+                <tr><td class="mono nowrap">api-7f9c4-2xk8q<div class="sub show-sm" style="font-family:var(--sans)">ams-1 · 0 restarts</div></td><td class="hide-sm">ams-1</td><td><span class="st"><i></i>Ready</span></td><td class="r hide-sm">0</td><td class="r">312 MB</td></tr>
+                <tr><td class="mono nowrap">api-7f9c4-9wmtn<div class="sub show-sm" style="font-family:var(--sans)">ams-2 · 0 restarts</div></td><td class="hide-sm">ams-2</td><td><span class="st"><i></i>Ready</span></td><td class="r hide-sm">0</td><td class="r">298 MB</td></tr>
+                <tr><td class="mono nowrap">api-7f9c4-r4j1d<div class="sub show-sm" style="font-family:var(--sans)">ams-2 · 1 restarts</div></td><td class="hide-sm">ams-2</td><td><span class="st"><i></i>Ready</span></td><td class="r hide-sm">1</td><td class="r">305 MB</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel c4">
+            <div class="ph">
+              <div class="ph-text"><h2>Recent deploys</h2><p>Last 3 of 1,482</p></div>
+              <div class="pa"><a class="btn btn-ghost btn-sm" href="#deploy">All</a></div>
+            </div>
+            <div class="rows">
+              <div class="feed-item"><span class="dot ok"></span><span class="what"><b>#1482</b> <span class="t2">4.12.1 · tomasz</span></span><span class="time">Live</span></div>
+              <div class="feed-item"><span class="dot"></span><span class="what"><b>#1481</b> <span class="t2">4.12.0 · ade</span></span><span class="time">Yesterday</span></div>
+              <div class="feed-item"><span class="dot"></span><span class="what"><b>#1480</b> <span class="t2">4.11.3 · lin</span></span><span class="time">3 days ago</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 4. DEPLOY LOG ========== -->
+    <section class="screen" data-screen="deploy" data-nav-active="projects" hidden>
+      <header class="topbar">
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <nav class="crumbs" aria-label="Breadcrumb"><a href="#projects" class="hide-sm">Projects</a><span class="sep hide-sm">/</span><a href="#project" class="hide-sm">larchwood</a><span class="sep hide-sm">/</span><a href="#project">production</a><span class="sep">/</span><a href="#resource">api</a><span class="sep">/</span><span aria-current="page">Deploy #1483</span></nav>
+        <div class="tb-right"><button class="btn btn-ghost btn-icon mobile-only" aria-label="Search"><svg class="ic"><use href="#i-search"/></svg></button></div>
+      </header>
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <h1>Deploy #1483</h1>
+            <div class="meta">
+              <span class="st info"><i></i>Building, 1m 14s elapsed</span>
+              <span>by mira</span>
+              <span><span class="mono t2">3f8a2c1</span> Batch tenant cache invalidation</span>
+            </div>
+          </div>
+          <div class="actions"><button class="btn"><svg class="ic"><use href="#i-x"/></svg>Cancel deploy</button></div>
+        </div>
+
+        <div class="summary">
+          <div class="stat stage-cell done"><div class="l"><svg class="ic"><use href="#i-check"/></svg>Queued</div><div class="v">0:02</div><div class="s">Runner ams-1</div></div>
+          <div class="stat stage-cell run"><div class="l"><span class="spin"></span>Build</div><div class="v">1:12</div><div class="s">Step 13 of 15 · cache 11 of 13</div></div>
+          <div class="stat stage-cell wait"><div class="l"><svg class="ic t3"><use href="#i-circle"/></svg>Push</div><div class="v">—</div><div class="s">ghcr.io/larchwood/api</div></div>
+          <div class="stat stage-cell wait"><div class="l"><svg class="ic t3"><use href="#i-pause"/></svg>Roll out</div><div class="v">—</div><div class="s">Waits for 1 approval</div></div>
+          <div class="stat stage-cell wait"><div class="l"><svg class="ic t3"><use href="#i-circle"/></svg>Healthy</div><div class="v">—</div><div class="s">GET /healthz, 3 replicas</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="panel c12">
+            <div class="ph">
+              <div class="ph-text"><h2>Build log</h2><p>41 lines · 1 warning</p></div>
+              <div class="pa">
+                <label class="input desktop-only" style="width:220px"><svg class="ic ic-sm"><use href="#i-search"/></svg><span class="sr">Search log</span><input placeholder="Search log" value="tenant"></label>
+                <span class="t3 desktop-only num" style="font-size:12px;margin-right:4px">3 matches</span>
+                <button class="switch" role="switch" aria-checked="true" id="follow"><span class="track"></span>Follow</button>
+                <button class="btn btn-ghost btn-icon btn-sm" aria-label="Download log"><svg class="ic"><use href="#i-download"/></svg></button>
+              </div>
+            </div>
+            <div class="log" id="log" role="log" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 5. SERVERS ========== -->
+    <section class="screen" data-screen="servers" data-nav-active="servers" hidden>
+      <header class="topbar">
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <nav class="crumbs" aria-label="Breadcrumb"><span aria-current="page">Servers</span></nav>
+        <div class="tb-right"><button class="btn btn-ghost btn-icon mobile-only" aria-label="Search"><svg class="ic"><use href="#i-search"/></svg></button></div>
+      </header>
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <h1>Servers</h1>
+            <div class="meta">3 servers in 2 locations</div>
+          </div>
+          <div class="actions"><button class="btn btn-primary"><svg class="ic"><use href="#i-plus"/></svg>Add server</button></div>
+        </div>
+
+        <div class="summary">
+          <div class="stat"><div class="l">Servers</div><div class="v">3</div><div class="s">ams-1, ams-2, fra-1</div></div>
+          <div class="stat"><div class="l">Healthy</div><div class="v">2 <small>of 3</small></div><div class="s">1 warning on fra-1</div></div>
+          <div class="stat"><div class="l">Workloads</div><div class="v">29</div><div class="s">From 4 projects</div></div>
+          <div class="stat"><div class="l">Average CPU</div><div class="v">30%</div><div class="s">Last 15 minutes</div></div>
+          <div class="stat"><div class="l">Updates</div><div class="v">2</div><div class="s">fra-1</div></div>
+        </div>
+
+        <div class="grid">
+          <div class="panel c12">
+            <div class="ph">
+              <div class="ph-text"><h2>All servers</h2><p>Usage over the last 15 minutes</p></div>
+              <div class="pa desktop-only"><label class="input" style="width:200px"><svg class="ic ic-sm"><use href="#i-search"/></svg><span class="sr">Filter servers</span><input placeholder="Filter servers"></label></div>
+            </div>
+            <table class="tbl">
+              <thead><tr><th>Server</th><th>Status</th><th class="hide-sm">CPU</th><th class="hide-sm">Memory</th><th>Disk</th><th class="hide-sm">Docker</th><th class="r hide-sm">Workloads</th><th class="chev"></th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><div class="name">ams-1</div><div class="sub"><span class="mono">10.20.0.11</span> · 4 vCPU · 8 GB</div></td>
+                  <td><span class="st"><i></i>Healthy</span></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:31%"></span></div><span class="n">31%</span></div></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:58%"></span></div><span class="n">58%</span></div></td>
+                  <td><div class="mcell"><div class="meter"><span style="width:41%"></span></div><span class="n">41%</span></div></td>
+                  <td class="hide-sm mono t2">29.9.3</td>
+                  <td class="r hide-sm">14</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">ams-2</div><div class="sub"><span class="mono">10.20.0.12</span> · 4 vCPU · 8 GB</div></td>
+                  <td><span class="st"><i></i>Healthy</span></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:47%"></span></div><span class="n">47%</span></div></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:71%"></span></div><span class="n">71%</span></div></td>
+                  <td><div class="mcell"><div class="meter"><span style="width:63%"></span></div><span class="n">63%</span></div></td>
+                  <td class="hide-sm mono t2">29.9.3</td>
+                  <td class="r hide-sm">11</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+                <tr>
+                  <td><div class="name">fra-1</div><div class="sub"><span class="mono">10.30.0.21</span> · 2 vCPU · 4 GB</div></td>
+                  <td><span class="st warn"><i></i><b>Disk 88% full</b></span></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:12%"></span></div><span class="n">12%</span></div></td>
+                  <td class="hide-sm"><div class="mcell"><div class="meter"><span style="width:34%"></span></div><span class="n">34%</span></div></td>
+                  <td><div class="mcell warn"><div class="meter warn"><span style="width:88%"></span></div><span class="n">88%</span></div></td>
+                  <td class="hide-sm mono t2">29.9.1</td>
+                  <td class="r hide-sm">4</td>
+                  <td class="chev"><svg class="ic"><use href="#i-chev-r"/></svg></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel c6">
+            <div class="ph">
+              <div class="ph-text"><h2>fra-1 disk</h2><p>70.4 of 80 GB used · 9.6 GB free</p></div>
+              <div class="pa"><button class="btn btn-sm">Prune unused images</button></div>
+            </div>
+            <table class="tbl compact">
+              <thead><tr><th>Usage</th><th class="r">Size</th><th class="r">Share</th></tr></thead>
+              <tbody>
+                <tr><td>Docker images <span class="t3">· 31 unused</span></td><td class="r">38.2 GB</td><td class="r t2">54%</td></tr>
+                <tr><td>Volumes</td><td class="r">19.5 GB</td><td class="r t2">28%</td></tr>
+                <tr><td>Build cache</td><td class="r">8.1 GB</td><td class="r t2">11%</td></tr>
+                <tr><td>System</td><td class="r">4.6 GB</td><td class="r t2">7%</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel fill c6">
+            <div class="ph">
+              <div class="ph-text"><h2>Updates</h2><p>2 available on fra-1</p></div>
+              <div class="pa"><button class="btn btn-sm">Review updates</button></div>
+            </div>
+            <table class="tbl compact">
+              <thead><tr><th>Package</th><th>Installed</th><th>Available</th><th class="hide-sm">Kind</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">docker-ce</td><td class="mono t2">29.9.1</td><td class="mono">29.9.3</td><td class="hide-sm t2">Bug fixes</td></tr>
+                <tr><td class="mono">openssl</td><td class="mono t2">3.5.1-1</td><td class="mono">3.5.1-1+deb13u1</td><td class="hide-sm"><span class="st warn"><i></i><b>Security</b></span></td></tr>
+              </tbody>
+            </table>
+            <div class="pf">ams-1 and ams-2 are up to date · checked 20 min ago</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- ========== 6. SIGN IN ========== -->
+<section class="screen signin" data-screen="signin" hidden>
+  <div class="signin-inner">
+    <div class="signin-brand"><span class="mark"><svg class="ic"><use href="#i-k"/></svg></span>Kubeify</div>
+    <div class="panel">
+      <div class="ph">
+        <div class="ph-text"><h2 style="font-size:14px">Sign in</h2><p>to kubeify.halden.dev</p></div>
+      </div>
+      <form class="pb" onsubmit="return false">
+        <button class="btn" type="button"><svg class="ic"><use href="#i-github"/></svg>Continue with GitHub</button>
+        <button class="btn" type="button"><svg class="ic"><use href="#i-building"/></svg>Continue with SSO</button>
+        <div class="or">or</div>
+        <div class="field"><label for="em">Email</label><input id="em" type="email" autocomplete="username" placeholder="you@company.com"></div>
+        <div class="field"><label for="pw">Password <a class="link" href="#signin" style="font-weight:400;font-size:12px">Forgot password?</a></label><input id="pw" type="password" autocomplete="current-password"></div>
+        <button class="btn btn-primary" type="submit" style="margin-top:4px">Sign in</button>
+      </form>
+      <div class="pf" style="justify-content:center;padding:12px 16px">
+        <button class="btn btn-ghost" type="button" style="width:auto;height:28px"><svg class="ic"><use href="#i-key"/></svg>Sign in with a passkey</button>
+      </div>
+    </div>
+    <p class="signin-foot">No account? Ask an admin of your organization for an invite.</p>
+  </div>
+</section>
+
+<!-- Prototype controls (not part of the product) -->
+<div class="proto" role="toolbar" aria-label="Prototype screens">
+  <button data-s="projects">Projects</button>
+  <button data-s="project">Project</button>
+  <button data-s="resource">Resource</button>
+  <button data-s="deploy">Deploy log</button>
+  <button data-s="servers">Servers</button>
+  <button data-s="signin">Sign in</button>
+  <span class="sep"></span>
+  <button id="theme" aria-label="Toggle theme"><svg class="ic" style="vertical-align:-3px"><use href="#i-moon"/></svg></button>
+</div>
+
+<script>
+// ----- Build log -----
+(function () {
+  var L = [
+    ['00:00.0', '#0 building with "kubeify" instance using docker-container driver', 'dim'],
+    ['00:00.1', '#1 [internal] load build definition from Dockerfile'],
+    ['00:00.1', '#1 transferring dockerfile: 1.42kB done', 'dim'],
+    ['00:00.1', '#1 <span class="ok">DONE 0.0s</span>'],
+    ['00:00.2', '#2 [internal] load metadata for docker.io/library/rust:1.88-slim-bookworm'],
+    ['00:00.2', '#3 [internal] load metadata for gcr.io/distroless/cc-debian12:nonroot'],
+    ['00:00.8', '#2 <span class="ok">DONE 0.6s</span>'],
+    ['00:00.9', '#3 <span class="ok">DONE 0.7s</span>'],
+    ['00:00.9', '#4 [internal] load .dockerignore'],
+    ['00:00.9', '#4 transferring context: 214B done', 'dim'],
+    ['00:01.0', '#4 <span class="ok">DONE 0.0s</span>'],
+    ['00:01.0', '#5 [builder 1/7] FROM docker.io/library/rust:1.88-slim-bookworm@sha256:3f1c07a9…'],
+    ['00:01.0', '#5 CACHED', 'dim'],
+    ['00:01.0', '#6 [stage-1 1/3] FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9a2e44d1…'],
+    ['00:01.0', '#6 CACHED', 'dim'],
+    ['00:01.1', '#7 [internal] load build context'],
+    ['00:01.3', '#7 transferring context: 2.31MB 0.1s done', 'dim'],
+    ['00:01.3', '#7 <span class="ok">DONE 0.2s</span>'],
+    ['00:01.3', '#8 [builder 2/7] RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends pkg-config libssl-dev'],
+    ['00:01.3', '#8 CACHED', 'dim'],
+    ['00:01.3', '#9 [builder 3/7] WORKDIR /app'],
+    ['00:01.3', '#9 CACHED', 'dim'],
+    ['00:01.3', '#10 [builder 4/7] COPY Cargo.toml Cargo.lock ./'],
+    ['00:01.3', '#10 CACHED', 'dim'],
+    ['00:01.4', '#11 [builder 5/7] RUN --mount=type=cache,target=/usr/local/cargo/registry cargo fetch --locked'],
+    ['00:01.4', '#11 CACHED', 'dim'],
+    ['00:01.4', '#12 [builder 6/7] COPY src ./src'],
+    ['00:01.6', '#12 <span class="ok">DONE 0.1s</span>'],
+    ['00:01.6', '#13 [builder 7/7] RUN --mount=type=cache,target=/app/target cargo build --release --locked'],
+    ['00:02.1', '#13 0.412    Compiling api v4.12.1 (/app)'],
+    ['00:19.8', '#13 18.20 warning: unused import: `std::time::Instant`', 'w'],
+    ['00:19.8', '#13 18.20   --&gt; src/<mark>tenant</mark>/cache.rs:4:5', 'w'],
+    ['00:19.8', '#13 18.20    |', 'w'],
+    ['00:19.8', '#13 18.20 4  | use std::time::Instant;', 'w'],
+    ['00:19.8', '#13 18.20    |     ^^^^^^^^^^^^^^^^^^', 'w'],
+    ['00:19.8', '#13 18.20    = note: `#[warn(unused_imports)]` on by default', 'w'],
+    ['00:41.5', '#13 39.93    Compiling api::<mark>tenant</mark>::invalidate (batch, 64 keys per flush)', 'dim'],
+    ['01:02.7', '#13 61.06 warning: `api` (bin "api") generated 1 warning', 'w'],
+    ['01:08.9', '#13 67.31    Linking api (release, lto = "thin")', 'dim'],
+    ['01:13.0', '#13 71.44    Optimizing <mark>tenant</mark> lookup tables', 'dim'],
+    ['01:14.2', '#13 72.61    Building [=======================&gt; ] 412/418: api(bin)', 'cur']
+  ];
+  var el = document.getElementById('log');
+  el.innerHTML = L.map(function (l, i) {
+    return '<div class="ln ' + (l[2] === 'w' ? 'w' : l[2] === 'cur' ? 'cur' : '') + '"><span class="no">' + (i + 1) + '</span><span class="ts">' + l[0] + '</span><span class="m' + (l[2] === 'dim' ? ' dim' : '') + '">' + l[1] + '</span></div>';
+  }).join('');
+})();
+
+// ----- Screen + theme switching -----
+(function () {
+  var root = document.documentElement;
+  var screens = document.querySelectorAll('.screen');
+  var app = document.getElementById('app');
+  if (/[?&]shot=1/.test(location.search)) document.body.classList.add('shot');
+
+  function show(name) {
+    var found = false;
+    screens.forEach(function (s) {
+      var on = s.dataset.screen === name;
+      s.hidden = !on;
+      if (on) found = true;
+    });
+    if (!found) return show('projects');
+    app.hidden = name === 'signin';
+    var active = (document.querySelector('[data-screen="' + name + '"]') || {}).dataset || {};
+    document.querySelectorAll('.nav a').forEach(function (a) {
+      if (a.dataset.nav === active.navActive) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('.proto [data-s]').forEach(function (b) {
+      b.setAttribute('aria-pressed', b.dataset.s === name ? 'true' : 'false');
+    });
+    window.scrollTo(0, 0);
+  }
+  function route() {
+    var parts = location.hash.slice(1).split('/');
+    if (parts[1] === 'light' || parts[1] === 'dark') root.setAttribute('data-theme', parts[1]);
+    show(parts[0] || 'projects');
+  }
+  window.addEventListener('hashchange', route);
+  route();
+
+  document.querySelectorAll('.proto [data-s]').forEach(function (b) {
+    b.addEventListener('click', function () { location.hash = b.dataset.s; });
+  });
+  document.querySelectorAll('[data-go]').forEach(function (r) {
+    r.addEventListener('click', function () { location.hash = r.dataset.go; });
+  });
+  document.getElementById('theme').addEventListener('click', function () {
+    var cur = root.getAttribute('data-theme') ||
+      (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    var next = cur === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('k-theme', next); } catch (e) {}
+  });
+  var f = document.getElementById('follow');
+  f.addEventListener('click', function () {
+    f.setAttribute('aria-checked', f.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+  });
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) document.getElementById('kbd').textContent = '⌘K';
+  document.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); document.querySelector('.search').focus(); }
+  });
+})();
+</script>
+</body>
+</html>
