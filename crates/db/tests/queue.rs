@@ -17,6 +17,7 @@ use kubeify_db::queue::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Work {
@@ -683,21 +684,30 @@ async fn graceful_shutdown_finishes_quick_jobs_and_releases_slow_ones() {
     let db = db().await;
     let queue = JobQueue::new(db.pool.clone());
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    // Fires once shutdown has begun (deterministic instead of racing a sleep
+    // against the grace period).
+    let shutting_down: Arc<std::sync::OnceLock<CancellationToken>> = Arc::default();
 
     let mut registry = JobRegistry::new();
+    let sd = shutting_down.clone();
     registry
         .register_fn(move |job: Work, ctx: JobContext| {
             let started_tx = started_tx.clone();
+            let sd = sd.clone();
             async move {
                 let _ = started_tx.send(job.n);
-                let work = if job.n == 0 {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_secs(60)
-                };
+                if job.n == 0 {
+                    // Quick job: finishes shortly after shutdown starts,
+                    // well within the grace period.
+                    if let Some(token) = sd.get() {
+                        token.cancelled().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Ok(());
+                }
                 tokio::select! {
                     () = ctx.cancelled() => Err(JobError::Cancelled),
-                    () = tokio::time::sleep(work) => Ok(()),
+                    () = tokio::time::sleep(Duration::from_secs(60)) => Ok(()),
                 }
             }
         })
@@ -712,9 +722,15 @@ async fn graceful_shutdown_finishes_quick_jobs_and_releases_slow_ones() {
         .await
         .unwrap()
         .id();
-    let worker = Worker::new(queue.clone(), registry, fast_config("w"))
-        .unwrap()
-        .spawn();
+    let mut cfg = fast_config("w");
+    cfg.shutdown_grace = Duration::from_secs(2);
+    let worker = Worker::new(queue.clone(), registry, cfg).unwrap();
+    // Set before any job can run, so the quick job always waits for it.
+    let worker = {
+        let handle = worker.spawn();
+        let _ = shutting_down.set(handle.shutdown_token());
+        handle
+    };
     let mut started = vec![
         started_rx.recv().await.unwrap(),
         started_rx.recv().await.unwrap(),
@@ -837,4 +853,328 @@ async fn registry_and_config_validation() {
     let mut bad = fast_config("");
     bad.concurrency = 1;
     assert!(Worker::new(queue, registry, bad).is_err());
+}
+
+/// A retryable failure racing a cancel request (the request lands after the
+/// handler returned but before the worker records the retry) must not put
+/// the job back in the queue. Deterministic: the handler itself requests the
+/// cancellation silently (no NOTIFY), so the worker never observes it before
+/// recording the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_racing_a_cancel_request_ends_cancelled() {
+    let db = db().await;
+    let queue = JobQueue::new(db.pool.clone());
+    let runs = Arc::new(Mutex::new(0_u32));
+    let mut registry = JobRegistry::new();
+    let (pool, r) = (db.pool.clone(), runs.clone());
+    registry
+        .register_fn(move |_job: Work, ctx: JobContext| {
+            let (pool, r) = (pool.clone(), r.clone());
+            async move {
+                *r.lock().unwrap() += 1;
+                request_cancel_silently(&pool, ctx.id()).await;
+                Err(JobError::retryable("transient"))
+            }
+        })
+        .unwrap();
+    let mut cfg = fast_config("w");
+    // Heartbeats too slow to observe the request first.
+    cfg.lease_duration = Duration::from_secs(60);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+    let worker = Worker::new(queue.clone(), registry, cfg).unwrap().spawn();
+    let id = queue
+        .enqueue(&Work { n: 1 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id();
+    let done = wait_for_state(&queue, id, JobState::Cancelled, T).await;
+    assert!(done.finished_at.is_some());
+    assert_eq!(done.attempts, 1);
+    assert_eq!(done.last_error.as_deref(), Some("transient"));
+    assert!(done.locked_by.is_none());
+    // Never claimed again.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(*runs.lock().unwrap(), 1);
+    worker.shutdown().await;
+}
+
+/// Same race on the shutdown path: a job released on shutdown whose
+/// cancellation was requested ends `cancelled`, not `queued`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_on_shutdown_of_a_cancel_requested_job_ends_cancelled() {
+    let db = db().await;
+    let queue = JobQueue::new(db.pool.clone());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let mut registry = JobRegistry::new();
+    let pool = db.pool.clone();
+    registry
+        .register_fn(move |_job: Work, ctx: JobContext| {
+            let (pool, started_tx) = (pool.clone(), started_tx.clone());
+            async move {
+                request_cancel_silently(&pool, ctx.id()).await;
+                let _ = started_tx.send(());
+                ctx.cancelled().await;
+                assert_eq!(ctx.cancel_reason(), Some(CancelReason::Shutdown));
+                Err(JobError::Cancelled)
+            }
+        })
+        .unwrap();
+    let mut cfg = fast_config("w");
+    cfg.lease_duration = Duration::from_secs(60);
+    cfg.heartbeat_interval = Duration::from_secs(30);
+    let worker = Worker::new(queue.clone(), registry, cfg).unwrap().spawn();
+    let id = queue
+        .enqueue(&Work { n: 1 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id();
+    started_rx.recv().await.unwrap();
+    worker.shutdown().await;
+    let job = queue.get(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+    assert!(job.finished_at.is_some());
+}
+
+/// A queued row carrying a cancellation request (only possible through
+/// older code or manual edits) is never claimed, and the reaper finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_job_with_cancel_request_is_never_claimed() {
+    let db = db().await;
+    let queue = JobQueue::new(db.pool.clone());
+    let id = queue
+        .enqueue(&Work { n: 1 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id();
+    sqlx::query("UPDATE jobs SET cancel_requested_at = now() WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let runs = Arc::new(Mutex::new(0_u32));
+    let mut registry = JobRegistry::new();
+    let r = runs.clone();
+    registry
+        .register_fn(move |_job: Work, _ctx: JobContext| {
+            let r = r.clone();
+            async move {
+                *r.lock().unwrap() += 1;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(queue.clone(), registry, fast_config("w"))
+        .unwrap()
+        .spawn();
+    let job = wait_for_state(&queue, id, JobState::Cancelled, T).await;
+    assert!(job.finished_at.is_some());
+    assert_eq!(*runs.lock().unwrap(), 0);
+    worker.shutdown().await;
+}
+
+/// Tracks concurrently running handlers.
+#[derive(Default)]
+struct Overlap {
+    active: u32,
+    max: u32,
+}
+
+/// Creates a login role allowed to use the queue tables and returns a pool
+/// connected as it (so the test can lock exactly that client out).
+async fn pool_as_new_role(
+    db: &kubeify_db::testing::TestDatabase,
+    max: u32,
+) -> (sqlx::PgPool, String) {
+    let role = format!("worker_{}", uuid::Uuid::now_v7().simple());
+    for stmt in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA public TO {role}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let opts = (*db.pool.connect_options())
+        .clone()
+        .username(&role)
+        .password("pw");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max)
+        // Generous: handlers in these tests hold the whole pool for a while.
+        .acquire_timeout(Duration::from_secs(15))
+        .connect_with(opts)
+        .await
+        .unwrap();
+    (pool, role)
+}
+
+/// The worker cannot reach the database for longer than the lease: the
+/// handler is stopped with `LeaseLost` before another worker reclaims the
+/// job, so the two never run it concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_database_stops_the_handler_before_its_lease_expires() {
+    let db = db().await;
+    let (cut_off_pool, role) = pool_as_new_role(&db, 5).await;
+    let overlap: Arc<Mutex<Overlap>> = Arc::default();
+    let (reason_tx, mut reason_rx) = mpsc::unbounded_channel();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+
+    let mut registry = JobRegistry::new();
+    let o = overlap.clone();
+    registry
+        .register_fn(move |_job: Work, ctx: JobContext| {
+            let (o, reason_tx, started_tx) = (o.clone(), reason_tx.clone(), started_tx.clone());
+            async move {
+                {
+                    let mut o = o.lock().unwrap();
+                    o.active += 1;
+                    o.max = o.max.max(o.active);
+                }
+                let _ = started_tx.send(ctx.attempt());
+                let res = if ctx.attempt() == 1 {
+                    ctx.cancelled().await;
+                    let _ = reason_tx.send(ctx.cancel_reason());
+                    Err(JobError::Cancelled)
+                } else {
+                    Ok(())
+                };
+                o.lock().unwrap().active -= 1;
+                res
+            }
+        })
+        .unwrap();
+
+    let id = JobQueue::new(db.pool.clone())
+        .enqueue(&Work { n: 1 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id();
+    let stranded = Worker::new(
+        JobQueue::new(cut_off_pool.clone()),
+        registry.clone(),
+        fast_config("stranded"),
+    )
+    .unwrap()
+    .spawn();
+    assert_eq!(started_rx.recv().await, Some(1));
+
+    // Database outage for this worker: no new connections, existing ones
+    // killed.
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER ROLE {role} NOLOGIN")))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1")
+        .bind(&role)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let cut_at = Instant::now();
+
+    // lease 2s, heartbeat 400ms: the handler is stopped within ~1.6s of the
+    // last successful heartbeat.
+    let reason = tokio::time::timeout(Duration::from_secs(5), reason_rx.recv())
+        .await
+        .expect("handler was not stopped although its lease could not be renewed");
+    assert_eq!(reason, Some(Some(CancelReason::LeaseLost)));
+    assert!(
+        cut_at.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        cut_at.elapsed()
+    );
+
+    // A healthy worker recovers the job once the lease expired.
+    let rescuer = Worker::new(
+        JobQueue::new(db.pool.clone()),
+        registry,
+        fast_config("rescuer"),
+    )
+    .unwrap()
+    .spawn();
+    assert_eq!(started_rx.recv().await, Some(2));
+    let done = wait_for_state(&JobQueue::new(db.pool.clone()), id, JobState::Succeeded, T).await;
+    assert_eq!(done.attempts, 2);
+    assert_eq!(overlap.lock().unwrap().max, 1, "the job ran twice at once");
+
+    rescuer.shutdown().await;
+    stranded.abort();
+    cut_off_pool.close().await;
+}
+
+/// Handlers that hold every connection of the main pool longer than the
+/// lease do not starve heartbeats (they use a reserved connection), so the
+/// job is not reclaimed and runs exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_exhaustion_does_not_starve_heartbeats() {
+    let db = db().await;
+    // One connection is the worker's LISTEN connection; the handler takes
+    // the other two.
+    let (small, _role) = pool_as_new_role(&db, 3).await;
+    let queue = JobQueue::new(small.clone());
+    let cancelled = Arc::new(Mutex::new(None));
+    let runs = Arc::new(Mutex::new(0_u32));
+    let (held_tx, mut held_rx) = mpsc::unbounded_channel();
+
+    let mut registry = JobRegistry::new();
+    let (p, c, r) = (small.clone(), cancelled.clone(), runs.clone());
+    registry
+        .register_fn(move |_job: Work, ctx: JobContext| {
+            let (p, c, r, held_tx) = (p.clone(), c.clone(), r.clone(), held_tx.clone());
+            async move {
+                *r.lock().unwrap() += 1;
+                // Hold the rest of the pool for twice the lease.
+                let a = p.acquire().await.unwrap();
+                let b = p.acquire().await.unwrap();
+                let _ = held_tx.send(());
+                tokio::select! {
+                    () = ctx.cancelled() => *c.lock().unwrap() = Some(ctx.cancel_reason()),
+                    () = tokio::time::sleep(Duration::from_secs(4)) => {}
+                }
+                drop((a, b));
+                ctx.check_cancelled()
+            }
+        })
+        .unwrap();
+    let id = queue
+        .enqueue(&Work { n: 1 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id();
+    let worker = Worker::new(queue.clone(), registry, fast_config("w"))
+        .unwrap()
+        .spawn();
+    held_rx.recv().await.unwrap();
+    let held_at = Instant::now();
+    // A second worker that would steal the job if the lease lapsed.
+    let observer = Worker::new(
+        JobQueue::new(db.pool.clone()),
+        {
+            let mut reg = JobRegistry::new();
+            let r = runs.clone();
+            reg.register_fn(move |_job: Work, _ctx: JobContext| {
+                let r = r.clone();
+                async move {
+                    *r.lock().unwrap() += 1;
+                    Ok(())
+                }
+            })
+            .unwrap();
+            reg
+        },
+        fast_config("observer"),
+    )
+    .unwrap()
+    .spawn();
+
+    let done = wait_for_state(&JobQueue::new(db.pool.clone()), id, JobState::Succeeded, T).await;
+    assert!(
+        held_at.elapsed() >= Duration::from_secs(3),
+        "pool was not held"
+    );
+    assert_eq!(*cancelled.lock().unwrap(), None, "handler was cancelled");
+    assert_eq!(done.attempts, 1);
+    assert_eq!(*runs.lock().unwrap(), 1);
+    worker.shutdown().await;
+    observer.shutdown().await;
 }

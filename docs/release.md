@@ -18,8 +18,15 @@ tag is pushed. Nothing is signed or published from a developer machine.
 Channels: `vX.Y.Z` is **stable** and becomes the GitHub "latest" release.
 `vX.Y.Z-alpha.N`, `-beta.N` and `-rc.N` are **beta** and are marked as
 pre-releases. The moving `stable`/`beta` image tags move only after the GitHub
-Release has been created. Kubeify itself always deploys by digest, never by
-those tags.
+Release has been created, and only when the release is newer than every
+existing release on its channel (`cargo xtask channel-head`): a backport such
+as 1.2.5 after 1.3.0 is published normally but moves neither "latest" nor
+`stable`. Kubeify itself always deploys by digest, never by those tags.
+
+No release job restores a cache (Rust build cache or Docker layer cache).
+Caches can be written by other workflows, and these jobs build what gets
+signed and published or hold the minisign key / an OIDC token, so every
+release build starts from a clean runner.
 
 ## Pipeline
 
@@ -36,6 +43,8 @@ those tags.
    - `--remap-path-prefix`
    - `SOURCE_DATE_EPOCH` = commit time
    - fat LTO, one codegen unit, stripped
+   - `panic = "unwind"` (required: `kubeify-server` isolates panicking HTTP
+     and job handlers; it refuses to compile with `panic = "abort"`)
    - `KUBEIFY_RELEASE_PUBKEY` from `deploy/release/minisign.pub` and
      `KUBEIFY_REQUIRE_RELEASE_KEY=1`, so the build **fails** if the key is
      missing
@@ -57,7 +66,8 @@ those tags.
      published.
    - cosign `sign-blob` signs the release files, then `SHA256SUMS` is written
      and signed.
-   - The GitHub Release is created and the `stable`/`beta` image tags move.
+   - The GitHub Release is created and, if it is the newest on its channel,
+     marked "latest" (stable only) and the `stable`/`beta` image tags move.
 
 ## One-time setup (repository owner)
 

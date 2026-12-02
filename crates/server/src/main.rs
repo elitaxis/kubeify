@@ -183,8 +183,13 @@ async fn serve(config: Config, instance_id: kubeify_core::InstanceId) -> ExitCod
             return ExitCode::FAILURE;
         }
     };
-    running.run_until(shutdown_signal()).await;
-    ExitCode::SUCCESS
+    match running.run_until(shutdown_signal()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "exiting after an unclean shutdown");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn migrate(config: &Config) -> ExitCode {

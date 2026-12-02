@@ -207,7 +207,7 @@
           "jobs"
         ],
         "summary": "Streams a job's state and progress over a WebSocket.",
-        "description": "Messages are JSON `JobStreamMessage` objects (see that schema). Closes\nafter the job reaches a terminal state.",
+        "description": "Messages are JSON `JobStreamMessage` objects (see that schema). Closes\nafter the job reaches a terminal state. Browser handshakes must come from\nthe panel's own origin (`server.public_base_url` or the `Host` the\nrequest was sent to); other `Origin`s get `403`.",
         "operationId": "jobEvents",
         "parameters": [
           {
@@ -224,6 +224,16 @@
         "responses": {
           "101": {
             "description": "Switching to the WebSocket protocol; messages are `JobStreamMessage` JSON text frames."
+          },
+          "403": {
+            "description": "Cross-origin WebSocket handshake.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "404": {
             "description": "No such job.",

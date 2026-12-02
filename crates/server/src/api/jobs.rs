@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use kubeify_core::error::ValidationFailure;
 use kubeify_core::error::Validator;
 use kubeify_core::{Error as CoreError, JobId};
@@ -26,6 +26,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiJson, ApiPath, Problem};
+use crate::http::origin;
 use crate::jobs::DemoJob;
 use crate::state::AppState;
 
@@ -328,7 +329,9 @@ pub async fn cancel_job(
 /// Streams a job's state and progress over a WebSocket.
 ///
 /// Messages are JSON `JobStreamMessage` objects (see that schema). Closes
-/// after the job reaches a terminal state.
+/// after the job reaches a terminal state. Browser handshakes must come from
+/// the panel's own origin (`server.public_base_url` or the `Host` the
+/// request was sent to); other `Origin`s get `403`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}/events",
@@ -337,6 +340,7 @@ pub async fn cancel_job(
     params(("id" = Uuid, Path, description = "Job ID")),
     responses(
         (status = 101, description = "Switching to the WebSocket protocol; messages are `JobStreamMessage` JSON text frames."),
+        (status = 403, description = "Cross-origin WebSocket handshake.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such job.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Malformed job ID.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -344,9 +348,16 @@ pub async fn cancel_job(
 pub async fn job_events(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
+    headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let id = JobId::from_uuid(id);
+    if !origin::allowed(&headers, state.config.server.public_base_url.as_deref()) {
+        return Err(ApiError::new(
+            kubeify_core::ErrorCode::PermissionDenied,
+            "WebSocket connections are only accepted from the Kubeify dashboard's own origin.",
+        ));
+    }
     let ws = ws.map_err(|r| ApiError::http(r.status(), Some(r.body_text())))?;
     // 404 before upgrading.
     let _ = load(&state, id).await?;

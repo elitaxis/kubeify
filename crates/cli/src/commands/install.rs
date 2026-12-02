@@ -63,14 +63,18 @@ pub struct Settings {
     pub registry: Option<String>,
     /// Release download base.
     pub download_url: String,
+    /// IPv4 CIDR of the internal Docker network.
+    pub internal_subnet: String,
 }
 
 impl Settings {
-    /// Resolves settings.
+    /// Resolves settings. `existing_subnet` is the subnet of an existing
+    /// internal network (so an install that predates recording it keeps it).
     pub fn resolve(
         args: &InstallArgs,
         previous: Option<&InstallState>,
         detected_host: Option<String>,
+        existing_subnet: Option<String>,
     ) -> Result<Self> {
         let host = args
             .host
@@ -95,7 +99,17 @@ impl Settings {
         if port == 0 {
             return Err(Error::Invalid("--port must be between 1 and 65535".into()));
         }
+        let internal_subnet = match args
+            .internal_subnet
+            .clone()
+            .or_else(|| previous.and_then(|p| p.internal_subnet.clone()))
+            .or(existing_subnet)
+        {
+            Some(s) => parse_internal_subnet(&s)?,
+            None => stack::DEFAULT_INTERNAL_SUBNET.to_owned(),
+        };
         Ok(Self {
+            internal_subnet,
             port,
             bind: args
                 .bind
@@ -114,6 +128,20 @@ impl Settings {
                 .or_else(|| previous.map(|p| p.download_url.clone()))
                 .unwrap_or_else(|| trust::OFFICIAL_DOWNLOAD_URL.to_owned()),
         })
+    }
+
+    /// The stack configuration for these settings.
+    #[must_use]
+    pub fn stack_config(&self, prefix: &str, layout: &Layout, version: &Version) -> StackConfig {
+        StackConfig {
+            prefix: prefix.to_owned(),
+            layout: layout.clone(),
+            bind: self.bind,
+            port: self.port,
+            public_url: self.dashboard_url(),
+            version: version.to_string(),
+            internal_subnet: self.internal_subnet.clone(),
+        }
     }
 
     /// `https://host:port`.
@@ -150,6 +178,22 @@ impl Settings {
             IpAddr::V4(v4) => format!("https://{v4}:{}", self.port),
         }
     }
+}
+
+/// Validates `--internal-subnet`: a private IPv4 CIDR between /16 and /28,
+/// returned in canonical form (host bits cleared).
+fn parse_internal_subnet(s: &str) -> Result<String> {
+    let net: ipnet::Ipv4Net = s.trim().parse().map_err(|_| {
+        Error::Invalid(format!(
+            "--internal-subnet: '{s}' is not an IPv4 CIDR such as 10.213.37.0/24"
+        ))
+    })?;
+    if !net.network().is_private() || !(16..=28).contains(&net.prefix_len()) {
+        return Err(Error::Invalid(format!(
+            "--internal-subnet: '{s}' must be a private (RFC 1918) range between /16 and /28"
+        )));
+    }
+    Ok(net.trunc().to_string())
 }
 
 /// Checks the dashboard end to end through Traefik: TLS with the bootstrap
@@ -284,14 +328,29 @@ pub async fn check_secret_consistency(
 /// Refuses downgrades, too-old upgrade paths and Postgres major changes.
 pub fn check_compatibility(previous: Option<&InstallState>, manifest: &Manifest) -> Result<()> {
     let Some(prev) = previous else { return Ok(()) };
-    // An interrupted first install has no data worth protecting from a
-    // version change, but an installed one does.
+    // Only an interrupted *first* install (nothing was ever fully installed)
+    // has no data worth protecting from a version change. After a failed
+    // upgrade the database may already use the newer schema, so the newest
+    // version ever started is the floor.
+    let failed_first_install = prev.status != Status::Installed && prev.previous_version.is_none();
     let installed = prev.previous_version.as_ref().unwrap_or(&prev.version);
-    if prev.status == Status::Installed && prev.version > manifest.version {
+    let newest = prev
+        .previous_version
+        .as_ref()
+        .map_or(&prev.version, |p| p.max(&prev.version));
+    if !failed_first_install && *newest > manifest.version {
+        let what = if prev.status == Status::Installed {
+            format!("Kubeify {} is installed", prev.version)
+        } else {
+            format!(
+                "an upgrade to Kubeify {} was started (and did not finish)",
+                prev.version
+            )
+        };
         return Err(Error::Conflict(format!(
-            "Kubeify {} is installed; this installer is {}. Downgrades are not supported \
-             (the database may already use a newer schema). Use kubeify {} or newer",
-            prev.version, manifest.version, prev.version
+            "{what}; this installer is {}. Downgrades are not supported \
+             (the database may already use a newer schema). Use kubeify {newest} or newer",
+            manifest.version
         )));
     }
     if *installed < manifest.min_compatible_version {
@@ -312,6 +371,36 @@ pub fn check_compatibility(previous: Option<&InstallState>, manifest: &Manifest)
         )));
     }
     Ok(())
+}
+
+/// Whether a re-run has nothing to do: the containers match (`plan_noop`)
+/// and nothing that lives outside them changed either — the recorded
+/// settings, and the bootstrap certificate (names from `--san`/`--host`,
+/// upcoming expiry).
+fn is_up_to_date(
+    previous: Option<&InstallState>,
+    settings: &Settings,
+    version: &Version,
+    plan_noop: bool,
+    cert_sans: &[String],
+    now: OffsetDateTime,
+) -> bool {
+    plan_noop
+        && previous.is_some_and(|p| {
+            p.status == Status::Installed
+                && p.version == *version
+                && p.port == settings.port
+                && p.bind == settings.bind
+                && p.host == settings.host
+                && p.extra_sans == settings.extra_sans
+                && p.registry == settings.registry
+                && p.internal_subnet.as_deref() == Some(settings.internal_subnet.as_str())
+                && p.download_url == settings.download_url
+                && p.dashboard_url == settings.dashboard_url()
+                && p.tls
+                    .as_ref()
+                    .is_some_and(|t| t.reusable_for(cert_sans, now))
+        })
 }
 
 fn version() -> Result<Version> {
@@ -394,10 +483,16 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
     // 3. Manifest.
     let s = STEPS[2];
     ui::step(3, total, s);
+    let existing_subnet = engine
+        .network(&stack::Names::new(&prefix).internal_network())
+        .await
+        .map_err(|e| Error::from(e).in_step(s))?
+        .and_then(|n| n.subnet);
     let settings = Settings::resolve(
         args,
         previous.as_ref(),
         host::primary_ip().map(|ip| ip.to_string()),
+        existing_subnet,
     )
     .map_err(|e| e.in_step(s))?;
     let dev_key = match &args.dev_trust_key {
@@ -446,14 +541,7 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         .map_err(|e| e.in_step(s))?;
     let images =
         Images::from_manifest(&manifest, settings.registry.as_deref()).map_err(|e| e.in_step(s))?;
-    let cfg = StackConfig {
-        prefix: prefix.clone(),
-        layout: layout.clone(),
-        bind: settings.bind,
-        port: settings.port,
-        public_url: settings.dashboard_url(),
-        version: manifest.version.to_string(),
-    };
+    let cfg = settings.stack_config(&prefix, layout, &manifest.version);
     let desired = stack::build(&cfg, &images);
     let plan = reconcile::plan(&engine, &desired)
         .await
@@ -497,12 +585,14 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         layout.base.display()
     ));
 
-    let up_to_date = plan.is_noop()
-        && previous.as_ref().is_some_and(|p| {
-            p.status == Status::Installed
-                && p.version == manifest.version
-                && p.port == settings.port
-        });
+    let up_to_date = is_up_to_date(
+        previous.as_ref(),
+        &settings,
+        &manifest.version,
+        plan.is_noop(),
+        &settings.cert_sans(host::hostname()),
+        now,
+    );
     if args.dry_run {
         ui::out("Dry run: nothing was changed.");
         return Ok(ExitCode::SUCCESS);
@@ -552,6 +642,7 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         host: settings.host.clone(),
         extra_sans: settings.extra_sans.clone(),
         registry: settings.registry.clone(),
+        internal_subnet: Some(settings.internal_subnet.clone()),
         download_url: settings.download_url.clone(),
         dashboard_url: settings.dashboard_url(),
         tls: previous.as_ref().and_then(|p| p.tls.clone()),
@@ -727,6 +818,7 @@ mod tests {
             bind: None,
             host: None,
             sans: vec![],
+            internal_subnet: None,
             registry: None,
             download_url: None,
             dev_trust_key: None,
@@ -747,6 +839,7 @@ mod tests {
             host: "kube.example".into(),
             extra_sans: vec!["a.example".into()],
             registry: Some("mirror.local".into()),
+            internal_subnet: Some("10.213.37.0/24".into()),
             download_url: "https://mirror.local/releases".into(),
             dashboard_url: "https://kube.example:9443".into(),
             tls: None,
@@ -758,34 +851,72 @@ mod tests {
 
     #[test]
     fn settings_prefer_flags_then_previous_then_defaults() {
-        let s = Settings::resolve(&args(), None, Some("203.0.113.7".into())).unwrap();
+        let s = Settings::resolve(&args(), None, Some("203.0.113.7".into()), None).unwrap();
         assert_eq!(s.port, 8443);
         assert_eq!(s.download_url, trust::OFFICIAL_DOWNLOAD_URL);
         assert_eq!(s.dashboard_url(), "https://203.0.113.7:8443");
 
         let prev = installed("1.0.0");
-        let s = Settings::resolve(&args(), Some(&prev), Some("203.0.113.7".into())).unwrap();
+        let s = Settings::resolve(&args(), Some(&prev), Some("203.0.113.7".into()), None).unwrap();
         assert_eq!((s.port, s.host.as_str()), (9443, "kube.example"));
         assert_eq!(s.registry.as_deref(), Some("mirror.local"));
 
         let mut a = args();
         a.port = Some(10443);
         a.sans = vec!["b.example".into()];
-        let s = Settings::resolve(&a, Some(&prev), None).unwrap();
+        let s = Settings::resolve(&a, Some(&prev), None, None).unwrap();
         assert_eq!(s.port, 10443);
         assert_eq!(s.extra_sans, vec!["a.example", "b.example"]);
 
         assert!(
-            Settings::resolve(&args(), None, None).is_err(),
+            Settings::resolve(&args(), None, None, None).is_err(),
             "no host detectable"
         );
+    }
+
+    #[test]
+    fn internal_subnet_flag_then_state_then_existing_network_then_default() {
+        let resolve = |flag: Option<&str>, prev: Option<&InstallState>, existing: Option<&str>| {
+            let mut a = args();
+            a.internal_subnet = flag.map(str::to_owned);
+            Settings::resolve(&a, prev, Some("h".into()), existing.map(str::to_owned))
+                .map(|s| s.internal_subnet)
+        };
+        assert_eq!(
+            resolve(None, None, None).unwrap(),
+            stack::DEFAULT_INTERNAL_SUBNET
+        );
+        assert_eq!(
+            resolve(None, None, Some("172.20.0.0/16")).unwrap(),
+            "172.20.0.0/16"
+        );
+        let mut prev = installed("1.0.0");
+        prev.internal_subnet = Some("10.1.2.0/24".into());
+        assert_eq!(
+            resolve(None, Some(&prev), Some("172.20.0.0/16")).unwrap(),
+            "10.1.2.0/24"
+        );
+        assert_eq!(
+            resolve(Some("192.168.77.9/24"), Some(&prev), None).unwrap(),
+            "192.168.77.0/24",
+            "canonical form"
+        );
+        for bad in [
+            "8.8.8.0/24",
+            "10.0.0.0/8",
+            "10.0.0.0/30",
+            "nope",
+            "fd00::/64",
+        ] {
+            assert!(resolve(Some(bad), None, None).is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn ipv6_urls_are_bracketed() {
         let mut a = args();
         a.host = Some("2001:db8::5".into());
-        let s = Settings::resolve(&a, None, None).unwrap();
+        let s = Settings::resolve(&a, None, None, None).unwrap();
         assert_eq!(s.dashboard_url(), "https://[2001:db8::5]:8443");
         assert!(s.cert_sans(Some("box".into())).contains(&"box".to_owned()));
     }
@@ -811,6 +942,92 @@ mod tests {
             check_compatibility(Some(&installed("1.1.0")), &m).is_err(),
             "pg major"
         );
+    }
+
+    #[test]
+    fn no_downgrade_after_a_failed_upgrade() {
+        let mut m = sample("1.2.0");
+        m.dependencies.get_mut(DEP_POSTGRES).unwrap().tag = "16.9-alpine".into();
+        m.min_compatible_version = "0.1.0".parse().unwrap();
+
+        // 1.1.0 installed, upgrade to 1.3.0 failed (schema may be 1.3's).
+        let mut failed_upgrade = installed("1.3.0");
+        failed_upgrade.status = Status::Failed;
+        failed_upgrade.previous_version = Some("1.1.0".parse().unwrap());
+        assert!(
+            check_compatibility(Some(&failed_upgrade), &m).is_err(),
+            "1.2.0 after a failed 1.1.0 -> 1.3.0 upgrade"
+        );
+        let mut back = sample("1.1.0");
+        back.dependencies = m.dependencies.clone();
+        assert!(
+            check_compatibility(Some(&failed_upgrade), &back).is_err(),
+            "back to the previous version"
+        );
+        let mut retry = sample("1.3.0");
+        retry.dependencies = m.dependencies.clone();
+        assert!(check_compatibility(Some(&failed_upgrade), &retry).is_ok());
+        failed_upgrade.status = Status::Installing;
+        assert!(check_compatibility(Some(&failed_upgrade), &m).is_err());
+
+        // A failed *first* install may switch versions freely.
+        let mut failed_first = installed("1.3.0");
+        failed_first.status = Status::Failed;
+        assert!(check_compatibility(Some(&failed_first), &m).is_ok());
+        failed_first.status = Status::Installing;
+        assert!(check_compatibility(Some(&failed_first), &m).is_ok());
+    }
+
+    #[test]
+    fn new_certificate_names_or_mirrors_are_not_up_to_date() {
+        let now = OffsetDateTime::now_utc();
+        let v: Version = "1.0.0".parse().unwrap();
+        let mut prev = installed("1.0.0");
+        let settings = Settings::resolve(&args(), Some(&prev), None, None).unwrap();
+        let sans = settings.cert_sans(Some("box".into()));
+        let cert = tls::generate(&sans, now).unwrap();
+        prev.tls = Some(cert.info.clone());
+        assert!(is_up_to_date(Some(&prev), &settings, &v, true, &sans, now));
+        assert!(!is_up_to_date(
+            Some(&prev),
+            &settings,
+            &v,
+            false,
+            &sans,
+            now
+        ));
+        assert!(!is_up_to_date(None, &settings, &v, true, &sans, now));
+
+        // `kubeify install --san new.example` on an otherwise current install.
+        let mut a = args();
+        a.sans = vec!["new.example".into()];
+        let with_san = Settings::resolve(&a, Some(&prev), None, None).unwrap();
+        let new_sans = with_san.cert_sans(Some("box".into()));
+        assert!(!is_up_to_date(
+            Some(&prev),
+            &with_san,
+            &v,
+            true,
+            &new_sans,
+            now
+        ));
+
+        // A new download URL is recorded too.
+        let mut a = args();
+        a.download_url = Some("https://other-mirror.example/releases".into());
+        let moved = Settings::resolve(&a, Some(&prev), None, None).unwrap();
+        assert!(!is_up_to_date(Some(&prev), &moved, &v, true, &sans, now));
+
+        // A certificate close to expiry is renewed.
+        let later = now + time::Duration::days(3650);
+        assert!(!is_up_to_date(
+            Some(&prev),
+            &settings,
+            &v,
+            true,
+            &sans,
+            later
+        ));
     }
 
     #[test]

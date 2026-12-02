@@ -44,6 +44,10 @@ pub enum ServerError {
     /// The worker could not be configured.
     #[error("cannot start the job worker: {0}")]
     Worker(#[source] DbError),
+    /// The HTTP server stopped on its own (not because of a shutdown
+    /// request); the process should exit non-zero so a supervisor notices.
+    #[error("the HTTP server stopped unexpectedly: {0}")]
+    HttpStopped(String),
     /// The listen address could not be bound.
     #[error("cannot listen on {addr}: {source}")]
     Bind {
@@ -217,21 +221,35 @@ impl RunningServer {
 
     /// Runs until `signal` resolves (or the shutdown token is cancelled,
     /// or the HTTP server stops on its own), then shuts down gracefully.
-    pub async fn run_until(mut self, signal: impl Future<Output = ()>) {
+    ///
+    /// Returns [`ServerError::HttpStopped`] when the HTTP server stopped on
+    /// its own (it still shuts everything else down gracefully first), so
+    /// the process can exit non-zero.
+    pub async fn run_until(mut self, signal: impl Future<Output = ()>) -> Result<(), ServerError> {
         let token = self.state.shutdown.clone();
+        let mut failure = None;
         tokio::select! {
             () = signal => {}
             () = token.cancelled() => {}
             res = &mut self.http => {
-                match res {
-                    Ok(Ok(())) => tracing::error!("HTTP server stopped unexpectedly"),
-                    Ok(Err(e)) => tracing::error!(error = %e, "HTTP server failed"),
-                    Err(e) => tracing::error!(error = %e, "HTTP server task failed"),
-                }
+                let why = match res {
+                    Ok(Ok(())) => "it exited without a shutdown request".to_owned(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(e) => format!("its task failed: {e}"),
+                };
+                tracing::error!(error = %why, "HTTP server stopped unexpectedly");
+                failure = Some(ServerError::HttpStopped(why));
                 self.http = tokio::spawn(async { Ok(()) });
             }
         }
         self.shutdown().await;
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Test hook: kills the HTTP server task as if it had failed.
+    #[doc(hidden)]
+    pub fn simulate_http_failure(&self) {
+        self.http.abort();
     }
 
     /// Gracefully stops everything (see module docs).

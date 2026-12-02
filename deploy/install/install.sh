@@ -12,6 +12,8 @@
 #   KUBEIFY_VERSION        release to install (default: latest; same as --version)
 #   KUBEIFY_DOWNLOAD_URL   mirror of https://github.com/elitaxis/kubeify/releases
 #   KUBEIFY_NO_COSIGN=1    skip cosign verification even if cosign is installed
+#   KUBEIFY_ALLOW_INSECURE_HTTP=1  permit a plain http:// mirror (default: https
+#                          only, plus file:// with curl)
 set -eu
 
 BASE_URL="${KUBEIFY_DOWNLOAD_URL:-https://github.com/elitaxis/kubeify/releases}"
@@ -86,10 +88,30 @@ else
 fi
 log "kubeify installer: version=$VERSION arch=$ARCH source=$BASE_URL"
 
+# The binary is checked against SHA256SUMS from the same source, so the
+# transport must be authenticated: https only (redirects included), unless
+# explicitly overridden for a trusted local mirror.
+case $BASE_URL in
+  https://* | file://*) ;;
+  http://*)
+    [ "${KUBEIFY_ALLOW_INSECURE_HTTP:-0}" = "1" ] \
+      || die "refusing plain http:// download URL $BASE_URL (use https://, or set KUBEIFY_ALLOW_INSECURE_HTTP=1 for a trusted mirror)"
+    log "warning: downloading over plain http (KUBEIFY_ALLOW_INSECURE_HTTP=1)"
+    ;;
+  *) die "unsupported download URL $BASE_URL (expected https://...)" ;;
+esac
+PROTO='=https,file'
+if [ "${KUBEIFY_ALLOW_INSECURE_HTTP:-0}" = "1" ]; then PROTO='=https,http,file'; fi
 if command -v curl >/dev/null 2>&1; then
-  fetch() { curl -fsSL --retry 3 --proto '=https,http,file' -o "$2" "$1"; }
+  fetch() { curl -fsSL --retry 3 --proto "$PROTO" --proto-redir "$PROTO" -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget -q -O "$2" "$1"; }
+  if [ "${KUBEIFY_ALLOW_INSECURE_HTTP:-0}" = "1" ]; then
+    fetch() { wget -q -O "$2" "$1"; }
+  elif wget --help 2>&1 | grep -q -- --https-only; then
+    fetch() { wget -q --https-only -O "$2" "$1"; }
+  else
+    die "this wget cannot refuse insecure redirects (no --https-only); install curl"
+  fi
 else
   die "neither curl nor wget is installed"
 fi

@@ -53,13 +53,73 @@ pub fn embedded() -> Embedded {
     }
 }
 
-/// True when `url` points at the official release location.
+/// True when `url` points at the official release location: the
+/// `elitaxis/kubeify` repository on GitHub, or any `kubeify.dev` host.
+///
+/// The URL is parsed and normalized the way the downloader sees it (scheme,
+/// host case, a trailing dot, `www.`, explicit ports, userinfo, empty `//`
+/// and `.`/`..` path segments, percent-encoding and path case — GitHub
+/// owner/repo names are case-insensitive), so spelling variants cannot
+/// slip past the development-build guard.
 #[must_use]
 pub fn is_official(url: &str) -> bool {
-    let u = url.trim().trim_end_matches('/').to_ascii_lowercase();
-    u.starts_with("https://github.com/elitaxis/kubeify")
-        || u.starts_with("http://github.com/elitaxis/kubeify")
-        || u.contains("get.kubeify.dev")
+    let Ok(uri) = url.trim().parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if !matches!(
+        uri.scheme_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("http" | "https")
+    ) {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
+    if host == "kubeify.dev" || host.ends_with(".kubeify.dev") {
+        return true;
+    }
+    if host != "github.com" && host != "www.github.com" {
+        return false;
+    }
+    let segments = normalized_segments(uri.path());
+    segments.len() >= 2 && segments[0] == "elitaxis" && segments[1] == "kubeify"
+}
+
+/// Lower-cased, percent-decoded path segments with empty, `.` and `..`
+/// segments resolved.
+fn normalized_segments(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in path.split('/') {
+        let seg = percent_decode(raw).to_ascii_lowercase();
+        match seg.as_str() {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Picks the verification key for a download from `download_url`.
@@ -150,8 +210,35 @@ mod tests {
 
     #[test]
     fn official_url_detection() {
-        assert!(is_official("https://github.com/elitaxis/kubeify/releases"));
-        assert!(is_official("https://get.kubeify.dev"));
-        assert!(!is_official("https://mirror.example.com/kubeify"));
+        for official in [
+            "https://github.com/elitaxis/kubeify/releases",
+            "https://get.kubeify.dev",
+            "http://github.com/elitaxis/kubeify",
+            "https://GitHub.com/Elitaxis/Kubeify/releases/",
+            "https://www.github.com/elitaxis/kubeify/releases",
+            "https://github.com:443/elitaxis/kubeify/releases",
+            "https://github.com.:443/elitaxis/kubeify/releases",
+            "https://github.com//elitaxis//kubeify/releases",
+            "https://github.com/./elitaxis/x/../kubeify/releases",
+            "https://github.com/elitaxis/%6bubeify/releases",
+            "https://user:pw@github.com/elitaxis/kubeify/releases",
+            "  https://github.com/elitaxis/kubeify  ",
+            "https://kubeify.dev/install",
+            "https://mirror.kubeify.dev/releases",
+        ] {
+            assert!(is_official(official), "{official}");
+        }
+        for other in [
+            "https://mirror.example.com/kubeify",
+            "https://github.com/elitaxis/kubeify-mirror/releases",
+            "https://github.com/someone/kubeify/releases",
+            "https://github.com.evil.example/elitaxis/kubeify",
+            "https://evil.example/github.com/elitaxis/kubeify",
+            "https://notkubeify.dev/releases",
+            "file:///tmp/mirror",
+            "not a url",
+        ] {
+            assert!(!is_official(other), "{other}");
+        }
     }
 }

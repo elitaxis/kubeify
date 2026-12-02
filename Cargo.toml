@@ -144,7 +144,12 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# Must stay "unwind": kubeify-server relies on unwinding to turn a panicking
+# HTTP handler into a 500 (CatchPanicLayer) and a panicking job handler into
+# a failed attempt (the queue worker), instead of killing the process and
+# every job and request in it. `panic` cannot be set per package, so every
+# release binary unwinds; kubeify-server refuses to compile with "abort".
+panic = "unwind"
 debug = false
 incremental = false
 

@@ -36,6 +36,10 @@ SQL queries are checked at compile time against the offline data committed in
 `.sqlx/`, so no database is needed to build. See
 [`docs/migrations.md`](docs/migrations.md) for adding migrations.
 
+Further reading: [architecture](docs/architecture.md),
+[install guide](docs/install.md), [security model](docs/security.md),
+[API conventions](docs/api.md), [releases](docs/release.md).
+
 ## License
 
 [MIT](LICENSE)

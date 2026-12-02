@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use kubeify_core::JobId;
-use sqlx::postgres::PgListener;
+use sqlx::PgPool;
+use sqlx::postgres::{PgListener, PgPoolOptions};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -26,8 +28,19 @@ pub struct WorkerConfig {
     pub poll_interval: Duration,
     /// Lease length; a job whose worker stops heartbeating for this long is
     /// recovered by other workers.
+    ///
+    /// The worker side enforces the same bound: once the last successful
+    /// heartbeat is older than `lease_duration - heartbeat_interval` (e.g.
+    /// the database is unreachable), the handler is cancelled with
+    /// [`CancelReason::LeaseLost`], aborted if it has not returned within
+    /// `cancel_grace`, and its result is discarded. Keep
+    /// `heartbeat_interval + cancel_grace` below `lease_duration` so a
+    /// stranded handler has stopped before another worker can reclaim the
+    /// job (the defaults do: 15 s + 10 s < 60 s).
     pub lease_duration: Duration,
-    /// Heartbeat period. Must be well below `lease_duration`.
+    /// Heartbeat period. Must be at most half of `lease_duration`.
+    /// Heartbeats use a reserved connection, so handlers that exhaust the
+    /// pool cannot starve them.
     pub heartbeat_interval: Duration,
     /// How often this worker looks for expired leases.
     pub reap_interval: Duration,
@@ -171,6 +184,7 @@ impl Worker {
             listening.clone(),
             listener_stop.clone(),
         )));
+        let heartbeat_pool = heartbeat_pool(self.queue.pool(), &self.config);
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut last_reap: Option<Instant> = None;
         let mut db_errors: u32 = 0;
@@ -200,6 +214,9 @@ impl Worker {
             let free = sem.available_permits();
             let mut claimed_any = false;
             if free > 0 {
+                // Leases are measured from before the claim was sent, so the
+                // worker's lease clock never runs behind the database's.
+                let claim_started = TokioInstant::now();
                 match self
                     .queue
                     .claim(&kinds, free, &self.config.name, self.config.lease_duration)
@@ -228,9 +245,11 @@ impl Worker {
                             lock(&inflight).insert(job.id, ctx.clone());
                             let exec = Execution {
                                 queue: self.queue.clone(),
+                                heartbeat_pool: heartbeat_pool.clone(),
                                 registry: self.registry.clone(),
                                 config: self.config.clone(),
                                 inflight: inflight.clone(),
+                                leased_at: claim_started,
                             };
                             let span = tracing::info_span!(
                                 "job",
@@ -273,6 +292,7 @@ impl Worker {
         self.drain(&mut tasks, &inflight).await;
         listener_stop.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut listener.0).await;
+        heartbeat_pool.close().await;
         tracing::info!(worker = %self.config.name, "job worker stopped");
     }
 
@@ -452,20 +472,40 @@ async fn resync(queue: &JobQueue, inflight: &InFlight, wake: &Notify) {
     }
 }
 
+/// A reserved, single-connection pool for heartbeats, separate from the
+/// main pool that handlers (and the claim loop) use. Connections open lazily
+/// and are re-established after failures.
+fn heartbeat_pool(main: &PgPool, config: &WorkerConfig) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(0)
+        .acquire_timeout(config.heartbeat_interval)
+        .idle_timeout(None)
+        .connect_lazy_with((*main.connect_options()).clone())
+}
+
 struct Execution {
     queue: JobQueue,
+    heartbeat_pool: PgPool,
     registry: Arc<JobRegistry>,
     config: WorkerConfig,
     inflight: InFlight,
+    /// When the lease was (at the latest) granted.
+    leased_at: TokioInstant,
 }
 
 impl Execution {
     async fn run(self, job: ClaimedJob, ctx: Arc<ContextInner>) {
+        let lease_lost = CancellationToken::new();
         let heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
-            self.queue.clone(),
+            self.heartbeat_pool.clone(),
             ctx.clone(),
-            self.config.heartbeat_interval,
-            self.config.lease_duration,
+            Heartbeat {
+                every: self.config.heartbeat_interval,
+                lease: self.config.lease_duration,
+                last_ok: self.leased_at,
+            },
+            lease_lost.clone(),
         )));
 
         let result = match self.registry.get(&job.kind) {
@@ -474,10 +514,34 @@ impl Execution {
                 // Run in its own task so a panicking handler fails the attempt
                 // instead of taking the worker down.
                 let mut handler_task = AbortOnDrop(tokio::spawn(fut));
-                match (&mut handler_task.0).await {
-                    Ok(r) => r,
-                    Err(e) if e.is_panic() => Err(JobError::retryable("job handler panicked")),
-                    Err(_) => Err(JobError::retryable("job handler task was aborted")),
+                let joined = tokio::select! {
+                    r = &mut handler_task.0 => Some(r),
+                    () = lease_lost.cancelled() => None,
+                };
+                // Lease lost: the handler's token has fired. Another worker
+                // may soon run the job, so a handler that ignores its token
+                // is aborted after `cancel_grace`.
+                let joined = match joined {
+                    Some(r) => Some(r),
+                    None => {
+                        match tokio::time::timeout(self.config.cancel_grace, &mut handler_task.0)
+                            .await
+                        {
+                            Ok(r) => Some(r),
+                            Err(_) => {
+                                tracing::error!(job_id = %job.id, "job handler ignored the lost lease; aborting it");
+                                handler_task.0.abort();
+                                None
+                            }
+                        }
+                    }
+                };
+                match joined {
+                    Some(Ok(r)) => r,
+                    Some(Err(e)) if e.is_panic() => {
+                        Err(JobError::retryable("job handler panicked"))
+                    }
+                    Some(Err(_)) | None => Err(JobError::retryable("job handler task was aborted")),
                 }
             }
             None => Err(JobError::permanent(format!(
@@ -489,6 +553,13 @@ impl Execution {
         lock(&self.inflight).remove(&job.id);
 
         let reason = ctx.reason.get().copied();
+        if lease_lost.is_cancelled() {
+            // The lease may already belong to another worker; never write
+            // with it (finish would also refuse a reclaimed lease, but the
+            // job may not have been reclaimed *yet*).
+            tracing::warn!(job_id = %job.id, "lease lost; discarding result");
+            return;
+        }
         let finish = match (result, reason) {
             (_, Some(CancelReason::LeaseLost)) => {
                 tracing::warn!(job_id = %job.id, "lease lost; discarding result");
@@ -544,20 +615,69 @@ impl Execution {
     }
 }
 
-async fn heartbeat_loop(queue: JobQueue, ctx: Arc<ContextInner>, every: Duration, lease: Duration) {
-    let mut interval = tokio::time::interval(every);
+/// Heartbeat timing for one job.
+struct Heartbeat {
+    every: Duration,
+    lease: Duration,
+    /// When the lease was last known to be extended (sent time of the last
+    /// successful heartbeat, or of the claim).
+    last_ok: TokioInstant,
+}
+
+/// Extends the lease every `every`, and observes cancellation requests.
+///
+/// If no heartbeat has succeeded for `lease - every` (database unreachable,
+/// pool trouble, ...), or the lease turns out to be gone, the job is
+/// cancelled with [`CancelReason::LeaseLost`] and `lost` fires: from that
+/// point the worker must assume another worker may run the job.
+async fn heartbeat_loop(
+    pool: PgPool,
+    ctx: Arc<ContextInner>,
+    mut hb: Heartbeat,
+    lost: CancellationToken,
+) {
+    let budget = hb.lease.saturating_sub(hb.every);
+    let give_up = |why: &str| {
+        tracing::warn!(job_id = %ctx.id, "{why}; stopping the job (lease lost)");
+        ctx.cancel(CancelReason::LeaseLost);
+        lost.cancel();
+    };
+    let mut interval = tokio::time::interval(hb.every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
     loop {
-        interval.tick().await;
-        match queue.heartbeat(ctx.id, ctx.lease_id, lease).await {
-            Ok(Some(true)) => ctx.cancel(CancelReason::Requested),
-            Ok(Some(false)) => {}
-            Ok(None) => {
-                ctx.cancel(CancelReason::LeaseLost);
+        let deadline = hb.last_ok + budget;
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = tokio::time::sleep_until(deadline) => {
+                give_up("no successful heartbeat within the lease");
                 return;
             }
-            Err(e) => tracing::warn!(job_id = %ctx.id, error = %e, "job heartbeat failed"),
+        }
+        let sent = TokioInstant::now();
+        let beat = JobQueue::heartbeat(&pool, ctx.id, ctx.lease_id, hb.lease);
+        match tokio::time::timeout_at(deadline, beat).await {
+            Ok(Ok(Some(cancel_requested))) => {
+                hb.last_ok = sent;
+                if cancel_requested {
+                    ctx.cancel(CancelReason::Requested);
+                }
+            }
+            Ok(Ok(None)) => {
+                give_up("the job's lease is no longer held by this worker");
+                return;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(job_id = %ctx.id, error = %e, "job heartbeat failed");
+                if TokioInstant::now() >= deadline {
+                    give_up("no successful heartbeat within the lease");
+                    return;
+                }
+            }
+            Err(_) => {
+                give_up("no successful heartbeat within the lease");
+                return;
+            }
         }
     }
 }

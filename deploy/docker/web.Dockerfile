@@ -29,7 +29,8 @@ ARG SOURCE_DATE_EPOCH=0
 # deterministic, but not distinguishable between commits).
 ARG KUBEIFY_GIT_COMMIT=
 ARG KUBEIFY_BUILD_ID=${KUBEIFY_GIT_COMMIT}
-RUN KUBEIFY_BUILD_ID="${KUBEIFY_BUILD_ID}" pnpm build
+RUN KUBEIFY_BUILD_ID="${KUBEIFY_BUILD_ID}" pnpm build \
+ && mkdir -p /empty-dir
 
 FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:8beef58914f2d015cc01f24e8b004761363b7613163049cb7b751eb475cfe5a7
 ARG VERSION=dev
@@ -41,8 +42,13 @@ LABEL org.opencontainers.image.title="kubeify-web" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${KUBEIFY_GIT_COMMIT}"
 WORKDIR /app
-COPY --from=build --chown=65532:65532 /app/web/.next/standalone ./
-COPY --from=build --chown=65532:65532 /app/web/.next/static ./.next/static
+# Application files are owned by root and read-only for the runtime user, so
+# a compromised process cannot modify the code it runs. Only Next.js' cache
+# directory is writable (the installer also mounts a tmpfs there and runs the
+# container with a read-only root filesystem).
+COPY --from=build /app/web/.next/standalone ./
+COPY --from=build /app/web/.next/static ./.next/static
+COPY --from=build --chown=65532:65532 /empty-dir ./.next/cache
 # (web/ has no public/ directory yet; copy it here when one is added.)
 ENV NODE_ENV=production \
     PORT=3000 \

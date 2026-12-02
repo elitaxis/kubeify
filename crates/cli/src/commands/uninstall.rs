@@ -38,10 +38,7 @@ async fn uninstall(
 ) -> Result<ExitCode> {
     let names = Names::new(prefix);
     let containers = docker.list_containers(&[(LABEL_INSTANCE, prefix)]).await?;
-    let networks: Vec<String> = stack::networks(prefix)
-        .into_iter()
-        .map(|n| n.name)
-        .collect();
+    let networks = stack::network_names(prefix);
     let volumes = vec![names.postgres_volume(), names.server_volume()];
     let mut existing_volumes = Vec::new();
     for v in &volumes {
