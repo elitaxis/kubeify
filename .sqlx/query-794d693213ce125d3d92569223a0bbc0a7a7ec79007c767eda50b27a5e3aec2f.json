@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE data_keys SET active = FALSE, retired_at = now()\n           WHERE org_id IS NOT DISTINCT FROM $1 AND active",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "794d693213ce125d3d92569223a0bbc0a7a7ec79007c767eda50b27a5e3aec2f"
+}

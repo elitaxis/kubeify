@@ -1,16 +1,19 @@
-//! Leader-only periodic maintenance (placeholder singleton for Phase 0).
+//! Leader-only periodic maintenance.
 //!
 //! Exactly one instance (the holder of the `maintenance` advisory-lock role)
 //! runs it: recover jobs whose worker died (`reap_expired`; workers also do
-//! this, so overlap is harmless) and delete finished jobs past retention.
-//! Both operations are idempotent, so a brief overlap after a network
-//! partition is safe.
+//! this, so overlap is harmless), delete finished jobs past retention,
+//! hard-delete soft-deleted projects/environments past their recovery
+//! window, purge expired sessions, sign-in ceremonies, emailed tokens and
+//! lockout counters, and purge audit entries past retention
+//! ([`crate::tenancy::purge_expired`]). Every operation is idempotent, so a
+//! brief overlap after a network partition is safe.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kubeify_db::Leadership;
 use kubeify_db::queue::JobQueue;
+use kubeify_db::{Leadership, PgPool};
 use tokio::time::MissedTickBehavior;
 
 use crate::metrics::Metrics;
@@ -21,6 +24,8 @@ pub const ROLE: &str = "maintenance";
 /// Inputs of the maintenance loop.
 #[derive(Debug, Clone)]
 pub struct Maintenance {
+    /// Connection pool.
+    pub pool: PgPool,
     /// Job queue.
     pub queue: JobQueue,
     /// Metrics.
@@ -81,6 +86,41 @@ impl Maintenance {
             Err(e) => {
                 self.metrics.maintenance_run("prune_finished", false);
                 tracing::warn!(error = %e, "pruning finished jobs failed");
+            }
+        }
+        match kubeify_db::auth::purge_expired(&self.pool).await {
+            Ok(r) => {
+                self.metrics.maintenance_run("purge_auth", true);
+                if r != kubeify_db::auth::AuthPurge::default() {
+                    tracing::info!(
+                        sessions = r.sessions,
+                        challenges = r.challenges,
+                        user_tokens = r.user_tokens,
+                        throttle = r.throttle,
+                        "purged expired sessions, sign-in ceremonies, emailed tokens and lockouts"
+                    );
+                }
+            }
+            Err(e) => {
+                self.metrics.maintenance_run("purge_auth", false);
+                tracing::warn!(error = %e, "purging expired authentication rows failed");
+            }
+        }
+        match crate::tenancy::purge_expired(&self.pool).await {
+            Ok(r) => {
+                self.metrics.maintenance_run("purge_expired", true);
+                if r != crate::tenancy::PurgeReport::default() {
+                    tracing::info!(
+                        projects = r.projects,
+                        environments = r.environments,
+                        audit_entries = r.audit_entries,
+                        "purged soft-deleted rows and expired audit entries"
+                    );
+                }
+            }
+            Err(e) => {
+                self.metrics.maintenance_run("purge_expired", false);
+                tracing::warn!(error = %e, "purging expired rows failed");
             }
         }
     }

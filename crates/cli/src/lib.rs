@@ -1,9 +1,10 @@
 //! Library behind the `kubeify` CLI.
 //!
-//! Phase 0 scope: a minimal installer that brings up the Kubeify control plane
-//! (bundled Postgres, `kubeify-server`, `kubeify-web`, Traefik) on one Docker
-//! host from a signed release manifest, plus `uninstall`, `status` and
-//! `version`.
+//! The installer brings up the Kubeify control plane (Postgres — bundled or
+//! external —, `kubeify-server`, `kubeify-web`, Traefik) on one Docker host
+//! from a signed release manifest, after a read-only preflight that can
+//! install missing prerequisites (asking first). Also `preflight`,
+//! `uninstall`, `status` and `version`.
 //!
 //! Layout:
 //! - [`manifest`] / [`trust`] / [`release`]: the signed release manifest, the
@@ -16,21 +17,31 @@
 //! - [`tls`] / [`traefik`]: bootstrap certificate and Traefik file-provider
 //!   configuration (decision D8).
 //! - [`state`] / [`host`]: persisted install state and host file helpers.
+//! - [`preflight`]: read-only host checks (facts behind a probe trait, pure
+//!   evaluation, the table); [`prereq`]: ask-before-install remedies behind
+//!   an executor trait; [`pgp`]: repository key fingerprint pinning.
+//! - [`secrets`]: the secrets master key and the one-time setup token;
+//!   [`extdb`]: `--database-url` probing and redaction.
 //! - [`commands`]: the subcommands.
 //!
-//! Later phases add `preflight`, `join`, `admin reset` and `restore` as new
-//! modules under [`commands`] and new variants of `cli::Command`.
+//! Later phases implement `join` (Phase 2), `admin reset` (with the auth
+//! schema) and `restore` (Phase 7).
 
 pub mod cli;
 pub mod commands;
 pub mod docker;
 pub mod error;
+pub mod extdb;
 pub mod host;
 pub mod logging;
 pub mod manifest;
+pub mod pgp;
+pub mod preflight;
+pub mod prereq;
 pub mod prompt;
 pub mod reconcile;
 pub mod release;
+pub mod secrets;
 pub mod stack;
 pub mod state;
 pub mod tls;

@@ -1,8 +1,9 @@
 # Installing Kubeify
 
-> Phase 0: the installer brings up the control plane on one Linux server that
-> already runs Docker. The full preflight (checking and installing Docker,
-> firewall, mesh, k3s, ask-before-install) arrives in Phase 1.
+> The installer checks the server first (preflight), offers to install what
+> is missing (Docker Engine, WireGuard tools, time sync) and asks before each
+> step, then brings up the control plane on this server. Adding more servers
+> (`join`), the firewall rules and the mesh arrive with the next phase.
 
 ## One-line install
 
@@ -16,9 +17,10 @@ GitHub URL above. Run as root (`| sudo sh` from a normal account).
 Pass flags to the installer after `sh -s --`:
 
 ```sh
-curl -fsSL <url> | sh -s -- --yes --port 9443
+curl -fsSL <url> | sh -s -- --yes --mode=k8s --mesh=wireguard --domain=example.com
+curl -fsSL <url> | sh -s -- --dry-run             # preflight and plan only
 curl -fsSL <url> | sh -s -- --version 0.2.0       # a specific release
-curl -fsSL <url> | sh -s -- uninstall             # any other kubeify subcommand
+curl -fsSL <url> | sh -s -- --uninstall           # or: uninstall, preflight, status, ...
 ```
 
 ### What `install.sh` does
@@ -36,41 +38,165 @@ The script is short POSIX `sh`; all logic lives in the `kubeify` binary.
 
 ### What `kubeify install` does
 
-1. Checks the server (Linux, root, architecture) and that Docker Engine is
-   running. If Docker is missing, it explains what to do and stops.
-2. Downloads this version's signed **release manifest**, then verifies its
+1. **Preflight** (read-only): checks the server and prints a table — see
+   [Preflight](#preflight). `kubeify preflight` runs the same checks alone.
+2. **Prerequisites**: for each missing item it explains what it is, why
+   Kubeify needs it and exactly what will be installed (packages, repository
+   URL, signing-key fingerprint), then asks `[y/N]` on the terminal
+   (`/dev/tty`, so it works with `curl | sh`). `--yes` answers yes;
+   `--dry-run` only prints. If you decline Docker, or something cannot be
+   installed automatically, the installer stops and prints the exact manual
+   steps. It never reboots, never upgrades or replaces an existing Docker, and
+   never touches containers it did not create.
+3. Downloads this version's signed **release manifest** and verifies its
    minisign signature with the public key built into the binary. The manifest
    pins every image by digest.
-3. Prints the plan: what it will create, replace or keep. With `--dry-run` it
-   stops here.
-4. Asks for confirmation (skipped with `--yes`), then:
+4. Prints the plan: containers to create, replace or keep, the database, the
+   secrets master key and setup token. With `--dry-run` it stops here.
+5. Asks for confirmation (skipped with `--yes`), then:
    - writes configuration, secrets and a bootstrap TLS certificate to
      `/etc/kubeify` (mode 0700, root only)
+   - creates the **secrets master key** on the first install (never again)
+   - issues a **one-time setup token** and stores only its hash
    - pulls the images **by digest**
    - starts the containers in order and waits until each one is ready
    - checks `https://localhost:<port>/api/v1/ready` and `/` through Traefik
-5. Prints the dashboard URL and the TLS certificate's SHA-256 fingerprint.
+6. Prints the dashboard URL, the TLS certificate's SHA-256 fingerprint and the
+   setup token. Open the URL, compare the fingerprint, and enter the token to
+   create the owner account. The token is shown once; it is not written to the
+   log.
 
-Everything is logged to `/var/log/kubeify/install.log`.
+Everything is logged to `/var/log/kubeify/install.log` (secrets excluded).
 
 If a step fails, the error names the step and nothing is deleted.
 `/etc/kubeify/install.json` records the failure. Run `kubeify install` again to
-continue; it repairs the partial install.
+continue; it repairs the partial install. Prerequisites installed before a
+failure stay installed.
+
+## Preflight
+
+```sh
+kubeify preflight                 # table; exit 0 ready, 1 blocked, 2 prerequisites missing
+kubeify preflight --json          # the report, the install plan and manual steps
+kubeify preflight --fix [--yes]   # install the missing prerequisites (asks first), check again
+kubeify preflight --mode=k8s --kubeconfig ~/.kube/config --database-url-file /root/db-url
+```
+
+Example on a fresh Debian 13 server (`+` = can be installed for you, `!` =
+warning, `✗` = blocks the install, `–` = not applicable):
+
+```text
+   Check             Found                              Required
+✓  Operating system  Debian GNU/Linux 13 (trixie)       Ubuntu 22.04/24.04, Debian 12/13,
+                                                        Rocky/AlmaLinux 9/10
+✓  CPU architecture  x86_64                             x86_64 or aarch64
+✓  Privileges        root                               root
+✓  Kernel            6.12.57+deb13-amd64                5.4 or newer
+✓  Service manager   systemd                            systemd
+✓  cgroups           v2 (unified)                       v2
+✓  CPU               4 logical CPUs                     2+ recommended
+✓  Memory            7.7 GiB                            1 GiB min, 2 GiB recommended
+✓  Free disk         76.0 GiB on /var/lib               5 GiB min, 20 GiB recommended
+✓  Time sync         synchronized (systemd-timesyncd)   NTP synchronization (chrony or
+                                                        systemd-timesyncd)
++  Docker Engine     not installed                      24.0 or newer, running
+                     → will install Docker CE from download.docker.com (asks first)
++  containerd        not installed                      installed with Docker
+                     → installed together with Docker (containerd.io)
++  WireGuard         module available, no wg tool       kernel module + wireguard-tools
+                     → will install wireguard-tools (asks first)
+✓  Port 8443/tcp     free                               free (bootstrap dashboard)
+✓  Port 80/tcp       free                               free (apps and panel domain, later)
+✓  Port 443/tcp      free                               free (apps and panel domain, later)
+✓  Firewall tool     nft                                nftables, ufw or firewalld
+–  Kubernetes        -                                  not needed (--mode=docker)
+✓  PostgreSQL        bundled container (postgres:16)    16 or newer
+```
+
+| Check | Requirement | If missing |
+|---|---|---|
+| Operating system | Ubuntu 22.04/24.04, Debian 12/13, Rocky Linux 9/10, AlmaLinux 9/10 | Warning: other distributions work when Docker is already installed, but nothing is installed for you |
+| CPU architecture | x86_64 or aarch64 | Blocks |
+| Kernel | 5.4 or newer | Warning |
+| cgroups | v2 | Warning, with the kernel parameter to set (you reboot when convenient) |
+| CPU | 2+ logical CPUs recommended | Warning |
+| Memory | 1 GiB minimum (fails below ~900 MiB), 2 GiB recommended | Blocks / warning |
+| Free disk | on Docker's filesystem: 5 GiB minimum, 20 GiB recommended | Blocks / warning |
+| Time sync | NTP synchronized (chrony, systemd-timesyncd, ntpd) | Enabled for you (in containers the host keeps time) |
+| Docker Engine | 24.0 or newer, running | Installed from Docker's repository, or started; an older Docker blocks (upgrade it yourself) |
+| containerd | comes with Docker | Installed with Docker |
+| WireGuard (`--mesh=wireguard`) | kernel module + `wireguard-tools` | Tools installed for you; a kernel without the module blocks |
+| Tailscale (`--mesh=tailscale`) | `tailscale` | Warning with the official install steps (needed only when servers join) |
+| Ports | `--port` (default 8443) free; 80/443 free | The dashboard port blocks; 80/443 warn (needed later for apps and the panel domain) |
+| Firewall tool | nftables, ufw or firewalld | Warning (rules are configured when servers join; this install changes no firewall rules) |
+| Kubernetes (`--mode=k8s`) | k3s, or a reachable `--kubeconfig` API server | Unreachable kubeconfig blocks; no k3s warns (Kubernetes features arrive later) |
+| PostgreSQL | bundled container, or `--database-url` reachable and 16+ | External: unreachable or older than 16 blocks. The password is never printed |
+
+### What gets installed automatically
+
+Only on the supported distributions, and only after you say yes:
+
+| Item | Ubuntu / Debian | Rocky / AlmaLinux |
+|---|---|---|
+| Docker Engine | `docker-ce docker-ce-cli containerd.io docker-buildx-plugin` from `https://download.docker.com/linux/{ubuntu,debian}` (`<codename> stable`), key `https://download.docker.com/linux/{ubuntu,debian}/gpg` saved as `/etc/apt/keyrings/docker.asc`, repository `/etc/apt/sources.list.d/docker.sources` | same packages from `https://download.docker.com/linux/rhel/<major>/<arch>/stable`, key saved as `/etc/pki/rpm-gpg/docker-ce.asc`, repository `/etc/yum.repos.d/docker-ce.repo` |
+| Docker's signing key | fingerprint `9DC8 5822 9FC7 DD38 854A  E2D8 8D81 803C 0EBF CD88` | fingerprint `060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35` |
+| WireGuard tools | `wireguard-tools` (distribution repository) | `wireguard-tools` (distribution repository) |
+| Time sync | enable the installed `chrony` or `systemd-timesyncd`; otherwise install `systemd-timesyncd` | enable `chronyd`; otherwise install `chrony` |
+
+The installer downloads Docker's key over HTTPS and refuses to write it unless
+it contains exactly one primary key with the pinned fingerprint. Then
+`systemctl enable --now docker`. Package installs use `apt-get`/`dnf` with
+`-y`; nothing is removed. `kubeify uninstall` keeps these packages.
+
+### Manual steps
+
+When something cannot be installed for you (unsupported distribution, no
+systemd, you answered no), the installer prints the exact commands. For
+Docker, follow <https://docs.docker.com/engine/install/> for your
+distribution, then `systemctl enable --now docker`. For example, the Debian
+steps the installer would run are:
+
+```sh
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+gpg --show-keys /etc/apt/keyrings/docker.asc   # must show 9DC8 5822 9FC7 DD38 854A  E2D8 8D81 803C 0EBF CD88
+cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/debian
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: stable
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+apt-get update
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+systemctl enable --now docker
+```
 
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-y`, `--yes` | ask | Confirm automatically. Never deletes data. |
-| `--dry-run` | | Print the plan and exit. Changes nothing and does not need root. |
-| `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint). |
+| `-y`, `--yes` | ask | Confirm automatically, including installing prerequisites. Never deletes data. |
+| `--dry-run` | | Print the preflight and the full plan and exit. Changes nothing and does not need root. |
+| `--mode docker\|k8s` | `docker` | Runtime mode. `k8s` also checks for k3s or `--kubeconfig` (Kubernetes features arrive in a later phase). |
+| `--mesh wireguard\|tailscale` | `wireguard` | Private network between servers: decides which tools the preflight checks. |
+| `--port PORT` | `8443` | HTTPS port for the dashboard (the bootstrap entrypoint, decision D8). |
+| `--domain DOMAIN` | | Panel domain, stored for later: once DNS points here and you enable it in Settings, Traefik serves it on 443 with Let's Encrypt. |
+| `--database-url URL` | bundled | External PostgreSQL 16+ (`postgres://user:pass@host:5432/db?sslmode=require`). Also `KUBEIFY_DATABASE_URL`. Prefer `--database-url-file FILE`: command lines are visible to other users. Checked for connectivity and version; never printed or logged. |
+| `--kubeconfig FILE` | | `--mode=k8s` with an existing cluster: checks that its API server is reachable. |
+| `--registry HOST[/PATH]` | | Pull every image through a mirror (see below). |
+| `--new-setup-token` | | Issue a new one-time setup token (only useful before the owner account exists). |
 | `--bind ADDR` | `0.0.0.0` | Host address the dashboard port is published on. |
 | `--host NAME` | primary IP | Host name or IP used in the dashboard URL and certificate. |
 | `--san NAME` | | Extra certificate name or IP. Repeatable. |
-| `--registry HOST[/PATH]` | | Pull every image through a mirror (see below). |
 | `--download-url URL` | GitHub Releases | Mirror of the release files (see below). |
 | `--internal-subnet CIDR` | `10.213.37.0/24` | Private IPv4 subnet (/16–/28) of the `kubeify-internal` network. The server trusts `X-Forwarded-For` only from this subnet (i.e. from Traefik). Change it only if it clashes with a network on the host; an existing network keeps its subnet. |
 | `-v`, `--verbose` | | Show debug output on the terminal. |
+
+The bundled database cannot be switched to an external one (or back) by
+re-running the installer: that needs a dump and restore.
 
 Settings are remembered. A later `kubeify install` (repair or upgrade) reuses
 them unless you pass new values.
@@ -86,8 +212,8 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 
 | Container | Image (pinned by digest) | Network | Published port |
 |---|---|---|---|
-| `kubeify-postgres` | `postgres:16-alpine` | `kubeify-internal` | none |
-| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` | `kubeify-internal` | none |
+| `kubeify-postgres` | `postgres:16-alpine` (not with `--database-url`) | `kubeify-internal` | none |
+| `kubeify-server` | `ghcr.io/elitaxis/kubeify-server` | `kubeify-internal` (+ `kubeify-edge` for egress with `--database-url`) | none |
 | `kubeify-web` | `ghcr.io/elitaxis/kubeify-web` | `kubeify-internal` | none |
 | `kubeify-traefik` | `traefik:v3` | `kubeify-edge` + `kubeify-internal` | `--port` (default 8443/tcp) |
 
@@ -104,11 +230,34 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 - Host files:
   - `/etc/kubeify/install.json`: install state
   - `/etc/kubeify/release/`: the verified manifest and its signature
-  - `/etc/kubeify/secrets/`: the generated database password, readable only by
-    the consuming container's user
+  - `/etc/kubeify/secrets/`: the generated database password (or the
+    external database URL), readable only by the consuming container's user
+  - `/etc/kubeify/secrets/master-key`: the secrets-encryption master key
+    (below)
+  - `/etc/kubeify/secrets/server/setup-token-hash`: SHA-256 of the one-time
+    setup token
   - `/etc/kubeify/traefik/`: Traefik configuration and the bootstrap certificate
   - `/usr/local/bin/kubeify`
   - `/var/log/kubeify/install.log`
+
+### Secrets master key and setup token
+
+- **Master key**: 32 random bytes, stored as standard base64 (44
+  characters, no newline) in
+  `/etc/kubeify/secrets/master-key` (owner uid 65532, mode 0400, inside the
+  root-only `/etc/kubeify`). The server reads it from a read-only file mount
+  at `/run/secrets/kubeify-master-key` (`KUBEIFY_SECRETS_MASTER_KEY_FILE`),
+  never from an environment variable. Every secret Kubeify stores is
+  encrypted with it, so the installer creates it once and **never replaces
+  it**: if the file is missing while the database exists, `kubeify install`
+  refuses and tells you to restore it. Back it up with your database
+  backups.
+- **Setup token**: `kubeify_setup_` plus 52 base32 characters (256 bits),
+  printed once at the end of the first install. Only its SHA-256 (hex) is
+  stored, mounted read-only at `/run/secrets/kubeify/setup-token-hash`
+  (`KUBEIFY_SETUP_TOKEN_HASH_FILE`). The dashboard's setup screen asks for it
+  before creating the owner account; once an owner exists the setup route is
+  disabled. Lost it before that? `kubeify install --new-setup-token`.
 
 ### Ports
 
@@ -117,6 +266,8 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | `8443/tcp` (or `--port`) | Traefik, public | Bootstrap dashboard over HTTPS. Allow it in your cloud firewall or security group. |
 
 Later phases add 80/443 for apps and the panel domain, and the WireGuard port.
+The installer does not change firewall rules yet (Docker adds the DNAT rule for
+the published port itself and removes it with the container).
 
 ### The bootstrap certificate
 
@@ -150,10 +301,21 @@ The installer refuses to:
 kubeify uninstall                 # asks, then asks again separately about data
 kubeify uninstall --yes           # removes containers and networks, keeps data
 kubeify uninstall --yes --purge   # also deletes volumes and /etc/kubeify (irreversible)
+curl -fsSL <url> | sh -s -- --uninstall
 ```
 
-Uninstall never touches Docker itself or containers it did not create. With
-data kept, a later `kubeify install` picks up the same database.
+Uninstall never touches Docker itself, containers it did not create, the
+prerequisites it installed (Docker, wireguard-tools, time sync) or an external
+database. With data kept (including the master key), a later
+`kubeify install` picks up the same database.
+
+## Not available yet
+
+- `kubeify join --token … --server …` (adding servers) arrives with the next
+  phase; today it exits with an explanation.
+- `kubeify admin reset` (owner recovery) needs the account database and
+  arrives with sign-in. Before an owner exists, use
+  `kubeify install --new-setup-token`.
 
 ## Mirrors and air-gapped installs
 
@@ -180,7 +342,10 @@ data kept, a later `kubeify install` picks up the same database.
 
 | Symptom | What to do |
 |---|---|
-| `Docker Engine is not available` | Install Docker Engine and start it (`systemctl start docker`), then run again. |
+| `Docker Engine is not available` | Run `kubeify preflight --fix` (supported distributions) or install Docker Engine and start it (`systemctl start docker`), then run again. |
+| `refusing the signing key from https://download.docker.com/…` | The downloaded key does not match Docker's published fingerprint (proxy, mirror or tampering). Nothing from that repository was installed. |
+| `the secrets master key … is missing` | Restore `/etc/kubeify/secrets/master-key` from a backup (mode 0400, owner 65532). Without it stored secrets cannot be decrypted. |
+| `no terminal is available to ask` | The installer asks on `/dev/tty`. In automation pass `--yes` (or `--dry-run`). |
 | `port 8443 … is already in use` | Free the port or pass `--port`. |
 | `signature is INVALID` | The manifest does not match the release key: wrong mirror contents or tampering. Do not proceed; re-download from GitHub. |
 | `development build` errors | You are running a locally built `kubeify`. Use the official installer. |
@@ -188,6 +353,34 @@ data kept, a later `kubeify install` picks up the same database.
 | `database volume … exists but its password file … is missing` | `/etc/kubeify` was removed while the data was kept. Restore it from a backup, or delete the old data with `kubeify uninstall --purge`. |
 | Dashboard does not load from your browser | Check your cloud firewall or security group for `--port`. `kubeify status` should show every component as running. |
 | Anything else | Read `/var/log/kubeify/install.log`. |
+
+## How the installer is tested
+
+- **Unit tests** (`cargo test -p kubeify-cli`): preflight evaluation for each
+  distribution and failure (fake probe), the remedy plans per distribution
+  (apt/dnf commands, repository files, pinned key fingerprints), applying
+  them through a recording executor (a wrong key aborts before anything is
+  written), master-key and setup-token rules, external-database redaction.
+- **Fresh distributions** (`deploy/test/distros.sh`, CI job *Installer on
+  fresh distros*, on native x86_64 and aarch64 runners): Ubuntu 22.04/24.04,
+  Debian 12/13, Rocky Linux 9/10 and AlmaLinux 9/10 each run in a privileged
+  systemd container that starts with nothing but systemd. The script checks
+  the preflight table and JSON, checks that `install --dry-run` changes
+  nothing, then really installs Docker CE from download.docker.com and
+  wireguard-tools with `preflight --fix --yes`, and confirms that a second
+  run has nothing to do.
+- **End to end** (`deploy/ci/install-e2e.sh`, CI job *Images and installer
+  end-to-end*): `install.sh` → install → no-op re-run → repair → uninstall
+  keeping data → reinstall (same master key) → purge, on a disposable runner.
+- **Real server** (`deploy/test/remote.sh <ssh-target> <host> <server-image>
+  <web-image> <kubeify>`): the same cycle over SSH on a disposable VM. It
+  uses a throwaway signing key, a loopback-only temporary registry and a
+  `file://` mirror, so nothing gets published. It checks the dashboard from
+  outside with the printed fingerprint and the listening sockets (only SSH
+  and the dashboard port may be public). It also checks that the setup token
+  is not in the log and that the installer refuses to run when the master key
+  is missing. Afterwards it removes everything it created, including packages
+  the installer added.
 
 ## Local development
 

@@ -1,0 +1,1429 @@
+//! The signed-in user's account: profile, password, two-factor (TOTP,
+//! recovery codes, passkeys), linked identities, sessions, API tokens and
+//! invite acceptance.
+//!
+//! Everything except `GET /me` needs a browser session
+//! ([`SessionCaller`]): API tokens get `403` (`reason: session_required`),
+//! so a leaked token cannot change credentials, sessions or other tokens.
+//! Removing a factor or changing the password needs re-authentication
+//! (current password or TOTP code, or a sign-in within the last 10
+//! minutes). Credential changes rotate the session token (new cookies in
+//! the response).
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use kubeify_core::authz::{InstancePermission, Permission};
+use kubeify_core::validate::DisplayName;
+use kubeify_core::{
+    ApiTokenId, Error as CoreError, ErrorCode, IdentityId, PasskeyId, SecretString, SessionId,
+};
+use kubeify_db::auth::{self as db, NewApiToken, NewChallenge};
+use kubeify_db::tenancy::{self, User};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+use webauthn_rs::prelude::{PasskeyRegistration, RegisterPublicKeyCredential};
+
+use super::auth::{Accepted, PasskeyOptions, SessionUser, StatusReply};
+use super::common::Fields;
+use crate::actor::Caller;
+use crate::audit::{AuditEntry, AuditExempt, AuditTarget, Mutation};
+use crate::auth::login::{self, Reauth};
+use crate::auth::session::{self, SessionCaller};
+use crate::auth::{self, paths, tokens, totp};
+use crate::error::{ApiError, ApiJson, ApiPath, Problem};
+use crate::mail::Template;
+use crate::state::AppState;
+
+fn user_target(user: &User) -> AuditTarget {
+    AuditTarget::instance("user", Some(user.id.to_string()), &user.email)
+}
+
+async fn me(state: &AppState, caller: &Caller) -> Result<User, ApiError> {
+    let id = caller.user_id().ok_or(CoreError::Unauthenticated)?;
+    tenancy::get_user(&state.pool, id)
+        .await?
+        .ok_or_else(|| CoreError::Unauthenticated.into())
+}
+
+fn conflict(reason: &str, msg: &str) -> ApiError {
+    auth::with_reason(CoreError::Conflict(msg.to_owned()), reason)
+}
+
+// ---------------------------------------------------------------- profile
+
+/// Two-factor status.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TwoFactorView {
+    /// TOTP or at least one passkey.
+    pub enabled: bool,
+    /// Authenticator app configured.
+    pub totp: bool,
+    /// Registered passkeys.
+    pub passkeys: i64,
+    /// Unused recovery codes.
+    pub recovery_codes_remaining: i64,
+    /// The instance requires two-factor authentication.
+    pub required: bool,
+}
+
+/// The caller's account.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountView {
+    /// The user.
+    pub user: SessionUser,
+    /// Whether a password is set.
+    pub has_password: bool,
+    /// Two-factor status.
+    pub two_factor: TwoFactorView,
+    /// Linked identities.
+    pub identities: i64,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+async fn account_view(state: &AppState, user: &User) -> Result<AccountView, ApiError> {
+    let f = db::factors(&state.pool, user.id).await?;
+    let settings = db::get_settings(&state.pool).await?;
+    Ok(AccountView {
+        user: user.into(),
+        has_password: f.password,
+        two_factor: TwoFactorView {
+            enabled: f.two_factor(),
+            totp: f.totp,
+            passkeys: f.passkeys,
+            recovery_codes_remaining: f.recovery_codes,
+            required: settings.require_two_factor,
+        },
+        identities: f.identities,
+        created_at: user.created_at,
+    })
+}
+
+/// The caller's account and security status.
+#[utoipa::path(
+    get, path = "/api/v1/me", tag = "account", operation_id = "getAccount",
+    responses(
+        (status = 200, description = "Account.", body = AccountView),
+        (status = 401, description = "Not signed in.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_account(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<AccountView>, ApiError> {
+    let user = me(&state, &caller).await?;
+    Ok(Json(account_view(&state, &user).await?))
+}
+
+/// Profile changes.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAccountRequest {
+    /// New display name.
+    pub display_name: String,
+}
+
+/// Changes the caller's display name.
+#[utoipa::path(
+    patch, path = "/api/v1/me", tag = "account", operation_id = "updateAccount",
+    request_body = UpdateAccountRequest,
+    responses(
+        (status = 200, description = "Updated.", body = AccountView),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_account(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiJson(req): ApiJson<UpdateAccountRequest>,
+) -> Result<Json<AccountView>, ApiError> {
+    let user = me(&state, &caller).await?;
+    let name = DisplayName::parse(&req.display_name)
+        .map_err(|e| CoreError::invalid("display_name", &e))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_display_name(m.conn(), user.id, name.as_str()).await?;
+    m.commit(AuditEntry::new("user.update", user_target(&user)).diff(
+        Some(&json!({"display_name": user.display_name})),
+        Some(&json!({"display_name": name.as_str()})),
+    ))
+    .await?;
+    let user = me(&state, &caller).await?;
+    Ok(Json(account_view(&state, &user).await?))
+}
+
+/// Re-sends the verification email for the caller's address.
+#[utoipa::path(
+    post, path = "/api/v1/me/email/verification", tag = "account", operation_id = "sendMyVerification",
+    responses(
+        (status = 202, description = "Sent (or already verified: `status: already_verified`).", body = Accepted),
+        (status = 412, description = "Mail is not configured.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn send_my_verification(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let status = if user.email_verified_at.is_some() {
+        Mutation::begin(&state.pool, &caller)
+            .await?
+            .commit(AuditEntry::new(
+                "auth.verification_skip",
+                user_target(&user),
+            ))
+            .await?;
+        "already_verified"
+    } else {
+        let mut m = Mutation::begin(&state.pool, &caller).await?;
+        let (token, hash) = tokens::generate(tokens::EMAIL_VERIFICATION)?;
+        db::issue_user_token(
+            m.conn(),
+            user.id,
+            db::UserTokenPurpose::EmailVerification,
+            &hash,
+            Some(&user.email),
+            OffsetDateTime::now_utc() + auth::VERIFY_TTL,
+        )
+        .await?;
+        state
+            .mail
+            .enqueue(
+                m.conn(),
+                &user.email,
+                &Template::EmailVerification {
+                    name: user.display_name.clone(),
+                    verify_url: format!(
+                        "{}#token={}",
+                        auth::link(&state, paths::VERIFY_EMAIL),
+                        token.expose()
+                    ),
+                    expires_in: auth::human_duration(auth::VERIFY_TTL),
+                },
+            )
+            .await
+            .map_err(CoreError::from)?;
+        m.commit(AuditEntry::new(
+            "auth.verification_sent",
+            user_target(&user),
+        ))
+        .await?;
+        "sent"
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Accepted {
+            status: status.to_owned(),
+        }),
+    )
+        .into_response())
+}
+
+// --------------------------------------------------------------- password
+
+/// Change (or set) the password.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePasswordRequest {
+    /// The current password (required when one is set; otherwise a TOTP
+    /// code or a recent sign-in).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub current_password: Option<SecretString>,
+    /// A TOTP code (accounts without a password).
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    /// The new password.
+    #[schema(value_type = String, format = Password)]
+    pub new_password: SecretString,
+}
+
+/// Reply carrying the rotated session's CSRF token.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RotatedReply {
+    /// What happened.
+    pub status: String,
+    /// The new CSRF token (the session was rotated; cookies are set).
+    pub csrf_token: Option<String>,
+}
+
+fn csrf_of(cookies: &auth::SetCookies, state: &AppState) -> Option<String> {
+    let prefix = format!("{}=", state.auth.cookies.csrf);
+    cookies.0.iter().find_map(|v| {
+        v.to_str()
+            .ok()?
+            .strip_prefix(&prefix)?
+            .split(';')
+            .next()
+            .map(str::to_owned)
+    })
+}
+
+/// Changes the password: signs out every other session and rotates this
+/// one.
+#[utoipa::path(
+    post, path = "/api/v1/me/password", tag = "account", operation_id = "changePassword",
+    request_body = ChangePasswordRequest,
+    responses(
+        (status = 200, description = "Changed.", body = RotatedReply),
+        (status = 403, description = "Wrong current password (`reason: reauthentication_failed`).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Password policy.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn change_password(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let has_password = db::password_hash(&state.pool, user.id).await?.is_some();
+    if has_password && req.current_password.is_none() {
+        return Err(ApiError::invalid_field(
+            "current_password",
+            "required",
+            "enter your current password",
+        ));
+    }
+    login::reauthenticate(
+        &state,
+        &user,
+        &session,
+        &Reauth {
+            current_password: req.current_password.clone(),
+            totp_code: req.totp_code.clone(),
+        },
+        &caller.meta,
+    )
+    .await?;
+    let mut fields = Fields::default();
+    if let Err(e) = auth::password::check_policy(req.new_password.expose(), &user.email) {
+        fields.push("new_password", &e.code, e.message);
+    }
+    fields.finish()?;
+    let hash = state.auth.hasher.hash(&req.new_password).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_password_hash(m.conn(), user.id, &hash).await?;
+    let revoked =
+        db::revoke_user_sessions(m.conn(), user.id, Some(session.id), "password_change").await?;
+    let cookies = session::rotate(&state, m.conn(), &session).await?;
+    m.commit(
+        AuditEntry::new(
+            if has_password {
+                "auth.password_change"
+            } else {
+                "auth.password_set"
+            },
+            user_target(&user),
+        )
+        .metadata(json!({"sessions_revoked": revoked})),
+    )
+    .await?;
+    let csrf = csrf_of(&cookies, &state);
+    Ok((
+        cookies,
+        Json(RotatedReply {
+            status: "password_changed".to_owned(),
+            csrf_token: csrf,
+        }),
+    )
+        .into_response())
+}
+
+// ------------------------------------------------------------------- TOTP
+
+/// A pending TOTP enrollment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TotpEnrollment {
+    /// Base32 secret (for manual entry).
+    pub secret: String,
+    /// `otpauth://` URI (render as a QR code).
+    pub otpauth_uri: String,
+}
+
+/// Starts TOTP enrollment (confirm with `POST /me/totp/confirm`).
+#[utoipa::path(
+    post, path = "/api/v1/me/totp", tag = "account", operation_id = "startTotp",
+    responses(
+        (status = 200, description = "Scan this secret.", body = TotpEnrollment),
+        (status = 409, description = "TOTP is already enabled.", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Secrets encryption is not configured.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn start_totp(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+) -> Result<Json<TotpEnrollment>, ApiError> {
+    let user = me(&state, &caller).await?;
+    let secret = totp::generate_secret()?;
+    let sealed = state
+        .keyring
+        .encrypt(&login::totp_context(user.id), secret.expose())
+        .await
+        .map_err(CoreError::from)?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::put_pending_totp(m.conn(), user.id, &sealed).await? {
+        return Err(conflict(
+            "totp_already_enabled",
+            "an authenticator app is already set up; remove it first",
+        ));
+    }
+    m.commit(AuditEntry::new(
+        "auth.totp_enroll_start",
+        user_target(&user),
+    ))
+    .await?;
+    let b32 = totp::base32(secret.expose());
+    Ok(Json(TotpEnrollment {
+        otpauth_uri: totp::otpauth_uri(&user.email, &b32).expose().to_owned(),
+        secret: b32,
+    }))
+}
+
+/// A TOTP code.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TotpConfirmRequest {
+    /// The 6-digit code.
+    pub code: String,
+}
+
+/// Recovery codes (shown once).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecoveryCodes {
+    /// Single-use codes; store them somewhere safe.
+    pub recovery_codes: Vec<String>,
+    /// The new CSRF token (the session was rotated), if rotated.
+    pub csrf_token: Option<String>,
+}
+
+fn invalid_code() -> ApiError {
+    ApiError::invalid_field("code", "invalid_code", "the code is incorrect")
+}
+
+/// Confirms TOTP enrollment with a code; returns recovery codes.
+#[utoipa::path(
+    post, path = "/api/v1/me/totp/confirm", tag = "account", operation_id = "confirmTotp",
+    request_body = TotpConfirmRequest,
+    responses(
+        (status = 200, description = "Enabled.", body = RecoveryCodes),
+        (status = 422, description = "Wrong code.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn confirm_totp(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<TotpConfirmRequest>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let pending = db::get_totp(&state.pool, user.id).await?;
+    if pending.as_ref().is_some_and(|t| t.confirmed_at.is_some()) {
+        return Err(conflict("totp_already_enabled", "TOTP is already enabled"));
+    }
+    if pending.is_none() {
+        return Err(ApiError::new(
+            ErrorCode::PreconditionFailed,
+            "Start enrollment first (POST /api/v1/me/totp).",
+        ));
+    }
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !login::check_totp(&state, m.conn(), user.id, &req.code, true).await? {
+        return Err(invalid_code());
+    }
+    let (codes, hashes) = totp::generate_recovery_codes()?;
+    db::replace_recovery_codes(m.conn(), user.id, &hashes).await?;
+    let cookies = session::rotate(&state, m.conn(), &session).await?;
+    m.commit(AuditEntry::new("auth.totp_enable", user_target(&user)))
+        .await?;
+    let csrf = csrf_of(&cookies, &state);
+    Ok((
+        cookies,
+        Json(RecoveryCodes {
+            recovery_codes: codes.iter().map(|c| c.expose().to_owned()).collect(),
+            csrf_token: csrf,
+        }),
+    )
+        .into_response())
+}
+
+async fn two_factor_removal_allowed(
+    state: &AppState,
+    user: &User,
+    removing_totp: bool,
+    removing_passkey: bool,
+) -> Result<bool, ApiError> {
+    let f = db::factors(&state.pool, user.id).await?;
+    let totp_left = f.totp && !removing_totp;
+    let passkeys_left = f.passkeys - i64::from(removing_passkey);
+    let still = totp_left || passkeys_left > 0;
+    if !still && db::get_settings(&state.pool).await?.require_two_factor {
+        return Err(conflict(
+            "two_factor_required",
+            "this instance requires two-factor authentication; add another factor first",
+        ));
+    }
+    Ok(still)
+}
+
+async fn notify_two_factor_disabled(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    user: &User,
+) -> Result<(), ApiError> {
+    auth::notify(
+        state,
+        conn,
+        &user.email,
+        &Template::TwoFactorDisabled {
+            name: user.display_name.clone(),
+            when: auth::when_now(),
+            security_url: auth::link(state, paths::SECURITY),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Removes TOTP and the recovery codes (re-authentication required).
+#[utoipa::path(
+    delete, path = "/api/v1/me/totp", tag = "account", operation_id = "disableTotp",
+    request_body = Reauth,
+    responses(
+        (status = 200, description = "Removed.", body = RotatedReply),
+        (status = 403, description = "Re-authentication failed or required.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "TOTP is not enabled.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Two-factor is mandatory (`reason: two_factor_required`).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn disable_totp(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<Reauth>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    login::reauthenticate(&state, &user, &session, &req, &caller.meta).await?;
+    let still = two_factor_removal_allowed(&state, &user, true, false).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::delete_totp(m.conn(), user.id).await? {
+        return Err(CoreError::NotFound {
+            kind: "authenticator app",
+            id: "totp".to_owned(),
+        }
+        .into());
+    }
+    if !still {
+        notify_two_factor_disabled(&state, m.conn(), &user).await?;
+    }
+    let cookies = session::rotate(&state, m.conn(), &session).await?;
+    m.commit(
+        AuditEntry::new("auth.totp_disable", user_target(&user))
+            .metadata(json!({"two_factor_still_enabled": still})),
+    )
+    .await?;
+    let csrf = csrf_of(&cookies, &state);
+    Ok((
+        cookies,
+        Json(RotatedReply {
+            status: "totp_disabled".to_owned(),
+            csrf_token: csrf,
+        }),
+    )
+        .into_response())
+}
+
+/// Replaces the recovery codes (re-authentication required).
+#[utoipa::path(
+    post, path = "/api/v1/me/recovery-codes", tag = "account", operation_id = "regenerateRecoveryCodes",
+    request_body = Reauth,
+    responses(
+        (status = 200, description = "New codes (old ones stop working).", body = RecoveryCodes),
+        (status = 412, description = "Two-factor is not enabled.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn regenerate_recovery_codes(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<Reauth>,
+) -> Result<Json<RecoveryCodes>, ApiError> {
+    let user = me(&state, &caller).await?;
+    login::reauthenticate(&state, &user, &session, &req, &caller.meta).await?;
+    if !db::factors(&state.pool, user.id).await?.two_factor() {
+        return Err(ApiError::new(
+            ErrorCode::PreconditionFailed,
+            "Set up an authenticator app or a passkey first.",
+        ));
+    }
+    let (codes, hashes) = totp::generate_recovery_codes()?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::replace_recovery_codes(m.conn(), user.id, &hashes).await?;
+    m.commit(AuditEntry::new(
+        "auth.recovery_codes_regenerate",
+        user_target(&user),
+    ))
+    .await?;
+    Ok(Json(RecoveryCodes {
+        recovery_codes: codes.iter().map(|c| c.expose().to_owned()).collect(),
+        csrf_token: None,
+    }))
+}
+
+// --------------------------------------------------------------- passkeys
+
+/// A registered passkey.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PasskeyView {
+    /// ID.
+    pub id: Uuid,
+    /// Name.
+    pub name: String,
+    /// Registered.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last used to sign in.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+impl From<db::PasskeyRow> for PasskeyView {
+    fn from(r: db::PasskeyRow) -> Self {
+        Self {
+            id: r.id.as_uuid(),
+            name: r.name,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at,
+        }
+    }
+}
+
+/// The caller's passkeys.
+#[utoipa::path(
+    get, path = "/api/v1/me/passkeys", tag = "account", operation_id = "listPasskeys",
+    responses((status = 200, description = "Passkeys.", body = [PasskeyView])),
+)]
+pub async fn list_passkeys(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+) -> Result<Json<Vec<PasskeyView>>, ApiError> {
+    let user = me(&state, &caller).await?;
+    Ok(Json(
+        db::list_passkeys(&state.pool, user.id)
+            .await?
+            .into_iter()
+            .map(PasskeyView::from)
+            .collect(),
+    ))
+}
+
+/// Starts registering a passkey.
+#[utoipa::path(
+    post, path = "/api/v1/me/passkeys/options", tag = "account", operation_id = "passkeyRegistrationOptions",
+    responses(
+        (status = 200, description = "Options for navigator.credentials.create().", body = PasskeyOptions),
+        (status = 412, description = "Passkeys unavailable.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn passkey_registration_options(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    if !db::get_settings(&state.pool).await?.passkeys_enabled {
+        return Err(auth::with_reason(
+            ApiError::new(
+                ErrorCode::PermissionDenied,
+                "Passkeys are disabled on this instance.",
+            ),
+            "passkeys_disabled",
+        ));
+    }
+    let rp = state
+        .auth
+        .webauthn
+        .as_ref()
+        .ok_or_else(login::passkeys_unavailable_error(&state))?;
+    let existing = db::list_passkeys(&state.pool, user.id)
+        .await?
+        .into_iter()
+        .map(|r| r.credential_id)
+        .collect();
+    let (options, pending) = rp
+        .start_registration(user.id.as_uuid(), &user.email, &user.display_name, existing)
+        .map_err(|e| CoreError::internal(std::io::Error::other(e.to_string())))?;
+    let (token, hash) = tokens::generate(tokens::CHALLENGE)?;
+    let expires_at = OffsetDateTime::now_utc() + auth::CHALLENGE_TTL;
+    db::create_challenge(
+        &state.pool,
+        &NewChallenge {
+            kind: "passkey_register",
+            token_hash: &hash,
+            user_id: Some(user.id),
+            session_id: Some(session.id),
+            state: &serde_json::to_value(&pending).map_err(CoreError::internal)?,
+            expires_at,
+        },
+    )
+    .await?;
+    // Starting a ceremony changes nothing worth auditing; completing it is.
+    let mut response = Json(PasskeyOptions {
+        challenge_token: Some(token.expose().to_owned()),
+        options,
+        expires_at,
+    })
+    .into_response();
+    response.extensions_mut().insert(AuditExempt);
+    Ok(response)
+}
+
+/// Finish registering a passkey.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterPasskeyRequest {
+    /// From `POST /me/passkeys/options`.
+    pub challenge_token: String,
+    /// A name ("MacBook Touch ID").
+    pub name: String,
+    /// `navigator.credentials.create()` result (`PublicKeyCredential.toJSON()`).
+    #[schema(value_type = Object)]
+    pub credential: RegisterPublicKeyCredential,
+}
+
+/// Registered passkey, plus the rotated session's CSRF token.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegisteredPasskey {
+    /// The passkey.
+    pub passkey: PasskeyView,
+    /// New CSRF token (session rotated).
+    pub csrf_token: Option<String>,
+}
+
+fn check_name(name: &str) -> Result<String, ApiError> {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 100 || n.chars().any(char::is_control) {
+        return Err(ApiError::invalid_field(
+            "name",
+            "invalid_name",
+            "1-100 characters, no control characters",
+        ));
+    }
+    Ok(n.to_owned())
+}
+
+/// Completes passkey registration.
+#[utoipa::path(
+    post, path = "/api/v1/me/passkeys", tag = "account", operation_id = "registerPasskey",
+    request_body = RegisterPasskeyRequest,
+    responses(
+        (status = 201, description = "Registered.", body = RegisteredPasskey),
+        (status = 409, description = "This passkey is already registered.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "The browser's response was rejected.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn register_passkey(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<RegisterPasskeyRequest>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let name = check_name(&req.name)?;
+    let rp = state
+        .auth
+        .webauthn
+        .clone()
+        .ok_or_else(login::passkeys_unavailable_error(&state))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let ch = login::lock_challenge(m.conn(), "passkey_register", &req.challenge_token).await?;
+    if ch.user_id != Some(user.id) || ch.session_id != Some(session.id) {
+        return Err(login::invalid_challenge());
+    }
+    db::consume_challenge(m.conn(), ch.id).await?;
+    let pending: PasskeyRegistration =
+        serde_json::from_value(ch.state).map_err(|_| login::invalid_challenge())?;
+    let key = rp
+        .webauthn
+        .finish_passkey_registration(&req.credential, &pending)
+        .map_err(|e| {
+            ApiError::invalid_field(
+                "credential",
+                "passkey_rejected",
+                format!("the passkey was rejected: {e}"),
+            )
+        })?;
+    let credential = serde_json::to_value(&key).map_err(CoreError::internal)?;
+    let id = match db::insert_passkey(
+        m.conn(),
+        user.id,
+        key.cred_id().as_ref(),
+        &credential,
+        &name,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) if e.unique_violation().is_some() => {
+            return Err(conflict(
+                "passkey_exists",
+                "this passkey is already registered",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let cookies = session::rotate(&state, m.conn(), &session).await?;
+    m.commit(
+        AuditEntry::new(
+            "auth.passkey_add",
+            AuditTarget::instance("passkey", Some(id.to_string()), &name),
+        )
+        .metadata(json!({"user_id": user.id})),
+    )
+    .await?;
+    let row = db::list_passkeys(&state.pool, user.id)
+        .await?
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| CoreError::internal(std::io::Error::other("passkey vanished")))?;
+    let csrf = csrf_of(&cookies, &state);
+    Ok((
+        StatusCode::CREATED,
+        cookies,
+        Json(RegisteredPasskey {
+            passkey: row.into(),
+            csrf_token: csrf,
+        }),
+    )
+        .into_response())
+}
+
+/// Rename a passkey.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameRequest {
+    /// New name.
+    pub name: String,
+}
+
+/// Renames a passkey.
+#[utoipa::path(
+    patch, path = "/api/v1/me/passkeys/{passkey_id}", tag = "account", operation_id = "renamePasskey",
+    params(("passkey_id" = Uuid, Path, description = "Passkey.")),
+    request_body = RenameRequest,
+    responses(
+        (status = 200, description = "Renamed.", body = PasskeyView),
+        (status = 404, description = "Not found.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn rename_passkey(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RenameRequest>,
+) -> Result<Json<PasskeyView>, ApiError> {
+    let user = me(&state, &caller).await?;
+    let name = check_name(&req.name)?;
+    let id = PasskeyId::from_uuid(id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::rename_passkey(m.conn(), id, user.id, &name).await? {
+        return Err(CoreError::NotFound {
+            kind: "passkey",
+            id: id.to_string(),
+        }
+        .into());
+    }
+    m.commit(AuditEntry::new(
+        "auth.passkey_rename",
+        AuditTarget::instance("passkey", Some(id.to_string()), &name),
+    ))
+    .await?;
+    db::list_passkeys(&state.pool, user.id)
+        .await?
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| Json(r.into()))
+        .ok_or_else(|| {
+            CoreError::NotFound {
+                kind: "passkey",
+                id: id.to_string(),
+            }
+            .into()
+        })
+}
+
+/// Removes a passkey (refused if it is the account's last way to sign in,
+/// or the last second factor while two-factor is mandatory).
+#[utoipa::path(
+    delete, path = "/api/v1/me/passkeys/{passkey_id}", tag = "account", operation_id = "deletePasskey",
+    params(("passkey_id" = Uuid, Path, description = "Passkey.")),
+    request_body = Reauth,
+    responses(
+        (status = 200, description = "Removed.", body = RotatedReply),
+        (status = 404, description = "Not found.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Last sign-in method or mandatory 2FA.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_passkey(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<Reauth>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    login::reauthenticate(&state, &user, &session, &req, &caller.meta).await?;
+    let f = db::factors(&state.pool, user.id).await?;
+    if !f.password && f.identities == 0 && f.passkeys <= 1 {
+        return Err(conflict(
+            "last_sign_in_method",
+            "this is your only way to sign in; set a password or link an account first",
+        ));
+    }
+    let still = two_factor_removal_allowed(&state, &user, false, true).await?;
+    let id = PasskeyId::from_uuid(id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let Some(name) = db::delete_passkey(m.conn(), id, user.id).await? else {
+        return Err(CoreError::NotFound {
+            kind: "passkey",
+            id: id.to_string(),
+        }
+        .into());
+    };
+    if !still {
+        notify_two_factor_disabled(&state, m.conn(), &user).await?;
+    }
+    let cookies = session::rotate(&state, m.conn(), &session).await?;
+    m.commit(
+        AuditEntry::new(
+            "auth.passkey_remove",
+            AuditTarget::instance("passkey", Some(id.to_string()), &name),
+        )
+        .metadata(json!({"user_id": user.id, "two_factor_still_enabled": still})),
+    )
+    .await?;
+    let csrf = csrf_of(&cookies, &state);
+    Ok((
+        cookies,
+        Json(RotatedReply {
+            status: "passkey_removed".to_owned(),
+            csrf_token: csrf,
+        }),
+    )
+        .into_response())
+}
+
+// ------------------------------------------------------------- identities
+
+/// A linked identity.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IdentityView {
+    /// ID.
+    pub id: Uuid,
+    /// Provider slug.
+    pub provider: String,
+    /// Provider name.
+    pub provider_name: String,
+    /// Email at the provider.
+    pub email: Option<String>,
+    /// Linked.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last sign-in through it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_login_at: Option<OffsetDateTime>,
+}
+
+/// The caller's linked identities (link more with
+/// `POST /auth/oauth/{slug}/start` and `mode: link`).
+#[utoipa::path(
+    get, path = "/api/v1/me/identities", tag = "account", operation_id = "listIdentities",
+    responses((status = 200, description = "Identities.", body = [IdentityView])),
+)]
+pub async fn list_identities(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+) -> Result<Json<Vec<IdentityView>>, ApiError> {
+    let user = me(&state, &caller).await?;
+    Ok(Json(
+        db::list_identities(&state.pool, user.id)
+            .await?
+            .into_iter()
+            .map(|i| IdentityView {
+                id: i.id.as_uuid(),
+                provider: i.provider_slug,
+                provider_name: i.provider_name,
+                email: i.email,
+                created_at: i.created_at,
+                last_login_at: i.last_login_at,
+            })
+            .collect(),
+    ))
+}
+
+/// Unlinks an identity (refused if it is the last way to sign in).
+#[utoipa::path(
+    delete, path = "/api/v1/me/identities/{identity_id}", tag = "account", operation_id = "unlinkIdentity",
+    params(("identity_id" = Uuid, Path, description = "Identity.")),
+    responses(
+        (status = 204, description = "Unlinked."),
+        (status = 404, description = "Not found.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Last sign-in method.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn unlink_identity(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user = me(&state, &caller).await?;
+    let f = db::factors(&state.pool, user.id).await?;
+    if !f.password && f.passkeys == 0 && f.identities <= 1 {
+        return Err(conflict(
+            "last_sign_in_method",
+            "this is your only way to sign in; set a password or add a passkey first",
+        ));
+    }
+    let id = IdentityId::from_uuid(id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let Some(slug) = db::unlink_identity(m.conn(), id, user.id).await? else {
+        return Err(CoreError::NotFound {
+            kind: "identity",
+            id: id.to_string(),
+        }
+        .into());
+    };
+    m.commit(
+        AuditEntry::new("auth.identity_unlink", user_target(&user))
+            .metadata(json!({"identity_id": id, "provider": slug})),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --------------------------------------------------------------- sessions
+
+/// A signed-in session.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionInfo {
+    /// ID.
+    pub id: Uuid,
+    /// This request's session.
+    pub current: bool,
+    /// Signed in.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last activity (minute precision).
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    /// Last known IP.
+    pub ip: Option<String>,
+    /// Browser / client.
+    pub user_agent: Option<String>,
+    /// How the user signed in (`password`, `totp`, `passkey`, `oauth:<slug>`, ...).
+    pub auth_methods: Vec<String>,
+    /// Absolute expiry.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// The caller's active sessions.
+#[utoipa::path(
+    get, path = "/api/v1/me/sessions", tag = "account", operation_id = "listSessions",
+    responses((status = 200, description = "Sessions, most recently active first.", body = [SessionInfo])),
+)]
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+) -> Result<Json<Vec<SessionInfo>>, ApiError> {
+    let user = me(&state, &caller).await?;
+    Ok(Json(
+        db::list_sessions(&state.pool, user.id)
+            .await?
+            .into_iter()
+            .map(|s| SessionInfo {
+                id: s.id.as_uuid(),
+                current: s.id == session.id,
+                created_at: s.created_at,
+                last_seen_at: s.last_seen_at,
+                ip: s.ip,
+                user_agent: s.user_agent,
+                auth_methods: s.auth_methods,
+                expires_at: s.expires_at,
+            })
+            .collect(),
+    ))
+}
+
+/// Signs out one session (remote revoke).
+#[utoipa::path(
+    delete, path = "/api/v1/me/sessions/{session_id}", tag = "account", operation_id = "revokeSession",
+    params(("session_id" = Uuid, Path, description = "Session.")),
+    responses(
+        (status = 204, description = "Revoked (cookies cleared if it was this session)."),
+        (status = 404, description = "Not found.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let id = SessionId::from_uuid(id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if !db::revoke_session(m.conn(), id, user.id, "revoked").await? {
+        return Err(CoreError::NotFound {
+            kind: "session",
+            id: id.to_string(),
+        }
+        .into());
+    }
+    m.commit(AuditEntry::new(
+        "auth.session_revoke",
+        AuditTarget::instance("session", Some(id.to_string()), &user.email),
+    ))
+    .await?;
+    Ok(if id == session.id {
+        (StatusCode::NO_CONTENT, session::clear_cookies(&state), ()).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
+}
+
+/// Sign out everywhere.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeAllRequest {
+    /// Keep this session (default true).
+    #[serde(default)]
+    pub keep_current: Option<bool>,
+}
+
+/// How many sessions were ended.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RevokedCount {
+    /// Sessions revoked.
+    pub revoked: u64,
+}
+
+/// Signs out every session (optionally keeping this one).
+#[utoipa::path(
+    post, path = "/api/v1/me/sessions/revoke-all", tag = "account", operation_id = "revokeAllSessions",
+    request_body = RevokeAllRequest,
+    responses((status = 200, description = "Revoked.", body = RevokedCount)),
+)]
+pub async fn revoke_all_sessions(
+    State(state): State<AppState>,
+    SessionCaller { caller, session }: SessionCaller,
+    ApiJson(req): ApiJson<RevokeAllRequest>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let keep = req.keep_current.unwrap_or(true);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let revoked = db::revoke_user_sessions(
+        m.conn(),
+        user.id,
+        keep.then_some(session.id),
+        "sign_out_everywhere",
+    )
+    .await?;
+    m.commit(
+        AuditEntry::new("auth.sessions_revoke_all", user_target(&user))
+            .metadata(json!({"revoked": revoked, "kept_current": keep})),
+    )
+    .await?;
+    let body = Json(RevokedCount { revoked });
+    Ok(if keep {
+        body.into_response()
+    } else {
+        (session::clear_cookies(&state), body).into_response()
+    })
+}
+
+// ------------------------------------------------------------- API tokens
+
+/// An API token (the secret is never returned after creation).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiTokenView {
+    /// ID.
+    pub id: Uuid,
+    /// Name.
+    pub name: String,
+    /// Non-secret prefix (`kbt_` + 8 characters) to recognize it.
+    pub prefix: String,
+    /// Org permissions it may use (never more than you hold).
+    pub permissions: Vec<String>,
+    /// Instance permissions it may use (instance admins only).
+    pub instance_permissions: Vec<String>,
+    /// `active`, `expired` or `revoked`.
+    pub status: String,
+    /// Expiry.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last used.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    /// IP of the last use.
+    pub last_used_ip: Option<String>,
+}
+
+impl From<db::ApiTokenRow> for ApiTokenView {
+    fn from(t: db::ApiTokenRow) -> Self {
+        let status = if t.revoked_at.is_some() {
+            "revoked"
+        } else if t.expires_at <= OffsetDateTime::now_utc() {
+            "expired"
+        } else {
+            "active"
+        };
+        Self {
+            id: t.id.as_uuid(),
+            name: t.name,
+            prefix: t.prefix,
+            permissions: t.permissions,
+            instance_permissions: t.instance_permissions,
+            status: status.to_owned(),
+            expires_at: t.expires_at,
+            created_at: t.created_at,
+            last_used_at: t.last_used_at,
+            last_used_ip: t.last_used_ip,
+        }
+    }
+}
+
+/// The caller's API tokens.
+#[utoipa::path(
+    get, path = "/api/v1/me/tokens", tag = "account", operation_id = "listApiTokens",
+    responses((status = 200, description = "Tokens, newest first.", body = [ApiTokenView])),
+)]
+pub async fn list_tokens(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+) -> Result<Json<Vec<ApiTokenView>>, ApiError> {
+    let user = me(&state, &caller).await?;
+    Ok(Json(
+        db::list_api_tokens(&state.pool, user.id)
+            .await?
+            .into_iter()
+            .map(ApiTokenView::from)
+            .collect(),
+    ))
+}
+
+/// Create an API token.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTokenRequest {
+    /// Name (what it is for).
+    pub name: String,
+    /// Org permission strings (see `GET /permissions`).
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Instance permission strings (instance admins only).
+    #[serde(default)]
+    pub instance_permissions: Vec<String>,
+    /// Lifetime in days (1–365).
+    pub expires_in_days: u32,
+}
+
+/// A new token: `token` is shown once.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreatedToken {
+    /// Send as `Authorization: Bearer <token>`. Shown only now.
+    pub token: String,
+    /// The token's details.
+    #[serde(flatten)]
+    pub details: ApiTokenView,
+}
+
+/// Creates a scoped, expiring API token (shown once). The user is
+/// notified by email.
+#[utoipa::path(
+    post, path = "/api/v1/me/tokens", tag = "account", operation_id = "createApiToken",
+    request_body = CreateTokenRequest,
+    responses(
+        (status = 201, description = "Created.", body = CreatedToken),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_token(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiJson(req): ApiJson<CreateTokenRequest>,
+) -> Result<Response, ApiError> {
+    let user = me(&state, &caller).await?;
+    let mut fields = Fields::default();
+    let name = req.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        fields.push(
+            "name",
+            "invalid_name",
+            "1-100 characters, no control characters",
+        );
+    }
+    let mut perms: Vec<String> = Vec::new();
+    for (i, p) in req.permissions.iter().enumerate() {
+        match p.parse::<Permission>() {
+            Ok(p) if !perms.iter().any(|x| x == p.as_str()) => perms.push(p.as_str().to_owned()),
+            Ok(_) => {}
+            Err(_) => fields.push(
+                &format!("permissions/{i}"),
+                "unknown_permission",
+                format!("unknown permission '{p}'"),
+            ),
+        }
+    }
+    let mut instance: Vec<String> = Vec::new();
+    for (i, p) in req.instance_permissions.iter().enumerate() {
+        match p.parse::<InstancePermission>() {
+            Ok(p) if !instance.iter().any(|x| x == p.as_str()) => {
+                instance.push(p.as_str().to_owned());
+            }
+            Ok(_) => {}
+            Err(_) => fields.push(
+                &format!("instance_permissions/{i}"),
+                "unknown_permission",
+                format!("unknown instance permission '{p}'"),
+            ),
+        }
+    }
+    if !instance.is_empty() && !user.instance_admin {
+        fields.push(
+            "instance_permissions",
+            "not_instance_admin",
+            "only instance admins can create tokens with instance permissions",
+        );
+    }
+    if perms.is_empty() && instance.is_empty() {
+        fields.push("permissions", "required", "grant at least one permission");
+    }
+    if !(1..=365).contains(&req.expires_in_days) {
+        fields.push("expires_in_days", "out_of_range", "between 1 and 365 days");
+    }
+    fields.finish()?;
+    let (token, hash) = tokens::generate(tokens::API_TOKEN)?;
+    let expires_at =
+        OffsetDateTime::now_utc() + time::Duration::days(i64::from(req.expires_in_days));
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let row = db::insert_api_token(
+        m.conn(),
+        &NewApiToken {
+            user_id: user.id,
+            name: &name,
+            prefix: &tokens::display_prefix(token.expose()),
+            token_hash: &hash,
+            permissions: &perms,
+            instance_permissions: &instance,
+            expires_at,
+        },
+    )
+    .await?;
+    auth::notify(
+        &state,
+        m.conn(),
+        &user.email,
+        &Template::ApiTokenCreated {
+            name: user.display_name.clone(),
+            token_name: name.clone(),
+            when: auth::when_now(),
+            tokens_url: auth::link(&state, paths::TOKENS),
+        },
+    )
+    .await?;
+    m.commit(
+        AuditEntry::new(
+            "api_token.create",
+            AuditTarget::instance("api_token", Some(row.id.to_string()), &name),
+        )
+        .metadata(json!({
+            "permissions": perms,
+            "instance_permissions": instance,
+            "expires_at": expires_at.unix_timestamp(),
+        })),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedToken {
+            token: token.expose().to_owned(),
+            details: row.into(),
+        }),
+    )
+        .into_response())
+}
+
+/// Revokes an API token.
+#[utoipa::path(
+    delete, path = "/api/v1/me/tokens/{token_id}", tag = "account", operation_id = "revokeApiToken",
+    params(("token_id" = Uuid, Path, description = "Token.")),
+    responses(
+        (status = 204, description = "Revoked."),
+        (status = 404, description = "Not found (or already revoked).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn revoke_token(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user = me(&state, &caller).await?;
+    let id = ApiTokenId::from_uuid(id);
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let Some(name) = db::revoke_api_token(m.conn(), id, user.id).await? else {
+        return Err(CoreError::NotFound {
+            kind: "API token",
+            id: id.to_string(),
+        }
+        .into());
+    };
+    m.commit(AuditEntry::new(
+        "api_token.revoke",
+        AuditTarget::instance("api_token", Some(id.to_string()), &name),
+    ))
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- invites
+
+/// Accept an invite.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptInviteRequest {
+    /// The invite token (`kbi_...`, from the link's fragment).
+    #[schema(value_type = String, format = Password)]
+    pub token: SecretString,
+}
+
+/// Accepts an invite addressed to the caller's email.
+#[utoipa::path(
+    post, path = "/api/v1/me/invites/accept", tag = "account", operation_id = "acceptInvite",
+    request_body = AcceptInviteRequest,
+    responses(
+        (status = 200, description = "Accepted (`status: accepted`).", body = StatusReply),
+        (status = 404, description = "Unknown invite.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "You already have a role there.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "Expired, revoked, used, or for another email.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn accept_invite(
+    State(state): State<AppState>,
+    SessionCaller { caller, .. }: SessionCaller,
+    ApiJson(req): ApiJson<AcceptInviteRequest>,
+) -> Result<Json<StatusReply>, ApiError> {
+    let user = me(&state, &caller).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    crate::tenancy::accept_invite(&mut tx, req.token.expose(), &user, &caller.meta).await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    // `accept_invite` wrote the audit entry in the transaction.
+    caller.mark.set();
+    Ok(Json(StatusReply {
+        status: "accepted".to_owned(),
+    }))
+}

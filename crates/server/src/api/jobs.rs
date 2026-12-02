@@ -331,7 +331,8 @@ pub async fn cancel_job(
 /// Messages are JSON `JobStreamMessage` objects (see that schema). Closes
 /// after the job reaches a terminal state. Browser handshakes must come from
 /// the panel's own origin (`server.public_base_url` or the `Host` the
-/// request was sent to); other `Origin`s get `403`.
+/// request was sent to); other `Origin`s get `403`. A handshake carrying a
+/// session cookie must send `Origin`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}/events",
@@ -349,10 +350,21 @@ pub async fn job_events(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
     headers: HeaderMap,
+    crate::auth::session::MaybeSession(session): crate::auth::session::MaybeSession,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let id = JobId::from_uuid(id);
-    if !origin::allowed(&headers, state.config.server.public_base_url.as_deref()) {
+    // A handshake authenticated by the session cookie must come from a
+    // browser on the dashboard's origin: `Origin` is required then (browsers
+    // always send it on WebSocket handshakes, and CSRF tokens cannot be
+    // attached to them).
+    let public = state.config.server.public_base_url.as_deref();
+    let allowed = if session.is_some() {
+        origin::allowed_strict(&headers, public)
+    } else {
+        origin::allowed(&headers, public)
+    };
+    if !allowed {
         return Err(ApiError::new(
             kubeify_core::ErrorCode::PermissionDenied,
             "WebSocket connections are only accepted from the Kubeify dashboard's own origin.",

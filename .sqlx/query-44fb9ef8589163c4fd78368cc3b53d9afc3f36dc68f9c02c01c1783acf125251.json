@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO totp_credentials (user_id, secret) VALUES ($1, $2)\n           ON CONFLICT (user_id) DO UPDATE SET secret = EXCLUDED.secret, created_at = now(),\n               last_used_step = 0\n           WHERE totp_credentials.confirmed_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44fb9ef8589163c4fd78368cc3b53d9afc3f36dc68f9c02c01c1783acf125251"
+}

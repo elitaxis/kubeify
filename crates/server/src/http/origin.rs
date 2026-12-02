@@ -41,6 +41,14 @@ pub fn allowed(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
         })
 }
 
+/// Like [`allowed`], but `Origin` must be present: for requests that carry
+/// ambient credentials (the session cookie) and cannot carry a CSRF token,
+/// i.e. WebSocket handshakes.
+#[must_use]
+pub fn allowed_strict(headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
+    headers.contains_key(header::ORIGIN) && allowed(headers, public_base_url)
+}
+
 /// A normalized `scheme://host:port` origin.
 #[derive(Debug, PartialEq, Eq)]
 struct Origin {
@@ -134,5 +142,11 @@ mod tests {
         ));
         assert!(!allowed(&headers(Some("file://x"), Some("x")), None));
         assert!(!allowed(&headers(Some("https://evil.example"), None), None));
+        // Session-authenticated handshakes must name their origin.
+        assert!(!allowed_strict(&headers(None, Some("x")), public));
+        assert!(allowed_strict(
+            &headers(Some("https://panel.example.com"), None),
+            public
+        ));
     }
 }

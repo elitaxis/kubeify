@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM memberships m JOIN users u ON u.id = m.user_id\n           WHERE m.org_id = $1 AND m.project_id IS NULL AND m.role_id = $2\n             AND u.status = 'active' AND u.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1adbc062d16dc2787d9e32d672601bd64093b38b505e1de991860e6b9c64e810"
+}

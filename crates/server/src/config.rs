@@ -266,6 +266,116 @@ pub const KEYS: &[Key] = &[
         "How long to wait for another instance's migration.",
     ),
     key(
+        "secrets.master_key",
+        Kind::Secret,
+        "",
+        "Master key for envelope encryption of stored secrets: base64 of 32 random bytes. Prefer secrets.master_key_file.",
+    ),
+    key(
+        "secrets.master_key_file",
+        Kind::Path,
+        "",
+        "File containing the master key (base64 of 32 random bytes), e.g. /etc/kubeify/secrets/master.key.",
+    ),
+    key(
+        "secrets.previous_master_key_files",
+        Kind::List,
+        "",
+        "Files with retired master keys, still accepted to unwrap data keys while rotating the master key (data keys are re-wrapped with the current key at start-up).",
+    ),
+    key(
+        "setup.token_hash_file",
+        Kind::Path,
+        "",
+        "File with the hex SHA-256 of the one-time first-admin setup token (written by the installer). Read on each setup request; setup is unavailable without it and permanently disabled once an owner exists.",
+    ),
+    key(
+        "auth.session_idle_timeout",
+        Kind::Duration,
+        "3d",
+        "Sign-in sessions end after this long without activity.",
+    ),
+    key(
+        "auth.session_lifetime",
+        Kind::Duration,
+        "30d",
+        "Sign-in sessions end this long after sign-in, regardless of activity.",
+    ),
+    key(
+        "auth.insecure_cookies",
+        Kind::Bool,
+        "false",
+        "Drop the Secure flag and the __Host- prefix from cookies so plain-HTTP development works. Never in production.",
+    ),
+    key(
+        "auth.password_pepper_file",
+        Kind::Path,
+        "",
+        "Optional file with a secret pepper (base64 of 32 random bytes) mixed into every password hash. Changing or losing it invalidates all passwords.",
+    ),
+    key(
+        "auth.argon2_memory_kib",
+        Kind::Int,
+        "19456",
+        "argon2id memory cost per password hash, in KiB.",
+    ),
+    key(
+        "auth.argon2_iterations",
+        Kind::Int,
+        "2",
+        "argon2id time cost (passes).",
+    ),
+    key("auth.argon2_parallelism", Kind::Int, "1", "argon2id lanes."),
+    key(
+        "auth.rate_limit.per_minute",
+        Kind::Int,
+        "20",
+        "Sustained requests per minute per client IP on sign-in, sign-up, setup and recovery routes (in addition to the general limit).",
+    ),
+    key(
+        "auth.rate_limit.burst",
+        Kind::Int,
+        "10",
+        "Burst size of the authentication rate limit.",
+    ),
+    key(
+        "auth.lockout_threshold",
+        Kind::Int,
+        "5",
+        "Failed sign-ins for one account before it is locked (then the lock doubles with every further failure).",
+    ),
+    key(
+        "auth.lockout_ip_threshold",
+        Kind::Int,
+        "50",
+        "Failed sign-ins from one client network before it is locked.",
+    ),
+    key(
+        "auth.lockout_window",
+        Kind::Duration,
+        "1h",
+        "Failure counters restart after this long without failures.",
+    ),
+    key("auth.lockout_max", Kind::Duration, "1h", "Longest lock."),
+    key(
+        "auth.webauthn_rp_id",
+        Kind::Str,
+        "",
+        "WebAuthn relying party ID (a domain). Default: the host of server.public_base_url (passkeys need a domain name, not an IP address).",
+    ),
+    key(
+        "auth.webauthn_origins",
+        Kind::List,
+        "",
+        "Additional origins allowed for passkey ceremonies (any port of the RP ID host is accepted).",
+    ),
+    key(
+        "auth.notify_new_sign_in",
+        Kind::Bool,
+        "true",
+        "Email users about each new sign-in.",
+    ),
+    key(
         "log.format",
         Kind::Str,
         "auto",
@@ -515,6 +625,142 @@ pub struct LeaderTiming {
     pub check_interval: Duration,
 }
 
+/// Secrets-encryption settings.
+#[derive(Clone, Default)]
+pub struct SecretsConfig {
+    /// The current master key (decoded, 32 bytes).
+    pub master_key: Option<kubeify_core::SecretBytes>,
+    /// Retired master keys still accepted for unwrapping.
+    pub previous_master_keys: Vec<kubeify_core::SecretBytes>,
+}
+
+impl fmt::Debug for SecretsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretsConfig")
+            .field("master_key", &self.master_key.as_ref().map(|_| "***"))
+            .field("previous_master_keys", &self.previous_master_keys.len())
+            .finish()
+    }
+}
+
+/// Length of a master key in bytes.
+pub const MASTER_KEY_LEN: usize = 32;
+
+/// Decodes a master key: standard base64 (with or without padding) of
+/// exactly [`MASTER_KEY_LEN`] bytes, surrounding whitespace ignored.
+pub fn decode_master_key(text: &str) -> Result<kubeify_core::SecretBytes, String> {
+    use base64::Engine as _;
+    let trimmed = text.trim();
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let bytes = kubeify_core::SecretBytes::new(
+        engine
+            .decode(trimmed)
+            .map_err(|_| "is not valid base64 (expected base64 of 32 random bytes)".to_owned())?,
+    );
+    if bytes.len() != MASTER_KEY_LEN {
+        return Err(format!(
+            "must decode to exactly {MASTER_KEY_LEN} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Authentication settings (sessions, passwords, lockout, passkeys,
+/// first-admin setup).
+#[derive(Clone)]
+pub struct AuthConfig {
+    /// File with the hex SHA-256 of the one-time setup token.
+    pub setup_token_hash_file: Option<PathBuf>,
+    /// Idle session timeout.
+    pub session_idle_timeout: Duration,
+    /// Absolute session lifetime.
+    pub session_lifetime: Duration,
+    /// Plain-HTTP development cookies (no `Secure`, no `__Host-`).
+    pub insecure_cookies: bool,
+    /// Optional argon2 secret (pepper).
+    pub password_pepper: Option<kubeify_core::SecretBytes>,
+    /// argon2id memory cost (KiB).
+    pub argon2_memory_kib: u32,
+    /// argon2id iterations.
+    pub argon2_iterations: u32,
+    /// argon2id lanes.
+    pub argon2_parallelism: u32,
+    /// Auth route rate limit per minute.
+    pub rate_limit_per_minute: u32,
+    /// Auth route burst.
+    pub rate_limit_burst: u32,
+    /// Account lockout threshold.
+    pub lockout_threshold: u32,
+    /// Client-network lockout threshold.
+    pub lockout_ip_threshold: u32,
+    /// Failure counter window.
+    pub lockout_window: Duration,
+    /// Longest lock.
+    pub lockout_max: Duration,
+    /// WebAuthn RP ID override.
+    pub webauthn_rp_id: Option<String>,
+    /// Extra WebAuthn origins.
+    pub webauthn_origins: Vec<String>,
+    /// Mail users about new sign-ins.
+    pub notify_new_sign_in: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            setup_token_hash_file: None,
+            session_idle_timeout: secs(3 * 86_400),
+            session_lifetime: secs(30 * 86_400),
+            insecure_cookies: false,
+            password_pepper: None,
+            argon2_memory_kib: 19_456,
+            argon2_iterations: 2,
+            argon2_parallelism: 1,
+            rate_limit_per_minute: 20,
+            rate_limit_burst: 10,
+            lockout_threshold: 5,
+            lockout_ip_threshold: 50,
+            lockout_window: secs(3600),
+            lockout_max: secs(3600),
+            webauthn_rp_id: None,
+            webauthn_origins: Vec::new(),
+            notify_new_sign_in: true,
+        }
+    }
+}
+
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("setup_token_hash_file", &self.setup_token_hash_file)
+            .field("session_idle_timeout", &self.session_idle_timeout)
+            .field("session_lifetime", &self.session_lifetime)
+            .field("insecure_cookies", &self.insecure_cookies)
+            .field(
+                "password_pepper",
+                &self.password_pepper.as_ref().map(|_| "***"),
+            )
+            .field("argon2_memory_kib", &self.argon2_memory_kib)
+            .field("argon2_iterations", &self.argon2_iterations)
+            .field("argon2_parallelism", &self.argon2_parallelism)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .field("rate_limit_burst", &self.rate_limit_burst)
+            .field("lockout_threshold", &self.lockout_threshold)
+            .field("lockout_ip_threshold", &self.lockout_ip_threshold)
+            .field("lockout_window", &self.lockout_window)
+            .field("lockout_max", &self.lockout_max)
+            .field("webauthn_rp_id", &self.webauthn_rp_id)
+            .field("webauthn_origins", &self.webauthn_origins)
+            .field("notify_new_sign_in", &self.notify_new_sign_in)
+            .finish()
+    }
+}
+
 /// Fully validated configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -530,6 +776,10 @@ pub struct Config {
     pub jobs: JobsConfig,
     /// Leader election.
     pub leader: LeaderTiming,
+    /// Secrets encryption.
+    pub secrets: SecretsConfig,
+    /// Authentication.
+    pub auth: AuthConfig,
 }
 
 /// Result of loading: the config plus non-fatal warnings (to log once
@@ -890,6 +1140,8 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         retry_interval: r.duration("leader.retry_interval", secs(5), Duration::from_millis(50)),
         check_interval: r.duration("leader.check_interval", secs(5), Duration::from_millis(50)),
     };
+    let secrets = build_secrets(r);
+    let auth = build_auth(r);
     Some(Config {
         server,
         database: database?,
@@ -897,7 +1149,144 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         telemetry,
         jobs,
         leader,
+        secrets,
+        auth,
     })
+}
+
+fn build_auth(r: &mut Reader<'_>) -> AuthConfig {
+    let d = AuthConfig::default();
+    let session_idle_timeout = r.duration(
+        "auth.session_idle_timeout",
+        d.session_idle_timeout,
+        secs(60),
+    );
+    let session_lifetime = r.duration("auth.session_lifetime", d.session_lifetime, secs(60));
+    if session_lifetime < session_idle_timeout {
+        r.err(
+            "auth.session_lifetime",
+            "must not be shorter than auth.session_idle_timeout",
+        );
+    }
+    let password_pepper = r.read_file("auth.password_pepper_file").and_then(|s| {
+        decode_master_key(&s)
+            .map_err(|e| {
+                r.err(
+                    "auth.password_pepper_file",
+                    format_args!("the pepper file {e}"),
+                )
+            })
+            .ok()
+    });
+    let webauthn_rp_id = r
+        .string("auth.webauthn_rp_id")
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(id) = &webauthn_rp_id
+        && (id.parse::<std::net::IpAddr>().is_ok()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+    {
+        r.err(
+            "auth.webauthn_rp_id",
+            "must be a domain name (not an IP address or URL)",
+        );
+    }
+    let mut webauthn_origins = Vec::new();
+    for o in r.list("auth.webauthn_origins").unwrap_or_default() {
+        match normalize_http_url(&o, false) {
+            Ok(u) => webauthn_origins.push(u),
+            Err(e) => r.err("auth.webauthn_origins", e),
+        }
+    }
+    AuthConfig {
+        setup_token_hash_file: r.string("setup.token_hash_file").map(PathBuf::from),
+        session_idle_timeout,
+        session_lifetime,
+        insecure_cookies: r.bool("auth.insecure_cookies", false),
+        password_pepper,
+        argon2_memory_kib: r.int(
+            "auth.argon2_memory_kib",
+            d.argon2_memory_kib,
+            8 * 1024,
+            1024 * 1024,
+        ),
+        argon2_iterations: r.int("auth.argon2_iterations", d.argon2_iterations, 1, 20),
+        argon2_parallelism: r.int("auth.argon2_parallelism", d.argon2_parallelism, 1, 16),
+        rate_limit_per_minute: r.int(
+            "auth.rate_limit.per_minute",
+            d.rate_limit_per_minute,
+            1,
+            100_000,
+        ),
+        rate_limit_burst: r.int("auth.rate_limit.burst", d.rate_limit_burst, 1, 100_000),
+        lockout_threshold: r.int("auth.lockout_threshold", d.lockout_threshold, 1, 1000),
+        lockout_ip_threshold: r.int(
+            "auth.lockout_ip_threshold",
+            d.lockout_ip_threshold,
+            1,
+            100_000,
+        ),
+        lockout_window: r.duration("auth.lockout_window", d.lockout_window, secs(60)),
+        lockout_max: r.duration("auth.lockout_max", d.lockout_max, secs(1)),
+        webauthn_rp_id,
+        webauthn_origins,
+        notify_new_sign_in: r.bool("auth.notify_new_sign_in", true),
+    }
+}
+
+fn build_secrets(r: &mut Reader<'_>) -> SecretsConfig {
+    let inline = r.is_set("secrets.master_key");
+    let file = r.is_set("secrets.master_key_file");
+    let master_key = match (inline, file) {
+        (true, true) => {
+            r.err(
+                "secrets.master_key",
+                "set either secrets.master_key or secrets.master_key_file, not both",
+            );
+            None
+        }
+        (true, false) => r.secret("secrets.master_key").and_then(|s| {
+            decode_master_key(s.expose())
+                .map_err(|e| r.err("secrets.master_key", e))
+                .ok()
+        }),
+        (false, true) => r.read_file("secrets.master_key_file").and_then(|s| {
+            decode_master_key(&s)
+                .map_err(|e| r.err("secrets.master_key_file", format_args!("the key file {e}")))
+                .ok()
+        }),
+        (false, false) => None,
+    };
+    let mut previous_master_keys = Vec::new();
+    for path in r
+        .list("secrets.previous_master_key_files")
+        .unwrap_or_default()
+    {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match decode_master_key(&text) {
+                Ok(k) => previous_master_keys.push(k),
+                Err(e) => r.err(
+                    "secrets.previous_master_key_files",
+                    format_args!("{path}: the key file {e}"),
+                ),
+            },
+            Err(e) => r.err(
+                "secrets.previous_master_key_files",
+                format_args!("cannot read {path}: {e}"),
+            ),
+        }
+    }
+    if master_key.is_none() && !previous_master_keys.is_empty() {
+        r.err(
+            "secrets.previous_master_key_files",
+            "requires a current master key (secrets.master_key_file)",
+        );
+    }
+    SecretsConfig {
+        master_key,
+        previous_master_keys,
+    }
 }
 
 const fn secs(n: u64) -> Duration {
@@ -1327,6 +1716,61 @@ mod tests {
     }
 
     const DB: (&str, &str) = ("KUBEIFY_DATABASE_URL", "postgres://u:hunter2@db/k");
+
+    #[test]
+    fn master_key_from_env_or_file_never_echoed() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let l = load_from(None, &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY", key)])).unwrap();
+        assert_eq!(l.config.secrets.master_key.as_ref().unwrap().len(), 32);
+        assert!(!format!("{:?}", l.config).contains(key));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(&dir, "master.key", &format!("{key}\n"));
+        let old = write(
+            &dir,
+            "old.key",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        );
+        let l = load_from(
+            None,
+            &env(&[
+                DB,
+                ("KUBEIFY_SECRETS_MASTER_KEY_FILE", file.to_str().unwrap()),
+                (
+                    "KUBEIFY_SECRETS_PREVIOUS_MASTER_KEY_FILES",
+                    old.to_str().unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert!(l.config.secrets.master_key.is_some());
+        assert_eq!(l.config.secrets.previous_master_keys.len(), 1);
+
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY", "c2hvcnQ=")]),
+        ));
+        assert!(errs[0].contains("32 bytes"), "{errs:?}");
+        assert!(!errs[0].contains("c2hvcnQ"));
+        let errs = errors(load_from(
+            None,
+            &env(&[
+                DB,
+                ("KUBEIFY_SECRETS_MASTER_KEY", key),
+                ("KUBEIFY_SECRETS_MASTER_KEY_FILE", file.to_str().unwrap()),
+            ]),
+        ));
+        assert!(errs[0].contains("not both"), "{errs:?}");
+        // No key at all is allowed (secret storage is then unavailable).
+        assert!(
+            load_from(None, &env(&[DB]))
+                .unwrap()
+                .config
+                .secrets
+                .master_key
+                .is_none()
+        );
+    }
 
     #[test]
     fn defaults_with_only_a_database() {

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: OrgId\" FROM orgs WHERE is_default",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "orgs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d3fd76064500ee8413bc7c9c626926070ec32ab2bd88b605bf501a036bca7cc3"
+}

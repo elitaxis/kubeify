@@ -17,7 +17,7 @@ use std::fmt;
 use axum::Json;
 use axum::extract::FromRequest;
 use axum::extract::FromRequestParts;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use kubeify_core::{Error as CoreError, ErrorCode, FieldError};
@@ -366,6 +366,22 @@ impl From<PathRejection> for ApiError {
         }
     }
 }
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        match rejection {
+            QueryRejection::FailedToDeserializeQueryString(e) => {
+                Self::invalid_field("query", "invalid_query", e.body_text())
+            }
+            other => Self::internal(other),
+        }
+    }
+}
+
+/// `Query` extractor whose rejections are problem+json `invalid_input`.
+#[derive(Debug, Clone, Copy, Default, FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(ApiError))]
+pub struct ApiQuery<T>(pub T);
 
 /// `Json` extractor whose rejections are problem+json `invalid_input`.
 #[derive(Debug, Clone, Copy, Default, FromRequest)]

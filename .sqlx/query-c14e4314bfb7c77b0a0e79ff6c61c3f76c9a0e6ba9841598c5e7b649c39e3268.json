@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO auth_throttle (key, failures) VALUES ($1, 1)\n           ON CONFLICT (key) DO UPDATE SET\n               failures = CASE WHEN auth_throttle.last_failure_at < now() - $2 * interval '1 second'\n                               THEN 1 ELSE auth_throttle.failures + 1 END,\n               first_failure_at = CASE WHEN auth_throttle.last_failure_at < now() - $2 * interval '1 second'\n                                       THEN now() ELSE auth_throttle.first_failure_at END,\n               last_failure_at = now()\n           RETURNING failures",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "auth_throttle",
+            "name": "failures"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c14e4314bfb7c77b0a0e79ff6c61c3f76c9a0e6ba9841598c5e7b649c39e3268"
+}

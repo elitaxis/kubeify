@@ -1,0 +1,669 @@
+//! Projects and environments (soft delete with a recovery window).
+
+use axum::Json;
+use axum::extract::State;
+use http::StatusCode;
+use kubeify_core::authz::{self, Permission, Target};
+use kubeify_core::validate::Slug;
+use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ProjectId};
+use kubeify_db::tenancy;
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::common::{
+    ConfirmRequest, EnvironmentView, Fields, ProjectView, check_confirm, check_description,
+    conflict_on_unique, environment_target, load_environment, load_org, load_project,
+    name_and_slug, project_target,
+};
+use crate::actor::Caller;
+use crate::audit::{AuditEntry, AuditTarget, Mutation};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, Problem};
+use crate::state::AppState;
+
+fn missing() -> ApiError {
+    CoreError::internal(std::io::Error::other("validated input missing")).into()
+}
+
+fn project_audit(p: &ProjectView) -> AuditTarget {
+    AuditTarget::org(OrgId::from_uuid(p.org_id), "project", p.id, &p.slug)
+        .in_project(ProjectId::from_uuid(p.id))
+}
+
+fn environment_audit(e: &EnvironmentView) -> AuditTarget {
+    AuditTarget::org(OrgId::from_uuid(e.org_id), "environment", e.id, &e.slug)
+        .in_project(ProjectId::from_uuid(e.project_id))
+        .in_environment(EnvironmentId::from_uuid(e.id))
+}
+
+/// `?deleted=true` lists soft-deleted items (restorable until `purge_after`).
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeletedQuery {
+    /// List soft-deleted items instead of live ones.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// A list of projects.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProjectList {
+    /// Projects visible to the caller.
+    pub items: Vec<ProjectView>,
+}
+
+/// Lists the org's projects the caller can see (`project:read`; deleted
+/// ones need `project:delete`).
+#[utoipa::path(
+    get, path = "/api/v1/orgs/{org_id}/projects", tag = "projects", operation_id = "listProjects",
+    params(("org_id" = Uuid, Path, description = "Org ID"), DeletedQuery),
+    responses(
+        (status = 200, description = "Projects.", body = ProjectList),
+        (status = 404, description = "No such org (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_projects(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<DeletedQuery>,
+) -> Result<Json<ProjectList>, ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    let needed = if q.deleted {
+        Permission::ProjectDelete
+    } else {
+        Permission::ProjectRead
+    };
+    let items = tenancy::list_projects(&state.pool, org.id, q.deleted)
+        .await?
+        .into_iter()
+        .filter(|p| authz::authorize(&caller.actor, needed, &project_target(p)).is_ok())
+        .map(Into::into)
+        .collect();
+    Ok(Json(ProjectList { items }))
+}
+
+/// Create a project.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    /// Display name.
+    pub name: String,
+    /// Slug; derived from the name when omitted.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Description.
+    #[serde(default)]
+    pub description: String,
+    /// Environments to create with the project (slugs). Default:
+    /// `["production"]`. Pass `[]` for none.
+    #[serde(default)]
+    pub environments: Option<Vec<String>>,
+}
+
+/// A project and its environments.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProjectDetail {
+    /// The project.
+    pub project: ProjectView,
+    /// Its live environments.
+    pub environments: Vec<EnvironmentView>,
+}
+
+/// Creates a project (`project:create` on the org).
+#[utoipa::path(
+    post, path = "/api/v1/orgs/{org_id}/projects", tag = "projects", operation_id = "createProject",
+    params(("org_id" = Uuid, Path, description = "Org ID")),
+    request_body = CreateProjectRequest,
+    responses(
+        (status = 201, description = "Created.", body = ProjectDetail),
+        (status = 403, description = "Missing project:create.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_project(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateProjectRequest>,
+) -> Result<(StatusCode, Json<ProjectDetail>), ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    caller.authorize(Permission::ProjectCreate, &Target::Org { org_id: org.id })?;
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(&mut fields, &req.name, req.slug.as_deref());
+    let description = check_description(&mut fields, "description", &req.description);
+    let env_slugs = req
+        .environments
+        .unwrap_or_else(|| vec!["production".to_owned()]);
+    let mut envs = Vec::new();
+    for (i, e) in env_slugs.iter().enumerate() {
+        if let Some(s) = fields.check(&format!("environments/{i}"), Slug::parse(e.trim())) {
+            if envs.contains(&s) {
+                fields.push(&format!("environments/{i}"), "duplicate", "listed twice");
+            }
+            envs.push(s);
+        }
+    }
+    if envs.len() > 20 {
+        fields.push("environments", "too_many", "at most 20 environments");
+    }
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(missing());
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let project =
+        tenancy::create_project(m.conn(), org.id, slug.as_str(), name.as_str(), &description)
+            .await
+            .map_err(|e| conflict_on_unique(e, "project", slug.as_str()))?;
+    let pview = ProjectView::from(project.clone());
+    let mut entries = vec![
+        AuditEntry::new("project.create", project_audit(&pview)).diff::<(), _>(None, Some(&pview)),
+    ];
+    let mut environments = Vec::new();
+    for s in envs {
+        let env = tenancy::create_environment(
+            m.conn(),
+            org.id,
+            project.id,
+            s.as_str(),
+            s.as_str(),
+            false,
+        )
+        .await
+        .map_err(|e| conflict_on_unique(e, "environment", s.as_str()))?;
+        let view = EnvironmentView::from(env);
+        entries.push(
+            AuditEntry::new("environment.create", environment_audit(&view))
+                .diff::<(), _>(None, Some(&view)),
+        );
+        environments.push(view);
+    }
+    m.commit_many(entries).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ProjectDetail {
+            project: pview,
+            environments,
+        }),
+    ))
+}
+
+/// Fetches a project with its environments (`project:read`).
+#[utoipa::path(
+    get, path = "/api/v1/projects/{project_id}", tag = "projects", operation_id = "getProject",
+    params(("project_id" = Uuid, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "The project.", body = ProjectDetail),
+        (status = 404, description = "No such project (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_project(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
+    let environments = tenancy::list_environments(&state.pool, p.id, false)
+        .await?
+        .into_iter()
+        .filter(|e| {
+            authz::authorize(
+                &caller.actor,
+                Permission::ProjectRead,
+                &environment_target(e),
+            )
+            .is_ok()
+        })
+        .map(Into::into)
+        .collect();
+    Ok(Json(ProjectDetail {
+        project: p.into(),
+        environments,
+    }))
+}
+
+/// Update a project (omitted fields unchanged).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProjectRequest {
+    /// Display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Slug.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Updates a project (`project:update`).
+#[utoipa::path(
+    patch, path = "/api/v1/projects/{project_id}", tag = "projects", operation_id = "updateProject",
+    params(("project_id" = Uuid, Path, description = "Project ID")),
+    request_body = UpdateProjectRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ProjectView),
+        (status = 403, description = "Missing project:update.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_project(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateProjectRequest>,
+) -> Result<Json<ProjectView>, ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
+    caller.authorize(Permission::ProjectUpdate, &project_target(&p))?;
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(
+        &mut fields,
+        req.name.as_deref().unwrap_or(&p.name),
+        Some(req.slug.as_deref().unwrap_or(&p.slug)),
+    );
+    let description = check_description(
+        &mut fields,
+        "description",
+        req.description.as_deref().unwrap_or(&p.description),
+    );
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(missing());
+    };
+    let before = ProjectView::from(p.clone());
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let updated =
+        tenancy::update_project(m.conn(), p.id, slug.as_str(), name.as_str(), &description)
+            .await
+            .map_err(|e| conflict_on_unique(e, "project", slug.as_str()))?
+            .ok_or_else(|| {
+                ApiError::from(CoreError::NotFound {
+                    kind: "project",
+                    id: project_id.to_string(),
+                })
+            })?;
+    let after = ProjectView::from(updated);
+    m.commit(
+        AuditEntry::new("project.update", project_audit(&after)).diff(Some(&before), Some(&after)),
+    )
+    .await?;
+    Ok(Json(after))
+}
+
+/// Soft-deletes a project (`project:delete`; type its slug to confirm). It
+/// can be restored until `purge_after` (instance setting, default 7 days).
+#[utoipa::path(
+    delete, path = "/api/v1/projects/{project_id}", tag = "projects", operation_id = "deleteProject",
+    params(("project_id" = Uuid, Path, description = "Project ID")),
+    request_body = ConfirmRequest,
+    responses(
+        (status = 200, description = "Deleted (restorable until purge_after).", body = ProjectView),
+        (status = 403, description = "Missing project:delete.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_project(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<Json<ProjectView>, ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
+    caller.authorize(Permission::ProjectDelete, &project_target(&p))?;
+    check_confirm(&req.confirm, &p.slug)?;
+    let days = tenancy::get_instance_settings(&state.pool)
+        .await?
+        .soft_delete_retention_days;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let deleted = tenancy::soft_delete_project(m.conn(), p.id, caller.user_id(), days)
+        .await?
+        .ok_or_else(|| {
+            ApiError::from(CoreError::NotFound {
+                kind: "project",
+                id: project_id.to_string(),
+            })
+        })?;
+    let view = ProjectView::from(deleted);
+    m.commit(
+        AuditEntry::new("project.delete", project_audit(&view)).metadata(
+            serde_json::json!({"purge_after": view.purge_after.map(|t| t.unix_timestamp())}),
+        ),
+    )
+    .await?;
+    Ok(Json(view))
+}
+
+/// Restores a soft-deleted project (`project:delete`).
+#[utoipa::path(
+    post, path = "/api/v1/projects/{project_id}/restore", tag = "projects", operation_id = "restoreProject",
+    params(("project_id" = Uuid, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "Restored.", body = ProjectView),
+        (status = 404, description = "No such deleted project.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Its slug was reused meanwhile.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn restore_project(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+) -> Result<Json<ProjectView>, ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), true).await?;
+    caller.authorize(Permission::ProjectDelete, &project_target(&p))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let restored = tenancy::restore_project(m.conn(), p.id)
+        .await
+        .map_err(|e| conflict_on_unique(e, "project", &p.slug))?
+        .ok_or_else(|| {
+            ApiError::from(CoreError::NotFound {
+                kind: "project",
+                id: project_id.to_string(),
+            })
+        })?;
+    let view = ProjectView::from(restored);
+    m.commit(AuditEntry::new("project.restore", project_audit(&view)))
+        .await?;
+    Ok(Json(view))
+}
+
+// ------------------------------------------------------------ environments
+
+/// A list of environments.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EnvironmentList {
+    /// Environments visible to the caller.
+    pub items: Vec<EnvironmentView>,
+}
+
+/// Lists a project's environments (`project:read`; deleted ones need
+/// `environment:delete`).
+#[utoipa::path(
+    get, path = "/api/v1/projects/{project_id}/environments", tag = "projects", operation_id = "listEnvironments",
+    params(("project_id" = Uuid, Path, description = "Project ID"), DeletedQuery),
+    responses(
+        (status = 200, description = "Environments.", body = EnvironmentList),
+        (status = 404, description = "No such project (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_environments(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<DeletedQuery>,
+) -> Result<Json<EnvironmentList>, ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
+    let needed = if q.deleted {
+        Permission::EnvironmentDelete
+    } else {
+        Permission::ProjectRead
+    };
+    let items = tenancy::list_environments(&state.pool, p.id, q.deleted)
+        .await?
+        .into_iter()
+        .filter(|e| authz::authorize(&caller.actor, needed, &environment_target(e)).is_ok())
+        .map(Into::into)
+        .collect();
+    Ok(Json(EnvironmentList { items }))
+}
+
+/// Create an environment.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnvironmentRequest {
+    /// Display name.
+    pub name: String,
+    /// Slug; derived from the name when omitted.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Protected (deploys need approval from Phase 4). Requires
+    /// `settings:manage`.
+    #[serde(default)]
+    pub protected: bool,
+}
+
+/// Creates an environment (`environment:create` on the project).
+#[utoipa::path(
+    post, path = "/api/v1/projects/{project_id}/environments", tag = "projects", operation_id = "createEnvironment",
+    params(("project_id" = Uuid, Path, description = "Project ID")),
+    request_body = CreateEnvironmentRequest,
+    responses(
+        (status = 201, description = "Created.", body = EnvironmentView),
+        (status = 403, description = "Missing permission.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_environment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(project_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateEnvironmentRequest>,
+) -> Result<(StatusCode, Json<EnvironmentView>), ApiError> {
+    let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
+    let target = project_target(&p);
+    caller.authorize(Permission::EnvironmentCreate, &target)?;
+    if req.protected {
+        caller.authorize(Permission::SettingsManage, &target)?;
+    }
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(&mut fields, &req.name, req.slug.as_deref());
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(missing());
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let env = tenancy::create_environment(
+        m.conn(),
+        p.org_id,
+        p.id,
+        slug.as_str(),
+        name.as_str(),
+        req.protected,
+    )
+    .await
+    .map_err(|e| conflict_on_unique(e, "environment", slug.as_str()))?;
+    let view = EnvironmentView::from(env);
+    m.commit(
+        AuditEntry::new("environment.create", environment_audit(&view))
+            .diff::<(), _>(None, Some(&view)),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Fetches an environment (`project:read`).
+#[utoipa::path(
+    get, path = "/api/v1/environments/{environment_id}", tag = "projects", operation_id = "getEnvironment",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    responses(
+        (status = 200, description = "The environment.", body = EnvironmentView),
+        (status = 404, description = "No such environment (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_environment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+) -> Result<Json<EnvironmentView>, ApiError> {
+    Ok(Json(
+        load_environment(
+            &state,
+            &caller,
+            EnvironmentId::from_uuid(environment_id),
+            false,
+        )
+        .await?
+        .into(),
+    ))
+}
+
+/// Update an environment (omitted fields unchanged).
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateEnvironmentRequest {
+    /// Display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Slug.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Protected; changing it requires `settings:manage`.
+    #[serde(default)]
+    pub protected: Option<bool>,
+}
+
+/// Updates an environment (`environment:update`; the `protected` flag
+/// needs `settings:manage`).
+#[utoipa::path(
+    patch, path = "/api/v1/environments/{environment_id}", tag = "projects", operation_id = "updateEnvironment",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    request_body = UpdateEnvironmentRequest,
+    responses(
+        (status = 200, description = "Updated.", body = EnvironmentView),
+        (status = 403, description = "Missing permission.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Slug taken.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_environment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateEnvironmentRequest>,
+) -> Result<Json<EnvironmentView>, ApiError> {
+    let e = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    let target = environment_target(&e);
+    caller.authorize(Permission::EnvironmentUpdate, &target)?;
+    let protected = req.protected.unwrap_or(e.protected);
+    if protected != e.protected {
+        caller.authorize(Permission::SettingsManage, &target)?;
+    }
+    let mut fields = Fields::default();
+    let (name, slug) = name_and_slug(
+        &mut fields,
+        req.name.as_deref().unwrap_or(&e.name),
+        Some(req.slug.as_deref().unwrap_or(&e.slug)),
+    );
+    fields.finish()?;
+    let (Some(name), Some(slug)) = (name, slug) else {
+        return Err(missing());
+    };
+    let before = EnvironmentView::from(e.clone());
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let updated =
+        tenancy::update_environment(m.conn(), e.id, slug.as_str(), name.as_str(), protected)
+            .await
+            .map_err(|err| conflict_on_unique(err, "environment", slug.as_str()))?
+            .ok_or_else(|| {
+                ApiError::from(CoreError::NotFound {
+                    kind: "environment",
+                    id: environment_id.to_string(),
+                })
+            })?;
+    let after = EnvironmentView::from(updated);
+    m.commit(
+        AuditEntry::new("environment.update", environment_audit(&after))
+            .diff(Some(&before), Some(&after)),
+    )
+    .await?;
+    Ok(Json(after))
+}
+
+/// Soft-deletes an environment (`environment:delete`; type its slug).
+#[utoipa::path(
+    delete, path = "/api/v1/environments/{environment_id}", tag = "projects", operation_id = "deleteEnvironment",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    request_body = ConfirmRequest,
+    responses(
+        (status = 200, description = "Deleted (restorable until purge_after).", body = EnvironmentView),
+        (status = 403, description = "Missing environment:delete.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Confirmation does not match.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_environment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<Json<EnvironmentView>, ApiError> {
+    let e = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    caller.authorize(Permission::EnvironmentDelete, &environment_target(&e))?;
+    check_confirm(&req.confirm, &e.slug)?;
+    let days = tenancy::get_instance_settings(&state.pool)
+        .await?
+        .soft_delete_retention_days;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let deleted = tenancy::soft_delete_environment(m.conn(), e.id, caller.user_id(), days)
+        .await?
+        .ok_or_else(|| {
+            ApiError::from(CoreError::NotFound {
+                kind: "environment",
+                id: environment_id.to_string(),
+            })
+        })?;
+    let view = EnvironmentView::from(deleted);
+    m.commit(AuditEntry::new(
+        "environment.delete",
+        environment_audit(&view),
+    ))
+    .await?;
+    Ok(Json(view))
+}
+
+/// Restores a soft-deleted environment (`environment:delete`).
+#[utoipa::path(
+    post, path = "/api/v1/environments/{environment_id}/restore", tag = "projects", operation_id = "restoreEnvironment",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    responses(
+        (status = 200, description = "Restored.", body = EnvironmentView),
+        (status = 404, description = "No such deleted environment.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Its slug was reused meanwhile.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn restore_environment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+) -> Result<Json<EnvironmentView>, ApiError> {
+    let e = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        true,
+    )
+    .await?;
+    caller.authorize(Permission::EnvironmentDelete, &environment_target(&e))?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let restored = tenancy::restore_environment(m.conn(), e.id)
+        .await
+        .map_err(|err| conflict_on_unique(err, "environment", &e.slug))?
+        .ok_or_else(|| {
+            ApiError::from(CoreError::NotFound {
+                kind: "environment",
+                id: environment_id.to_string(),
+            })
+        })?;
+    let view = EnvironmentView::from(restored);
+    m.commit(AuditEntry::new(
+        "environment.restore",
+        environment_audit(&view),
+    ))
+    .await?;
+    Ok(Json(view))
+}

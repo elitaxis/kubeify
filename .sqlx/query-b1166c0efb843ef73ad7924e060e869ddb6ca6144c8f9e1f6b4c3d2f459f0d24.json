@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE data_keys SET master_key_id = $2, wrapped_key = $3, rewrapped_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1166c0efb843ef73ad7924e060e869ddb6ca6144c8f9e1f6b4c3d2f459f0d24"
+}

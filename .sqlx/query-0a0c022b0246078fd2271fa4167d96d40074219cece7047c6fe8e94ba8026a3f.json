@@ -1,0 +1,238 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: AuditEventId\", occurred_at, org_id AS \"org_id: OrgId\",\n                  project_id AS \"project_id: ProjectId\",\n                  environment_id AS \"environment_id: EnvironmentId\", actor_type,\n                  actor_user_id AS \"actor_user_id: UserId\",\n                  actor_token_id AS \"actor_token_id: ApiTokenId\", actor_label,\n                  host(ip) AS ip, user_agent, request_id, action, target_type, target_id,\n                  target_label, changes, metadata\n           FROM audit_log\n           WHERE (($1::uuid IS NULL AND org_id IS NULL) OR org_id = $1)\n             AND ($2::uuid IS NULL OR actor_user_id = $2)\n             AND ($3::text IS NULL OR action = $3)\n             AND ($4::text IS NULL OR action LIKE $4)\n             AND ($5::text IS NULL OR target_type = $5)\n             AND ($6::text IS NULL OR target_id = $6)\n             AND ($7::uuid IS NULL OR project_id = $7)\n             AND ($8::timestamptz IS NULL OR occurred_at >= $8)\n             AND ($9::timestamptz IS NULL OR occurred_at < $9)\n             AND ($10::timestamptz IS NULL OR (occurred_at, id) < ($10, $11::uuid))\n           ORDER BY occurred_at DESC, id DESC\n           LIMIT $12",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: AuditEventId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "occurred_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "occurred_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "actor_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "actor_type"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "actor_user_id: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "actor_user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "actor_token_id: ApiTokenId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "actor_token_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "actor_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "actor_label"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ip",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "user_agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "user_agent"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "request_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "action",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "target_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "target_type"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "target_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "target_id"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "target_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "target_label"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "changes",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "changes"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "metadata",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "metadata"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      null,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "0a0c022b0246078fd2271fa4167d96d40074219cece7047c6fe8e94ba8026a3f"
+}

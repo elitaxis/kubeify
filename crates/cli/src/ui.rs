@@ -27,6 +27,12 @@ pub fn out(msg: &str) {
     tracing::info!(target: "kubeify::ui", "{msg}");
 }
 
+/// A secret for the user's eyes only: printed to stdout, never logged.
+pub fn secret_out(msg: &str) {
+    println!("{msg}");
+    tracing::info!(target: "kubeify::ui", "(secret printed to the terminal only)");
+}
+
 /// A fatal error, with the log location when one is being written.
 pub fn error(msg: &str, log: Option<&std::path::Path>) {
     eprintln!("\nerror: {msg}");

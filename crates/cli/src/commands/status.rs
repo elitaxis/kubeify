@@ -12,7 +12,7 @@ use crate::docker::{
 };
 use crate::error::{Error, Result};
 use crate::stack::{COMPONENTS, DEFAULT_PREFIX, Layout, Names};
-use crate::state::{self, InstallState, Status};
+use crate::state::{self, DatabaseState, InstallState, Status};
 use crate::ui;
 
 /// One component row.
@@ -97,8 +97,12 @@ pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Re
         .to_owned();
     let names = Names::new(&prefix);
     let found = docker.list_containers(&[(LABEL_INSTANCE, &prefix)]).await?;
+    let external_db = install
+        .as_ref()
+        .is_some_and(|s| matches!(s.database, DatabaseState::External { .. }));
     let components: Vec<Row> = COMPONENTS
         .iter()
+        .filter(|comp| !(external_db && **comp == "postgres"))
         .map(|comp| {
             let c = found
                 .iter()
@@ -152,6 +156,12 @@ fn print_report(r: &Report, note: Option<&str>) {
                 out.push_str("  run `kubeify install` to repair\n");
             }
             out.push_str(&format!("  Dashboard:   {}\n", s.dashboard_url));
+            if let DatabaseState::External { redacted_url } = &s.database {
+                out.push_str(&format!("  Database:    external, {redacted_url}\n"));
+            }
+            if let Some(d) = &s.panel_domain {
+                out.push_str(&format!("  Panel domain: {d} (stored)\n"));
+            }
             if let Some(t) = &s.tls {
                 out.push_str(&format!(
                     "  Certificate: SHA-256 {}\n",

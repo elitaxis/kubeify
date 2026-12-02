@@ -1,7 +1,8 @@
 //! Job handlers run by this server.
 //!
-//! Phase 0 ships one harmless kind, [`DemoJob`] (`dev.demo`), used to prove
-//! the queue end to end (enqueue → progress → terminal state → WebSocket).
+//! [`DemoJob`] (`dev.demo`) proves the queue end to end (enqueue → progress
+//! → terminal state → WebSocket); `mail.send` delivers queued mail
+//! ([`crate::mail::SendMailJob`]).
 //! Every handler is wrapped in [`Instrumented`] for spans and metrics.
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use kubeify_db::queue::{Job, JobContext, JobError, JobHandler, JobRegistry};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+use crate::mail::{MailService, SendMailHandler};
 use crate::metrics::{JobOutcome, Metrics};
 
 /// A demo job: reports progress `steps` times, sleeping `step_ms` between
@@ -113,8 +115,14 @@ impl<H: JobHandler> JobHandler for Instrumented<H> {
 }
 
 /// The registry of every job kind this server executes.
-pub fn registry(metrics: &Arc<Metrics>) -> Result<JobRegistry, DbError> {
+pub fn registry(metrics: &Arc<Metrics>, mail: &MailService) -> Result<JobRegistry, DbError> {
     let mut registry = JobRegistry::new();
     registry.register(Instrumented::new(DemoHandler, metrics.clone()))?;
+    registry.register(Instrumented::new(
+        SendMailHandler {
+            service: mail.clone(),
+        },
+        metrics.clone(),
+    ))?;
     Ok(registry)
 }

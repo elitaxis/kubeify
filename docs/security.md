@@ -1,7 +1,10 @@
 # Security model
 
 What Kubeify protects, how, and what is not built yet. This describes the
-system **as built through Phase 0**; later phases are listed at the end.
+system **as built through Phase 0 and the Phase 1 backend**: authorization,
+audit, secrets encryption, mail and authentication (sessions, passwords,
+TOTP, passkeys, OAuth/OIDC, API tokens, lockout, account recovery); later
+phases are listed at the end.
 Decisions D1–D14 refer to [`decisions.md`](decisions.md). Report
 vulnerabilities privately to the maintainers, not in public issues.
 
@@ -11,7 +14,7 @@ vulnerabilities privately to the maintainers, not in public issues.
 |---|---|---|---|
 | Internet → control-plane host | the host and its Docker daemon | anyone reaching the published port | only Traefik publishes a port (TLS); everything else is on Docker networks |
 | Traefik → `kubeify-server` | Traefik | the HTTP request contents | input validation, body/time limits, rate limits, problem+json without internals |
-| Browser → API | the dashboard origin | other web origins | same-origin deployment (no CORS); WebSocket `Origin` allowlist |
+| Browser → API | the dashboard origin | other web origins | same-origin deployment (no CORS); `__Host-` `HttpOnly` `SameSite=Lax` session cookie; CSRF token on every write; `Origin` check on writes and WebSocket handshakes |
 | Release source → host | the minisign release key embedded in the CLI | GitHub, mirrors, the network | signature + SHA-256 verification chain (below) |
 | CI → releases | the tagged commit and pinned toolchains/actions | caches and artifacts from other workflows | no caches in release jobs, actions pinned by SHA |
 
@@ -94,6 +97,379 @@ The minisign secret key is held only as a GitHub Actions secret, used in
 release jobs that restore no caches. Release jobs never move the "latest"
 release or channel image tags backwards (backports).
 
+## Authorization (Phase 1)
+
+One policy function, `kubeify_core::authz::authorize(actor, permission,
+target)`, decides every org-level check; `authorize_instance` decides
+instance-level ones. Both are pure (no I/O), deny by default, and are
+covered by table-driven tests over every permission × built-in role ×
+scope relationship (`crates/core/src/authz/tests.rs`).
+
+- **Hierarchy and inheritance**: `Organization > Project > Environment >
+  Resource`. A role is granted at org, project or environment scope and
+  applies there and below; grants never widen upward or sideways. A user
+  holds at most one role per scope; effective permissions are the union of
+  all grants containing the target.
+- **Instance admins** (D4) hold every `instance:*` permission. That level is
+  separate from org roles: being an instance admin grants nothing inside an
+  org, and no org role grants instance permissions. The first owner gets
+  both.
+- **API tokens** act as their user restricted to the token's scopes
+  (intersection) and never more than the user holds.
+- **Owner-only**: `org:delete` and `owner:manage` (granting, changing or
+  revoking Owner). Custom roles cannot contain them. An org always keeps at
+  least one active org-scope owner (checked under a row lock on the org).
+- **No escalation**: granting a role (adding a member, changing a role,
+  inviting) needs `member:manage` at the scope **and** every permission of
+  the role at that scope; changing or removing someone's role also needs
+  every permission of their current role. Defining or editing a custom role
+  needs `role:manage` and every permission it grants (old and new).
+- **Hiding**: callers with no role in an org get `404` for the org and
+  everything in it; members without a permission get `403` naming it.
+- **Secrets masking**: without `env:read_secret` (Viewer, Deployer) secret
+  values are masked; every reveal is audited (`audit::record_secret_read`).
+- **Destructive actions** (delete org/project/environment) require typing
+  the slug (`{"confirm": "<slug>"}`); projects and environments are soft
+  deleted and restorable for the recovery window (default 7 days).
+
+### Permissions
+
+| Permission | Owner | Admin | Maintainer | Deployer | Viewer |
+|---|:-:|:-:|:-:|:-:|:-:|
+| `org:read`, `member:read`, `server:read`, `project:read`, `resource:read`, `env:read`, `log:read`, `backup:read` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `deploy:create`, `deploy:rollback`, `deploy:cancel` | ✓ | ✓ | ✓ | ✓ | |
+| `project:update`, `environment:create/update/delete`, `resource:create/update/delete/operate`, `env:read_secret`, `env:write`, `deploy:approve`, `domain:manage`, `terminal:open`, `volume:read`, `backup:create` | ✓ | ✓ | ✓ | | |
+| `org:manage`, `member:manage`, `role:manage`, `audit:read`, `notification:manage`, `settings:manage`, `provider:manage`, `server:manage`, `host_shell:open`, `project:create`, `project:delete`, `volume:write`, `backup:restore`, `backup:manage` | ✓ | ✓ | | | |
+| `org:delete`, `owner:manage` | ✓ | | | | |
+
+`GET /api/v1/permissions` returns the catalogue with a description and
+scope level for each permission. Instance permissions: `instance:settings`,
+`instance:auth_providers`, `instance:mail`, `instance:update`,
+`instance:servers`, `instance:orgs`, `instance:users`, `instance:audit`,
+`instance:keys`. Setting an environment's `protected` flag needs
+`settings:manage` (so a Maintainer cannot unprotect production).
+
+## Audit log (Phase 1)
+
+- **What**: every successful mutation through the API, every secret
+  reveal, exports of the log itself, first-owner setup, invite acceptance,
+  and system actions (purges). Each entry records the actor (user, API
+  token or system, plus an email snapshot), client IP (through trusted
+  proxies only), user agent, request ID, action, target (type, ID, label,
+  org/project/environment), a field-level before/after diff and metadata.
+- **Redaction**: diffs and metadata are redacted before storage: any key
+  naming a secret (`password`, `token`, `secret`, `api_key`,
+  `private_key`, `credential`, ...; IDs such as `token_id` excepted) and
+  every `SecretString` become `"[redacted]"`. Changing a secret shows up
+  as metadata (`"rekeyed": true`), never as a value.
+- **Hard to forget**: handlers write through `audit::Mutation`, which can
+  only commit together with an audit entry, in the same transaction; a
+  middleware flags any successful mutation that recorded nothing.
+- **Append-only**: a trigger rejects `UPDATE`, `DELETE` and `TRUNCATE` on
+  `audit_log`; the only delete path is `kubeify_audit_purge(cutoff, n)`
+  (retention), which sets a transaction-local flag the trigger checks. This
+  protects against bugs and accidental writes by the application; the
+  database owner role can still bypass it, as with any in-database control.
+- **Retention**: `instance_settings.audit_retention_days` (default 365,
+  `0` = forever), enforced by the maintenance leader.
+- **Access**: `audit:read` (org log), `instance:audit` (instance log).
+  Listing is filterable (actor, action or `prefix.*`, target, project, time
+  range) with keyset pagination; export streams NDJSON or CSV (CSV cells
+  that a spreadsheet would evaluate as formulas are prefixed with `'`).
+
+## Secrets encryption (Phase 1)
+
+```text
+master key (file or env; KMS later)  ──wraps──▶  data keys (data_keys table)
+                                                   ├─ instance key: mail provider secret, OAuth client secrets, TOTP secrets, queued mail
+                                                   └─ one per org:  (Phase 3+) env vars, registry credentials, ...
+data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖ 24-byte nonce ‖ ciphertext+tag
+```
+
+- **Cipher**: XChaCha20-Poly1305 (RustCrypto), 256-bit keys, random
+  192-bit nonces.
+- **Binding**: associated data = ciphertext header + owner (instance or org
+  ID) + purpose (e.g. `mail.provider_secret`) + optional object ID. Moving
+  a ciphertext to another org, field or row, or flipping any bit, makes
+  decryption fail. Data keys are wrapped under associated data naming the
+  key ID and owner.
+- **Master key**: 32 random bytes, base64, from `secrets.master_key_file`
+  (preferred) or `secrets.master_key`; never stored in the database. Its ID
+  (`mk-` + 16 hex of a domain-separated SHA-256) is stored with each wrapped
+  data key. A KMS only has to implement the `MasterKeyProvider` trait.
+- **Start-up check**: every data key must unwrap with the current or a
+  listed previous master key, otherwise the server refuses to start (a
+  wrong key never silently creates new keys).
+- **Rotation**: `POST /api/v1/instance/keys/rotate` (`instance:keys`) adds a
+  new data-key version for the instance and every org; new data uses it,
+  old versions keep decrypting. Master-key rotation: set the new key as
+  `secrets.master_key_file` and the old one in
+  `secrets.previous_master_key_files`, restart (all data keys are
+  re-wrapped), then remove the old key.
+- **Crypto-shredding**: deleting an org deletes its data keys.
+- Decrypted values are `SecretString`/`SecretBytes`: zeroed on drop,
+  `Debug` and `Serialize` print `[redacted]`.
+- **Without a master key** the server runs, but storing secrets (mail
+  provider, sign-in providers, TOTP enrollment) answers `503` explaining
+  the missing setting.
+- **Installer** (to be wired by the CLI): generate the key once with 32
+  bytes from the OS CSPRNG, write it base64-encoded to
+  `/etc/kubeify/secrets/master.key` (mode `0400`, owned by the server
+  container's user 65532), mount it read-only and set
+  `KUBEIFY_SECRETS_MASTER_KEY_FILE`; never regenerate it on repair or
+  upgrade, and include it in Kubeify self-backups (Phase 7) separately from
+  the database dump. `kubeify_server::secrets::generate_master_key()`
+  produces the file body.
+
+## Mail (Phase 1)
+
+- Providers: SMTP (`lettre`; implicit TLS or mandatory STARTTLS with
+  certificate verification; plaintext only to localhost/private addresses)
+  and Resend (HTTPS, no redirects). Configured by instance admins; the SMTP
+  password / Resend API key is encrypted with the instance data key and
+  never returned by the API.
+- Messages are queued in the caller's transaction (`mail.send` job) with
+  the rendered message encrypted in the job payload; retried with backoff.
+- Templates escape every interpolated value; subjects cannot carry line
+  breaks (no header injection).
+
+## Authentication (Phase 1)
+
+Authentication ends in one hand-off (`docs/architecture.md`): the
+middleware `kubeify_server::auth::session::layer` inserts exactly one
+`Identity` into the request; `actor::Caller` loads grants and the policy
+decides. Everything below produces that identity.
+
+### First-admin setup
+
+- The installer generates a 256-bit setup token (`kubeify_setup_` + 52
+  base32 characters), prints it once and writes only `hex(SHA-256(token))`
+  (64 characters, no newline) to `/etc/kubeify/secrets/server/setup-token-hash`
+  (root-owned directory, file `0400` owned by uid 65532), mounted read-only
+  at `/run/secrets/kubeify/setup-token-hash`
+  (`KUBEIFY_SETUP_TOKEN_HASH_FILE` / `setup.token_hash_file`). The server
+  re-reads the file on each setup request, so issuing a new token
+  (`kubeify install --new-setup-token`) needs no restart.
+- `GET /api/v1/setup` says whether setup is `available`, `completed` or
+  `no_token`. `POST /api/v1/setup` compares the token in constant time,
+  then, in one transaction under an advisory lock, creates the user
+  (argon2id password), makes them instance admin and Owner of the new
+  default org, audits it and signs them in.
+- **Permanently disabled once an owner exists**: the check runs under the
+  lock against the database (any org or any Owner membership), and the
+  default org is unique, so the token file cannot re-open setup. Wrong
+  tokens count towards the network lockout and are audited
+  (`auth.sign_in_failed`, method `setup_token`).
+
+### Passwords
+
+- **argon2id** v1.3, 19 MiB / 2 passes / 1 lane by default
+  (`auth.argon2_*`), 128-bit random salt, PHC string in `user_passwords`.
+  Optional instance-wide **pepper** (`auth.password_pepper_file`, base64 of
+  32 bytes) is argon2's secret input: a database dump alone cannot be
+  attacked offline. Losing or changing the pepper invalidates every
+  password (recover with `admin reset`). Hashing runs on the blocking pool
+  behind a semaphore (4 at a time); hashes with weaker parameters are
+  upgraded on the next sign-in.
+- **Policy** (NIST SP 800-63B style): 12–256 characters; not on an
+  embedded list of common passwords; not a common word only padded with
+  digits/symbols or repeated (`password!!2024`, `adminadmin`); not one
+  repeated character; must not contain the email address or its local
+  part. No composition rules. Codes: `password_too_short`,
+  `password_too_long`, `password_too_common`, `password_contains_email`.
+- Changing the password needs the current one (or a TOTP code / a sign-in
+  within 10 minutes when no password is set), signs out every other
+  session and rotates the current one.
+- **Reset**: `POST /auth/password/forgot` always answers `202`; when the
+  account exists a single-use link (`/reset-password#token=kbr_...`, 1 hour,
+  SHA-256 at rest, earlier links invalidated) is mailed. Using it sets the
+  password, signs out everywhere and clears the account lockout; it does
+  not sign in (the second factor still applies).
+- **Email verification**: single-use `kbv_` links (24 hours). Accounts
+  created by self sign-up (no invite) cannot sign in until verified when
+  mail is configured; `email_domain` registration requires mail.
+
+### Sessions, cookies and CSRF
+
+- Server-side `sessions` rows; the browser holds an opaque 256-bit token
+  (`kbs_...`), stored as SHA-256. Idle expiry `auth.session_idle_timeout`
+  (3 days, sliding, written at most once a minute) and absolute expiry
+  `auth.session_lifetime` (30 days). A new session on every sign-in.
+- Cookies: `__Host-kubeify_session` (`HttpOnly; Secure; SameSite=Lax;
+  Path=/`) and `__Host-kubeify_csrf` (same, but readable by JavaScript).
+  The `__Host-` prefix forbids `Domain` and requires `Secure` and `Path=/`,
+  so sibling subdomains cannot set or overwrite them. Cookies are per host,
+  not per port: the bootstrap URL (`https://<ip>:8443`) and the panel
+  domain hold separate sessions. `auth.insecure_cookies=true` (plain-HTTP
+  development only) drops `Secure` and the prefix.
+- **CSRF**: every unsafe request (`POST/PUT/PATCH/DELETE`) authenticated by
+  the cookie must send `X-CSRF-Token` equal to the CSRF cookie
+  (`base64url(SHA-256("kubeify/csrf/v1\0" ‖ session token))`, compared in
+  constant time); otherwise `403` with `reason: csrf`. The token is bound
+  to the session and changes when it rotates. In addition, any unsafe
+  request whose `Origin` is present and not the dashboard's is refused
+  (`reason: cross_origin`), which also covers unauthenticated endpoints
+  (login CSRF); `SameSite=Lax` keeps the cookie off cross-site
+  subrequests. Bearer-token requests need no CSRF token (not ambient).
+- **Rotation**: the session token is replaced (new cookies in the
+  response) after a password change, TOTP enable/disable and passkey
+  add/remove; other sessions are revoked on password change and reset.
+  Role and instance-admin changes need no rotation: grants are loaded on
+  every request.
+- **Session management**: `GET /me/sessions` (device, IP, sign-in methods,
+  last seen), `DELETE /me/sessions/{id}` (remote revoke),
+  `POST /me/sessions/revoke-all` (sign out everywhere, optionally keeping
+  the current one), `POST /auth/logout`. Disabled users' sessions and
+  tokens stop working immediately.
+- **Mandatory 2FA** (`require_two_factor`, instance setting): a session of
+  a user without TOTP or a passkey may only reach sign-in, session and
+  enrollment routes (`403`, `reason: two_factor_setup_required`), and the
+  last factor cannot be removed.
+
+### Second factors
+
+- **TOTP** (RFC 6238, SHA-1, 6 digits, 30 s, ±1 step): 160-bit secret,
+  envelope-encrypted (purpose `auth.totp_secret`, bound to the user ID).
+  The accepted time step is stored and only later steps are accepted, so a
+  code cannot be replayed (not even within its window). Enrollment is
+  confirmed with a code; disabling needs re-authentication and mails a
+  notice.
+- **Recovery codes**: 10 single-use codes of 80 bits
+  (`xxxx-xxxx-xxxx-xxxx`), shown once, stored as domain-separated SHA-256;
+  regenerating replaces them.
+- **Second-factor step**: after a first factor the user gets an
+  `mfa_token` (10 minutes, single use, 5 wrong codes end it; wrong codes
+  also count towards the account lockout). Provider (OAuth/OIDC) sign-ins
+  of users with 2FA go through the same step.
+- **Passkeys** (`webauthn-rs`): RP ID = `auth.webauthn_rp_id` or the host of
+  `server.public_base_url` (D8); origins = that URL plus
+  `auth.webauthn_origins`, any port. WebAuthn needs a domain: on a bare-IP
+  bootstrap URL passkeys report `passkeys_unavailable` until a domain is
+  configured. User verification is required, so a passkey is
+  multi-factor: passkey-only sign-in with discoverable credentials needs no
+  further step. Multiple passkeys per user with names and last-use times;
+  sign counters are updated; ceremony state never leaves the server. The
+  last sign-in method of an account cannot be removed.
+
+### Sign-in providers (OAuth 2.0 / OIDC)
+
+- Kinds: `github` (and GitHub Enterprise via `base_url`), `discord`
+  (OAuth 2.0 + REST), `google`, `gitlab` (incl. self-managed),
+  `microsoft` (one Entra tenant), `oidc` (any issuer by discovery). Instance
+  admins configure them (`instance:auth_providers`); the client secret is
+  envelope-encrypted (purpose `auth.provider_client_secret`, bound to the
+  provider ID), write-only, and its changes are audited as `rekeyed`.
+- Every flow: authorization code + **PKCE S256**, random `state` (stored
+  hashed, single use, 10 minutes), OIDC **nonce**, and a browser-binding
+  cookie (`__Host-kubeify_oauth`, 10 minutes) checked on the callback, so a
+  callback URL replayed in another browser fails. ID tokens are verified by
+  `openidconnect` (JWKS signature, issuer, audience, expiry, nonce;
+  RS/PS/ES/EdDSA algorithms). Provider URLs must be `https` (`http` only to
+  loopback); the provider HTTP client follows no redirects and reads at
+  most 1 MiB.
+- **Claim mapping** (OIDC): `email`, `email_verified`, `name`, `groups`
+  claim names are configurable; claims come from the verified ID token,
+  completed (never overridden) by the userinfo endpoint when its `sub`
+  matches. `assume_email_verified` is for identity providers you control.
+- **Group → role mapping** (OIDC): on every provider sign-in the most
+  privileged matching built-in role is applied as an org-scope membership
+  in the default org, marked as provider-managed. A membership assigned by
+  hand is never touched (a manual role change takes a managed membership
+  over); a managed one follows the groups and is removed when none match;
+  the last owner is never removed.
+- **Linking** (one user, many identities; one identity per provider per
+  user): a known identity signs in its user; `mode: link` from a signed-in
+  session links to that user; otherwise the provider must say the email is
+  verified, and it links to an existing account only if that account's own
+  email is verified too (else `account_exists`). Unverified emails never
+  link and never create accounts. New accounts follow the registration
+  policy (an invite passed to the flow counts). Unlinking the last way to
+  sign in is refused.
+
+### API tokens
+
+- `kbt_` + 256 random bits, stored as SHA-256 with a non-secret display
+  prefix (`kbt_` + 8 characters); shown once. Required expiry (1–365 days),
+  last use time and IP recorded, revocable. `Authorization: Bearer` →
+  `Identity::ApiToken` with the token's org permissions and (instance
+  admins only) instance permissions; effective rights are the intersection
+  with the user's. Invalid, expired or revoked → `401`
+  (`reason: invalid_token`).
+- Tokens cannot manage credentials, sessions or tokens (all account routes
+  except `GET /me` need a browser session: `reason: session_required`).
+  Creating one mails the user.
+
+### Abuse protection
+
+- **Rate limits**: sign-in, sign-up, setup, recovery and OAuth routes have
+  an extra per-client limit (`auth.rate_limit.per_minute` 20, burst 10) on
+  top of the general one.
+- **Lockout with backoff** (counters in Postgres, shared by all
+  instances): per account (keyed by a hash of the attempted email, so
+  unknown accounts lock identically) after `auth.lockout_threshold` (5)
+  failures, and per client network (IPv6 /64) after
+  `auth.lockout_ip_threshold` (50). Locks start at 1 minute and double up to
+  `auth.lockout_max` (1 hour); counters reset after `auth.lockout_window`
+  (1 hour) without failures; success clears the account counter. Locked
+  requests get `429` (`reason: locked`, `Retry-After`) before any password
+  is checked. Password, TOTP, recovery-code, passkey, re-authentication and
+  setup-token failures all count.
+- **Brute-force alerts**: reaching a threshold records
+  `auth.brute_force_detected` and mails the account owner and the instance
+  admins (admins only for existing accounts and network-wide attacks).
+- **No enumeration**: sign-in failures are one generic `401`
+  (`invalid_credentials`) whether the account exists, the password is wrong
+  or the account is disabled; unknown accounts still cost one argon2
+  verification. Forgot-password and resend-verification always answer
+  `202`; sign-up answers `202` for an existing email. Token comparisons
+  (setup, CSRF, TOTP, binding cookie) are constant time.
+
+### Security notifications
+
+Mailed (when a mail provider is configured): new sign-in from a device/IP
+not seen in 90 days (`auth.notify_new_sign_in`), two-factor disabled (last
+factor removed), API token created, repeated failed sign-ins. Messages are
+queued in the same transaction as the change.
+
+### Account recovery: `kubeify-server admin reset`
+
+Run on the host, inside the server container (the CLI will wrap it as
+`kubeify admin reset` via `docker exec`):
+
+```sh
+docker exec kubeify-server kubeify-server admin list-admins
+docker exec kubeify-server kubeify-server admin reset --email owner@example.com \
+    [--disable-2fa] [--remove-passkeys] [--keep-sessions] [--json]
+```
+
+It needs no credential beyond access to the container (root on the host
+already controls Kubeify) and, in one transaction audited as `system`
+(`auth.admin_reset`): issues a single-use password reset link (1 hour,
+printed as `{public_base_url}/reset-password#token=kbr_...` and as the bare
+token), signs the user out everywhere (unless `--keep-sessions`), clears the
+account lockout, re-enables a disabled account, re-enables password
+sign-in if it was turned off, and optionally removes TOTP + recovery codes
+and passkeys. `--json` prints `{user_id, email, reset_url, reset_token,
+expires_at, sessions_revoked, two_factor_disabled, passkeys_removed,
+account_enabled, password_sign_in_enabled}`. Exit code 0 on success, 1 on
+failure (unknown email, database unreachable).
+
+### Audit events
+
+`auth.setup_complete`, `auth.sign_in` (methods, new device),
+`auth.sign_in_failed` and `auth.brute_force_detected` (actor type
+`anonymous`), `auth.sign_out`, `auth.sign_up`, `auth.email_verified`,
+`auth.password_change`/`password_set`, `auth.password_reset_requested`,
+`auth.password_reset`, `auth.totp_enroll_start`/`totp_enable`/
+`totp_disable`, `auth.recovery_codes_regenerate`,
+`auth.recovery_code_used`, `auth.passkey_add`/`passkey_rename`/
+`passkey_remove`, `auth.identity_link`/`identity_unlink`,
+`auth.session_revoke`, `auth.sessions_revoke_all`, `api_token.create`/
+`revoke`, `member.sync_add`/`sync_role_change`/`sync_remove` (group
+mapping), `instance.auth_settings_update`,
+`instance.auth_provider_create`/`update`/`delete`, `auth.admin_reset`
+(actor `system`).
+
 ## Secrets
 
 - Generated secrets (the database password) live in `/etc/kubeify/secrets`
@@ -106,8 +482,9 @@ release or channel image tags backwards (backports).
   check-config` is safe to share); error responses and logs carry the request
   path without the query string; request headers and bodies are not logged.
 - 5xx responses never include internal error details.
-- Later phases add encryption at rest for user secrets (env vars, registry
-  credentials, certificates) and never store plaintext secrets (spec §10).
+- Stored secrets are envelope-encrypted (above). Later phases use the same
+  keyring for env vars, registry credentials and certificates and never
+  store plaintext secrets (spec §10).
 
 ## Container hardening
 
@@ -142,16 +519,16 @@ under systemd because it manages firewall, WireGuard, packages and reboots.
 - Leadership: Postgres ends a vanished leader's session within
   `3 × check_interval + op_timeout` (default 20 s), releasing its lock.
 
-## Not yet built (Phase 0)
+## Not yet built
 
 | Area | Status | Planned |
 |---|---|---|
-| Authentication, sessions, API tokens | none — job routes are **dev-only** (`server.dev_endpoints`) | Phase 1: passwords (argon2), passkeys, TOTP, OIDC, `Secure` cookies |
-| Authorization | none | Phase 1: org/project roles, central policy check, audit log |
-| Auth abuse | generic rate limit only | Phase 1: auth-specific limits, lockout, alerts |
+| Authentication, sessions, API tokens | built (above); job routes stay **dev-only** (`server.dev_endpoints`) until jobs are scoped to orgs | Phase 10: full review of the auth flows |
+| Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
+| Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
 | Host firewall | not managed | Phase 1–2: nftables/ufw, shown to the user |
 | Node identity | none | Phase 2: internal CA, mTLS agent gRPC, key rotation |
-| Secrets at rest | only generated DB password (file) | Phase 3: encrypted env vars and credentials |
+| Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |
 
 A full security review (auth flows, RBAC bypass, secret leakage, SSRF,

@@ -12,7 +12,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # Marvin timing attack on RSA *private-key* operations. `rsa` 0.9 is
+    # pulled in by `openidconnect` only to verify RS256/PS256 ID-token
+    # signatures with providers' public keys; Kubeify never holds an RSA
+    # private key. Remove once openidconnect moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "only RSA public-key signature verification (OIDC ID tokens) is used" },
+]
 
 [licenses]
 version = 2

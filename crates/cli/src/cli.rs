@@ -1,8 +1,8 @@
 //! Command-line definition.
 //!
-//! Extension points: later phases add `preflight` (Phase 1), `join`
-//! (Phase 2), `admin reset` (Phase 1) and `restore` (Phase 7) as new
-//! [`Command`] variants with a module each under `commands/`.
+//! `join` (Phase 2) and `admin reset` (needs the auth schema) are accepted
+//! so documented command lines parse, and explain that they are not
+//! available yet. `restore` arrives in Phase 7.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::host::{DEFAULT_LOG_FILE, DEFAULT_STATE_DIR};
+use crate::preflight::{Mesh, Mode};
 
 /// Kubeify: install and manage a self-hosted Kubeify control plane.
 #[derive(Debug, Parser)]
@@ -36,7 +37,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Install Kubeify on this server, or repair/upgrade an existing install.
+    /// Runs the preflight first.
     Install(InstallArgs),
+    /// Check this server (read-only) and show what `install` would need to
+    /// install or change.
+    Preflight(PreflightArgs),
     /// Remove Kubeify's containers and networks (asks separately before
     /// deleting data).
     Uninstall(UninstallArgs),
@@ -44,6 +49,94 @@ pub enum Command {
     Status(StatusArgs),
     /// Print version and build information.
     Version,
+    /// Add this server to an existing Kubeify installation (not available
+    /// yet).
+    Join(JoinArgs),
+    /// Administrative recovery commands (not available yet).
+    Admin(AdminArgs),
+}
+
+/// Options shared by `install` and `preflight`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct TargetArgs {
+    /// Runtime mode [default: docker, or the installed mode].
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub mode: Option<Mode>,
+
+    /// Private network between servers [default: wireguard].
+    #[arg(long, value_enum, value_name = "MESH")]
+    pub mesh: Option<Mesh>,
+
+    /// HTTPS port for the dashboard (bootstrap entrypoint) [default: 8443].
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Use an external PostgreSQL 16+ instead of the bundled one
+    /// (`postgres://user:password@host:port/db?sslmode=require`). Prefer
+    /// --database-url-file or KUBEIFY_DATABASE_URL: command lines are
+    /// visible to other users.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "KUBEIFY_DATABASE_URL",
+        hide_env_values = true
+    )]
+    pub database_url: Option<String>,
+
+    /// Read the external database URL from this file.
+    #[arg(long, value_name = "FILE", conflicts_with = "database_url")]
+    pub database_url_file: Option<PathBuf>,
+
+    /// Kubernetes mode: an existing cluster's kubeconfig to check.
+    #[arg(long, value_name = "FILE")]
+    pub kubeconfig: Option<PathBuf>,
+}
+
+/// `kubeify preflight`.
+#[derive(Debug, Args)]
+pub struct PreflightArgs {
+    /// What to check against.
+    #[command(flatten)]
+    pub target: TargetArgs,
+
+    /// Machine-readable output (the report and the install plan).
+    #[arg(long)]
+    pub json: bool,
+
+    /// Install the missing prerequisites (asks before each one), then check
+    /// again. Does not install Kubeify itself.
+    #[arg(long)]
+    pub fix: bool,
+
+    /// With --fix: do not ask.
+    #[arg(short = 'y', long, requires = "fix")]
+    pub yes: bool,
+}
+
+/// `kubeify join` (Phase 2).
+#[derive(Debug, Args)]
+pub struct JoinArgs {
+    /// Single-use join token from the dashboard.
+    #[arg(long, value_name = "TOKEN")]
+    pub token: Option<String>,
+    /// Address of the control plane.
+    #[arg(long, value_name = "ADDRESS")]
+    pub server: Option<String>,
+}
+
+/// `kubeify admin`.
+#[derive(Debug, Args)]
+pub struct AdminArgs {
+    /// Admin command.
+    #[command(subcommand)]
+    pub command: AdminCommand,
+}
+
+/// `kubeify admin <command>`.
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Recover access when the owner is locked out (not available yet).
+    Reset,
 }
 
 /// `kubeify install`.
@@ -53,13 +146,26 @@ pub struct InstallArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Print the plan and exit without changing anything.
+    /// Print the preflight and the full plan, then exit without changing
+    /// anything.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// HTTPS port for the dashboard (bootstrap entrypoint).
-    #[arg(long, value_name = "PORT")]
-    pub port: Option<u16>,
+    /// Mode, mesh, port, database and kubeconfig (also checked by the
+    /// preflight).
+    #[command(flatten)]
+    pub target: TargetArgs,
+
+    /// Domain for the dashboard, stored for later: once DNS points here and
+    /// the panel domain is enabled in Settings, Traefik serves it on 443 with
+    /// Let's Encrypt. The bootstrap port keeps working until then.
+    #[arg(long, value_name = "DOMAIN")]
+    pub domain: Option<String>,
+
+    /// Issue a new one-time setup token (replaces an unused one). Has no
+    /// effect once the owner account exists.
+    #[arg(long)]
+    pub new_setup_token: bool,
 
     /// Host address the dashboard port is published on.
     #[arg(long, value_name = "ADDR")]
@@ -151,13 +257,58 @@ mod tests {
             panic!("not install")
         };
         assert!(a.yes && !a.dry_run);
-        assert_eq!(a.port, Some(9443));
+        assert_eq!(a.target.port, Some(9443));
         assert_eq!(a.sans, vec!["10.0.0.5"]);
         assert_eq!(a.internal_subnet.as_deref(), Some("10.50.0.0/24"));
     }
 
     #[test]
-    fn unknown_future_commands_are_rejected() {
-        assert!(Cli::try_parse_from(["kubeify", "join", "--token", "x"]).is_err());
+    fn spec_flags_pass_through() {
+        let cli = Cli::try_parse_from([
+            "kubeify",
+            "install",
+            "--yes",
+            "--mode=k8s",
+            "--mesh=wireguard",
+            "--domain=example.com",
+            "--database-url",
+            "postgres://u:p@db/k",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Command::Install(a) = cli.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.target.mode, Some(Mode::K8s));
+        assert_eq!(a.target.mesh, Some(Mesh::Wireguard));
+        assert_eq!(a.domain.as_deref(), Some("example.com"));
+        assert!(a.dry_run && a.yes);
+        assert!(
+            Cli::try_parse_from(["kubeify", "install", "--mesh=zerotier"]).is_err(),
+            "only wireguard|tailscale"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "kubeify",
+                "preflight",
+                "--database-url=postgres://x",
+                "--database-url-file=/f"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["kubeify", "preflight", "--yes"]).is_err(),
+            "--yes needs --fix"
+        );
+    }
+
+    #[test]
+    fn future_commands_parse() {
+        assert!(
+            Cli::try_parse_from(["kubeify", "join", "--token", "x", "--server", "10.0.0.1"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["kubeify", "admin", "reset"]).is_ok());
+        assert!(Cli::try_parse_from(["kubeify", "restore"]).is_err());
     }
 }

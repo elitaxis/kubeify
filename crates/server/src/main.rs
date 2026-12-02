@@ -7,6 +7,8 @@
 //! kubeify-server check-config       # validate and print the effective config (redacted)
 //! kubeify-server config-reference   # print every setting as a Markdown table
 //! kubeify-server healthcheck        # probe the local /readyz (container HEALTHCHECK)
+//! kubeify-server admin reset --email <owner@example.com> [--disable-2fa] [--remove-passkeys]
+//! kubeify-server admin list-admins  # instance admins (who to reset)
 //! ```
 //!
 //! Exit codes: 0 success, 1 runtime failure, 2 invalid configuration.
@@ -41,7 +43,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 enum Command {
     /// Apply migrations (unless disabled) and run the API, job workers and
     /// leader-elected maintenance until SIGTERM/SIGINT.
@@ -63,15 +65,49 @@ enum Command {
         #[arg(long, default_value = "3s", value_parser = config::parse_duration)]
         timeout: Duration,
     },
+    /// Account recovery on the host (run inside the server container;
+    /// `kubeify admin reset` wraps it). Audited as `system`.
+    #[command(subcommand)]
+    Admin(AdminCommand),
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum AdminCommand {
+    /// Recover a locked-out account: prints a single-use password reset
+    /// link (1 hour), signs the user out everywhere, clears their sign-in
+    /// lockout, re-enables the account and password sign-in if needed.
+    Reset {
+        /// The account's email address.
+        #[arg(long)]
+        email: String,
+        /// Also remove TOTP and recovery codes.
+        #[arg(long = "disable-2fa")]
+        disable_2fa: bool,
+        /// Also remove every passkey.
+        #[arg(long)]
+        remove_passkeys: bool,
+        /// Keep existing sessions signed in.
+        #[arg(long)]
+        keep_sessions: bool,
+        /// Print the result as JSON (for `kubeify admin reset`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List instance admins.
+    ListAdmins {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    match &cli.command {
         Command::Openapi => return out(&api::spec_json()),
         Command::ConfigReference => return out(&config::reference_markdown()),
-        Command::Healthcheck { timeout } => return health(cli.config.as_deref(), timeout),
-        Command::Serve | Command::Migrate | Command::CheckConfig => {}
+        Command::Healthcheck { timeout } => return health(cli.config.as_deref(), *timeout),
+        Command::Serve | Command::Migrate | Command::CheckConfig | Command::Admin(_) => {}
     }
 
     let loaded = match config::load(cli.config.as_deref()) {
@@ -128,6 +164,7 @@ fn main() -> ExitCode {
         match cli.command {
             Command::Serve => serve(loaded.config, instance_id).await,
             Command::Migrate => migrate(&loaded.config).await,
+            Command::Admin(cmd) => admin(&loaded.config, cmd).await,
             Command::Openapi
             | Command::CheckConfig
             | Command::ConfigReference
@@ -209,6 +246,95 @@ async fn migrate(config: &Config) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `admin ...`: connects to the database (no migrations) and runs one
+/// recovery command. Output goes to stdout; secrets printed are meant for
+/// the operator at the terminal.
+async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
+    use kubeify_server::auth::recovery;
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:admin").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server admin: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match cmd {
+        AdminCommand::Reset {
+            email,
+            disable_2fa,
+            remove_passkeys,
+            keep_sessions,
+            json,
+        } => {
+            let opts = recovery::ResetOptions {
+                email,
+                disable_two_factor: disable_2fa,
+                remove_passkeys,
+                keep_sessions,
+            };
+            match recovery::admin_reset(&pool, config, &opts).await {
+                Ok(o) if json => out(&format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&o).unwrap_or_default()
+                )),
+                Ok(o) => {
+                    let mut text = format!("Account: {} ({})\n", o.email, o.user_id);
+                    match &o.reset_url {
+                        Some(url) => text.push_str(&format!(
+                            "Password reset link (single use, expires {}):\n  {url}\n",
+                            o.expires_at
+                        )),
+                        None => text.push_str(&format!(
+                            "Password reset token (single use, expires {}; POST /api/v1/auth/password/reset):\n  {}\n",
+                            o.expires_at, o.reset_token
+                        )),
+                    }
+                    text.push_str(&format!("Signed out {} session(s).\n", o.sessions_revoked));
+                    if o.two_factor_disabled {
+                        text.push_str("Removed the authenticator app and recovery codes.\n");
+                    }
+                    if o.passkeys_removed > 0 {
+                        text.push_str(&format!("Removed {} passkey(s).\n", o.passkeys_removed));
+                    }
+                    if o.account_enabled {
+                        text.push_str("Re-enabled the account.\n");
+                    }
+                    if o.password_sign_in_enabled {
+                        text.push_str("Re-enabled password sign-in for this instance.\n");
+                    }
+                    out(&text)
+                }
+                Err(e) => {
+                    eprintln!("kubeify-server admin reset: {}", e.public_message());
+                    if e.code() == kubeify_core::ErrorCode::Internal {
+                        tracing::error!(error = %e, "admin reset failed");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        AdminCommand::ListAdmins { json } => match recovery::list_admins(&pool).await {
+            Ok(admins) if json => out(&format!(
+                "{}\n",
+                serde_json::to_string_pretty(&admins).unwrap_or_default()
+            )),
+            Ok(admins) => {
+                let mut text = String::new();
+                for a in admins {
+                    text.push_str(&format!("{}\t{}\t{}\n", a.email, a.display_name, a.user_id));
+                }
+                out(&text)
+            }
+            Err(e) => {
+                eprintln!("kubeify-server admin list-admins: {e}");
+                ExitCode::FAILURE
+            }
+        },
+    };
+    pool.close().await;
+    code
 }
 
 /// Resolves on the first SIGINT/SIGTERM. A second signal exits immediately.

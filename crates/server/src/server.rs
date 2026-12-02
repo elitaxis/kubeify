@@ -28,8 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, DatabaseConfig, ServerConfig};
 use crate::events::EventHub;
+use crate::mail::MailService;
 use crate::maintenance::{self, Maintenance};
 use crate::metrics::Metrics;
+use crate::secrets::Keyring;
 use crate::state::AppState;
 
 /// Start-up errors.
@@ -44,6 +46,9 @@ pub enum ServerError {
     /// The worker could not be configured.
     #[error("cannot start the job worker: {0}")]
     Worker(#[source] DbError),
+    /// The encryption keyring is unusable (wrong or missing master key).
+    #[error("secrets encryption: {0}")]
+    Keyring(#[source] crate::secrets::CryptoError),
     /// The HTTP server stopped on its own (not because of a shutdown
     /// request); the process should exit non-zero so a supervisor notices.
     #[error("the HTTP server stopped unexpectedly: {0}")]
@@ -105,6 +110,26 @@ impl Server {
         let background = CancellationToken::new();
         let mut tasks = Vec::new();
 
+        let keyring =
+            Keyring::from_config(pool.clone(), &config.secrets).map_err(ServerError::Keyring)?;
+        let report = keyring
+            .verify_and_rewrap()
+            .await
+            .map_err(ServerError::Keyring)?;
+        if !keyring.is_configured() {
+            tracing::warn!(
+                "no master key configured (secrets.master_key_file): features that store secrets \
+                 (mail provider, sign-in providers) are unavailable"
+            );
+        } else {
+            tracing::info!(
+                master_key = keyring.master_key_id().unwrap_or_default(),
+                data_keys = report.data_keys,
+                "secrets encryption ready"
+            );
+        }
+        let mail = MailService::new(pool.clone(), keyring.clone());
+
         let (events, hub_task) = EventHub::spawn(pool.clone(), background.clone());
         tasks.push(hub_task);
 
@@ -115,10 +140,12 @@ impl Server {
             events.clone(),
             instance_id,
             shutdown.clone(),
+            keyring,
+            mail.clone(),
         );
 
         let worker = if config.jobs.enabled {
-            let registry = crate::jobs::registry(&metrics).map_err(ServerError::Worker)?;
+            let registry = crate::jobs::registry(&metrics, &mail).map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.shutdown_grace = config.jobs.shutdown_grace;
@@ -140,6 +167,7 @@ impl Server {
         tasks.push(election_task);
         metrics.set_leader(maintenance::ROLE, false);
         let job = Maintenance {
+            pool: pool.clone(),
             queue: JobQueue::new(pool.clone()),
             metrics: metrics.clone(),
             interval: config.jobs.maintenance_interval,

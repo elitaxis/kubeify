@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM memberships WHERE role_id = $1) AS \"members!\",\n                  (SELECT count(*) FROM invites WHERE role_id = $1 AND accepted_at IS NULL\n                       AND revoked_at IS NULL AND expires_at > now()) AS \"invites!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "members!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "invites!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "558f42c4194e3b4ad89ae858317a1f234079e24cc3c11723422113f54eb4c70f"
+}

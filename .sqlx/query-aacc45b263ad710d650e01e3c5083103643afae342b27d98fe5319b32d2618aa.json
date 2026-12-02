@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM auth_throttle WHERE last_failure_at < now() - interval '1 day'\n             AND (locked_until IS NULL OR locked_until < now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "aacc45b263ad710d650e01e3c5083103643afae342b27d98fe5319b32d2618aa"
+}

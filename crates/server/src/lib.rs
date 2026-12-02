@@ -10,6 +10,14 @@
 //!   fan-out, and the leader-elected maintenance singleton.
 //! - [`server`]: start-up and graceful shutdown.
 //! - [`healthcheck`]: the `kubeify-server healthcheck` readiness probe.
+//! - [`actor`]: the [`actor::Caller`] extractor (who is calling; the hand-off
+//!   point for authentication) and request metadata.
+//! - [`audit`]: the audited-mutation guard and audit helpers.
+//! - [`auth`]: authentication: sessions, API tokens, passwords, TOTP,
+//!   passkeys, OAuth/OIDC, first-admin setup, lockout, admin reset.
+//! - [`secrets`]: envelope encryption (master key → data keys → secrets).
+//! - [`mail`]: mail providers (SMTP, Resend), templates and the send job.
+//! - [`tenancy`]: first-owner bootstrap, invite acceptance, purges.
 
 // Panic isolation (CatchPanicLayer for HTTP handlers, per-task isolation in
 // the job worker) needs unwinding; with `panic = "abort"` one panicking
@@ -20,7 +28,10 @@ compile_error!(
      workspace Cargo.toml)"
 );
 
+pub mod actor;
 pub mod api;
+pub mod audit;
+pub mod auth;
 pub mod build_info;
 pub mod config;
 pub mod error;
@@ -28,11 +39,22 @@ pub mod events;
 pub mod healthcheck;
 pub mod http;
 pub mod jobs;
+pub mod mail;
 pub mod maintenance;
 pub mod metrics;
+pub mod secrets;
 pub mod server;
 pub mod state;
 pub mod telemetry;
+pub mod tenancy;
+
+// The `test-auth` feature lets integration tests authenticate with a plain
+// header. It must never end up in a shipped binary: refuse optimized builds.
+#[cfg(all(feature = "test-auth", not(debug_assertions)))]
+compile_error!(
+    "the `test-auth` feature is for integration tests only and cannot be built with \
+     optimizations (release); it would let any client pick its identity"
+);
 
 pub use server::{RunningServer, Server, ServerError};
 

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mail_settings (singleton, provider, from_address, from_name, settings, secret,\n                                      updated_at, updated_by)\n           VALUES (TRUE, $1, $2, $3, $4, $5, now(), $6)\n           ON CONFLICT (singleton) DO UPDATE\n           SET provider = EXCLUDED.provider, from_address = EXCLUDED.from_address,\n               from_name = EXCLUDED.from_name, settings = EXCLUDED.settings,\n               secret = EXCLUDED.secret, updated_at = now(), updated_by = EXCLUDED.updated_by",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f966f67b85b969deb092c1c3cfa91f2dcbbdb625579c9a9725fc438ef37198b"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET last_seen_at = now(),\n               idle_expires_at = LEAST($2, expires_at),\n               ip = COALESCE($3::text::inet, ip)\n           WHERE id = $1 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47d22cf10f1a6084bb393fcf71c8cadee72a9c17382a0a9fb2877e612f77b3a2"
+}
