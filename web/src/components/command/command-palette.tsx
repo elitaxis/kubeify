@@ -1,0 +1,170 @@
+"use client"
+
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandGroupLabel,
+  CommandInput,
+  CommandItem,
+  CommandItemIcon,
+  CommandItemText,
+  CommandList,
+  CommandPage,
+  CommandShortcut,
+} from "@ui-sdk/react/command"
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogContent,
+  DialogShortcut,
+  DialogTitle,
+  DialogTrigger,
+} from "@ui-sdk/react/dialog"
+import { usePreference } from "@ui-sdk/react/preferences"
+import { Check, ChevronRight, Search } from "lucide-react"
+import { useRouter } from "next/navigation"
+import { useMemo, useState } from "react"
+import { colorScheme } from "@/components/theme/color-scheme"
+import { useCommandGroups, type PaletteCommand, type PaletteContext } from "./registry"
+import styles from "./command-palette.module.css"
+
+function flatten(commands: PaletteCommand[], into: Map<string, PaletteCommand>) {
+  for (const command of commands) {
+    into.set(command.id, command)
+    if (command.kind === "page") flatten(command.commands, into)
+  }
+  return into
+}
+
+function collectPages(commands: PaletteCommand[], into: Extract<PaletteCommand, { kind: "page" }>[] = []) {
+  for (const command of commands) {
+    if (command.kind === "page") {
+      into.push(command)
+      collectPages(command.commands, into)
+    }
+  }
+  return into
+}
+
+function CommandRow({ command, current }: { command: PaletteCommand; current: boolean }) {
+  const Icon = command.icon
+  return (
+    <CommandItem
+      value={command.id}
+      label={command.label}
+      keywords={command.keywords}
+      shortcut={command.shortcut}
+      disabled={command.disabled}
+      page={command.kind === "page" ? command.id : undefined}
+      className={styles.item}
+    >
+      {Icon ? (
+        <CommandItemIcon className={styles.itemIcon}>
+          <Icon aria-hidden="true" />
+        </CommandItemIcon>
+      ) : null}
+      <CommandItemText className={styles.itemText}>{command.label}</CommandItemText>
+      {current ? (
+        <span className={styles.itemMeta}>
+          <Check aria-hidden="true" />
+          <span className="visually-hidden">(current)</span>
+        </span>
+      ) : null}
+      {command.shortcut ? (
+        <CommandShortcut className={styles.shortcut} render={<kbd />} />
+      ) : null}
+      {command.kind === "page" ? <ChevronRight aria-hidden="true" className={styles.chevron} /> : null}
+    </CommandItem>
+  )
+}
+
+export function CommandPalette() {
+  const router = useRouter()
+  const groups = useCommandGroups()
+  const { value: theme } = usePreference(colorScheme)
+  const [open, setOpen] = useState(false)
+  const [pages, setPages] = useState<string[]>([])
+
+  const allCommands = useMemo(() => groups.flatMap((group) => group.commands), [groups])
+  const byId = useMemo(() => flatten(allCommands, new Map()), [allCommands])
+  const subPages = useMemo(() => collectPages(allCommands), [allCommands])
+  const currentPage = pages.at(-1)
+  const currentPageLabel = currentPage ? byId.get(currentPage)?.label.replace(/…$/, "") : undefined
+
+  const context: PaletteContext = { navigate: (href) => router.push(href) }
+
+  const runCommand = async (value: string) => {
+    const command = byId.get(value)
+    if (!command || command.kind === "page") return
+    setOpen(false)
+    if (command.kind === "link") context.navigate(command.href)
+    else await command.run(context)
+  }
+
+  const isCurrent = (command: PaletteCommand) => command.id === `theme:${theme}`
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (!next) setPages([])
+      }}
+    >
+      <DialogTrigger shortcut="mod+k" className={styles.trigger}>
+        <Search aria-hidden="true" className={styles.triggerIcon} />
+        <span className={styles.triggerLabel}>Search or jump to…</span>
+        <DialogShortcut className={styles.triggerKbd} render={<kbd />} />
+      </DialogTrigger>
+      <DialogBackdrop className={styles.backdrop} />
+      <DialogContent className={styles.content}>
+        <DialogTitle className="visually-hidden">Command palette</DialogTitle>
+        <Command className={styles.command} pages={pages} onPagesChange={setPages} onAction={runCommand}>
+          <div className={styles.searchRow}>
+            <Search aria-hidden="true" className={styles.searchIcon} />
+            {currentPageLabel ? <span className={styles.pageChip}>{currentPageLabel}</span> : null}
+            <CommandInput
+              className={styles.input}
+              aria-label="Search commands"
+              placeholder={currentPageLabel ? "Filter…" : "Search or jump to…"}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+          <CommandEmpty className={styles.empty}>No matching commands.</CommandEmpty>
+          <CommandList className={styles.list}>
+            <CommandPage>
+              {groups.map((group) => (
+                <CommandGroup key={group.id} className={styles.group}>
+                  <CommandGroupLabel className={styles.groupLabel}>{group.label}</CommandGroupLabel>
+                  {group.commands.map((command) => (
+                    <CommandRow key={command.id} command={command} current={isCurrent(command)} />
+                  ))}
+                </CommandGroup>
+              ))}
+            </CommandPage>
+            {subPages.map((page) => (
+              <CommandPage key={page.id} value={page.id}>
+                {page.commands.map((command) => (
+                  <CommandRow key={command.id} command={command} current={isCurrent(command)} />
+                ))}
+              </CommandPage>
+            ))}
+          </CommandList>
+          <footer className={styles.footer} aria-hidden="true">
+            <span>
+              <kbd>↑</kbd> <kbd>↓</kbd> to move
+            </span>
+            <span>
+              <kbd>Enter</kbd> to choose
+            </span>
+            <span>
+              <kbd>Esc</kbd> {currentPage ? "to go back" : "to close"}
+            </span>
+          </footer>
+        </Command>
+      </DialogContent>
+    </Dialog>
+  )
+}

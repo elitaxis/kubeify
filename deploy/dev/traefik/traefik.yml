@@ -1,0 +1,15 @@
+# Development edge proxy (plain HTTP on :8000). Production uses the HTTPS
+# bootstrap config written by `kubeify install`.
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+entryPoints:
+  web:
+    address: ":8000"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+api:
+  dashboard: false
+log:
+  level: INFO

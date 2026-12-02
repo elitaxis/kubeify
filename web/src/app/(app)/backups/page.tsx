@@ -1,0 +1,28 @@
+import type { Metadata } from "next"
+import { EmptyState } from "@/components/ui/empty-state"
+import { PageHeader } from "@/components/ui/page-header"
+
+export const metadata: Metadata = { title: "Backups" }
+
+export default function BackupsPage() {
+  return (
+    <>
+      <PageHeader title="Backups">Scheduled, encrypted copies of your data and of Kubeify itself.</PageHeader>
+      <EmptyState
+        id="backups-empty"
+        title="No backups configured"
+        steps={[
+          "Add a destination: S3-compatible storage, SFTP, or another Kubeify server.",
+          "Choose what to back up: databases, volumes, or this Kubeify instance.",
+          "Set a schedule and how many copies to keep.",
+        ]}
+        action={{
+          label: "Add Destination",
+          unavailableReason: "Backups arrive in a later release.",
+        }}
+      >
+        <p>Backups are encrypted before they leave the server, and each one can be test-restored automatically.</p>
+      </EmptyState>
+    </>
+  )
+}

@@ -1,0 +1,10 @@
+# Context for web.Dockerfile: the web app sources only.
+*
+!web
+web/node_modules
+web/.next
+web/.pnpm-store
+web/test-results
+web/playwright-report
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts

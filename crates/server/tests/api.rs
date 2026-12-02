@@ -1,0 +1,691 @@
+//! Integration tests against a real Postgres (`TestDatabase`: a throwaway
+//! container, or a fresh database on `KUBEIFY_TEST_DATABASE_URL`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use kubeify_core::{InstanceId, JobId};
+use kubeify_db::queue::{JobQueue, JobState};
+use kubeify_db::testing::TestDatabase;
+use kubeify_server::{RunningServer, Server, config};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
+async fn start(db: &TestDatabase, overrides: &[(&str, &str)]) -> RunningServer {
+    init_tracing();
+    let mut env: BTreeMap<String, String> = [
+        ("KUBEIFY_DATABASE_URL", db.url.as_str()),
+        ("KUBEIFY_DATABASE_MAX_CONNECTIONS", "10"),
+        ("KUBEIFY_DATABASE_CONNECT_TIMEOUT", "20s"),
+        ("KUBEIFY_SERVER_LISTEN", "127.0.0.1:0"),
+        ("KUBEIFY_SERVER_DEV_ENDPOINTS", "true"),
+        ("KUBEIFY_SERVER_SHUTDOWN_TIMEOUT", "5s"),
+        ("KUBEIFY_LEADER_RETRY_INTERVAL", "100ms"),
+        ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
+        ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),
+        ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "200ms"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .collect();
+    for (k, v) in overrides {
+        env.insert((*k).to_owned(), (*v).to_owned());
+    }
+    let loaded = config::load_from(None, &env).expect("config");
+    Server::start(loaded.config, InstanceId::generate())
+        .await
+        .expect("server start")
+}
+
+fn url(s: &RunningServer, path: &str) -> String {
+    format!("http://{}{path}", s.local_addr())
+}
+
+async fn json_body(resp: reqwest::Response) -> Value {
+    resp.json().await.expect("json body")
+}
+
+fn assert_problem(resp: &reqwest::Response, status: StatusCode) {
+    assert_eq!(resp.status(), status);
+    assert_eq!(
+        resp.headers()["content-type"],
+        "application/problem+json",
+        "status {status}"
+    );
+}
+
+async fn wait_for_state(s: &RunningServer, id: &str, want: &str) -> Value {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let job = json_body(
+            client
+                .get(url(s, &format!("/api/v1/jobs/{id}")))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        if job["state"] == want {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "job never reached {want}: {job}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn enqueue(s: &RunningServer, body: Value) -> String {
+    let resp = reqwest::Client::new()
+        .post(url(s, "/api/v1/dev/jobs/demo"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let location = resp.headers()["location"].to_str().unwrap().to_owned();
+    let body = json_body(resp).await;
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(location, format!("/api/v1/jobs/{id}"));
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_endpoints_request_ids_errors_and_metrics() {
+    // Empty database: the server must apply migrations itself.
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[]).await;
+    let client = reqwest::Client::new();
+
+    for path in ["/api/v1/health", "/healthz"] {
+        let resp = client.get(url(&s, path)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(json_body(resp).await, json!({"status": "ok"}));
+    }
+    for path in ["/api/v1/ready", "/readyz"] {
+        let resp = client.get(url(&s, path)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            json_body(resp).await,
+            json!({"status": "ready", "checks": {"database": "ok", "migrations": "ok"}})
+        );
+    }
+
+    let v = json_body(client.get(url(&s, "/api/v1/version")).send().await.unwrap()).await;
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["api_version"], "v1");
+    assert!(v["git_commit"].is_string() && v["build_date"].is_string());
+
+    let spec = client
+        .get(url(&s, "/api/v1/openapi.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spec.status(), StatusCode::OK);
+    assert_eq!(spec.text().await.unwrap(), kubeify_server::api::spec_json());
+
+    // Request IDs: generated (UUIDv7), propagated, or replaced if malformed.
+    let resp = client.get(url(&s, "/api/v1/health")).send().await.unwrap();
+    let generated = resp.headers()["x-request-id"].to_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(generated).unwrap().get_version_num(),
+        7
+    );
+    let resp = client
+        .get(url(&s, "/api/v1/health"))
+        .header("x-request-id", "trace-abc.123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-request-id"], "trace-abc.123");
+    let resp = client
+        .get(url(&s, "/api/v1/health"))
+        .header("x-request-id", "bad id with spaces")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.headers()["x-request-id"], "bad id with spaces");
+
+    // 404 as problem+json, correlated with the request ID.
+    let resp = client
+        .get(url(&s, "/api/v1/nope?token=secret"))
+        .header("x-request-id", "req-404")
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::NOT_FOUND);
+    let p = json_body(resp).await;
+    assert_eq!(p["code"], "not_found");
+    assert_eq!(p["type"], "https://kubeify.dev/problems/not_found");
+    assert_eq!(p["title"], "Not found");
+    assert_eq!(p["status"], 404);
+    assert_eq!(p["instance"], "/api/v1/nope");
+    assert_eq!(p["request_id"], "req-404");
+    assert!(!p.to_string().contains("secret"));
+
+    // 405 (axum rejection) is rewritten to problem+json without a code.
+    let resp = client.post(url(&s, "/api/v1/health")).send().await.unwrap();
+    assert_problem(&resp, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(resp.headers().contains_key("allow"));
+    let p = json_body(resp).await;
+    assert_eq!(p["type"], "about:blank");
+    assert!(p.get("code").is_none());
+    assert!(p["request_id"].is_string());
+
+    // Metrics.
+    let resp = client.get(url(&s, "/metrics")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let text = resp.text().await.unwrap();
+    for needle in [
+        "kubeify_build_info{",
+        r#"kubeify_http_requests_total{method="GET",route="/api/v1/health",status="200"}"#,
+        r#"kubeify_http_requests_total{method="GET",route="unmatched",status="404"}"#,
+        r#"kubeify_http_request_duration_seconds_bucket{method="GET",route="/api/v1/version",status="200""#,
+        r#"kubeify_jobs{state="queued"} 0"#,
+        "kubeify_http_requests_in_flight",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in\n{text}");
+    }
+
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn validation_errors_and_job_lifecycle() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[("KUBEIFY_SERVER_BODY_LIMIT", "1024")]).await;
+    let client = reqwest::Client::new();
+
+    // Field validation: every problem reported at once.
+    let resp = client
+        .post(url(&s, "/api/v1/dev/jobs/demo"))
+        .json(&json!({"steps": 0, "step_ms": 999_999}))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::UNPROCESSABLE_ENTITY);
+    let p = json_body(resp).await;
+    assert_eq!(p["code"], "invalid_input");
+    let fields: Vec<&str> = p["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["steps", "step_ms"]);
+    assert_eq!(p["errors"][0]["code"], "out_of_range");
+
+    // Malformed JSON, unknown field, wrong content type.
+    for (body, ct, code) in [
+        ("{not json", "application/json", "invalid_json"),
+        (r#"{"bogus": 1}"#, "application/json", "invalid_body"),
+        ("{}", "text/plain", "unsupported_media_type"),
+    ] {
+        let resp = client
+            .post(url(&s, "/api/v1/dev/jobs/demo"))
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_problem(&resp, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(resp).await["errors"][0]["code"], code, "{body}");
+    }
+
+    // Body limit.
+    let big = json!({"idempotency_key": "x".repeat(2000)});
+    let resp = client
+        .post(url(&s, "/api/v1/dev/jobs/demo"))
+        .json(&big)
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Bad and unknown job IDs.
+    let resp = client
+        .get(url(&s, "/api/v1/jobs/not-a-uuid"))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::UNPROCESSABLE_ENTITY);
+    let missing = JobId::generate();
+    let resp = client
+        .get(url(&s, &format!("/api/v1/jobs/{missing}")))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::NOT_FOUND);
+    let resp = client
+        .post(url(&s, &format!("/api/v1/jobs/{missing}/cancel")))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::NOT_FOUND);
+
+    // Happy path.
+    let id = enqueue(&s, json!({"steps": 3, "step_ms": 20})).await;
+    let job = wait_for_state(&s, &id, "succeeded").await;
+    assert_eq!(job["kind"], "dev.demo");
+    assert_eq!(job["progress_percent"], 100);
+    assert_eq!(job["progress_message"], "step 3 of 3");
+    assert!(job.get("payload").is_none());
+
+    // Idempotency.
+    let a = enqueue(
+        &s,
+        json!({"steps": 1, "step_ms": 0, "idempotency_key": "k1"}),
+    )
+    .await;
+    let resp = client
+        .post(url(&s, "/api/v1/dev/jobs/demo"))
+        .json(&json!({"steps": 1, "step_ms": 0, "idempotency_key": "k1"}))
+        .send()
+        .await
+        .unwrap();
+    let body = json_body(resp).await;
+    assert_eq!(body["id"], a.as_str());
+    assert_eq!(body["duplicate"], true);
+
+    // Failing job.
+    let id = enqueue(&s, json!({"steps": 1, "step_ms": 0, "fail": true})).await;
+    let job = wait_for_state(&s, &id, "failed").await;
+    assert_eq!(job["last_error"], "demo job failed as requested");
+
+    // Cancelling a finished job conflicts.
+    let done = enqueue(&s, json!({"steps": 1, "step_ms": 0})).await;
+    wait_for_state(&s, &done, "succeeded").await;
+    let resp = client
+        .post(url(&s, &format!("/api/v1/jobs/{done}/cancel")))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::CONFLICT);
+    assert_eq!(json_body(resp).await["code"], "conflict");
+
+    // Cancelling a running job.
+    let id = enqueue(&s, json!({"steps": 1000, "step_ms": 50})).await;
+    wait_for_state(&s, &id, "running").await;
+    let resp = client
+        .post(url(&s, &format!("/api/v1/jobs/{id}/cancel")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(resp).await["result"], "requested");
+    let job = wait_for_state(&s, &id, "cancelled").await;
+    assert!(job["cancel_requested_at"].is_string());
+
+    let text = client
+        .get(url(&s, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        text.contains(r#"kubeify_job_executions_total{kind="dev.demo",outcome="succeeded"}"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"kubeify_job_executions_total{kind="dev.demo",outcome="cancelled"} 1"#)
+    );
+
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_queued_job_without_workers() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let client = reqwest::Client::new();
+    let id = enqueue(&s, json!({})).await;
+    let job = json_body(
+        client
+            .get(url(&s, &format!("/api/v1/jobs/{id}")))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(job["state"], "queued");
+    for _ in 0..2 {
+        // Second call is an idempotent no-op.
+        let resp = client
+            .post(url(&s, &format!("/api/v1/jobs/{id}/cancel")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["result"], "cancelled");
+        assert_eq!(body["job"]["state"], "cancelled");
+    }
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_streams_progress_and_terminal_state() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[]).await;
+
+    // Unknown job: 404 before upgrading.
+    let missing = JobId::generate();
+    let err = tokio_tungstenite::connect_async(format!(
+        "ws://{}/api/v1/jobs/{missing}/events",
+        s.local_addr()
+    ))
+    .await
+    .unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 404);
+        }
+        other => panic!("expected HTTP 404, got {other:?}"),
+    }
+
+    // Plain GET without upgrade headers is a problem response.
+    let resp = reqwest::get(url(&s, &format!("/api/v1/jobs/{missing}/events")))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error());
+    assert_eq!(resp.headers()["content-type"], "application/problem+json");
+
+    let id = enqueue(&s, json!({"steps": 5, "step_ms": 150})).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/api/v1/jobs/{id}/events",
+        s.local_addr()
+    ))
+    .await
+    .unwrap();
+
+    let mut messages = Vec::new();
+    let mut close_code = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await {
+        match msg.unwrap() {
+            Message::Text(t) => messages.push(serde_json::from_str::<Value>(&t).unwrap()),
+            Message::Close(frame) => {
+                close_code = frame.map(|f| u16::from(f.code));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(messages[0]["type"], "snapshot", "{messages:?}");
+    assert_eq!(messages[0]["job"]["id"], id.as_str());
+    let progress: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m["type"] == "progress")
+        .collect();
+    assert!(!progress.is_empty(), "no progress in {messages:?}");
+    assert!(progress.iter().all(|m| m["job_id"] == id.as_str()));
+    let last = messages.last().unwrap();
+    assert!(
+        (last["type"] == "state" && last["state"] == "succeeded")
+            || (last["type"] == "snapshot" && last["job"]["state"] == "succeeded"),
+        "last message: {last}"
+    );
+    assert_eq!(close_code, Some(1000));
+
+    // Streaming an already finished job: snapshot, then close.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/api/v1/jobs/{id}/events",
+        s.local_addr()
+    ))
+    .await
+    .unwrap();
+    let first = ws.next().await.unwrap().unwrap();
+    let snap: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(snap["job"]["state"], "succeeded");
+    assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_endpoints_are_off_by_default_and_rate_limit_applies() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(
+        &db,
+        &[
+            ("KUBEIFY_SERVER_DEV_ENDPOINTS", "false"),
+            ("KUBEIFY_SERVER_RATE_LIMIT_PER_SECOND", "1"),
+            ("KUBEIFY_SERVER_RATE_LIMIT_BURST", "3"),
+        ],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let id = JobId::generate();
+    let resp = client
+        .get(url(&s, &format!("/api/v1/jobs/{id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::NOT_FOUND);
+    let resp = client
+        .post(url(&s, "/api/v1/dev/jobs/demo"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_problem(&resp, StatusCode::NOT_FOUND);
+
+    // Burst of 3 per client, then 429 with Retry-After.
+    let mut statuses = Vec::new();
+    let mut limited = None;
+    for _ in 0..6 {
+        let resp = client.get(url(&s, "/api/v1/version")).send().await.unwrap();
+        statuses.push(resp.status());
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS && limited.is_none() {
+            limited = Some(resp);
+        }
+    }
+    let resp = limited.unwrap_or_else(|| panic!("never rate limited: {statuses:?}"));
+    assert_problem(&resp, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        resp.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(json_body(resp).await["code"], "rate_limited");
+
+    // Health checks are never limited.
+    for _ in 0..10 {
+        let resp = client.get(url(&s, "/api/v1/health")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let text = client
+        .get(url(&s, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.contains("kubeify_http_rate_limited_total"));
+
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_closes_streams_and_releases_jobs() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[]).await;
+    let addr = s.local_addr();
+    let id = enqueue(&s, json!({"steps": 1000, "step_ms": 100})).await;
+    wait_for_state(&s, &id, "running").await;
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/jobs/{id}/events"))
+            .await
+            .unwrap();
+    let first = ws.next().await.unwrap().unwrap();
+    assert!(first.is_text());
+
+    let started = Instant::now();
+    let ws_task = tokio::spawn(async move {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => return frame.map(|f| u16::from(f.code)),
+                Some(Ok(_)) => {}
+                _ => return None,
+            }
+        }
+    });
+    s.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(ws_task.await.unwrap(), Some(1001));
+
+    // The running job was released back to the queue for another worker.
+    let queue = JobQueue::new(db.pool.clone());
+    let job = queue
+        .get(id.parse().unwrap())
+        .await
+        .unwrap()
+        .expect("job exists");
+    assert_eq!(job.state, JobState::Queued, "{job:?}");
+
+    // Nothing listens anymore.
+    assert!(
+        reqwest::get(format!("http://{addr}/api/v1/health"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_instances_elect_exactly_one_leader() {
+    let db = TestDatabase::start().await.unwrap();
+    let a = start(&db, &[]).await;
+    let b = start(&db, &[]).await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(a.is_leader() || b.is_leader()) {
+        assert!(Instant::now() < deadline, "no leader elected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Stable and exclusive for a while.
+    for _ in 0..20 {
+        assert!(a.is_leader() ^ b.is_leader(), "exactly one leader expected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (leader, follower) = if a.is_leader() { (a, b) } else { (b, a) };
+    let client = reqwest::Client::new();
+    let gauge = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with(r#"kubeify_leader{role="maintenance"}"#))
+            .map(|l| l.rsplit(' ').next().unwrap_or("").to_owned())
+    };
+    let lt = client
+        .get(url(&leader, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ft = client
+        .get(url(&follower, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(gauge(&lt).as_deref(), Some("1"), "{lt}");
+    assert_eq!(gauge(&ft).as_deref(), Some("0"), "{ft}");
+    assert!(lt.contains(r#"kubeify_maintenance_runs_total{task="prune_finished",outcome="ok"}"#));
+    assert!(!ft.contains("kubeify_maintenance_runs_total{"));
+
+    // Failover: the follower takes over once the leader is gone.
+    leader.shutdown().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !follower.is_leader() {
+        assert!(Instant::now() < deadline, "follower never took over");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    follower.shutdown().await;
+}
+
+/// Runs the real `kubeify-server healthcheck` binary with only `env`.
+fn run_healthcheck(env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kubeify-server"));
+    cmd.env_clear()
+        .arg("healthcheck")
+        .arg("--timeout")
+        .arg("2s");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run kubeify-server healthcheck")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn healthcheck_subcommand_probes_readyz() {
+    let db = TestDatabase::start().await.unwrap();
+    let s = start(&db, &[]).await;
+    let port = s.local_addr().port().to_string();
+    // A wildcard bind (as in containers) is probed on loopback.
+    let listen = format!("0.0.0.0:{port}");
+    let url = db.url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        run_healthcheck(&[
+            ("KUBEIFY_DATABASE_URL", url.as_str()),
+            ("KUBEIFY_SERVER_LISTEN", listen.as_str()),
+            ("KUBEIFY_SERVER_ALLOW_PUBLIC_BIND", "true"),
+        ])
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+
+    s.shutdown().await;
+    let listen = format!("127.0.0.1:{port}");
+    let url = db.url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        run_healthcheck(&[
+            ("KUBEIFY_DATABASE_URL", url.as_str()),
+            ("KUBEIFY_SERVER_LISTEN", listen.as_str()),
+        ])
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(!out.stderr.is_empty(), "{out:?}");
+
+    // Invalid configuration is "unhealthy" (1), not a usage error.
+    let out = tokio::task::spawn_blocking(|| run_healthcheck(&[]))
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

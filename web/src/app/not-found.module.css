@@ -1,0 +1,23 @@
+.page {
+  display: grid;
+  place-content: center;
+  justify-items: start;
+  gap: var(--space-3);
+  min-height: 100dvh;
+  padding: var(--space-8) var(--space-4);
+}
+
+.title {
+  font-size: var(--text-xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-tight);
+}
+
+.text {
+  color: var(--color-text-muted);
+}
+
+.link {
+  color: var(--color-accent);
+  font-weight: var(--weight-medium);
+}

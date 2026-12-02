@@ -1,0 +1,21 @@
+http:
+  routers:
+    api:
+      entryPoints: [web]
+      rule: "PathPrefix(`/api`)"
+      priority: 100
+      service: server
+    web:
+      entryPoints: [web]
+      rule: "PathPrefix(`/`)"
+      priority: 1
+      service: web
+  services:
+    server:
+      loadBalancer:
+        servers:
+          - url: "http://server:8080"
+    web:
+      loadBalancer:
+        servers:
+          - url: "http://web:3000"
