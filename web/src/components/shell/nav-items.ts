@@ -23,6 +23,8 @@ const galleryAliases: Record<string, string> = {
   "/_gallery/screens/deploy-log": "/projects",
   "/_gallery/screens/servers": "/servers",
   "/_gallery/screens/server": "/servers",
+  "/_gallery/screens/server-pool": "/servers",
+  "/_gallery/screens/server-host": "/servers",
 }
 
 export function isCurrentPath(pathname: string, href: string): boolean {

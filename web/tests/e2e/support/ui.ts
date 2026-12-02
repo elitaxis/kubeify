@@ -5,7 +5,9 @@ import { expect, type Page } from "@playwright/test"
 
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 export const phaseOneShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-1")}/`
+export const phaseTwoShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-2")}/`
 mkdirSync(phaseOneShots, { recursive: true })
+mkdirSync(phaseTwoShots, { recursive: true })
 
 export async function settledPage(page: Page) {
   await page.waitForFunction(() => document.readyState === "complete" && document.documentElement.hasAttribute("data-hydrated"))
@@ -29,8 +31,8 @@ export async function expectAccessibleInBothThemes(page: Page) {
   await page.emulateMedia({ colorScheme: "light" })
 }
 
-// Light and dark at 1440 and 390 wide, into docs/screenshots/phase-1/.
-export async function shoot(page: Page, name: string) {
+// Light and dark at 1440 and 390 wide, into docs/screenshots/phase-1/ (or `dir`).
+export async function shoot(page: Page, name: string, dir = phaseOneShots) {
   const original = page.viewportSize()
   await page.evaluate(() => (document.activeElement instanceof HTMLElement && !document.activeElement.closest("dialog") ? document.activeElement.blur() : undefined))
   for (const width of [1440, 390]) {
@@ -38,7 +40,7 @@ export async function shoot(page: Page, name: string) {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme })
       await page.waitForTimeout(300)
-      await page.screenshot({ path: `${phaseOneShots}${name}-${colorScheme}-${width}.png`, fullPage: true, animations: "disabled" })
+      await page.screenshot({ path: `${dir}${name}-${colorScheme}-${width}.png`, fullPage: true, animations: "disabled" })
     }
   }
   await page.emulateMedia({ colorScheme: "light" })
@@ -46,8 +48,8 @@ export async function shoot(page: Page, name: string) {
 }
 
 // Both checks for a screen: axe in both themes, then the screenshots.
-export async function review(page: Page, name: string) {
+export async function review(page: Page, name: string, dir = phaseOneShots) {
   await settledPage(page)
   await expectAccessibleInBothThemes(page)
-  await shoot(page, name)
+  await shoot(page, name, dir)
 }

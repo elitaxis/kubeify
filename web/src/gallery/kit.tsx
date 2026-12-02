@@ -17,9 +17,10 @@ import { DetailList } from "@/components/ui/detail-list"
 import { ChangeList, DiffView } from "@/components/ui/diff-view"
 import { EmptyState } from "@/components/ui/empty-state"
 import { EnvironmentBand, Tag } from "@/components/ui/environment-band"
-import { CheckboxField, CodeField, FormField, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, CodeField, FormField, LabelsInput, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { UsageMeter } from "@/components/ui/meter"
+import { Sparkline } from "@/components/ui/sparkline"
 import { Notice } from "@/components/ui/notice"
 import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
@@ -133,7 +134,15 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: mockRoutes.deployLog, title: "Deploy log", note: "A deploy in progress and its build output" },
   { href: mockRoutes.servers, title: "Servers", note: "Capacity at a glance" },
   { href: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
+  { href: "/_gallery/screens/server-pool", title: "Servers (Phase 2)", note: "The real list, with sample servers" },
+  { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
 ]
+
+const sparkStart = Date.UTC(2026, 11, 1, 12)
+const sparkPoints = Array.from({ length: 97 }, (_, index) => ({
+  at: new Date(sparkStart + index * 15 * 60_000).toISOString(),
+  value: Math.max(3, 14 + Math.sin(index / 5) * 6 + (index > 70 && index < 76 ? 40 : 0)),
+}))
 
 const stableLog = sampleLog(2400)
 
@@ -299,6 +308,9 @@ export function KitGallery() {
                 placeholder="Value or $reference"
               />
             </FormField>
+            <FormField label="Labels" description="key=value. Space or Enter adds one; Backspace removes the last.">
+              <LabelsInput defaultValue={["role=builder", "zone=ams"]} onValueChange={() => {}} placeholder="role=builder" />
+            </FormField>
           </div>
           <div className={styles.stack}>
             <CodeField label="Authentication code" value={code} onValueChange={setCode} description="From your authenticator app." />
@@ -357,6 +369,9 @@ export function KitGallery() {
                   <UsageMeter label="CPU on ams-1" value={31} max={100} variant="compact" />
                 </div>
               </div>
+            </Specimen>
+            <Specimen name="Sparkline" note="History under a reading: 0 to max, one line in ink, hover for a value">
+              <Sparkline label="CPU over the last 24 hours" points={sparkPoints} max={100} format={(value) => `${Math.round(value)}%`} />
             </Specimen>
           </div>
           <Specimen name="DeployStages, steps" note="A deploy in progress">

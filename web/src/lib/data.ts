@@ -11,6 +11,7 @@ interface Entry {
   error?: unknown
   loading: boolean
   stale: boolean
+  updatedAt?: number
   promise?: Promise<void>
   listeners: Set<() => void>
   snapshot: Snapshot<unknown>
@@ -20,6 +21,8 @@ export interface Snapshot<T> {
   data: T | undefined
   error: unknown
   loading: boolean
+  // When the last request succeeded (ms since epoch), for "updated 10 s ago".
+  updatedAt?: number
 }
 
 const cache = new Map<string, Entry>()
@@ -35,7 +38,7 @@ function entryFor(key: string): Entry {
 }
 
 function publish(entry: Entry) {
-  entry.snapshot = { data: entry.data, error: entry.error, loading: entry.loading }
+  entry.snapshot = { data: entry.data, error: entry.error, loading: entry.loading, updatedAt: entry.updatedAt }
   for (const listener of entry.listeners) listener()
 }
 
@@ -50,6 +53,7 @@ function load(key: string): Promise<void> {
       (data) => {
         entry.data = data
         entry.error = undefined
+        entry.updatedAt = Date.now()
       },
       (error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") return
@@ -119,7 +123,75 @@ export function setCached<T>(key: string, data: T): void {
   entry.data = data
   entry.error = undefined
   entry.stale = false
+  entry.updatedAt = Date.now()
   publish(entry)
+}
+
+// Refetches `key` every `intervalMs` while the page is visible, and right away when it becomes visible again.
+// For state the API doesn't push (server heartbeats); the cached data stays on screen between requests.
+export function usePolling(key: string | null, intervalMs: number): void {
+  useEffect(() => {
+    if (!key) return
+    let timer: number | undefined
+    const tick = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(async () => {
+        if (document.visibilityState === "visible") await load(key)
+        tick()
+      }, intervalMs)
+    }
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load(key)
+    }
+    tick()
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+  }, [key, intervalMs])
+}
+
+const clocks = new Map<number, { now: number; listeners: Set<() => void>; timer?: number }>()
+
+function clockFor(intervalMs: number) {
+  let clock = clocks.get(intervalMs)
+  if (!clock) {
+    clock = { now: Date.now(), listeners: new Set() }
+    clocks.set(intervalMs, clock)
+  }
+  return clock
+}
+
+// The current time, refreshed every `intervalMs`, for relative times that should age on screen.
+// 0 while server rendering and hydrating, so server and client markup agree; callers can wait for it.
+export function useNow(intervalMs = 1000): number {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const clock = clockFor(intervalMs)
+      clock.listeners.add(listener)
+      if (clock.timer === undefined) {
+        clock.now = Date.now()
+        clock.timer = window.setInterval(() => {
+          clock.now = Date.now()
+          for (const notify of clock.listeners) notify()
+        }, intervalMs)
+      }
+      return () => {
+        clock.listeners.delete(listener)
+        if (clock.listeners.size === 0) {
+          window.clearInterval(clock.timer)
+          clock.timer = undefined
+        }
+      }
+    },
+    [intervalMs],
+  )
+  return useSyncExternalStore(
+    subscribe,
+    () => clockFor(intervalMs).now,
+    () => 0,
+  )
 }
 
 export function clearCache(): void {

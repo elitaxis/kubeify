@@ -1,0 +1,233 @@
+"use client"
+
+import type { Route } from "next"
+import { useRouter } from "next/navigation"
+import { useState, type ReactNode } from "react"
+import { Button } from "@/components/ui/button"
+import { DestructiveConfirm } from "@/components/ui/dialog"
+import { Tag } from "@/components/ui/environment-band"
+import { FormField, LabelsInput, TextInput } from "@/components/ui/forms"
+import { PageHeader } from "@/components/ui/page-header"
+import { ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import type { PingResult, Server, ServerEvent, ServerMetrics } from "@/lib/api/types"
+import { apiKey, invalidate, setCached, useApi, useNow, usePolling } from "@/lib/data"
+import shared from "@/features/shared/screens.module.css"
+import { MANAGE_REASON, useServerAccess } from "./access"
+import { labelsFromText } from "./add-server-dialog"
+import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } from "./model"
+import type { ServerFirewall, ServerMesh } from "./network"
+import { UpdatedAgo } from "./parts"
+import { ServerOverview } from "./server-overview"
+import styles from "./servers.module.css"
+
+export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
+
+// One line each: what the tab will hold and when, with no controls that don't work yet.
+const later: Record<Exclude<ServerTab, "overview" | "settings">, string> = {
+  workloads: "The apps and databases placed on this server show here once Docker deployments arrive in Phase 3.",
+  updates: "OS packages, Docker, containerd and agent updates, with maintenance windows, arrive in Phase 8.",
+  terminal: "A root shell on this server, opened from the browser, arrives with the web terminal in Phase 3.",
+}
+
+export function ServerHeader({
+  server,
+  now,
+  updatedAt,
+  failed,
+  topbarEnd,
+}: {
+  server: Server
+  now: number
+  updatedAt?: number
+  failed?: boolean
+  topbarEnd?: ReactNode
+}) {
+  const state = serverStatus(server, now)
+  const version = dockerVersion(server)
+  return (
+    <PageHeader
+      title={server.name}
+      trail={[{ label: "Servers", href: "/servers" as Route }]}
+      topbarEnd={topbarEnd}
+      status={<Status tone={state.tone} label={state.label} detail={state.detail} />}
+      meta={
+        <>
+          <span className="hide-narrow">{osName(server)}</span>
+          {version ? <span className="hide-narrow">Docker {version}</span> : null}
+          {server.is_control_plane ? (
+            <span>
+              <Tag>Control plane</Tag>
+            </span>
+          ) : null}
+          <UpdatedAgo at={updatedAt} failed={failed} />
+        </>
+      }
+    />
+  )
+}
+
+export function LaterTab({ tab }: { tab: Exclude<ServerTab, "overview" | "settings"> }) {
+  return <p className={styles.later}>{later[tab]}</p>
+}
+
+function ServerSettings({ server, canManage }: { server: Server; canManage: boolean }) {
+  const router = useRouter()
+  const [name, setName] = useState(server.name)
+  const [labels, setLabels] = useState(() => labelList(server.labels))
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [saving, setSaving] = useState(false)
+  const removed = Boolean(server.removed_at)
+  const editable = canManage && !removed
+  const parsed = labelsFromText(labels)
+  const dirty = name.trim() !== server.name || !sameLabels(parsed.labels, server.labels)
+
+  return (
+    <div>
+      <Section
+        id="server-details"
+        title="Name and labels"
+        description={removed ? "This server was removed." : canManage ? "Labels decide where workloads may run, like role=builder." : MANAGE_REASON}
+        layout="aside"
+      >
+        <form
+          className={shared.form}
+          onSubmit={async (event) => {
+            event.preventDefault()
+            if (!editable) return
+            setErrors({})
+            if (parsed.error) {
+              setErrors({ labels: parsed.error })
+              return
+            }
+            setSaving(true)
+            try {
+              const next = await api.patch<Server>(`/servers/${server.id}`, { name: name.trim(), labels: parsed.labels })
+              setCached(`/servers/${server.id}`, next)
+              notify.success(`Saved ${next.name}`)
+              await invalidate("/servers")
+            } catch (caught) {
+              const byField = fieldErrors(caught)
+              if (caught instanceof ApiError && caught.status === 409) byField.name ??= "Another server already has this name."
+              setErrors(byField)
+              if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          <FormField label="Name" error={errors.name} disabled={!editable}>
+            <TextInput name="server-name" mono spellCheck={false} autoCapitalize="off" required value={name} onValueChange={(value: string) => setName(value)} disabled={!editable} />
+          </FormField>
+          <FormField label="Labels" description={editable ? "key=value. Space or Enter adds one; Backspace removes the last." : undefined} error={errors.labels} disabled={!editable}>
+            <LabelsInput defaultValue={labelList(server.labels)} onValueChange={setLabels} placeholder="role=builder" disabled={!editable} />
+          </FormField>
+          {editable ? (
+            <div className={shared.formActions}>
+              <Button type="submit" variant="primary" disabled={!dirty || saving} aria-busy={saving || undefined}>
+                Save
+              </Button>
+            </div>
+          ) : null}
+        </form>
+      </Section>
+      {editable ? (
+        <Section id="remove-server" title="Remove server" description="Takes it out of the pool. Its apps stay where they are." layout="aside">
+          <div>
+            <DestructiveConfirm
+              resourceName={server.name}
+              resourceKind="server"
+              actionLabel="Remove server"
+              description="This can’t be undone; to bring the machine back, join it again with a new command. Here’s what happens:"
+              consequences={[
+                "Its certificate is revoked right away, so it can no longer reach the control plane.",
+                "The agent decommissions itself and stops; containers and data on the machine are not touched.",
+                "It leaves the private network and stops reporting health.",
+                "To remove the agent’s files, run kubeify uninstall on the server.",
+              ]}
+              onConfirm={async () => {
+                await api.delete(`/servers/${server.id}`, { confirm: server.name })
+                notify.success(`Removed ${server.name}`)
+                await invalidate("/servers")
+                router.replace("/servers" as Route)
+              }}
+            />
+          </div>
+        </Section>
+      ) : null}
+    </div>
+  )
+}
+
+function OverviewTab({ server, canManage, now }: { server: Server; canManage: boolean; now: number }) {
+  const live = !server.removed_at
+  const metricsKey = live ? `/servers/${server.id}/metrics` : null
+  const eventsKey = apiKey(`/servers/${server.id}/events`, { limit: 20 })
+  const meshKey = live && canManage ? `/servers/${server.id}/mesh` : null
+  const firewallKey = live && canManage ? `/servers/${server.id}/firewall` : null
+  const metrics = useApi<ServerMetrics[]>(metricsKey)
+  const events = useApi<ServerEvent[]>(eventsKey)
+  const mesh = useApi<ServerMesh>(meshKey)
+  const firewall = useApi<ServerFirewall>(firewallKey)
+  usePolling(metricsKey, 60_000)
+  usePolling(eventsKey, 30_000)
+  usePolling(meshKey, 30_000)
+  usePolling(firewallKey, 60_000)
+
+  return (
+    <ServerOverview
+      server={server}
+      now={now}
+      metrics={metrics}
+      events={events}
+      mesh={meshKey ? mesh : undefined}
+      firewall={firewallKey ? firewall : undefined}
+      onPing={live ? () => api.post<PingResult>(`/servers/${server.id}/ping`) : undefined}
+    />
+  )
+}
+
+export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerTab }) {
+  const key = `/servers/${serverId}`
+  const detail = useApi<Server>(key)
+  usePolling(key, POLL_MS)
+  const { canManage } = useServerAccess()
+  const now = useNow(5000)
+  const server = detail.data
+
+  if (!server) {
+    return (
+      <>
+        <PageHeader title={detail.error ? "Server" : "Loading…"} trail={[{ label: "Servers", href: "/servers" as Route }]} />
+        {detail.error ? (
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="this server" />
+        ) : (
+          <SkeletonLines lines={6} label="Loading server…" />
+        )}
+      </>
+    )
+  }
+
+  return (
+    <>
+      <ServerHeader server={server} now={now} updatedAt={detail.updatedAt} failed={Boolean(detail.error)} />
+      <ResourceTabs label={server.name} tabs={tabsFrom(SERVER_TABS, `/servers/${server.id}`)} value={tab}>
+        {(value) =>
+          value !== tab ? null : value === "overview" ? (
+            <OverviewTab server={server} canManage={canManage} now={now} />
+          ) : value === "settings" ? (
+            <ServerSettings key={`${server.name}-${labelList(server.labels).join(",")}`} server={server} canManage={canManage} />
+          ) : (
+            <LaterTab tab={value as Exclude<ServerTab, "overview" | "settings">} />
+          )
+        }
+      </ResourceTabs>
+    </>
+  )
+}

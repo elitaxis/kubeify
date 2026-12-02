@@ -31,6 +31,8 @@ import {
   TokenInput,
   TokenInputEditor,
   TokenInputToken,
+  TokenInputTokenRemove,
+  type Token,
   type TokenCodec,
   type TokenInputValue,
 } from "@ui-sdk/react/token-input"
@@ -42,8 +44,8 @@ import {
   TriggerMenuList,
   type TriggerMenuDataItem,
 } from "@ui-sdk/react/trigger-menu"
-import { Check, ChevronsUpDown, Minus, Plus, Search } from "lucide-react"
-import type { ComponentProps, ReactNode } from "react"
+import { Check, ChevronsUpDown, Minus, Plus, Search, X } from "lucide-react"
+import { useState, type ComponentProps, type ReactNode } from "react"
 import styles from "./forms.module.css"
 
 export interface FormFieldProps {
@@ -236,6 +238,97 @@ export function ReferenceInput({ references, defaultValue, placeholder, onValueC
           </TriggerMenuList>
         </TriggerMenuContent>
       </TriggerMenu>
+    </TokenInput>
+  )
+}
+
+const labelSeparator = /[\s,]+/
+
+function labelToken(text: string): Token {
+  return { id: `label:${text}`, type: "label", value: text, label: text }
+}
+
+// Labels as text: "role=builder zone=ams". Pasting that text makes one token per label.
+export const labelsCodec: TokenCodec = {
+  format: (token) => `${token.value} `,
+  parse: (text) =>
+    text
+      .split(labelSeparator)
+      .filter(Boolean)
+      .map((part) => labelToken(part)),
+}
+
+function splitLabels(value: TokenInputValue): { labels: string[]; pending: string } {
+  const labels: string[] = []
+  let text = ""
+  for (const segment of value) {
+    if (typeof segment === "string") text += segment
+    else labels.push(segment.value)
+  }
+  const parts = text.split(labelSeparator)
+  const pending = parts.pop() ?? ""
+  labels.push(...parts.filter(Boolean))
+  return { labels, pending }
+}
+
+// Later entries win, so typing role=web after role=builder replaces it.
+function dedupeByKey(labels: readonly string[]): string[] {
+  const byKey = new Map<string, string>()
+  for (const label of labels) {
+    const key = label.split("=")[0] ?? label
+    byKey.delete(key)
+    byKey.set(key, label)
+  }
+  return [...byKey.values()]
+}
+
+export interface LabelsInputProps {
+  // Labels as "key=value" text. Remount (change `key`) to load other labels.
+  defaultValue?: readonly string[]
+  // Every label, including one still being typed.
+  onValueChange: (labels: string[]) => void
+  placeholder?: string
+  disabled?: boolean
+}
+
+// Key=value labels as tokens: a space, comma or Enter finishes one; Backspace removes the last.
+export function LabelsInput({ defaultValue = [], onValueChange, placeholder, disabled }: LabelsInputProps) {
+  const [state, setState] = useState(() => ({ labels: dedupeByKey(defaultValue), pending: "" }))
+  const tokens: TokenInputValue = [...state.labels.map((label) => labelToken(label)), ...(state.pending ? [state.pending] : [])]
+  const update = (labels: string[], pending: string) => {
+    setState({ labels, pending })
+    onValueChange(pending ? dedupeByKey([...labels, pending]) : labels)
+  }
+  return (
+    <TokenInput
+      value={tokens}
+      codec={labelsCodec}
+      copy="codec"
+      disabled={disabled}
+      tokenDeletion="whole"
+      getTokenDescription={() => "label"}
+      onValueChange={(next) => {
+        const split = splitLabels(next)
+        update(dedupeByKey(split.labels), split.pending)
+      }}
+      onSubmit={() => {
+        if (state.pending) {
+          update(dedupeByKey([...state.labels, state.pending]), "")
+          return
+        }
+        const active = document.activeElement
+        if (active instanceof HTMLElement) active.closest("form")?.requestSubmit()
+      }}
+      renderToken={(token) => (
+        <TokenInputToken className={styles.token} translate="no">
+          {token.label}
+          <TokenInputTokenRemove className={styles.tokenRemove}>
+            <X aria-hidden="true" />
+          </TokenInputTokenRemove>
+        </TokenInputToken>
+      )}
+    >
+      <TokenInputEditor className={styles.tokenEditor} placeholder={placeholder} data-placeholder={placeholder} spellCheck={false} autoCapitalize="off" />
     </TokenInput>
   )
 }

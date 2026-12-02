@@ -36,8 +36,7 @@ export interface ResourceTabsProps {
 export function ResourceTabs({ label, tabs, value, defaultValue, onValueChange, children }: ResourceTabsProps) {
   return (
     <Tabs
-      value={value}
-      defaultValue={defaultValue ?? tabs[0]?.value}
+      {...(value === undefined ? { defaultValue: defaultValue ?? tabs[0]?.value } : { value })}
       onValueChange={(next) => {
         if (typeof next === "string") onValueChange?.(next)
       }}

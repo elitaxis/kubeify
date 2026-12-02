@@ -1,0 +1,201 @@
+import { expect, test, type Browser, type Page } from "@playwright/test"
+import { palette } from "./helpers"
+import { Api, defaultOrg, ownerStatePath, unique } from "./support/backend"
+import { phaseTwoShots, review, settledPage } from "./support/ui"
+
+// No agent can enroll in this suite (that needs a host and the agent binary), so the pool stays
+// empty: these cover the empty pool, join commands and permissions. Populated screens are
+// reviewed through the gallery's sample-data pages at the end.
+test.describe.configure({ mode: "serial" })
+
+const baseURL = "http://localhost:3100"
+let viewerState = ""
+
+interface JoinToken {
+  id: string
+  state: string
+  server_name: string | null
+  labels: Record<string, string>
+}
+
+test.beforeAll(async ({}, testInfo) => {
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(owner)
+  const { items: roles } = await owner.get<{ items: { id: string; key: string }[] }>(`/orgs/${org.id}/roles`)
+  const viewerRole = roles.find((role) => role.key === "viewer")!
+  const email = `${unique("pool-viewer")}@larchwood.example`
+  const invite = await owner.send<{ token: string }>("POST", `/orgs/${org.id}/invites`, { email, role_id: viewerRole.id, send_email: false })
+  await owner.dispose()
+
+  const viewer = await Api.as(undefined, baseURL)
+  const password = "granite orchard paper lantern"
+  await viewer.send("POST", "/auth/signup", { email, password, display_name: "Pia Pool", invite_token: invite.token }, 202)
+  await viewer.send("POST", "/auth/login", { email, password })
+  viewerState = testInfo.outputPath("pool-viewer-state.json")
+  await viewer.context.storageState({ path: viewerState })
+  await viewer.dispose()
+})
+
+async function asViewer(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ storageState: viewerState, viewport: { width: 1280, height: 800 } })
+  return context.newPage()
+}
+
+test("an empty pool offers one primary action: Add server", async ({ page }) => {
+  await page.goto("/servers")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "Servers" })).toBeVisible()
+  await expect(page.getByRole("heading", { name: "No servers yet" })).toBeVisible()
+  const add = page.getByRole("button", { name: "Add server" })
+  await expect(add).toHaveCount(1)
+  await expect(add).toBeEnabled()
+  await expect(page.getByRole("table", { name: "Servers" })).toHaveCount(0)
+  // The sidebar counts real servers only, so an empty pool shows no number.
+  await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Servers", exact: true })).toBeVisible()
+  await review(page, "servers-empty", phaseTwoShots)
+})
+
+test("Add server shows the join command once, then it can be revoked", async ({ page }) => {
+  const name = unique("ams")
+  await page.goto("/servers")
+  await settledPage(page)
+  await page.getByRole("button", { name: "Add server" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add server" })
+  await expect(dialog).toBeVisible()
+  await dialog.getByLabel("Name").fill(name)
+  const labels = dialog.getByRole("textbox", { name: "Labels" })
+  await labels.click()
+  await page.keyboard.type("role=builder zone=ams")
+  await dialog.getByRole("radio", { name: "1 hour" }).click()
+  await review(page, "add-server-form", phaseTwoShots)
+  await dialog.getByRole("button", { name: "Create join command" }).click()
+
+  const command = dialog.locator("code").filter({ hasText: "join --token" })
+  await expect(command).toBeVisible()
+  await expect(command).toContainText("'kbj1_")
+  await expect(command).toContainText("--server")
+  await expect(dialog.getByRole("button", { name: "Copy join command" })).toBeVisible()
+  await expect(dialog.getByText("Waiting for the server to join")).toBeVisible()
+  await expect(dialog.getByText(/Expires in (59|60):\d\d/)).toBeVisible()
+  await review(page, "add-server-command", phaseTwoShots)
+  const shown = (await command.textContent()) ?? ""
+
+  // The server stored the name and labels, and never hands the secret out again.
+  const owner = Api.forPage(page)
+  const tokens = await owner.get<JoinToken[]>("/join-tokens")
+  const stored = tokens.find((token) => token.server_name === name)!
+  expect(stored.state).toBe("active")
+  expect(stored.labels).toEqual({ role: "builder", zone: "ams" })
+  const secret = /'(kbj1_[^']+)'/.exec(shown)?.[1] ?? ""
+  expect(secret).not.toBe("")
+  expect(JSON.stringify(tokens)).not.toContain(secret)
+
+  await dialog.getByRole("button", { name: "Done" }).click()
+  await expect(dialog).toBeHidden()
+  await page.getByRole("button", { name: "Add server" }).click()
+  await expect(dialog.getByRole("button", { name: "Create join command" })).toBeVisible()
+  await expect(dialog.locator("code").filter({ hasText: "join --token" })).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+
+  const unused = page.getByRole("table", { name: "Unused join commands" })
+  const row = unused.getByRole("row").filter({ hasText: name })
+  await expect(row).toBeVisible()
+  await expect(row).toContainText("role=builder")
+  await review(page, "servers-join-commands", phaseTwoShots)
+
+  await page.getByRole("button", { name: `Revoke join command for ${name}` }).click()
+  await expect(page.getByText(`Revoked the join command for ${name}`)).toBeVisible()
+  await expect(row).toHaveCount(0)
+  await expect.poll(async () => (await owner.get<JoinToken[]>("/join-tokens")).find((token) => token.id === stored.id)?.state).toBe("revoked")
+})
+
+test("labels that the API would refuse are caught in the form", async ({ page }) => {
+  await page.goto("/servers")
+  await settledPage(page)
+  await page.getByRole("button", { name: "Add server" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add server" })
+  await dialog.getByRole("textbox", { name: "Labels" }).click()
+  await page.keyboard.type("Role=Builder")
+  await dialog.getByRole("button", { name: "Create join command" }).click()
+  await expect(dialog.getByText(/“Role” isn’t a valid key/)).toBeVisible()
+  await expect(dialog.locator("code").filter({ hasText: "join --token" })).toHaveCount(0)
+  await page.keyboard.press("Escape")
+})
+
+test("the palette lists Add server and opens the dialog from anywhere", async ({ page }) => {
+  await page.goto("/projects")
+  await settledPage(page)
+  await page.keyboard.press("Control+k")
+  await page.keyboard.type("add server")
+  await expect(palette(page).getByRole("option").first()).toHaveText("Add server")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(/\/servers$/)
+  await expect(page.getByRole("dialog", { name: "Add server" })).toBeVisible()
+  await page.keyboard.press("Escape")
+})
+
+test("an unknown server says so", async ({ page }) => {
+  await page.goto("/servers/0193b3f2-0000-7000-8000-00000000dead")
+  await settledPage(page)
+  await expect(page.getByText("Couldn’t load this server")).toBeVisible()
+  await expect(page.getByRole("link", { name: "Servers" }).first()).toBeVisible()
+})
+
+test("people without instance:servers can look but not add or revoke", async ({ browser }) => {
+  // A token another admin left behind must not show to them.
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const left = await owner.send<JoinToken>("POST", "/join-tokens", { server_name: unique("left") }, 201)
+
+  const page = await asViewer(browser)
+  await page.goto("/servers")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { name: "No servers yet" })).toBeVisible()
+  const add = page.getByRole("button", { name: "Add server" })
+  await expect(add).toHaveAttribute("aria-disabled", "true")
+  await expect(add).toHaveAccessibleDescription("Only instance admins can change servers.")
+  await expect(page.getByRole("table", { name: "Unused join commands" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /^Revoke/ })).toHaveCount(0)
+  await review(page, "servers-viewer", phaseTwoShots)
+
+  await page.keyboard.press("Control+k")
+  await page.keyboard.type("add server")
+  await expect(palette(page).getByRole("option", { name: "Add server" })).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await page.context().close()
+
+  await owner.send("DELETE", `/join-tokens/${left.id}`)
+  await owner.dispose()
+})
+
+// Populated states come from the real components with sample data until an agent can join in CI.
+test("sample servers list and server overview", async ({ page }) => {
+  await page.goto("/_gallery/screens/server-pool")
+  await settledPage(page)
+  const table = page.getByRole("table", { name: "Servers" })
+  await expect(table.getByRole("row").nth(1)).toContainText("Offline for 12 min")
+  await expect(table).toContainText("Warning, disk 88% full")
+  await review(page, "servers-sample", phaseTwoShots)
+
+  await page.goto("/_gallery/screens/server-host")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "fra-1" })).toBeVisible()
+  await expect(page.getByRole("heading", { name: "Private network" })).toBeVisible()
+  await expect(page.getByRole("heading", { name: "Firewall" })).toBeVisible()
+  await page.getByText("Rule set").click()
+  await expect(page.getByRole("region", { name: "Firewall rule set" }).or(page.getByLabel("Firewall rule set"))).toContainText("policy drop")
+  await page.getByRole("button", { name: "Ping" }).click()
+  await expect(page.getByText("Answered in 38 ms")).toBeVisible()
+  await review(page, "server-overview-sample", phaseTwoShots)
+
+  for (const [tab, text] of [
+    ["Workloads", "Phase 3"],
+    ["Updates", "Phase 8"],
+    ["Terminal", "Phase 3"],
+  ] as const) {
+    await page.getByRole("tab", { name: tab }).click()
+    await expect(page.getByText(text)).toBeVisible()
+  }
+  await page.getByRole("tab", { name: "Updates" }).click()
+  await review(page, "server-updates-sample", phaseTwoShots)
+})
