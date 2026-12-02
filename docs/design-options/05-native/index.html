@@ -1,0 +1,1089 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubeify — Native</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- Platform fonts lead the stack. Inter / JetBrains Mono only render where no SF Pro / Segoe UI exists (Linux). -->
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Inter", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", Menlo, Consolas, "JetBrains Mono", monospace;
+
+  /* type scale (one) */
+  --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 15px; --fs-xl: 22px;
+
+  /* spacing 4-step, radii */
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:20px; --s6:24px; --s8:32px;
+  --r-sm:4px; --r-md:6px; --r-lg:8px; --r-xl:12px;
+
+  --sidebar-w: 240px; --inspector-w: 340px; --bar-h: 52px;
+
+  /* light */
+  --bg: #FFFFFF;
+  --sidebar: #F2F2F4;
+  --inspector: #FAFAFB;
+  --toolbar: #FFFFFF;
+  --sunken: #F5F5F7;
+  --sep: #E4E4E8;
+  --sep-strong: #D4D4DA;
+  --text: #1D1D1F;
+  --text-2: #6A6A70;
+  --text-3: #9A9AA0;
+  --hover: rgba(0,0,0,.045);
+  --press: rgba(0,0,0,.08);
+  --sel-quiet: #E3E3E8;
+  --field: rgba(0,0,0,.05);
+  --control: #FFFFFF;
+  --control-edge: rgba(0,0,0,.16);
+  --seg-track: rgba(0,0,0,.06);
+  --seg-on: #FFFFFF;
+  --accent: #0071E3;
+  --accent-hover: #0064CC;
+  --accent-text: #0064D2;
+  --accent-soft: #EEF4FD;
+  --on-accent: #FFFFFF;
+  --green: #28A745; --green-text: #1A7F37;
+  --amber: #F2A100; --amber-text: #9A5B00; --amber-soft: #FDF5E4;
+  --red: #E0342B;   --red-text: #C4171F;
+  --gray-dot: #A1A1A6;
+  --shadow-pop: 0 12px 40px rgba(0,0,0,.16), 0 0 0 .5px rgba(0,0,0,.12);
+  --shadow-ctl: 0 0 0 .5px var(--control-edge), 0 1px 1.5px rgba(0,0,0,.07);
+  --log-bg: #FBFBFC;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#1C1C1E; --sidebar:#262628; --inspector:#202022; --toolbar:#1C1C1E; --sunken:#26262A;
+    --sep:#323236; --sep-strong:#434348; --text:#F2F2F5; --text-2:#B4B4B9; --text-3:#76767C;
+    --hover:rgba(255,255,255,.055); --press:rgba(255,255,255,.1); --sel-quiet:#3A3A3E;
+    --field:rgba(255,255,255,.07); --control:#3A3A3D; --control-edge:rgba(255,255,255,.08);
+    --seg-track:rgba(255,255,255,.08); --seg-on:#636366;
+    --accent:#0B66D6; --accent-hover:#0A5EC4; --accent-text:#4DA3FF; --accent-soft:#16263A; --on-accent:#FFFFFF;
+    --green:#30C553; --green-text:#4CD964; --amber:#FFB340; --amber-text:#FFC266; --amber-soft:#2E2617;
+    --red:#FF453A; --red-text:#FF6961; --gray-dot:#7C7C82;
+    --shadow-pop:0 16px 48px rgba(0,0,0,.5), 0 0 0 .5px rgba(255,255,255,.12);
+    --shadow-ctl:0 0 0 .5px rgba(255,255,255,.06), 0 1px 1px rgba(0,0,0,.3);
+    --log-bg:#18181A; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#1C1C1E; --sidebar:#262628; --inspector:#202022; --toolbar:#1C1C1E; --sunken:#26262A;
+  --sep:#323236; --sep-strong:#434348; --text:#F2F2F5; --text-2:#B4B4B9; --text-3:#76767C;
+  --hover:rgba(255,255,255,.055); --press:rgba(255,255,255,.1); --sel-quiet:#3A3A3E;
+  --field:rgba(255,255,255,.07); --control:#3A3A3D; --control-edge:rgba(255,255,255,.08);
+  --seg-track:rgba(255,255,255,.08); --seg-on:#636366;
+  --accent:#0B66D6; --accent-hover:#0A5EC4; --accent-text:#4DA3FF; --accent-soft:#16263A; --on-accent:#FFFFFF;
+  --green:#30C553; --green-text:#4CD964; --amber:#FFB340; --amber-text:#FFC266; --amber-soft:#2E2617;
+  --red:#FF453A; --red-text:#FF6961; --gray-dot:#7C7C82;
+  --shadow-pop:0 16px 48px rgba(0,0,0,.5), 0 0 0 .5px rgba(255,255,255,.12);
+  --shadow-ctl:0 0 0 .5px rgba(255,255,255,.06), 0 1px 1px rgba(0,0,0,.3);
+  --log-bg:#18181A; color-scheme: dark;
+}
+
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);font-size:var(--fs-md);line-height:18px;
+  -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-feature-settings:"cv11";}
+::selection{background:color-mix(in srgb,var(--accent) 28%,transparent)}
+button,input{font:inherit;color:inherit}
+button{cursor:default;background:none;border:0;padding:0}
+a{color:var(--accent-text);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:2px}
+:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 50%,transparent);outline-offset:1px;border-radius:var(--r-md)}
+.mono{font-family:var(--mono);font-size:12px;letter-spacing:0;font-variant-ligatures:none}
+.num{font-variant-numeric:tabular-nums}
+.muted{color:var(--text-2)}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+svg.i.sm{width:14px;height:14px}
+::-webkit-scrollbar{width:12px;height:12px}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--text) 22%,transparent);border-radius:8px;border:3px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- app frame ---------- */
+.app{display:grid;grid-template-columns:var(--sidebar-w) minmax(0,1fr);min-height:100vh}
+.sidebar{background:var(--sidebar);border-right:1px solid var(--sep)}
+.sidebar-in{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:0 10px 10px}
+.org{height:var(--bar-h);display:flex;align-items:center;gap:var(--s2);padding:0 6px;flex:none}
+.org-btn{display:flex;align-items:center;gap:var(--s2);padding:4px 6px;margin-left:-6px;border-radius:var(--r-md);min-width:0}
+.org-btn:hover{background:var(--hover)}
+.org-mark{width:22px;height:22px;border-radius:6px;background:#2E7D5B;color:#fff;font-weight:600;font-size:12px;display:grid;place-items:center;flex:none}
+.org-name{font-weight:600}
+.org-btn .i{color:var(--text-2)}
+.side-search{display:flex;align-items:center;gap:6px;height:28px;padding:0 6px 0 8px;margin:2px 0 12px;border-radius:var(--r-md);background:var(--field);color:var(--text-2);width:100%;text-align:left}
+.side-search:hover{background:var(--press)}
+.side-search span{flex:1}
+kbd{font-family:var(--font);font-size:var(--fs-xs);color:var(--text-2);background:var(--bg);border-radius:var(--r-sm);padding:1px 5px;box-shadow:0 0 0 .5px var(--control-edge);line-height:14px}
+.nav-group{display:flex;flex-direction:column;gap:1px}
+.nav-label{font-size:var(--fs-xs);font-weight:600;color:var(--text-2);padding:0 8px;margin:18px 0 4px;line-height:16px}
+.nav-item{display:flex;align-items:center;gap:var(--s2);height:28px;padding:0 8px;border-radius:var(--r-md);color:var(--text);width:100%;text-align:left}
+.nav-item .i{color:var(--text-2)}
+.nav-item:hover{background:var(--hover)}
+.nav-item[aria-current="page"]{background:var(--sel-quiet);font-weight:500}
+.nav-item[aria-current="page"] .i{color:var(--accent-text)}
+.nav-item .count{margin-left:auto;color:var(--text-2);font-size:var(--fs-sm)}
+.nav-item .dot{margin-left:auto}
+.side-foot{margin-top:auto;display:flex;align-items:center;gap:var(--s2);padding:8px 6px 0;border-top:1px solid var(--sep)}
+.avatar{width:24px;height:24px;border-radius:50%;background:#C9CED6;color:#2B2F36;font-size:var(--fs-xs);font-weight:600;display:grid;place-items:center;flex:none}
+:root[data-theme="dark"] .avatar{background:#4A4E56;color:#E6E8EC}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .avatar{background:#4A4E56;color:#E6E8EC}}
+.who{min-width:0;line-height:16px}
+.who b{display:block;font-weight:500}
+.who small{font-size:var(--fs-sm);color:var(--text-2)}
+
+.main{min-width:0;display:flex;flex-direction:column}
+.toolbar{position:sticky;top:0;z-index:20;min-height:var(--bar-h);display:flex;align-items:center;gap:var(--s3);padding:0 var(--s4) 0 var(--s3);background:var(--toolbar);border-bottom:1px solid var(--sep)}
+.tb-nav{display:flex;gap:2px}
+.tb-title{min-width:0;line-height:18px}
+.tb-title h1{margin:0;font-size:var(--fs-lg);font-weight:600;line-height:20px;letter-spacing:-.005em;white-space:nowrap}
+.tb-title p{margin:0;font-size:var(--fs-sm);color:var(--text-2);display:flex;align-items:center;gap:6px;white-space:nowrap;line-height:16px}
+.tb-title p a{color:var(--text-2)}
+.tb-spacer{flex:1}
+.tb-actions{display:flex;align-items:center;gap:var(--s2)}
+.crumb-sep{color:var(--text-3)}
+.mobile-only,.icon-btn.mobile-only{display:none}
+
+/* controls */
+.btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border-radius:var(--r-md);background:var(--control);box-shadow:var(--shadow-ctl);font-weight:500;white-space:nowrap}
+.btn:hover{background:color-mix(in srgb,var(--control) 92%,var(--text))}
+.btn:active{background:color-mix(in srgb,var(--control) 85%,var(--text))}
+.btn .i{color:var(--text-2)}
+.btn.primary{background:var(--accent);color:var(--on-accent);box-shadow:0 1px 1.5px rgba(0,0,0,.12), inset 0 .5px 0 rgba(255,255,255,.18)}
+.btn.primary:hover{background:var(--accent-hover)}
+.btn.primary .i{color:currentColor}
+.btn.plain{background:none;box-shadow:none;color:var(--accent-text);padding:0 6px}
+.btn.plain:hover{background:var(--hover)}
+.btn.small{height:24px;padding:0 10px;font-size:var(--fs-sm)}
+.btn.block{width:100%;justify-content:center;height:32px}
+.icon-btn{width:28px;height:28px;display:grid;place-items:center;border-radius:var(--r-md);color:var(--text-2)}
+.icon-btn:hover{background:var(--hover);color:var(--text)}
+.icon-btn[disabled]{opacity:.4}
+.seg{display:inline-flex;padding:2px;border-radius:7px;background:var(--seg-track);gap:2px;flex:none}
+.seg button{height:24px;padding:0 10px;border-radius:5px;font-size:var(--fs-md);color:var(--text);display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.seg button:hover:not([aria-pressed="true"]){background:var(--hover)}
+.seg button[aria-pressed="true"]{background:var(--seg-on);box-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.05);font-weight:500}
+.seg .n{color:var(--text-2);font-size:var(--fs-sm)}
+.seg button[aria-pressed="true"] .n{color:inherit}
+.field{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:var(--r-md);background:var(--field);color:var(--text-2)}
+.field input{border:0;background:none;outline:0;width:100%;color:var(--text);min-width:0}
+.field input::placeholder{color:var(--text-2)}
+.field:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 45%,transparent)}
+.switch{display:inline-flex;align-items:center;gap:8px;color:var(--text)}
+.switch .track{width:26px;height:15px;border-radius:8px;background:var(--seg-track);position:relative;box-shadow:inset 0 0 0 .5px var(--control-edge);transition:background .15s}
+.switch .track::after{content:"";position:absolute;top:1.5px;left:1.5px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+.switch[aria-checked="true"] .track{background:var(--accent)}
+.switch[aria-checked="true"] .track::after{transform:translateX(11px)}
+
+/* status */
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block;background:var(--gray-dot)}
+.dot.ok{background:var(--green)} .dot.warn{background:var(--amber)} .dot.bad{background:var(--red)} .dot.busy{background:var(--accent)}
+.dot.busy{animation:pulse 2s cubic-bezier(.2,.8,.2,1) infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 55%,transparent)}70%,100%{box-shadow:0 0 0 5px transparent}}
+@media (prefers-reduced-motion: reduce){.dot.busy{animation:none}}
+.status{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
+.status .sub{color:var(--text-2)}
+.tag{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 6px;border-radius:var(--r-sm);font-size:var(--fs-xs);font-weight:500;color:var(--text-2);background:var(--field)}
+.tag .i{width:12px;height:12px}
+
+/* layout: content + inspector */
+.split{display:grid;grid-template-columns:minmax(0,1fr) var(--inspector-w);flex:1}
+.content{padding:var(--s5) var(--s6) var(--s8);min-width:0}
+.inspector{background:var(--inspector);border-left:1px solid var(--sep);padding:var(--s4) var(--s5) var(--s8);min-width:0}
+.content.flush{padding:0}
+
+.sec{margin-top:var(--s8)}
+.sec:first-child{margin-top:0}
+.sec-head{display:flex;align-items:baseline;gap:var(--s2);margin-bottom:var(--s2);min-height:24px;align-items:center}
+.sec-head h2{margin:0;font-size:var(--fs-md);font-weight:600}
+.sec-head .meta{color:var(--text-2);font-size:var(--fs-sm)}
+.sec-head .end{margin-left:auto;display:flex;gap:var(--s2);align-items:center}
+
+/* table (list view) */
+.table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.table th{font-size:var(--fs-sm);font-weight:500;color:var(--text-2);text-align:left;height:28px;padding:0 10px;border-bottom:1px solid var(--sep);white-space:nowrap}
+.table td{height:40px;padding:0 10px;border-bottom:1px solid var(--sep);white-space:nowrap}
+.table tr:last-child td{border-bottom:0}
+.table th:first-child,.table td:first-child{padding-left:10px}
+.table .r{text-align:right}
+.table tbody tr{cursor:default}
+.table tbody tr:hover td{background:var(--hover)}
+.table tbody tr td:first-child{border-top-left-radius:var(--r-md);border-bottom-left-radius:var(--r-md)}
+.table tbody tr td:last-child{border-top-right-radius:var(--r-md);border-bottom-right-radius:var(--r-md)}
+.table tr.sel td{background:var(--accent);color:var(--on-accent);border-bottom-color:transparent}
+.table tr.sel td .muted,.table tr.sel td .sub,.table tr.sel td .i{color:var(--on-accent)}
+.table tr.sel .dot{box-shadow:0 0 0 1.5px #fff}
+.table tr.sel .tag{background:rgba(255,255,255,.2);color:#fff}
+.table tr.quiet-sel td,.table tbody tr.quiet-sel:hover td{background:var(--sel-quiet)}
+.table tr:has(+ tr.sel) td, .table tr:has(+ tr.quiet-sel) td{border-bottom-color:transparent}
+.namecell{display:flex;align-items:center;gap:10px;font-weight:500}
+.namecell .i{color:var(--text-2)}
+.chev{color:var(--text-3);width:28px}
+.chev svg{display:block}
+.res-icon{width:24px;height:24px;border-radius:var(--r-md);background:var(--field);display:grid;place-items:center;color:var(--text-2);flex:none}
+.proj-mark{width:24px;height:24px;border-radius:var(--r-md);display:grid;place-items:center;font-size:var(--fs-sm);font-weight:600;color:#fff;flex:none}
+
+.statusbar{border-top:1px solid var(--sep);height:30px;display:flex;align-items:center;padding:0 var(--s6);font-size:var(--fs-sm);color:var(--text-2);margin-top:auto;gap:var(--s4)}
+
+/* inspector content */
+.insp-head{display:flex;align-items:center;gap:10px;margin:4px 0 var(--s4)}
+.insp-head h2{margin:0;font-size:var(--fs-lg);font-weight:600;line-height:20px}
+.insp-head p{margin:0;font-size:var(--fs-sm);color:var(--text-2)}
+.insp-sec{padding:var(--s4) 0;border-top:1px solid var(--sep)}
+.insp-sec:first-of-type{border-top:0;padding-top:var(--s1)}
+.insp-sec .ih{margin:0 0 var(--s2);font-size:var(--fs-sm);font-weight:600;color:var(--text-2);display:flex;align-items:center;gap:6px}
+.insp-sec .ih .end{margin-left:auto;font-weight:400}
+.props{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:var(--s4);row-gap:var(--s2);margin:0}
+.props dt{color:var(--text-2)}
+.props dd{margin:0;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mini-list{list-style:none;margin:0;padding:0}
+.mini-list li{display:flex;align-items:center;gap:var(--s2);min-height:30px;padding:0 6px;margin:0 -6px;border-radius:var(--r-md)}
+.mini-list li:hover{background:var(--hover)}
+.mini-list .end{margin-left:auto;color:var(--text-2);font-size:var(--fs-sm);white-space:nowrap}
+.meter{height:4px;border-radius:2px;background:var(--seg-track);overflow:hidden;margin-top:6px}
+.meter i{display:block;height:100%;border-radius:2px;background:var(--text-2)}
+.meter i.warn{background:var(--amber)}
+.usage{margin-bottom:var(--s3)}
+.usage:last-child{margin-bottom:0}
+.usage .row{display:flex;justify-content:space-between}
+
+/* activity */
+.feed{list-style:none;margin:0;padding:0}
+.feed li{display:grid;grid-template-columns:40px minmax(0,1fr);gap:var(--s2);padding:6px 0;line-height:18px}
+.feed time{color:var(--text-2);font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+.feed b{font-weight:500}
+.feed .bad-t{color:var(--red-text)}
+.feed-day{font-size:var(--fs-xs);font-weight:600;color:var(--text-2);margin:var(--s3) 0 2px}
+
+/* approval */
+.approval .t{margin:0;font-size:var(--fs-md);font-weight:600}
+.approval .by{color:var(--text-2);font-size:var(--fs-sm);margin:2px 0 var(--s3)}
+.diff{background:var(--sunken);border-radius:var(--r-lg);padding:var(--s2) var(--s3);display:grid;grid-template-columns:minmax(0,1fr) auto;row-gap:6px;column-gap:var(--s3);font-family:var(--mono);font-size:12px}
+.diff .old{color:var(--text-2)}
+.diff .arrow{color:var(--text-3);margin:0 4px}
+.approval .need{display:flex;align-items:center;gap:7px;margin:var(--s3) 0;font-size:var(--fs-md)}
+.approval .acts{display:flex;gap:var(--s2)}
+
+/* info bar */
+.infobar{display:flex;align-items:center;gap:var(--s3);padding:8px var(--s6);background:var(--accent-soft);border-bottom:1px solid var(--sep);font-size:var(--fs-md)}
+.infobar .i{color:var(--accent-text)}
+.infobar .grow{flex:1;min-width:0}
+
+/* deploy detail */
+.kv{display:grid;grid-template-columns:120px minmax(0,1fr);row-gap:10px;column-gap:var(--s4);margin:0}
+.kv dt{color:var(--text-2)}
+.kv dd{margin:0;min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sha{font-family:var(--mono);font-size:12px;color:var(--accent-text)}
+.stagebar{display:flex;gap:2px;height:6px;margin:var(--s4) 0 10px}
+.stagebar span{background:var(--green);border-radius:1px;min-width:6px}
+.stagebar span:first-child{border-radius:3px 1px 1px 3px}
+.stagebar span:last-child{border-radius:1px 3px 3px 1px}
+.stages{display:flex;gap:var(--s5);flex-wrap:wrap;font-size:var(--fs-sm)}
+.stages .st{display:inline-flex;align-items:center;gap:6px}
+.stages .st .i{color:var(--green-text);width:14px;height:14px}
+.stages .t{color:var(--text-2);font-variant-numeric:tabular-nums}
+
+/* deploy log screen */
+.logscreen{display:grid;grid-template-columns:300px minmax(0,1fr);flex:1}
+.deploys{border-right:1px solid var(--sep);background:var(--inspector);padding:var(--s3) 10px}
+.deploys .sec-head{padding:0 6px}
+.dep{display:block;width:100%;text-align:left;padding:8px 10px;border-radius:var(--r-md);margin-bottom:2px}
+.dep:hover{background:var(--hover)}
+.dep.sel{background:var(--accent);color:var(--on-accent)}
+.dep.sel .muted{color:var(--on-accent)}
+.dep.sel .dot{box-shadow:0 0 0 1.5px #fff}
+.dep.sel .dot.busy,.table tr.sel .dot.busy{background:#fff;animation:none}
+.dep .l1{display:flex;align-items:center;gap:8px;font-weight:500}
+.dep .l1 .end{margin-left:auto;font-weight:400;font-size:var(--fs-sm)}
+.dep .l2{font-size:var(--fs-sm);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:16px}
+.logpane{min-width:0;display:flex;flex-direction:column}
+.loghead{padding:var(--s5) var(--s6) var(--s4)}
+.loghead h2{margin:0;font-size:var(--fs-lg);font-weight:600;display:flex;align-items:center;gap:10px}
+.loghead p{margin:4px 0 0;color:var(--text-2)}
+.steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;margin-top:var(--s4)}
+.step{font-size:var(--fs-sm);line-height:16px}
+.step .bar{height:4px;border-radius:2px;background:var(--seg-track);margin-bottom:8px;overflow:hidden}
+.step.done .bar{background:var(--green)}
+.step.run .bar i{display:block;height:100%;width:58%;background:var(--accent);border-radius:2px}
+.step .nm{font-weight:500;display:flex;align-items:center;gap:5px}
+.step .nm .i{width:13px;height:13px}
+.step.done .nm .i{color:var(--green-text)}
+.step .tm{color:var(--text-2);font-variant-numeric:tabular-nums}
+.step.wait .nm{color:var(--text-2);font-weight:400}
+.logbar{display:flex;align-items:center;gap:var(--s3);padding:8px var(--s6);border-top:1px solid var(--sep);border-bottom:1px solid var(--sep);position:sticky;top:var(--bar-h);background:var(--bg);z-index:5}
+.logbar .field{width:280px}
+.log{background:var(--log-bg);font-variant-ligatures:none;font-family:var(--mono);font-size:12px;line-height:20px;padding:var(--s2) 0 var(--s4);flex:1;overflow-x:auto}
+.log .ln{display:grid;grid-template-columns:56px 56px minmax(0,1fr);padding:0 var(--s6) 0 0;white-space:pre}
+.log .ln:hover{background:var(--hover)}
+.log .no{color:var(--text-2);text-align:right;padding-right:16px;user-select:none}
+.log .ts{color:var(--text-2);user-select:none}
+.log .cached{color:var(--text-2)}
+.log .done-t{color:var(--green-text)}
+.log .ln.warn{background:var(--amber-soft)}
+.log .ln.warn .tx{color:var(--amber-text)}
+.log .ln.sys .tx{color:var(--accent-text)}
+.log .mk{background:color-mix(in srgb,var(--amber) 38%,transparent);color:var(--text);border-radius:2px;box-shadow:0 0 0 1px color-mix(in srgb,var(--amber) 38%,transparent)}
+.cursor{display:inline-block;width:7px;height:14px;background:var(--text-2);vertical-align:-2px;animation:blink 1.1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.cursor{animation:none}}
+
+/* sign in */
+.signin{min-height:100vh;display:grid;place-items:center;background:var(--sidebar);padding:var(--s6) var(--s4)}
+.panel{width:100%;max-width:380px;background:var(--bg);border-radius:var(--r-xl);box-shadow:var(--shadow-pop);padding:var(--s8) var(--s8) var(--s6)}
+.panel .mark{width:44px;height:44px;border-radius:11px;background:var(--accent);display:grid;place-items:center;margin:0 auto var(--s4)}
+.panel h1{margin:0;text-align:center;font-size:var(--fs-xl);line-height:28px;font-weight:600;letter-spacing:-.01em}
+.panel .host{text-align:center;color:var(--text-2);margin:4px 0 var(--s6)}
+.stack{display:flex;flex-direction:column;gap:var(--s2)}
+.or{display:flex;align-items:center;gap:var(--s3);color:var(--text-2);font-size:var(--fs-sm);margin:var(--s5) 0}
+.or::before,.or::after{content:"";height:1px;background:var(--sep);flex:1}
+.lbl{display:flex;justify-content:space-between;font-size:var(--fs-sm);font-weight:500;margin:0 0 6px}
+.lbl a{font-weight:400}
+.input{height:32px;border-radius:var(--r-md);background:var(--bg);box-shadow:0 0 0 1px var(--sep-strong);border:0;padding:0 10px;width:100%;outline:0}
+.input:focus{box-shadow:0 0 0 1px var(--accent),0 0 0 4px color-mix(in srgb,var(--accent) 30%,transparent)}
+.input::placeholder{color:var(--text-2)}
+.fgroup{margin-bottom:var(--s3)}
+.panel-foot{text-align:center;color:var(--text-2);font-size:var(--fs-sm);margin-top:var(--s5)}
+.signin-meta{text-align:center;color:var(--text-2);font-size:var(--fs-sm);margin-top:var(--s5)}
+
+/* palette */
+.scrim{position:fixed;inset:0;background:rgba(0,0,0,.18);display:none;align-items:flex-start;justify-content:center;padding-top:14vh;z-index:100}
+.scrim.open{display:flex}
+.palette{width:min(560px,calc(100vw - 32px));background:var(--bg);border-radius:var(--r-xl);box-shadow:var(--shadow-pop);overflow:hidden;animation:pop .16s cubic-bezier(.2,.8,.2,1)}
+@keyframes pop{from{transform:scale(.98);opacity:.6}}
+.palette .q{display:flex;align-items:center;gap:10px;padding:0 var(--s4);height:48px;border-bottom:1px solid var(--sep);color:var(--text-2)}
+.palette .q input{border:0;outline:0;background:none;font-size:var(--fs-lg);flex:1;color:var(--text)}
+.palette .q input::placeholder{color:var(--text-2)}
+.palette ul{list-style:none;margin:0;padding:6px;max-height:340px;overflow:auto}
+.palette .grp{font-size:var(--fs-xs);font-weight:600;color:var(--text-2);padding:8px 10px 4px}
+.palette li.it{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:var(--r-md)}
+.palette li.it .i{color:var(--text-2)}
+.palette li.it .end{margin-left:auto;color:var(--text-2);font-size:var(--fs-sm)}
+.palette li.it.act{background:var(--accent);color:var(--on-accent)}
+.palette li.it.act .i,.palette li.it.act .end{color:var(--on-accent)}
+
+/* prototype switcher (not part of the design) */
+.proto{position:fixed;right:16px;bottom:16px;z-index:90;display:flex;gap:6px;align-items:center;background:var(--bg);border-radius:10px;box-shadow:var(--shadow-pop);padding:6px}
+.proto select{height:26px;border-radius:var(--r-md);border:0;background:var(--field);padding:0 6px;color:var(--text)}
+html.nochrome .proto{display:none}
+
+.screen{display:none}
+.screen.on{display:block}
+.signin.screen.on{display:grid}
+.app .screen.on{display:flex;flex-direction:column;flex:1;min-height:100vh}
+
+/* ---------- responsive ---------- */
+@media (max-width: 1180px){
+  :root{--inspector-w:300px}
+  .tabs-wrap{order:10;flex-basis:100%;overflow-x:auto;padding-bottom:10px;margin-top:-4px}
+  .toolbar.wrap{flex-wrap:wrap;row-gap:0}
+  .toolbar.wrap > .tb-title{padding:8px 0}
+}
+@media (max-width: 900px){
+  .app{grid-template-columns:minmax(0,1fr)}
+  .sidebar{display:none}
+  .mobile-only,.icon-btn.mobile-only{display:grid}
+  .desk-only{display:none !important}
+  .split,.logscreen{grid-template-columns:minmax(0,1fr)}
+  .inspector{border-left:0;border-top:1px solid var(--sep)}
+  .deploys{border-right:0;border-bottom:1px solid var(--sep)}
+  .deploys .dep:nth-child(n+4){display:none}
+  .content{padding:var(--s4) var(--s4) var(--s6)}
+  .inspector{padding:var(--s4) var(--s4) var(--s6)}
+  .toolbar{padding:0 var(--s3) 0 var(--s2);gap:var(--s2);flex-wrap:wrap}
+  .toolbar > .tb-title{padding:8px 0;flex:1}
+  .tb-spacer{display:none}
+  .toolbar .seg{order:10}
+  .tabs-wrap,.toolbar .seg-wrap{order:10;flex-basis:100%;overflow-x:auto;padding-bottom:10px;margin:0 calc(var(--s3) * -1) 0 calc(var(--s2) * -1);padding-left:var(--s3);padding-right:var(--s3)}
+  .hide-m{display:none}
+  .table td{height:auto;padding-top:9px;padding-bottom:9px}
+  .table .stack-m{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+  .infobar{padding:10px var(--s4);flex-wrap:wrap}
+  .loghead{padding:var(--s4)}
+  .logbar{padding:8px var(--s4);flex-wrap:wrap}
+  .logbar .field{width:100%}
+  .steps{grid-template-columns:repeat(5,minmax(52px,1fr))}
+  .kv{grid-template-columns:96px minmax(0,1fr)}
+  .statusbar{padding:0 var(--s4)}
+  .proto{left:16px;right:16px;justify-content:center}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-projects" viewBox="0 0 16 16"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></symbol>
+    <symbol id="i-server" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="4.5" rx="1.2"/><rect x="2.5" y="9" width="11" height="4.5" rx="1.2"/><path d="M5 4.75h.01M5 11.25h.01"/></symbol>
+    <symbol id="i-backup" viewBox="0 0 16 16"><path d="M2.75 8a5.25 5.25 0 1 0 1.6-3.78"/><path d="M2.5 2.75v2.5H5"/><path d="M8 5.25V8l1.9 1.4"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.75v1.6M8 12.65v1.6M14.25 8h-1.6M3.35 8h-1.6M12.42 3.58l-1.13 1.13M4.71 11.29l-1.13 1.13M12.42 12.42l-1.13-1.13M4.71 4.71 3.58 3.58"/></symbol>
+    <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.3 3.3"/></symbol>
+    <symbol id="i-left" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5"/></symbol>
+    <symbol id="i-right" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 16 16"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></symbol>
+    <symbol id="i-updown" viewBox="0 0 16 16"><path d="m5 6 3-3 3 3M5 10l3 3 3-3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></symbol>
+    <symbol id="i-more" viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.2"/></symbol>
+    <symbol id="i-app" viewBox="0 0 16 16"><path d="M8 1.9 13.25 4.9v6.2L8 14.1 2.75 11.1V4.9z"/><path d="M2.9 5 8 8l5.1-3M8 8v6"/></symbol>
+    <symbol id="i-db" viewBox="0 0 16 16"><ellipse cx="8" cy="3.9" rx="5" ry="1.9"/><path d="M3 3.9v8.2c0 1.05 2.24 1.9 5 1.9s5-.85 5-1.9V3.9M3 8c0 1.05 2.24 1.9 5 1.9s5-.85 5-1.9"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/></symbol>
+    <symbol id="i-pr" viewBox="0 0 16 16"><circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="12.25" r="1.5"/><path d="M4.5 5.25v5.5M11.5 10.75V6.5a2 2 0 0 0-2-2H7.5M9 3l-1.5 1.5L9 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.25 8A5.25 5.25 0 1 1 11.7 4.3"/><path d="M13.5 2.5v2.75h-2.75"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 6.5H10a3.25 3.25 0 0 1 0 6.5H7"/><path d="M7.75 4 5.25 6.5 7.75 9"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 16 16"><path d="M9.5 2.75h3.75V6.5M13 3 8 8M11.5 9.5v2.25a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5V6a1.5 1.5 0 0 1 1.5-1.5H6.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5V3a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></symbol>
+    <symbol id="i-checkc" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="m5.5 8.2 1.8 1.8 3.3-3.8"/></symbol>
+    <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.25v3.5M8 5h.01"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 16 16"><path d="M7.13 2.6a1 1 0 0 1 1.74 0l5.2 9.4a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.25v3M8 11.25h.01"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.75"/><path d="M6.25 3v10M3.75 5.5h.75M3.75 7.5h.75"/></symbol>
+    <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.75v7.5M4.75 7.25 8 10.5l3.25-3.25M3 13.25h10"/></symbol>
+    <symbol id="i-wrap" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h9a2 2 0 0 1 0 4H8.5M2.5 12h3M10 10.5 8.5 12l1.5 1.5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.25" cy="10.75" r="2.75"/><path d="m7.2 8.8 5.55-5.55M10.5 5.5l1.75 1.75M12 4l1.25 1.25"/></symbol>
+    <symbol id="i-passkey" viewBox="0 0 16 16"><circle cx="6.25" cy="5" r="2.5"/><path d="M1.75 13.25c0-2.35 2-4.25 4.5-4.25 1 0 1.9.3 2.65.8"/><circle cx="11.75" cy="9.25" r="1.75"/><path d="M11.75 11v2.75M11.75 12.5h1.25"/></symbol>
+    <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.35c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 .2"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 16 16"><rect x="2" y="2.75" width="12" height="10.5" rx="1.75"/><path d="m4.75 6.25 2 1.75-2 1.75M8.5 10h2.75"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M2.25 8h11.5M8 2.25c1.6 1.6 2.4 3.5 2.4 5.75S9.6 12.15 8 13.75C6.4 12.15 5.6 10.25 5.6 8S6.4 3.85 8 2.25"/></symbol>
+    <symbol id="i-update" viewBox="0 0 16 16"><path d="M8 13.25V5M4.75 8.25 8 5l3.25 3.25M3 2.75h10"/></symbol>
+  </defs>
+</svg>
+
+<!-- ======================= APP ======================= -->
+<div class="app" id="app">
+  <aside class="sidebar" aria-label="Sidebar"><div class="sidebar-in">
+    <div class="org">
+      <button class="org-btn" aria-label="Switch workspace">
+        <span class="org-mark">L</span>
+        <span class="org-name">Larchwood</span>
+        <svg class="i sm"><use href="#i-updown"/></svg>
+      </button>
+    </div>
+    <button class="side-search" data-palette>
+      <svg class="i sm"><use href="#i-search"/></svg><span>Search</span><kbd class="kbd-k">⌘K</kbd>
+    </button>
+    <nav class="nav-group" aria-label="Main">
+      <button class="nav-item" data-nav="projects" data-go="projects"><svg class="i"><use href="#i-projects"/></svg>Projects<span class="count">4</span></button>
+      <button class="nav-item" data-nav="servers" data-go="servers"><svg class="i"><use href="#i-server"/></svg>Servers<span class="count">3</span></button>
+      <button class="nav-item" data-nav="backups"><svg class="i"><use href="#i-backup"/></svg>Backups</button>
+      <button class="nav-item" data-nav="settings"><svg class="i"><use href="#i-gear"/></svg>Settings</button>
+    </nav>
+    <div class="nav-label">Recent projects</div>
+    <nav class="nav-group" aria-label="Recent projects">
+      <button class="nav-item" data-nav="larchwood" data-go="project">larchwood<span class="dot warn" title="Degraded"></span></button>
+      <button class="nav-item">harbor-api<span class="dot ok" title="Healthy"></span></button>
+      <button class="nav-item">atlas-docs<span class="dot ok" title="Healthy"></span></button>
+      <button class="nav-item">billing<span class="dot busy" title="Deploying"></span></button>
+    </nav>
+    <div class="side-foot">
+      <span class="avatar">AO</span>
+      <div class="who"><b>Ade Okoro</b><small>Owner</small></div>
+    </div>
+  </div></aside>
+
+  <div class="main">
+
+  <!-- ============ 1. PROJECTS ============ -->
+  <section class="screen" data-screen="projects" aria-label="Projects">
+    <header class="toolbar">
+      <button class="icon-btn desk-only" aria-label="Toggle sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <button class="icon-btn mobile-only" aria-label="Menu"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <div class="tb-title"><h1>Projects</h1></div>
+      <div class="tb-spacer"></div>
+      <div class="seg-wrap"><div class="seg" role="group" aria-label="Filter">
+        <button aria-pressed="true">All <span class="n">4</span></button>
+        <button aria-pressed="false">Needs attention <span class="n">1</span></button>
+        <button aria-pressed="false">Deploying <span class="n">1</span></button>
+      </div></div>
+      <label class="field desk-only" style="width:200px"><svg class="i sm"><use href="#i-search"/></svg><input placeholder="Filter projects"></label>
+      <button class="btn primary"><svg class="i sm"><use href="#i-plus"/></svg>New project</button>
+    </header>
+    <div class="split">
+      <div class="content" style="display:flex;flex-direction:column;padding-top:12px">
+        <table class="table" aria-label="Projects">
+          <thead><tr><th>Name</th><th class="hide-m">Environments</th><th class="r hide-m">Resources</th><th>Status</th><th class="hide-m"></th></tr></thead>
+          <tbody>
+            <tr class="sel" data-go="project">
+              <td><div class="namecell"><span class="proj-mark" style="background:#2E7D5B">L</span>larchwood</div></td>
+              <td class="hide-m"><span class="muted">production, staging, preview-482</span></td>
+              <td class="r hide-m">12</td>
+              <td><span class="status"><span class="dot warn"></span>Degraded <span class="sub">1 of 5 in production</span></span></td>
+              <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+            </tr>
+            <tr>
+              <td><div class="namecell"><span class="proj-mark" style="background:#3B6EA8">H</span>harbor-api</div></td>
+              <td class="hide-m"><span class="muted">production, staging</span></td>
+              <td class="r hide-m">6</td>
+              <td><span class="status"><span class="dot ok"></span>Healthy <span class="sub">6 of 6</span></span></td>
+              <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+            </tr>
+            <tr>
+              <td><div class="namecell"><span class="proj-mark" style="background:#9A6A2F">A</span>atlas-docs</div></td>
+              <td class="hide-m"><span class="muted">production</span></td>
+              <td class="r hide-m">2</td>
+              <td><span class="status"><span class="dot ok"></span>Healthy <span class="sub">2 of 2</span></span></td>
+              <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+            </tr>
+            <tr>
+              <td><div class="namecell"><span class="proj-mark" style="background:#5F6B7A">B</span>billing</div></td>
+              <td class="hide-m"><span class="muted">production, staging</span></td>
+              <td class="r hide-m">4</td>
+              <td><span class="status"><span class="dot busy"></span>Deploying <span class="sub">staging, at build</span></span></td>
+              <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="flex:1"></div>
+      </div>
+      <aside class="inspector" aria-label="Project details">
+        <div class="insp-head">
+          <span class="proj-mark" style="background:#2E7D5B;width:32px;height:32px;font-size:14px;border-radius:8px">L</span>
+          <div><h2>larchwood</h2><p>3 environments · 12 resources</p></div>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Environments</h3>
+          <ul class="mini-list">
+            <li><span class="dot warn"></span>production <svg class="i sm muted" aria-label="Protected"><use href="#i-lock"/></svg><span class="end">1 of 5 degraded</span></li>
+            <li><span class="dot ok"></span>staging<span class="end">5 healthy</span></li>
+            <li><span class="dot busy"></span>preview-482<span class="end">Deploying</span></li>
+          </ul>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Waiting on you</h3>
+          <ul class="mini-list">
+            <li><svg class="i sm" style="color:var(--amber-text)"><use href="#i-clock"/></svg>Deploy api 4.12.1 to production<span class="end">7 min</span></li>
+          </ul>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Recent activity</h3>
+          <ul class="feed">
+            <li><time>14:21</time><span><b>mira</b> requested a deploy of api to production</span></li>
+            <li><time>13:58</time><span><b>worker</b> marked degraded in production</span></li>
+            <li><time>13:40</time><span><b>tomasz</b> deployed api 4.12.1 to staging</span></li>
+          </ul>
+        </div>
+        <div class="insp-sec"><button class="btn block" data-go="project">Open project</button></div>
+      </aside>
+    </div>
+    <div class="statusbar"><span>4 projects</span><span>8 environments</span><span>24 resources</span></div>
+  </section>
+
+  <!-- ============ 2. PROJECT OVERVIEW ============ -->
+  <section class="screen" data-screen="project" aria-label="Project larchwood">
+    <header class="toolbar">
+      <button class="icon-btn desk-only" aria-label="Toggle sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <div class="tb-nav"><button class="icon-btn" aria-label="Back" data-go="projects"><svg class="i"><use href="#i-left"/></svg></button><button class="icon-btn desk-only" aria-label="Forward" disabled><svg class="i"><use href="#i-right"/></svg></button></div>
+      <div class="tb-title"><h1>larchwood</h1><p>3 environments · 12 resources</p></div>
+      <div class="tb-spacer"></div>
+      <button class="icon-btn" aria-label="More"><svg class="i"><use href="#i-more"/></svg></button>
+      <button class="btn primary"><svg class="i sm"><use href="#i-plus"/></svg>New resource</button>
+    </header>
+    <div class="split">
+      <div class="content">
+        <div class="sec">
+          <div class="sec-head"><h2>Environments</h2></div>
+          <table class="table" aria-label="Environments">
+            <thead><tr><th>Name</th><th class="r hide-m">Resources</th><th>Status</th><th class="hide-m">Access</th></tr></thead>
+            <tbody>
+              <tr class="quiet-sel">
+                <td><div class="namecell stack-m">production</div></td>
+                <td class="r hide-m">5</td>
+                <td><span class="status"><span class="dot warn"></span>Degraded <span class="sub">1 of 5 resources</span></span></td>
+                <td class="hide-m"><span class="tag"><svg class="i"><use href="#i-lock"/></svg>Protected</span></td>
+              </tr>
+              <tr>
+                <td><div class="namecell">staging</div></td>
+                <td class="r hide-m">5</td>
+                <td><span class="status"><span class="dot ok"></span>Healthy <span class="sub">5 of 5</span></span></td>
+                <td class="hide-m"><span class="muted">Anyone in project</span></td>
+              </tr>
+              <tr>
+                <td><div class="namecell">preview-482</div></td>
+                <td class="r hide-m">2</td>
+                <td><span class="status"><span class="dot busy"></span>Deploying <span class="sub">from <a href="#">pull request #482</a></span></span></td>
+                <td class="hide-m"><span class="muted">Expires when PR closes</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="sec">
+          <div class="sec-head"><h2>Resources in production</h2><span class="meta">5</span>
+            <div class="end"><label class="field desk-only" style="width:180px"><svg class="i sm"><use href="#i-search"/></svg><input placeholder="Filter"></label></div>
+          </div>
+          <table class="table" aria-label="Resources in production">
+            <thead><tr><th>Name</th><th class="hide-m">Type</th><th>Status</th><th class="hide-m">Last deploy</th><th class="hide-m"></th></tr></thead>
+            <tbody>
+              <tr data-go="app">
+                <td><div class="namecell"><span class="res-icon"><svg class="i sm"><use href="#i-app"/></svg></span>api</div></td>
+                <td class="hide-m muted">App</td>
+                <td><span class="status"><span class="dot ok"></span>Running <span class="sub">3 of 3 healthy</span></span></td>
+                <td class="hide-m muted">42 min ago</td>
+                <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+              </tr>
+              <tr>
+                <td><div class="namecell"><span class="res-icon"><svg class="i sm"><use href="#i-app"/></svg></span>web</div></td>
+                <td class="hide-m muted">App</td>
+                <td><span class="status"><span class="dot ok"></span>Running <span class="sub">2 of 2 healthy</span></span></td>
+                <td class="hide-m muted">3 h ago</td>
+                <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+              </tr>
+              <tr>
+                <td><div class="namecell"><span class="res-icon"><svg class="i sm"><use href="#i-app"/></svg></span>worker</div></td>
+                <td class="hide-m muted">App</td>
+                <td><span class="status"><span class="dot warn"></span>Degraded <span class="sub">1 of 2 healthy</span></span></td>
+                <td class="hide-m muted">42 min ago</td>
+                <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+              </tr>
+              <tr>
+                <td><div class="namecell"><span class="res-icon"><svg class="i sm"><use href="#i-db"/></svg></span>postgres</div></td>
+                <td class="hide-m muted">Database</td>
+                <td><span class="status"><span class="dot ok"></span>Running <span class="sub">primary + 1 replica</span></span></td>
+                <td class="hide-m muted">14 days ago</td>
+                <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+              </tr>
+              <tr>
+                <td><div class="namecell"><span class="res-icon"><svg class="i sm"><use href="#i-clock"/></svg></span>nightly-report</div></td>
+                <td class="hide-m muted">Cron job</td>
+                <td><span class="status"><span class="dot"></span>Idle <span class="sub">next run 02:00 UTC</span></span></td>
+                <td class="hide-m muted">—</td>
+                <td class="chev hide-m"><svg class="i sm"><use href="#i-right"/></svg></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <aside class="inspector" aria-label="Approvals and activity">
+        <div class="insp-sec approval">
+          <h3 class="ih"><span class="dot warn"></span>Pending approval</h3>
+          <h4 class="t">Deploy api 4.12.1 to production</h4>
+          <p class="by">Requested by mira · 7 min ago</p>
+          <div class="diff">
+            <span>WORKER_CONCURRENCY</span><span><span class="old">4</span><span class="arrow">→</span>8</span>
+            <span>DATABASE_POOL_SIZE</span><span><span class="old">10</span><span class="arrow">→</span>20</span>
+          </div>
+          <p class="need"><svg class="i sm muted"><use href="#i-lock"/></svg>Needs 1 Maintainer approval</p>
+          <div class="acts"><button class="btn">Approve</button><button class="btn">Decline</button><button class="btn plain" style="margin-left:auto">Details</button></div>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Activity</h3>
+          <ul class="feed">
+            <li><time>14:21</time><span><b>mira</b> requested a deploy of api 4.12.1 to production</span></li>
+            <li><time>13:58</time><span><b>worker</b> marked degraded in production</span></li>
+            <li><time>13:40</time><span><b>tomasz</b> deployed api 4.12.1 to staging</span></li>
+            <li><time>13:31</time><span><b>ade</b> changed 2 variables on api in staging</span></li>
+          </ul>
+          <div class="feed-day">Yesterday</div>
+          <ul class="feed">
+            <li><time>18:12</time><span><b>lin</b>’s deploy of web 2.8.1 to production <span class="bad-t">failed at build</span></span></li>
+            <li><time>02:14</time><span><b>postgres</b> backup restored into staging and verified</span></li>
+          </ul>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ 3. APP RESOURCE ============ -->
+  <section class="screen" data-screen="app" aria-label="api">
+    <header class="toolbar wrap">
+      <button class="icon-btn desk-only" aria-label="Toggle sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <div class="tb-nav"><button class="icon-btn" aria-label="Back" data-go="project"><svg class="i"><use href="#i-left"/></svg></button><button class="icon-btn desk-only" aria-label="Forward" disabled><svg class="i"><use href="#i-right"/></svg></button></div>
+      <div class="tb-title"><h1>api</h1><p><a href="#" data-go="project">larchwood</a><span class="crumb-sep">/</span>production</p></div>
+      <div class="tb-spacer"></div>
+      <div class="tabs-wrap"><div class="seg" role="tablist" aria-label="Resource">
+        <button aria-pressed="true" data-go="app">Overview</button><button aria-pressed="false" data-go="log">Deployments</button><button aria-pressed="false">Logs</button><button aria-pressed="false">Terminal</button><button aria-pressed="false">Environment</button><button aria-pressed="false">Domains</button><button aria-pressed="false">Settings</button>
+      </div></div>
+      <div class="tb-spacer desk-only"></div>
+      <div class="tb-actions">
+        <button class="btn hide-m"><svg class="i sm"><use href="#i-undo"/></svg>Roll back to #1481</button>
+        <button class="icon-btn mobile-only" aria-label="More actions, including roll back to #1481"><svg class="i"><use href="#i-more"/></svg></button>
+        <button class="btn primary"><svg class="i sm"><use href="#i-refresh"/></svg>Redeploy</button>
+      </div>
+    </header>
+    <div class="infobar">
+      <svg class="i"><use href="#i-info"/></svg>
+      <span class="grow">A newer deploy is waiting for approval: <b style="font-weight:500">api 4.12.1</b> with 2 variable changes, requested by mira 7 min ago.</span>
+      <button class="btn small" data-go="project">Review</button>
+    </div>
+    <div class="split">
+      <div class="content">
+        <div class="sec">
+          <div class="sec-head"><h2>Current deploy</h2><span class="meta">#1482</span><div class="end"><button class="btn plain small" data-go="log">View log</button></div></div>
+          <dl class="kv">
+            <dt>Status</dt><dd><span class="status"><span class="dot ok"></span>Running <span class="sub">3 of 3 healthy</span></span></dd>
+            <dt>Commit</dt><dd><a class="sha" href="#">9c1e4b2</a> Cache tenant lookups for 30 s</dd>
+            <dt>Image</dt><dd><span class="mono">ghcr.io/larchwood/api:4.12.1</span><button class="icon-btn" style="width:22px;height:22px" aria-label="Copy image"><svg class="i sm"><use href="#i-copy"/></svg></button></dd>
+            <dt>Deployed by</dt><dd>tomasz · 42 min ago</dd>
+            <dt>Duration</dt><dd class="num">3m 53s</dd>
+          </dl>
+          <div class="stagebar" aria-hidden="true">
+            <span style="flex:2"></span><span style="flex:108"></span><span style="flex:21"></span><span style="flex:72"></span><span style="flex:30"></span>
+          </div>
+          <div class="stages">
+            <span class="st"><svg class="i"><use href="#i-checkc"/></svg>Queued <span class="t">0:02</span></span>
+            <span class="st"><svg class="i"><use href="#i-checkc"/></svg>Build <span class="t">1:48</span></span>
+            <span class="st"><svg class="i"><use href="#i-checkc"/></svg>Push <span class="t">0:21</span></span>
+            <span class="st"><svg class="i"><use href="#i-checkc"/></svg>Roll out <span class="t">1:12</span></span>
+            <span class="st"><svg class="i"><use href="#i-checkc"/></svg>Healthy <span class="t">0:30</span></span>
+          </div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-head"><h2>Replicas</h2><span class="meta">3</span></div>
+          <table class="table" aria-label="Replicas">
+            <thead><tr><th>Name</th><th>Server</th><th class="hide-m">State</th><th class="r">Restarts</th><th class="r">Memory</th></tr></thead>
+            <tbody>
+              <tr><td><span class="mono">api-7f9c4-2xk8q</span></td><td>ams-1</td><td class="hide-m"><span class="status"><span class="dot ok"></span>Ready</span></td><td class="r">0</td><td class="r">312 MB</td></tr>
+              <tr><td><span class="mono">api-7f9c4-9wmtn</span></td><td>ams-2</td><td class="hide-m"><span class="status"><span class="dot ok"></span>Ready</span></td><td class="r">0</td><td class="r">298 MB</td></tr>
+              <tr><td><span class="mono">api-7f9c4-r4j1d</span></td><td>ams-2</td><td class="hide-m"><span class="status"><span class="dot ok"></span>Ready</span></td><td class="r">1</td><td class="r">305 MB</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <aside class="inspector" aria-label="Resource details">
+        <div class="insp-sec">
+          <h3 class="ih">Usage <span class="end">last 5 min</span></h3>
+          <div class="usage"><div class="row"><span>CPU</span><span class="num">38% <span class="muted">of 1.5 cores</span></span></div><div class="meter"><i style="width:38%"></i></div></div>
+          <div class="usage"><div class="row"><span>Memory</span><span class="num">0.9 <span class="muted">of 1.5 GB</span></span></div><div class="meter"><i style="width:60%"></i></div></div>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Networking</h3>
+          <dl class="props">
+            <dt>Public</dt><dd><a href="#">api.larchwood.example</a></dd>
+            <dt>Internal</dt><dd class="mono">api.production.internal:8080</dd>
+          </dl>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Health check</h3>
+          <dl class="props">
+            <dt>Request</dt><dd class="mono">GET /healthz</dd>
+            <dt>Interval</dt><dd>Every 10 s</dd>
+            <dt>Last result</dt><dd><span class="status"><span class="dot ok"></span>3 of 3 passing</span></dd>
+          </dl>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Runtime</h3>
+          <dl class="props">
+            <dt>Type</dt><dd>App</dd>
+            <dt>Replicas</dt><dd>3</dd>
+            <dt>Servers</dt><dd>ams-1, ams-2</dd>
+          </dl>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ 4. DEPLOY LOG ============ -->
+  <section class="screen" data-screen="log" aria-label="Deploy 1483">
+    <header class="toolbar wrap">
+      <button class="icon-btn desk-only" aria-label="Toggle sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <div class="tb-nav"><button class="icon-btn" aria-label="Back" data-go="project"><svg class="i"><use href="#i-left"/></svg></button><button class="icon-btn desk-only" aria-label="Forward" disabled><svg class="i"><use href="#i-right"/></svg></button></div>
+      <div class="tb-title"><h1>api</h1><p><a href="#" data-go="project">larchwood</a><span class="crumb-sep">/</span>production</p></div>
+      <div class="tb-spacer"></div>
+      <div class="tabs-wrap"><div class="seg" role="tablist" aria-label="Resource">
+        <button aria-pressed="false" data-go="app">Overview</button><button aria-pressed="true" data-go="log">Deployments</button><button aria-pressed="false">Logs</button><button aria-pressed="false">Terminal</button><button aria-pressed="false">Environment</button><button aria-pressed="false">Domains</button><button aria-pressed="false">Settings</button>
+      </div></div>
+      <div class="tb-spacer desk-only"></div>
+      <div class="tb-actions">
+        <button class="btn">Cancel deploy</button>
+      </div>
+    </header>
+    <div class="logscreen">
+      <aside class="deploys" aria-label="Deployments">
+        <div class="sec-head"><h2>Deployments</h2></div>
+        <button class="dep sel"><div class="l1"><span class="dot busy"></span>#1483<span class="end muted">Building</span></div><div class="l2 muted">mira · 2 variable changes</div></button>
+        <button class="dep"><div class="l1"><span class="dot ok"></span>#1482<span class="end muted">Current</span></div><div class="l2 muted">tomasz · Cache tenant lookups for 30 s</div></button>
+        <button class="dep"><div class="l1"><span class="dot"></span>#1481<span class="end muted">Yesterday</span></div><div class="l2 muted">tomasz · Retry webhook delivery on 502</div></button>
+        <button class="dep"><div class="l1"><span class="dot"></span>#1480<span class="end muted">2 days ago</span></div><div class="l2 muted">ade · Bump pg to 8.13.1</div></button>
+        <button class="dep"><div class="l1"><span class="dot bad"></span>#1479<span class="end muted">3 days ago</span></div><div class="l2 muted">lin · Failed at build</div></button>
+      </aside>
+      <div class="logpane">
+        <div class="loghead">
+          <h2>Deploy #1483 <span class="status" style="font-size:13px;font-weight:400"><span class="dot busy"></span>Building <span class="sub num">1:12 elapsed</span></span></h2>
+          <p>api 4.12.1 · <a class="sha" href="#">9c1e4b2</a> · requested by mira · sets WORKER_CONCURRENCY and DATABASE_POOL_SIZE</p>
+          <div class="steps">
+            <div class="step done"><div class="bar"></div><div class="nm"><svg class="i"><use href="#i-check"/></svg>Queued</div><div class="tm">0:02</div></div>
+            <div class="step run"><div class="bar"><i></i></div><div class="nm">Build</div><div class="tm">1:10</div></div>
+            <div class="step wait"><div class="bar"></div><div class="nm">Push</div><div class="tm">—</div></div>
+            <div class="step wait"><div class="bar"></div><div class="nm">Roll out</div><div class="tm">Needs approval</div></div>
+            <div class="step wait"><div class="bar"></div><div class="nm">Healthy</div><div class="tm">—</div></div>
+          </div>
+        </div>
+        <div class="logbar">
+          <label class="field"><svg class="i sm"><use href="#i-search"/></svg><input placeholder="Search log" value="warn"></label>
+          <span class="muted" style="font-size:12px">1 match</span>
+          <div class="tb-spacer"></div>
+          <button class="switch" role="switch" aria-checked="true"><span class="track"></span>Follow</button>
+          <button class="icon-btn" aria-label="Wrap lines"><svg class="i"><use href="#i-wrap"/></svg></button>
+          <button class="icon-btn" aria-label="Download log"><svg class="i"><use href="#i-download"/></svg></button>
+        </div>
+        <div class="log" id="log" role="log" aria-label="Build output"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5. SERVERS ============ -->
+  <section class="screen" data-screen="servers" aria-label="Servers">
+    <header class="toolbar">
+      <button class="icon-btn desk-only" aria-label="Toggle sidebar"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <button class="icon-btn mobile-only" aria-label="Menu"><svg class="i"><use href="#i-sidebar"/></svg></button>
+      <div class="tb-title"><h1>Servers</h1></div>
+      <div class="tb-spacer"></div>
+      <div class="seg-wrap"><div class="seg" role="group" aria-label="Filter">
+        <button aria-pressed="true">All <span class="n">3</span></button>
+        <button aria-pressed="false">Needs attention <span class="n">1</span></button>
+      </div></div>
+      <button class="btn primary"><svg class="i sm"><use href="#i-plus"/></svg>Add server</button>
+    </header>
+    <div class="split">
+      <div class="content" style="padding-top:12px;display:flex;flex-direction:column">
+        <table class="table" aria-label="Servers">
+          <thead><tr><th>Name</th><th>Status</th><th class="hide-m" style="width:118px">CPU</th><th class="hide-m" style="width:118px">Memory</th><th class="hide-m" style="width:118px">Disk</th><th class="r hide-m">Workloads</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><div class="namecell stack-m"><span style="display:flex;gap:10px;align-items:center"><svg class="i"><use href="#i-server"/></svg>ams-1</span></div></td>
+              <td><span class="status"><span class="dot ok"></span>Healthy</span></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">31%</span><div class="meter"><i style="width:31%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">58%</span><div class="meter"><i style="width:58%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">41%</span><div class="meter"><i style="width:41%"></i></div></div></td>
+              <td class="r hide-m">14</td>
+            </tr>
+            <tr>
+              <td><div class="namecell"><svg class="i"><use href="#i-server"/></svg>ams-2</div></td>
+              <td><span class="status"><span class="dot ok"></span>Healthy</span></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">47%</span><div class="meter"><i style="width:47%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">71%</span><div class="meter"><i style="width:71%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">63%</span><div class="meter"><i style="width:63%"></i></div></div></td>
+              <td class="r hide-m">11</td>
+            </tr>
+            <tr class="sel">
+              <td><div class="namecell"><svg class="i"><use href="#i-server"/></svg>fra-1</div></td>
+              <td><span class="status"><span class="dot warn"></span>Warning <span class="sub">disk 88% full</span></span></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">12%</span><div class="meter"><i style="width:12%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">34%</span><div class="meter"><i style="width:34%"></i></div></div></td>
+              <td class="hide-m"><div class="cellmeter"><span class="num">88%</span><div class="meter"><i class="warn" style="width:88%"></i></div></div></td>
+              <td class="r hide-m">4</td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="flex:1"></div>
+      </div>
+      <aside class="inspector" aria-label="Server details">
+        <div class="insp-head">
+          <span class="res-icon" style="width:32px;height:32px;border-radius:8px"><svg class="i"><use href="#i-server"/></svg></span>
+          <div><h2>fra-1</h2><p><span class="status"><span class="dot warn"></span>Warning, disk 88% full</span></p></div>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Usage</h3>
+          <div class="usage"><div class="row"><span>CPU</span><span class="num">12%</span></div><div class="meter"><i style="width:12%"></i></div></div>
+          <div class="usage"><div class="row"><span>Memory</span><span class="num">34%</span></div><div class="meter"><i style="width:34%"></i></div></div>
+          <div class="usage"><div class="row"><span>Disk</span><span class="num" style="color:var(--amber-text)">88%</span></div><div class="meter"><i class="warn" style="width:88%"></i></div></div>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Updates <span class="end">2 available</span></h3>
+          <ul class="mini-list">
+            <li><svg class="i sm muted"><use href="#i-update"/></svg>Docker Engine<span class="end mono">29.9.3</span></li>
+            <li><svg class="i sm muted"><use href="#i-update"/></svg>Kubeify agent<span class="end mono">0.4.2</span></li>
+          </ul>
+          <button class="btn" style="margin-top:8px">Install updates…</button>
+        </div>
+        <div class="insp-sec">
+          <h3 class="ih">Details</h3>
+          <dl class="props">
+            <dt>Workloads</dt><dd>4</dd>
+            <dt>Docker</dt><dd class="mono">29.9.1</dd>
+            <dt>Disk free</dt><dd class="num">9.6 of 80 GB</dd>
+          </dl>
+        </div>
+      </aside>
+    </div>
+    <div class="statusbar"><span>3 servers</span><span>29 workloads</span><span>1 needs attention</span></div>
+  </section>
+
+  </div>
+</div>
+
+<!-- ============ 6. SIGN IN ============ -->
+<section class="screen signin" data-screen="signin" aria-label="Sign in">
+  <div style="width:100%;max-width:380px">
+    <div class="panel">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5v15M17 4.5 9.5 12 17 19.5"/></svg>
+      </div>
+      <h1>Sign in to Kubeify</h1>
+      <p class="host">kubeify.larchwood.example</p>
+      <div class="stack">
+        <button class="btn block"><svg class="i" style="color:var(--text)"><use href="#i-github"/></svg>Continue with GitHub</button>
+        <button class="btn block"><svg class="i"><use href="#i-key"/></svg>Continue with SSO</button>
+      </div>
+      <div class="or">or</div>
+      <form onsubmit="return false">
+        <div class="fgroup"><label class="lbl" for="em">Email</label><input class="input" id="em" type="email" placeholder="you@larchwood.example" autocomplete="username webauthn"></div>
+        <div class="fgroup"><label class="lbl" for="pw">Password <a href="#">Forgot password?</a></label><input class="input" id="pw" type="password" autocomplete="current-password"></div>
+        <button class="btn primary block" style="margin-top:var(--s4)">Sign in</button>
+      </form>
+      <button class="btn plain block" style="margin-top:var(--s2)"><svg class="i"><use href="#i-passkey"/></svg>Sign in with a passkey</button>
+    </div>
+    <p class="signin-meta">No account? Ask a workspace owner for an invite.</p>
+  </div>
+</section>
+
+<!-- command palette -->
+<div class="scrim" id="scrim">
+  <div class="palette" role="dialog" aria-label="Command palette">
+    <div class="q"><svg class="i"><use href="#i-search"/></svg><input id="pq" placeholder="Search projects, resources, servers, commands"><kbd>esc</kbd></div>
+    <ul id="plist"></ul>
+  </div>
+</div>
+
+<!-- prototype controls (not part of the design) -->
+<div class="proto" role="group" aria-label="Prototype controls">
+  <select id="sw" aria-label="Screen">
+    <option value="projects">1 · Projects</option>
+    <option value="project">2 · Project overview</option>
+    <option value="app">3 · App resource</option>
+    <option value="log">4 · Deploy log</option>
+    <option value="servers">5 · Servers</option>
+    <option value="signin">6 · Sign in</option>
+  </select>
+  <button class="btn small" id="th">Theme</button>
+</div>
+
+<style>
+.cellmeter{display:grid;grid-template-columns:34px 1fr;align-items:center;gap:8px}
+.cellmeter .meter{margin:0}
+.table tr.sel .meter{background:rgba(255,255,255,.28)}
+.table tr.sel .meter i{background:#fff}
+</style>
+<script>
+(function(){
+  const root=document.documentElement;
+  const isMac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent);
+  document.querySelectorAll('.kbd-k').forEach(k=>k.textContent=isMac?'⌘K':'Ctrl K');
+
+  /* log */
+  const L=[
+   ['00:00','Deploy #1483 queued by mira (api → production)','sys'],
+   ['00:02','Picked up by builder on ams-1','sys'],
+   ['00:02','Checking out 9c1e4b2 from main',''],
+   ['00:03','#0 building with "kubeify" instance using docker-container driver',''],
+   ['00:03','#1 [internal] load build definition from Dockerfile',''],
+   ['00:03','#1 transferring dockerfile: 1.18kB done',''],
+   ['00:03','#1 DONE 0.0s','done'],
+   ['00:04','#2 [internal] load metadata for docker.io/library/node:22.11-bookworm-slim',''],
+   ['00:05','#2 DONE 1.2s','done'],
+   ['00:05','#3 [internal] load .dockerignore',''],
+   ['00:05','#3 transferring context: 214B done',''],
+   ['00:05','#3 DONE 0.0s','done'],
+   ['00:05','#4 [internal] load build context',''],
+   ['00:06','#4 transferring context: 2.41MB 0.3s done',''],
+   ['00:06','#4 DONE 0.4s','done'],
+   ['00:06','#5 [base 1/2] FROM docker.io/library/node:22.11-bookworm-slim@sha256:4b2f0c7e…e91a',''],
+   ['00:06','#5 CACHED','cached'],
+   ['00:06','#6 [base 2/2] RUN corepack enable && corepack prepare pnpm@9.15.0 --activate',''],
+   ['00:06','#6 CACHED','cached'],
+   ['00:06','#7 [deps 1/2] COPY package.json pnpm-lock.yaml ./',''],
+   ['00:06','#7 CACHED','cached'],
+   ['00:07','#8 [deps 2/2] RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile',''],
+   ['00:07','#8 CACHED','cached'],
+   ['00:07','#9 [build 1/3] COPY . .',''],
+   ['00:08','#9 DONE 0.6s','done'],
+   ['00:08','#10 [build 2/3] RUN pnpm run build',''],
+   ['00:09','#10 0.812 > api@4.12.1 build /app',''],
+   ['00:09','#10 0.813 > tsc -p tsconfig.build.json && node scripts/copy-assets.mjs',''],
+   ['00:09','#10 0.904  WARN  Unsupported engine: wanted: {"node":">=22.12"} (current: {"node":"v22.11.0"})','warn'],
+   ['00:37','#10 28.41 Copied 14 assets to dist/',''],
+   ['00:38','#10 DONE 29.6s','done'],
+   ['00:38','#11 [build 3/3] RUN pnpm prune --prod',''],
+   ['00:41','#11 DONE 2.8s','done'],
+   ['00:41','#12 [runtime 1/3] COPY --from=build /app/node_modules ./node_modules',''],
+   ['00:44','#12 DONE 2.9s','done'],
+   ['00:44','#13 [runtime 2/3] COPY --from=build /app/dist ./dist',''],
+   ['00:44','#13 DONE 0.1s','done'],
+   ['00:44','#14 [runtime 3/3] COPY --from=build /app/package.json ./',''],
+   ['00:44','#14 DONE 0.0s','done'],
+   ['00:45','#15 exporting to image',''],
+   ['00:45','#15 exporting layers',''],
+   ['01:08','#15 exporting layers 23.1s done',''],
+   ['01:08','#15 writing image sha256:7d1e93b04a6c…f02c done',''],
+   ['01:09','#15 naming to ghcr.io/larchwood/api:4.12.1-d1483 done',''],
+   ['01:09','#15 DONE 24.0s','done'],
+   ['01:10','#16 exporting cache to ghcr.io/larchwood/api:buildcache',''],
+   ['01:12','#16 preparing build cache for export','cur'],
+  ];
+  const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+  document.getElementById('log').innerHTML=L.map((l,i)=>{
+    let tx=esc(l[1]);
+    if(l[2]==='warn') tx=tx.replace('WARN','<span class="mk">WARN</span>');
+    if(l[2]==='cached') tx=tx.replace('CACHED','<span class="cached">CACHED</span>');
+    if(l[2]==='done') tx=tx.replace(/DONE ([\d.]+s)/,'<span class="done-t">DONE $1</span>');
+    if(l[2]==='cur') tx+=' <span class="cursor"></span>';
+    return `<div class="ln ${l[2]}"><span class="no">${i+1}</span><span class="ts">${l[0]}</span><span class="tx">${tx}</span></div>`;
+  }).join('');
+
+  /* screens */
+  const screens=[...document.querySelectorAll('.screen')];
+  const app=document.getElementById('app');
+  const navFor={projects:'projects',servers:'servers',project:'larchwood',app:'larchwood',log:'larchwood'};
+  const sw=document.getElementById('sw');
+  function show(id){
+    screens.forEach(s=>s.classList.toggle('on',s.dataset.screen===id));
+    app.style.display=id==='signin'?'none':'';
+    document.querySelectorAll('.nav-item').forEach(n=>n.toggleAttribute('aria-current',false));
+    const cur=document.querySelector(`.nav-item[data-nav="${navFor[id]}"]`); if(cur) cur.setAttribute('aria-current','page');
+    sw.value=id; window.scrollTo(0,0);
+    const u=new URL(location); u.searchParams.set('screen',id); history.replaceState(null,'',u);
+  }
+  document.addEventListener('click',e=>{
+    const g=e.target.closest('[data-go]'); if(g){e.preventDefault();show(g.dataset.go)}
+    const s=e.target.closest('.seg button'); if(s&&!s.closest('[role=tablist]')){s.parentElement.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b===s))}
+    const t=e.target.closest('.switch'); if(t) t.setAttribute('aria-checked',t.getAttribute('aria-checked')!=='true');
+    if(e.target.closest('[data-palette]')) openP();
+  });
+  sw.addEventListener('change',()=>show(sw.value));
+
+  /* theme */
+  const q=new URLSearchParams(location.search);
+  if(q.get('theme')) root.dataset.theme=q.get('theme');
+  if(q.get('chrome')==='0') root.classList.add('nochrome');
+  document.getElementById('th').addEventListener('click',()=>{
+    const dark=root.dataset.theme?root.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme=dark?'light':'dark';
+  });
+  show(q.get('screen')||'projects');
+
+  /* palette */
+  const scrim=document.getElementById('scrim'),pq=document.getElementById('pq'),pl=document.getElementById('plist');
+  const items=[
+    ['Projects','larchwood','i-projects','project',''],['Projects','harbor-api','i-projects',null,''],['Projects','atlas-docs','i-projects',null,''],['Projects','billing','i-projects',null,''],
+    ['Resources','api','i-app','app','larchwood / production'],['Resources','worker','i-app',null,'larchwood / production'],['Resources','postgres','i-db',null,'larchwood / production'],
+    ['Servers','ams-1','i-server','servers',''],['Servers','ams-2','i-server','servers',''],['Servers','fra-1','i-server','servers','Disk 88% full'],
+    ['Commands','New project','i-plus',null,''],['Commands','Add server','i-plus',null,''],['Commands','Switch theme','i-gear','__theme',''],['Commands','Sign out','i-left','signin',''],
+  ];
+  let act=0,vis=[];
+  function render(){
+    const f=pq.value.trim().toLowerCase(); vis=items.filter(i=>!f||i[1].toLowerCase().includes(f)||i[0].toLowerCase().includes(f));
+    act=Math.min(act,Math.max(vis.length-1,0)); let g='',h='';
+    vis.forEach((it,ix)=>{ if(it[0]!==g){g=it[0];h+=`<li class="grp">${g}</li>`} h+=`<li class="it${ix===act?' act':''}" data-ix="${ix}"><svg class="i"><use href="#${it[2]}"/></svg>${it[1]}<span class="end">${it[4]}</span></li>`});
+    pl.innerHTML=h||'<li class="grp">No results</li>';
+  }
+  function openP(){scrim.classList.add('open');pq.value='';act=0;render();pq.focus()}
+  function closeP(){scrim.classList.remove('open')}
+  function run(it){closeP(); if(!it)return; if(it[3]==='__theme') document.getElementById('th').click(); else if(it[3]) show(it[3]);}
+  pq.addEventListener('input',()=>{act=0;render()});
+  pl.addEventListener('click',e=>{const li=e.target.closest('.it'); if(li) run(vis[+li.dataset.ix])});
+  scrim.addEventListener('click',e=>{if(e.target===scrim)closeP()});
+  document.addEventListener('keydown',e=>{
+    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();scrim.classList.contains('open')?closeP():openP()}
+    if(!scrim.classList.contains('open'))return;
+    if(e.key==='Escape')closeP();
+    if(e.key==='ArrowDown'){e.preventDefault();act=Math.min(act+1,vis.length-1);render()}
+    if(e.key==='ArrowUp'){e.preventDefault();act=Math.max(act-1,0);render()}
+    if(e.key==='Enter'){e.preventDefault();run(vis[act])}
+  });
+})();
+</script>
+</body>
+</html>
