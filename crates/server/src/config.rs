@@ -1,0 +1,1542 @@
+//! Layered server configuration.
+//!
+//! Precedence (later wins): built-in defaults → TOML file → `KUBEIFY_*`
+//! environment variables. The file is `/etc/kubeify/server.toml` unless
+//! `--config` / `KUBEIFY_CONFIG` names another one (which must then exist).
+//!
+//! Every setting has a dotted key (`database.max_connections`) used in the
+//! TOML file and an environment variable derived from it
+//! (`KUBEIFY_DATABASE_MAX_CONNECTIONS`). [`KEYS`] is the single list of
+//! supported settings; `kubeify-server config-reference` prints it.
+//!
+//! Loading validates everything and reports **all** problems at once.
+//! Secrets (database URL/password) can be given inline or by file reference
+//! (`*_file`), are never echoed in errors, and are redacted in `Debug`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use kubeify_core::InstanceId;
+
+/// Default configuration file location.
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/kubeify/server.toml";
+/// Prefix of every configuration environment variable.
+pub const ENV_PREFIX: &str = "KUBEIFY_";
+/// Environment variable naming the configuration file.
+pub const CONFIG_PATH_ENV: &str = "KUBEIFY_CONFIG";
+
+/// `KUBEIFY_*` variables that are not settings (never warned about).
+const NON_SETTING_ENV: &[&str] = &[CONFIG_PATH_ENV, "KUBEIFY_GIT_COMMIT", "KUBEIFY_BUILD_DATE"];
+const NON_SETTING_ENV_PREFIXES: &[&str] = &["KUBEIFY_TEST_", "KUBEIFY_CLI_", "KUBEIFY_AGENT_"];
+
+/// Value kind of a setting (drives parsing and documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Free-form string.
+    Str,
+    /// Secret string: never printed.
+    Secret,
+    /// File path.
+    Path,
+    /// `true`/`false` (env also accepts `1`/`0`/`yes`/`no`/`on`/`off`).
+    Bool,
+    /// Non-negative integer.
+    Int,
+    /// Duration: `500ms`, `30s`, `5m`, `2h`, `7d`, or a bare number of seconds.
+    Duration,
+    /// `ip:port`.
+    Addr,
+    /// List of strings (TOML array; env: comma-separated).
+    List,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Str => "string",
+            Self::Secret => "secret",
+            Self::Path => "path",
+            Self::Bool => "bool",
+            Self::Int => "integer",
+            Self::Duration => "duration",
+            Self::Addr => "ip:port",
+            Self::List => "list",
+        }
+    }
+}
+
+/// One supported setting.
+#[derive(Debug, Clone, Copy)]
+pub struct Key {
+    /// Dotted TOML key.
+    pub name: &'static str,
+    /// Value kind.
+    pub kind: Kind,
+    /// Default, as documentation.
+    pub default: &'static str,
+    /// One-line description.
+    pub help: &'static str,
+}
+
+impl Key {
+    /// The environment variable for this key.
+    #[must_use]
+    pub fn env_name(&self) -> String {
+        env_name(self.name)
+    }
+}
+
+fn env_name(key: &str) -> String {
+    format!("{ENV_PREFIX}{}", key.replace('.', "_").to_ascii_uppercase())
+}
+
+const fn key(name: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Key {
+    Key {
+        name,
+        kind,
+        default,
+        help,
+    }
+}
+
+/// Every supported setting.
+pub const KEYS: &[Key] = &[
+    key(
+        "server.listen",
+        Kind::Addr,
+        "127.0.0.1:8080",
+        "Address the API binds to. Must be loopback or a private/mesh address.",
+    ),
+    key(
+        "server.allow_public_bind",
+        Kind::Bool,
+        "false",
+        "Permit binding a public or unspecified (0.0.0.0/::) address, e.g. inside an isolated container network namespace.",
+    ),
+    key(
+        "server.public_base_url",
+        Kind::Str,
+        "",
+        "External URL of the dashboard/API (e.g. https://panel.example.com).",
+    ),
+    key(
+        "server.instance_id",
+        Kind::Str,
+        "",
+        "Stable UUID of this instance. Generated and persisted in data_dir when unset.",
+    ),
+    key(
+        "server.data_dir",
+        Kind::Path,
+        "/var/lib/kubeify",
+        "Directory for local state (instance ID).",
+    ),
+    key(
+        "server.request_timeout",
+        Kind::Duration,
+        "30s",
+        "Maximum time to produce a response.",
+    ),
+    key(
+        "server.body_limit",
+        Kind::Int,
+        "2097152",
+        "Maximum request body size in bytes.",
+    ),
+    key(
+        "server.shutdown_timeout",
+        Kind::Duration,
+        "30s",
+        "Maximum time to drain HTTP connections on shutdown.",
+    ),
+    key(
+        "server.dev_endpoints",
+        Kind::Bool,
+        "false",
+        "Enable unauthenticated development endpoints (Phase 0 job routes). Never in production.",
+    ),
+    key(
+        "server.rate_limit.enabled",
+        Kind::Bool,
+        "true",
+        "Enable per-client API rate limiting.",
+    ),
+    key(
+        "server.rate_limit.per_second",
+        Kind::Int,
+        "20",
+        "Sustained requests per second per client IP.",
+    ),
+    key(
+        "server.rate_limit.burst",
+        Kind::Int,
+        "50",
+        "Burst size per client IP.",
+    ),
+    key(
+        "server.rate_limit.trusted_proxies",
+        Kind::List,
+        "127.0.0.1/32, ::1/128",
+        "Proxies (CIDRs) whose X-Forwarded-For is trusted to identify the client.",
+    ),
+    key(
+        "database.url",
+        Kind::Secret,
+        "",
+        "Postgres URL (postgres://user:pass@host:port/db?sslmode=...).",
+    ),
+    key(
+        "database.url_file",
+        Kind::Path,
+        "",
+        "File containing the Postgres URL.",
+    ),
+    key(
+        "database.host",
+        Kind::Str,
+        "",
+        "Postgres host (alternative to database.url).",
+    ),
+    key("database.port", Kind::Int, "5432", "Postgres port."),
+    key("database.user", Kind::Str, "kubeify", "Postgres user."),
+    key("database.password", Kind::Secret, "", "Postgres password."),
+    key(
+        "database.password_file",
+        Kind::Path,
+        "",
+        "File containing the Postgres password.",
+    ),
+    key(
+        "database.name",
+        Kind::Str,
+        "kubeify",
+        "Postgres database name.",
+    ),
+    key(
+        "database.sslmode",
+        Kind::Str,
+        "",
+        "disable | allow | prefer | require | verify-ca | verify-full.",
+    ),
+    key(
+        "database.max_connections",
+        Kind::Int,
+        "20",
+        "Pool size upper bound.",
+    ),
+    key(
+        "database.min_connections",
+        Kind::Int,
+        "0",
+        "Idle connections kept open.",
+    ),
+    key(
+        "database.acquire_timeout",
+        Kind::Duration,
+        "10s",
+        "How long to wait for a pooled connection.",
+    ),
+    key(
+        "database.statement_timeout",
+        Kind::Duration,
+        "",
+        "Server-side statement_timeout for pooled connections (unset: none).",
+    ),
+    key(
+        "database.connect_timeout",
+        Kind::Duration,
+        "60s",
+        "How long start-up keeps retrying to reach Postgres.",
+    ),
+    key(
+        "database.run_migrations",
+        Kind::Bool,
+        "true",
+        "Apply pending migrations on `serve` start-up.",
+    ),
+    key(
+        "database.migration_lock_timeout",
+        Kind::Duration,
+        "5m",
+        "How long to wait for another instance's migration.",
+    ),
+    key(
+        "log.format",
+        Kind::Str,
+        "auto",
+        "json | pretty | auto (pretty on a terminal, JSON otherwise).",
+    ),
+    key(
+        "log.level",
+        Kind::Str,
+        "info",
+        "Level or tracing filter directives (e.g. info,kubeify_server=debug).",
+    ),
+    key(
+        "telemetry.otlp_endpoint",
+        Kind::Str,
+        "",
+        "OTLP/HTTP collector URL for traces (e.g. http://otel-collector:4318). Unset: disabled.",
+    ),
+    key(
+        "telemetry.metrics",
+        Kind::Bool,
+        "true",
+        "Serve Prometheus metrics at /metrics.",
+    ),
+    key(
+        "jobs.enabled",
+        Kind::Bool,
+        "true",
+        "Run job workers in this instance.",
+    ),
+    key(
+        "jobs.concurrency",
+        Kind::Int,
+        "4",
+        "Jobs executed concurrently by this instance.",
+    ),
+    key(
+        "jobs.shutdown_grace",
+        Kind::Duration,
+        "30s",
+        "On shutdown, how long running jobs may finish before being released.",
+    ),
+    key(
+        "jobs.retention",
+        Kind::Duration,
+        "7d",
+        "How long finished jobs are kept.",
+    ),
+    key(
+        "jobs.maintenance_interval",
+        Kind::Duration,
+        "60s",
+        "Period of the leader-only maintenance task.",
+    ),
+    key(
+        "leader.retry_interval",
+        Kind::Duration,
+        "5s",
+        "How often followers retry leader election.",
+    ),
+    key(
+        "leader.check_interval",
+        Kind::Duration,
+        "5s",
+        "How often a leader verifies its lock connection.",
+    ),
+];
+
+fn find_key(name: &str) -> Option<&'static Key> {
+    KEYS.iter().find(|k| k.name == name)
+}
+
+/// A secret string. `Debug`/`Display` never reveal it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a secret value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The secret value. Never log the result.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+/// Log output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// One JSON object per line (production).
+    Json,
+    /// Human-readable (development).
+    Pretty,
+    /// Pretty when stderr is a terminal, JSON otherwise.
+    Auto,
+}
+
+/// HTTP server settings.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Bind address.
+    pub listen: SocketAddr,
+    /// Whether a public/unspecified bind address was explicitly allowed.
+    pub allow_public_bind: bool,
+    /// External base URL, without trailing slash.
+    pub public_base_url: Option<String>,
+    /// Explicit instance ID.
+    pub instance_id: Option<InstanceId>,
+    /// Local state directory.
+    pub data_dir: PathBuf,
+    /// Per-request timeout.
+    pub request_timeout: Duration,
+    /// Maximum request body size (bytes).
+    pub body_limit: usize,
+    /// HTTP drain timeout on shutdown.
+    pub shutdown_timeout: Duration,
+    /// Development-only, unauthenticated endpoints.
+    pub dev_endpoints: bool,
+    /// Rate limiting.
+    pub rate_limit: RateLimitConfig,
+}
+
+/// Rate limiting settings.
+#[derive(Debug, Clone)]
+pub struct RateLimitConfig {
+    /// Whether the limiter is active.
+    pub enabled: bool,
+    /// Sustained requests per second per client.
+    pub per_second: u32,
+    /// Burst size per client.
+    pub burst: u32,
+    /// Proxies whose `X-Forwarded-For` is trusted.
+    pub trusted_proxies: Vec<IpNet>,
+}
+
+/// Database settings.
+#[derive(Clone)]
+pub struct DatabaseConfig {
+    /// Connection URL (secret).
+    pub url: Secret,
+    /// Pool upper bound.
+    pub max_connections: u32,
+    /// Idle connections kept.
+    pub min_connections: u32,
+    /// Pool acquire timeout.
+    pub acquire_timeout: Duration,
+    /// Optional server-side statement timeout.
+    pub statement_timeout: Option<Duration>,
+    /// Start-up connection retry budget.
+    pub connect_timeout: Duration,
+    /// Run migrations on `serve`.
+    pub run_migrations: bool,
+    /// Wait budget for the migration lock.
+    pub migration_lock_timeout: Duration,
+}
+
+impl DatabaseConfig {
+    /// Pool configuration for `kubeify_db`.
+    #[must_use]
+    pub fn db_config(&self, application_name: &str) -> kubeify_db::DbConfig {
+        let mut c = kubeify_db::DbConfig::new(self.url.expose());
+        c.max_connections = self.max_connections;
+        c.min_connections = self.min_connections;
+        c.acquire_timeout = self.acquire_timeout;
+        c.statement_timeout = self.statement_timeout;
+        application_name.clone_into(&mut c.application_name);
+        c
+    }
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &kubeify_db::pool::redact_url(self.url.expose()))
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("run_migrations", &self.run_migrations)
+            .field("migration_lock_timeout", &self.migration_lock_timeout)
+            .finish()
+    }
+}
+
+/// Logging settings.
+#[derive(Debug, Clone)]
+pub struct LogConfig {
+    /// Output format.
+    pub format: LogFormat,
+    /// `EnvFilter` directives.
+    pub level: String,
+}
+
+/// Telemetry settings.
+#[derive(Debug, Clone)]
+pub struct TelemetryConfig {
+    /// OTLP/HTTP traces endpoint (full URL including `/v1/traces`).
+    pub otlp_endpoint: Option<String>,
+    /// Serve `/metrics`.
+    pub metrics: bool,
+}
+
+/// Job execution settings.
+#[derive(Debug, Clone)]
+pub struct JobsConfig {
+    /// Run workers in this instance.
+    pub enabled: bool,
+    /// Concurrent jobs.
+    pub concurrency: usize,
+    /// Grace period for running jobs on shutdown.
+    pub shutdown_grace: Duration,
+    /// Finished-job retention.
+    pub retention: Duration,
+    /// Maintenance task period.
+    pub maintenance_interval: Duration,
+}
+
+/// Leader election timing.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaderTiming {
+    /// Follower retry period.
+    pub retry_interval: Duration,
+    /// Leader connection check period.
+    pub check_interval: Duration,
+}
+
+/// Fully validated configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// HTTP server.
+    pub server: ServerConfig,
+    /// Postgres.
+    pub database: DatabaseConfig,
+    /// Logging.
+    pub log: LogConfig,
+    /// Tracing export and metrics.
+    pub telemetry: TelemetryConfig,
+    /// Job workers and maintenance.
+    pub jobs: JobsConfig,
+    /// Leader election.
+    pub leader: LeaderTiming,
+}
+
+/// Result of loading: the config plus non-fatal warnings (to log once
+/// logging is set up).
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    /// The configuration.
+    pub config: Config,
+    /// Things worth telling the operator about.
+    pub warnings: Vec<String>,
+    /// The file that was read, if any.
+    pub file: Option<PathBuf>,
+}
+
+/// Configuration errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The config file could not be read or parsed.
+    #[error("cannot load config file {path}: {message}")]
+    File {
+        /// File path.
+        path: PathBuf,
+        /// What went wrong.
+        message: String,
+    },
+    /// One or more settings are invalid.
+    #[error("invalid configuration:\n{}", .0.iter().map(|e| format!("  - {e}")).collect::<Vec<_>>().join("\n"))]
+    Invalid(Vec<String>),
+}
+
+/// Where a raw value came from.
+#[derive(Debug, Clone)]
+enum Raw {
+    File(toml::Value),
+    Env(String),
+}
+
+/// Loads configuration from the real environment.
+pub fn load(explicit_path: Option<&Path>) -> Result<Loaded, ConfigError> {
+    let env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with(ENV_PREFIX))
+        .collect();
+    load_from(explicit_path, &env)
+}
+
+/// Loads configuration with an explicit environment (for tests).
+pub fn load_from(
+    explicit_path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Result<Loaded, ConfigError> {
+    let mut values: BTreeMap<&'static str, Raw> = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    // Layer 1: file.
+    let file = match explicit_path {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let p = PathBuf::from(DEFAULT_CONFIG_PATH);
+            p.is_file().then_some(p)
+        }
+    };
+    if let Some(path) = &file {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::File {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e: toml::de::Error| ConfigError::File {
+                path: path.clone(),
+                message: e.message().to_owned(),
+            })?;
+        flatten("", toml::Value::Table(table), &mut values, &mut errors);
+    }
+
+    // Layer 2: environment.
+    for (name, value) in env {
+        if !name.starts_with(ENV_PREFIX) {
+            continue;
+        }
+        match KEYS.iter().find(|k| k.env_name() == *name) {
+            Some(k) => {
+                values.insert(k.name, Raw::Env(value.clone()));
+            }
+            None => {
+                let ignored = NON_SETTING_ENV.contains(&name.as_str())
+                    || NON_SETTING_ENV_PREFIXES.iter().any(|p| name.starts_with(p));
+                if !ignored {
+                    warnings.push(format!("ignoring unknown environment variable {name}"));
+                }
+            }
+        }
+    }
+
+    let mut r = Reader {
+        values: &values,
+        errors,
+    };
+    let config = build(&mut r, &mut warnings);
+    if r.errors.is_empty()
+        && let Some(config) = config
+    {
+        Ok(Loaded {
+            config,
+            warnings,
+            file,
+        })
+    } else {
+        Err(ConfigError::Invalid(r.errors))
+    }
+}
+
+fn flatten(
+    prefix: &str,
+    value: toml::Value,
+    out: &mut BTreeMap<&'static str, Raw>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(k) = find_key(prefix) {
+        out.insert(k.name, Raw::File(value));
+        return;
+    }
+    match value {
+        toml::Value::Table(table) => {
+            for (k, v) in table {
+                let full = if prefix.is_empty() {
+                    k
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten(&full, v, out, errors);
+            }
+        }
+        _ => errors.push(format!("{prefix}: unknown setting in config file")),
+    }
+}
+
+struct Reader<'a> {
+    values: &'a BTreeMap<&'static str, Raw>,
+    errors: Vec<String>,
+}
+
+impl Reader<'_> {
+    fn origin(&self, key: &str) -> String {
+        match self.values.get(key) {
+            Some(Raw::Env(_)) => env_name(key),
+            _ => "config file".to_owned(),
+        }
+    }
+
+    fn err(&mut self, key: &str, msg: impl fmt::Display) {
+        let origin = self.origin(key);
+        self.errors.push(format!("{key} (from {origin}): {msg}"));
+    }
+
+    fn is_set(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    /// The value as text. TOML values of the wrong type are reported.
+    fn text(&mut self, key: &str, kind: Kind) -> Option<String> {
+        let value = match self.values.get(key)? {
+            Raw::Env(s) => Some(s.clone()),
+            Raw::File(toml::Value::String(s)) => Some(s.clone()),
+            Raw::File(toml::Value::Integer(i)) if matches!(kind, Kind::Int | Kind::Duration) => {
+                Some(i.to_string())
+            }
+            Raw::File(toml::Value::Boolean(b)) if kind == Kind::Bool => Some(b.to_string()),
+            Raw::File(_) => None,
+        };
+        if value.is_none() {
+            self.err(key, format_args!("expected a {}", kind.label()));
+        }
+        value
+    }
+
+    fn string(&mut self, key: &str) -> Option<String> {
+        self.text(key, Kind::Str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn secret(&mut self, key: &str) -> Option<Secret> {
+        self.text(key, Kind::Secret)
+            .filter(|s| !s.trim().is_empty())
+            .map(Secret)
+    }
+
+    fn bool(&mut self, key: &str, default: bool) -> bool {
+        let Some(s) = self.text(key, Kind::Bool) else {
+            return default;
+        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => {
+                self.err(key, format_args!("expected true or false, got '{s}'"));
+                default
+            }
+        }
+    }
+
+    fn int<T: FromStr + Copy + PartialOrd + fmt::Display>(
+        &mut self,
+        key: &str,
+        default: T,
+        min: T,
+        max: T,
+    ) -> T {
+        let Some(s) = self.text(key, Kind::Int) else {
+            return default;
+        };
+        match s.trim().parse::<T>() {
+            Ok(v) if v >= min && v <= max => v,
+            Ok(_) => {
+                self.err(key, format_args!("must be between {min} and {max}"));
+                default
+            }
+            Err(_) => {
+                self.err(key, format_args!("expected an integer, got '{s}'"));
+                default
+            }
+        }
+    }
+
+    fn duration_opt(&mut self, key: &str) -> Option<Duration> {
+        let s = self.text(key, Kind::Duration)?;
+        if s.trim().is_empty() {
+            return None;
+        }
+        match parse_duration(&s) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                self.err(key, e);
+                None
+            }
+        }
+    }
+
+    fn duration(&mut self, key: &str, default: Duration, min: Duration) -> Duration {
+        match self.duration_opt(key) {
+            Some(d) if d < min => {
+                self.err(key, format_args!("must be at least {min:?}"));
+                default
+            }
+            Some(d) => d,
+            None => default,
+        }
+    }
+
+    fn list(&mut self, key: &str) -> Option<Vec<String>> {
+        match self.values.get(key)? {
+            Raw::Env(s) => Some(
+                s.split(',')
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+            ),
+            Raw::File(toml::Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if let toml::Value::String(s) = item {
+                        out.push(s.trim().to_owned());
+                    } else {
+                        self.err(key, "expected a list of strings");
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            Raw::File(_) => {
+                self.err(key, "expected a list of strings");
+                None
+            }
+        }
+    }
+
+    fn read_file(&mut self, key: &str) -> Option<String> {
+        let path = self.string(key)?;
+        match std::fs::read_to_string(&path) {
+            Ok(s) => {
+                let s = s.trim_end_matches(['\n', '\r']).to_owned();
+                if s.is_empty() {
+                    self.err(key, format_args!("file {path} is empty"));
+                    None
+                } else {
+                    Some(s)
+                }
+            }
+            Err(e) => {
+                self.err(key, format_args!("cannot read {path}: {e}"));
+                None
+            }
+        }
+    }
+}
+
+/// Parses `500ms`, `30s`, `5m`, `2h`, `7d` or a bare number of seconds.
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid duration '{s}' (use e.g. 500ms, 30s, 5m, 2h, 7d)"))?;
+    let secs = |mult: u64| {
+        n.checked_mul(mult)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("duration '{s}' is too large"))
+    };
+    match unit.trim() {
+        "ms" => Ok(Duration::from_millis(n)),
+        "" | "s" => secs(1),
+        "m" => secs(60),
+        "h" => secs(3600),
+        "d" => secs(86_400),
+        _ => Err(format!(
+            "invalid duration unit in '{s}' (use ms, s, m, h or d)"
+        )),
+    }
+}
+
+fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
+    let server = build_server(r, warnings);
+    let database = build_database(r);
+    let log = build_log(r);
+    let telemetry = TelemetryConfig {
+        otlp_endpoint: r.string("telemetry.otlp_endpoint").and_then(|u| {
+            match normalize_http_url(&u) {
+                Ok(u) => Some(otlp_traces_url(&u)),
+                Err(e) => {
+                    r.err("telemetry.otlp_endpoint", e);
+                    None
+                }
+            }
+        }),
+        metrics: r.bool("telemetry.metrics", true),
+    };
+    let jobs = JobsConfig {
+        enabled: r.bool("jobs.enabled", true),
+        concurrency: r.int("jobs.concurrency", 4_usize, 1, 256),
+        shutdown_grace: r.duration("jobs.shutdown_grace", secs(30), Duration::ZERO),
+        retention: r.duration("jobs.retention", secs(7 * 86_400), secs(60)),
+        maintenance_interval: r.duration(
+            "jobs.maintenance_interval",
+            secs(60),
+            Duration::from_millis(100),
+        ),
+    };
+    let leader = LeaderTiming {
+        retry_interval: r.duration("leader.retry_interval", secs(5), Duration::from_millis(50)),
+        check_interval: r.duration("leader.check_interval", secs(5), Duration::from_millis(50)),
+    };
+    Some(Config {
+        server,
+        database: database?,
+        log,
+        telemetry,
+        jobs,
+        leader,
+    })
+}
+
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig {
+    let default_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+    let listen = match r.text("server.listen", Kind::Addr) {
+        None => default_listen,
+        Some(s) => s.trim().parse().unwrap_or_else(|_| {
+            r.err(
+                "server.listen",
+                format_args!("expected ip:port (e.g. 127.0.0.1:8080), got '{s}'"),
+            );
+            default_listen
+        }),
+    };
+    let allow_public_bind = r.bool("server.allow_public_bind", false);
+    match classify_bind(listen.ip()) {
+        BindScope::Private => {}
+        scope @ (BindScope::Unspecified | BindScope::Public) => {
+            let what = if scope == BindScope::Unspecified {
+                "the unspecified address (all interfaces)"
+            } else {
+                "a public address"
+            };
+            if allow_public_bind {
+                warnings.push(format!(
+                    "SECURITY: listening on {listen}, {what}. The Kubeify API must only be reachable \
+                     on localhost or the private mesh; make sure a firewall or an isolated container \
+                     network enforces that (server.allow_public_bind is set)."
+                ));
+            } else {
+                r.err(
+                    "server.listen",
+                    format_args!(
+                        "{listen} is {what}; the API may only bind loopback or private/mesh addresses. \
+                         Set server.allow_public_bind=true (KUBEIFY_SERVER_ALLOW_PUBLIC_BIND) only if \
+                         the port is otherwise unreachable from the internet (e.g. an isolated \
+                         container network)"
+                    ),
+                );
+            }
+        }
+    }
+
+    let public_base_url = r.string("server.public_base_url").and_then(|u| {
+        normalize_http_url(&u)
+            .map_err(|e| r.err("server.public_base_url", e))
+            .ok()
+    });
+    let instance_id = r.string("server.instance_id").and_then(|s| {
+        s.parse::<InstanceId>()
+            .map_err(|_| r.err("server.instance_id", "expected a UUID"))
+            .ok()
+    });
+    let data_dir = r
+        .string("server.data_dir")
+        .map_or_else(|| PathBuf::from("/var/lib/kubeify"), PathBuf::from);
+
+    let trusted_proxies = r
+        .list("server.rate_limit.trusted_proxies")
+        .unwrap_or_else(|| vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()])
+        .into_iter()
+        .filter_map(|s| {
+            parse_net(&s)
+                .map_err(|()| {
+                    r.err(
+                        "server.rate_limit.trusted_proxies",
+                        format_args!("'{s}' is not an IP address or CIDR"),
+                    );
+                })
+                .ok()
+        })
+        .collect();
+
+    ServerConfig {
+        listen,
+        allow_public_bind,
+        public_base_url,
+        instance_id,
+        data_dir,
+        request_timeout: r.duration(
+            "server.request_timeout",
+            secs(30),
+            Duration::from_millis(100),
+        ),
+        body_limit: r.int(
+            "server.body_limit",
+            2 * 1024 * 1024,
+            1024,
+            1024 * 1024 * 1024,
+        ),
+        shutdown_timeout: r.duration("server.shutdown_timeout", secs(30), Duration::ZERO),
+        dev_endpoints: r.bool("server.dev_endpoints", false),
+        rate_limit: RateLimitConfig {
+            enabled: r.bool("server.rate_limit.enabled", true),
+            per_second: r.int("server.rate_limit.per_second", 20_u32, 1, 1_000_000),
+            burst: r.int("server.rate_limit.burst", 50_u32, 1, 1_000_000),
+            trusted_proxies,
+        },
+    }
+}
+
+fn build_database(r: &mut Reader<'_>) -> Option<DatabaseConfig> {
+    let url = database_url(r);
+    let max_connections = r.int("database.max_connections", 20_u32, 1, 10_000);
+    let min_connections = r.int("database.min_connections", 0_u32, 0, 10_000);
+    if min_connections > max_connections {
+        r.err(
+            "database.min_connections",
+            "must not exceed database.max_connections",
+        );
+    }
+    let cfg = DatabaseConfig {
+        url: url.unwrap_or_else(|| Secret::new("")),
+        max_connections,
+        min_connections,
+        acquire_timeout: r.duration(
+            "database.acquire_timeout",
+            secs(10),
+            Duration::from_millis(100),
+        ),
+        statement_timeout: r.duration_opt("database.statement_timeout"),
+        connect_timeout: r.duration("database.connect_timeout", secs(60), Duration::ZERO),
+        run_migrations: r.bool("database.run_migrations", true),
+        migration_lock_timeout: r.duration("database.migration_lock_timeout", secs(300), secs(1)),
+    };
+    Some(cfg)
+}
+
+const PART_KEYS: &[&str] = &[
+    "database.host",
+    "database.port",
+    "database.user",
+    "database.password",
+    "database.password_file",
+    "database.name",
+    "database.sslmode",
+];
+
+fn database_url(r: &mut Reader<'_>) -> Option<Secret> {
+    let has_url = r.is_set("database.url");
+    let has_url_file = r.is_set("database.url_file");
+    let parts_set: Vec<&str> = PART_KEYS.iter().copied().filter(|k| r.is_set(k)).collect();
+
+    if has_url && has_url_file {
+        r.err(
+            "database.url",
+            "set either database.url or database.url_file, not both",
+        );
+        return None;
+    }
+    if has_url || has_url_file {
+        if !parts_set.is_empty() {
+            r.err(
+                "database.url",
+                format_args!(
+                    "a full URL is set, so these must not be: {}",
+                    parts_set.join(", ")
+                ),
+            );
+            return None;
+        }
+        let url = if has_url {
+            r.secret("database.url")
+        } else {
+            r.read_file("database.url_file").map(Secret)
+        };
+        let key = if has_url {
+            "database.url"
+        } else {
+            "database.url_file"
+        };
+        let Some(url) = url else {
+            r.err(key, "must not be empty");
+            return None;
+        };
+        let lower = url.expose().to_ascii_lowercase();
+        if !(lower.starts_with("postgres://") || lower.starts_with("postgresql://")) {
+            // Don't echo the value: it may contain a password.
+            r.err(key, "must start with postgres:// or postgresql://");
+            return None;
+        }
+        return Some(url);
+    }
+
+    let Some(host) = r.string("database.host") else {
+        r.errors.push(
+            "database: no connection configured; set database.url (KUBEIFY_DATABASE_URL), \
+             database.url_file (KUBEIFY_DATABASE_URL_FILE), or database.host and friends"
+                .to_owned(),
+        );
+        return None;
+    };
+    let port = r.int("database.port", 5432_u16, 1, u16::MAX);
+    let user = r
+        .string("database.user")
+        .unwrap_or_else(|| "kubeify".to_owned());
+    let name = r
+        .string("database.name")
+        .unwrap_or_else(|| "kubeify".to_owned());
+    let password = match (
+        r.is_set("database.password"),
+        r.is_set("database.password_file"),
+    ) {
+        (true, true) => {
+            r.err(
+                "database.password",
+                "set either database.password or database.password_file, not both",
+            );
+            None
+        }
+        (true, false) => r.secret("database.password").map(|s| s.0),
+        (false, true) => r.read_file("database.password_file"),
+        (false, false) => None,
+    };
+    let sslmode = r.string("database.sslmode");
+    if let Some(mode) = &sslmode
+        && ![
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ]
+        .contains(&mode.as_str())
+    {
+        r.err("database.sslmode", format_args!("unknown sslmode '{mode}'"));
+    }
+
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let mut url = format!("postgres://{}", percent_encode(&user));
+    if let Some(pw) = password {
+        url.push(':');
+        url.push_str(&percent_encode(&pw));
+    }
+    url.push_str(&format!("@{host_part}:{port}/{}", percent_encode(&name)));
+    if let Some(mode) = sslmode {
+        url.push_str(&format!("?sslmode={mode}"));
+    }
+    Some(Secret(url))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn build_log(r: &mut Reader<'_>) -> LogConfig {
+    let format = match r.string("log.format").as_deref() {
+        None | Some("auto") => LogFormat::Auto,
+        Some("json") => LogFormat::Json,
+        Some("pretty") => LogFormat::Pretty,
+        Some(other) => {
+            r.err(
+                "log.format",
+                format_args!("expected json, pretty or auto, got '{other}'"),
+            );
+            LogFormat::Auto
+        }
+    };
+    let level = r.string("log.level").unwrap_or_else(|| "info".to_owned());
+    if let Err(e) = tracing_subscriber::EnvFilter::builder().parse(&level) {
+        r.err("log.level", format_args!("invalid filter '{level}': {e}"));
+    }
+    LogConfig { format, level }
+}
+
+/// Validates an absolute http(s) URL and strips a trailing slash.
+fn normalize_http_url(s: &str) -> Result<String, String> {
+    let uri: http::Uri = s.parse().map_err(|_| format!("'{s}' is not a valid URL"))?;
+    let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
+    if !scheme_ok || uri.authority().is_none() {
+        return Err(format!("'{s}' must be an absolute http:// or https:// URL"));
+    }
+    if uri.query().is_some() {
+        return Err(format!("'{s}' must not contain a query string"));
+    }
+    Ok(s.trim_end_matches('/').to_owned())
+}
+
+/// OTLP/HTTP endpoints are used verbatim by the exporter: append the traces
+/// path when only a collector base URL was given.
+fn otlp_traces_url(base: &str) -> String {
+    if base.ends_with("/v1/traces") {
+        base.to_owned()
+    } else {
+        format!("{base}/v1/traces")
+    }
+}
+
+fn parse_net(s: &str) -> Result<IpNet, ()> {
+    if let Ok(net) = s.parse::<IpNet>() {
+        return Ok(net);
+    }
+    s.parse::<IpAddr>().map(IpNet::from).map_err(|_| ())
+}
+
+/// How exposed a bind address is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindScope {
+    /// Loopback, RFC 1918, CGNAT (Tailscale), link-local, ULA.
+    Private,
+    /// `0.0.0.0` / `::`.
+    Unspecified,
+    /// Anything else.
+    Public,
+}
+
+/// Classifies a bind address per decision D7 (API only on localhost/mesh).
+#[must_use]
+pub fn classify_bind(ip: IpAddr) -> BindScope {
+    match ip {
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_v4(v4);
+            }
+            if v6.is_unspecified() {
+                BindScope::Unspecified
+            } else if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
+                BindScope::Private
+            } else {
+                BindScope::Public
+            }
+        }
+    }
+}
+
+fn classify_v4(ip: Ipv4Addr) -> BindScope {
+    let cgnat = ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64;
+    if ip.is_unspecified() {
+        BindScope::Unspecified
+    } else if ip.is_loopback() || ip.is_private() || ip.is_link_local() || cgnat {
+        BindScope::Private
+    } else {
+        BindScope::Public
+    }
+}
+
+/// Renders [`KEYS`] as a Markdown table (for docs).
+#[must_use]
+pub fn reference_markdown() -> String {
+    let mut out = String::from(
+        "| Key | Environment variable | Type | Default | Description |\n|---|---|---|---|---|\n",
+    );
+    for k in KEYS {
+        let default = if k.default.is_empty() {
+            "—".to_owned()
+        } else {
+            format!("`{}`", k.default)
+        };
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} | {} | {} |\n",
+            k.name,
+            k.env_name(),
+            k.kind.label(),
+            default,
+            k.help
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn write(dir: &tempfile::TempDir, name: &str, contents: &str) -> PathBuf {
+        let p = dir.path().join(name);
+        std::fs::write(&p, contents).unwrap();
+        p
+    }
+
+    fn errors(res: Result<Loaded, ConfigError>) -> Vec<String> {
+        match res {
+            Err(ConfigError::Invalid(e)) => e,
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    const DB: (&str, &str) = ("KUBEIFY_DATABASE_URL", "postgres://u:hunter2@db/k");
+
+    #[test]
+    fn defaults_with_only_a_database() {
+        let l = load_from(None, &env(&[DB])).unwrap();
+        let c = l.config;
+        assert_eq!(c.server.listen, "127.0.0.1:8080".parse().unwrap());
+        assert!(!c.server.dev_endpoints);
+        assert!(c.server.rate_limit.enabled);
+        assert_eq!(c.server.rate_limit.trusted_proxies.len(), 2);
+        assert_eq!(c.database.max_connections, 20);
+        assert_eq!(c.log.format, LogFormat::Auto);
+        assert_eq!(c.jobs.retention, Duration::from_secs(7 * 86_400));
+        assert!(c.telemetry.metrics);
+        assert!(c.telemetry.otlp_endpoint.is_none());
+        assert!(l.warnings.is_empty());
+    }
+
+    #[test]
+    fn layering_env_overrides_file_overrides_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            &dir,
+            "server.toml",
+            r#"
+            [server]
+            listen = "10.0.0.5:9000"
+            request_timeout = "45s"
+            [server.rate_limit]
+            per_second = 7
+            trusted_proxies = ["172.16.0.0/12"]
+            [database]
+            url = "postgres://file:pw@db/k"
+            max_connections = 5
+            [jobs]
+            concurrency = 2
+            retention = 3600
+            "#,
+        );
+        let l = load_from(
+            Some(&path),
+            &env(&[
+                ("KUBEIFY_DATABASE_MAX_CONNECTIONS", "9"),
+                ("KUBEIFY_JOBS_CONCURRENCY", "3"),
+                (
+                    "KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES",
+                    "10.1.0.0/16, 10.2.0.1",
+                ),
+            ]),
+        )
+        .unwrap();
+        let c = l.config;
+        assert_eq!(l.file.as_deref(), Some(path.as_path()));
+        assert_eq!(c.server.listen, "10.0.0.5:9000".parse().unwrap());
+        assert_eq!(c.server.request_timeout, Duration::from_secs(45));
+        assert_eq!(c.server.rate_limit.per_second, 7);
+        assert_eq!(
+            c.server.rate_limit.trusted_proxies,
+            vec![
+                "10.1.0.0/16".parse::<IpNet>().unwrap(),
+                "10.2.0.1/32".parse().unwrap()
+            ]
+        );
+        assert_eq!(c.database.max_connections, 9);
+        assert_eq!(c.database.url.expose(), "postgres://file:pw@db/k");
+        assert_eq!(c.jobs.concurrency, 3);
+        assert_eq!(c.jobs.retention, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn reports_every_problem_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            &dir,
+            "bad.toml",
+            r#"
+            bogus = 1
+            [server]
+            listen = "nope"
+            request_timeout = "5 parsecs"
+            [log]
+            format = "xml"
+            "#,
+        );
+        let errs = errors(load_from(
+            Some(&path),
+            &env(&[
+                ("KUBEIFY_JOBS_CONCURRENCY", "0"),
+                ("KUBEIFY_TELEMETRY_METRICS", "maybe"),
+            ]),
+        ));
+        let joined = errs.join("\n");
+        for needle in [
+            "bogus: unknown setting",
+            "server.listen (from config file)",
+            "server.request_timeout",
+            "log.format",
+            "jobs.concurrency (from KUBEIFY_JOBS_CONCURRENCY): must be between 1 and 256",
+            "telemetry.metrics (from KUBEIFY_TELEMETRY_METRICS)",
+            "database: no connection configured",
+        ] {
+            assert!(joined.contains(needle), "missing {needle:?} in:\n{joined}");
+        }
+    }
+
+    #[test]
+    fn missing_explicit_file_is_an_error() {
+        let res = load_from(Some(Path::new("/nonexistent/kubeify.toml")), &env(&[DB]));
+        assert!(matches!(res, Err(ConfigError::File { .. })));
+    }
+
+    #[test]
+    fn public_and_unspecified_binds_need_override() {
+        for addr in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "8.8.8.8:8080",
+            "[2001:db8::1]:80",
+        ] {
+            let errs = errors(load_from(
+                None,
+                &env(&[DB, ("KUBEIFY_SERVER_LISTEN", addr)]),
+            ));
+            assert!(errs[0].contains("allow_public_bind"), "{addr}: {errs:?}");
+            let l = load_from(
+                None,
+                &env(&[
+                    DB,
+                    ("KUBEIFY_SERVER_LISTEN", addr),
+                    ("KUBEIFY_SERVER_ALLOW_PUBLIC_BIND", "true"),
+                ]),
+            )
+            .unwrap();
+            assert!(l.warnings.iter().any(|w| w.contains("SECURITY")), "{addr}");
+        }
+        for addr in [
+            "127.0.0.1:1",
+            "10.1.2.3:1",
+            "192.168.1.1:1",
+            "172.20.0.2:1",
+            "100.100.1.1:1",
+            "[::1]:1",
+            "[fd00::1]:1",
+        ] {
+            let l = load_from(None, &env(&[DB, ("KUBEIFY_SERVER_LISTEN", addr)])).unwrap();
+            assert!(l.warnings.is_empty(), "{addr}");
+        }
+    }
+
+    #[test]
+    fn database_parts_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = write(&dir, "pw", "p@ss:w/rd\n");
+        let l = load_from(
+            None,
+            &env(&[
+                ("KUBEIFY_DATABASE_HOST", "db.internal"),
+                ("KUBEIFY_DATABASE_PASSWORD_FILE", pw.to_str().unwrap()),
+                ("KUBEIFY_DATABASE_SSLMODE", "require"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            l.config.database.url.expose(),
+            "postgres://kubeify:p%40ss%3Aw%2Frd@db.internal:5432/kubeify?sslmode=require"
+        );
+
+        let url_file = write(&dir, "url", "postgres://a:b@c/d\n");
+        let l = load_from(
+            None,
+            &env(&[("KUBEIFY_DATABASE_URL_FILE", url_file.to_str().unwrap())]),
+        )
+        .unwrap();
+        assert_eq!(l.config.database.url.expose(), "postgres://a:b@c/d");
+
+        let errs = errors(load_from(None, &env(&[DB, ("KUBEIFY_DATABASE_HOST", "x")])));
+        assert!(errs[0].contains("database.host"), "{errs:?}");
+
+        let errs = errors(load_from(
+            None,
+            &env(&[("KUBEIFY_DATABASE_URL", "mysql://root:topsecret@x/y")]),
+        ));
+        assert!(!errs.join("").contains("topsecret"));
+    }
+
+    #[test]
+    fn secrets_are_redacted() {
+        let l = load_from(None, &env(&[DB])).unwrap();
+        let dbg = format!("{:?}", l.config);
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(format!("{:?}", Secret::new("x1")).contains("***"));
+    }
+
+    #[test]
+    fn unknown_env_vars_warn() {
+        let l = load_from(
+            None,
+            &env(&[
+                DB,
+                ("KUBEIFY_SERVER_LISTN", "x"),
+                ("KUBEIFY_CONFIG", "/x"),
+                ("KUBEIFY_TEST_PG_TAG", "16"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(l.warnings.len(), 1);
+        assert!(l.warnings[0].contains("KUBEIFY_SERVER_LISTN"));
+    }
+
+    #[test]
+    fn urls_are_validated_and_normalized() {
+        let l = load_from(
+            None,
+            &env(&[
+                DB,
+                (
+                    "KUBEIFY_SERVER_PUBLIC_BASE_URL",
+                    "https://panel.example.com/",
+                ),
+                ("KUBEIFY_TELEMETRY_OTLP_ENDPOINT", "http://otel:4318"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            l.config.server.public_base_url.as_deref(),
+            Some("https://panel.example.com")
+        );
+        assert_eq!(
+            l.config.telemetry.otlp_endpoint.as_deref(),
+            Some("http://otel:4318/v1/traces")
+        );
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "ftp://x")]),
+        ));
+        assert!(errs[0].contains("public_base_url"));
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("30"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("5m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_duration("2h"), Ok(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("7d"), Ok(Duration::from_secs(604_800)));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("1w").is_err());
+        assert!(parse_duration("-1s").is_err());
+    }
+
+    #[test]
+    fn every_key_has_a_unique_env_name_and_reference_row() {
+        let mut seen = std::collections::HashSet::new();
+        for k in KEYS {
+            assert!(seen.insert(k.env_name()), "duplicate {}", k.name);
+        }
+        assert_eq!(reference_markdown().lines().count(), KEYS.len() + 2);
+    }
+}

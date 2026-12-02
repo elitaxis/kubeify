@@ -1,0 +1,28 @@
+//! Kubeify Postgres layer.
+//!
+//! - [`pool`]: [`PgPool`](sqlx::PgPool) construction from explicit config.
+//! - [`migrate`]: embedded migrations, run under an advisory lock.
+//! - [`queue`]: the durable job queue (enqueue, workers, retries, leases,
+//!   cancellation, progress).
+//! - [`leader`]: advisory-lock leader election for singleton work.
+//! - [`lock`]: advisory lock keys shared by the above.
+//! - `testing` (feature `testing`): throwaway databases for integration tests.
+//!
+//! All queries are compile-time checked (`sqlx::query!`). Offline query data
+//! lives in the workspace `.sqlx/` directory; see `docs/migrations.md`.
+
+pub mod error;
+pub mod leader;
+pub mod lock;
+pub mod migrate;
+pub mod pool;
+pub mod queue;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use error::DbError;
+pub use leader::{LeaderConfig, LeaderElection, LeaderHandle, Leadership};
+pub use lock::LockKey;
+pub use migrate::run_migrations;
+pub use pool::{DbConfig, connect};
+pub use sqlx::PgPool;

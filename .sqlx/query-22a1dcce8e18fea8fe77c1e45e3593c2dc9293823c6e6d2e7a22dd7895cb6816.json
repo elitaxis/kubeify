@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET state = 'queued', attempts = 0, run_at = now(), finished_at = NULL,\n                      cancel_requested_at = NULL, cancel_reason = NULL,\n                      progress_percent = NULL, progress_message = NULL, updated_at = now()\n               WHERE id = $1 AND state IN ('failed', 'cancelled')\n               RETURNING kind",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "22a1dcce8e18fea8fe77c1e45e3593c2dc9293823c6e6d2e7a22dd7895cb6816"
+}

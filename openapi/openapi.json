@@ -1,0 +1,844 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Kubeify API",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\n**Phase 0:** there is no authentication yet. Endpoints tagged `jobs` and `dev` are unauthenticated and are only served when `server.dev_endpoints` is enabled; Phase 1 puts them behind authentication.",
+    "contact": {
+      "name": "The Kubeify Authors"
+    },
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/dev/jobs/demo": {
+      "post": {
+        "tags": [
+          "dev"
+        ],
+        "summary": "Enqueues a harmless demo job (development only).",
+        "description": "The job reports progress `steps` times, `step_ms` apart, then succeeds\n(or fails permanently with `fail: true`). Returns `202` with a\n`Location` header pointing at the job.",
+        "operationId": "enqueueDemoJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DemoJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Enqueued (or deduplicated by idempotency key).",
+            "headers": {
+              "location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "URL of the job"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnqueueResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input; see `errors`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Liveness: the process is up and serving HTTP. Cheap; no dependencies.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "The process is alive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Fetches a job.",
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such job.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed job ID.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}/cancel": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Requests cancellation of a job.",
+        "description": "Queued jobs are cancelled immediately (`200`, `cancelled`). Running jobs\nare asked to stop and end `cancelled` once their handler observes it\n(`202`, `requested`). Cancelling an already cancelled job is a no-op\n(`200`); a job that already succeeded or failed yields `409`.",
+        "operationId": "cancelJob",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job is cancelled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Cancellation was requested from the running handler.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such job.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job already finished.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}/events": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Streams a job's state and progress over a WebSocket.",
+        "description": "Messages are JSON `JobStreamMessage` objects (see that schema). Closes\nafter the job reaches a terminal state.",
+        "operationId": "jobEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket protocol; messages are `JobStreamMessage` JSON text frames."
+          },
+          "404": {
+            "description": "No such job.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed job ID.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "This OpenAPI document.",
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 document of this API.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ready": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Readiness: the database is reachable and fully migrated, and the\ninstance is not shutting down. Use for load-balancer health checks.",
+        "operationId": "ready",
+        "responses": {
+          "200": {
+            "description": "Ready to serve traffic.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready. The `checks` extension member lists each check.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/version": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Version and build information.",
+        "operationId": "version",
+        "responses": {
+          "200": {
+            "description": "Build information.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CancelResponse": {
+        "type": "object",
+        "description": "Response of `POST /jobs/{id}/cancel`.",
+        "required": [
+          "result",
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/Job",
+            "description": "The job after the request."
+          },
+          "result": {
+            "$ref": "#/components/schemas/CancelResult",
+            "description": "What happened."
+          }
+        }
+      },
+      "CancelResult": {
+        "type": "string",
+        "description": "Result of a cancellation request.",
+        "enum": [
+          "cancelled",
+          "requested"
+        ]
+      },
+      "CheckStatus": {
+        "type": "string",
+        "description": "Outcome of one readiness check.",
+        "enum": [
+          "ok",
+          "failing",
+          "skipped"
+        ]
+      },
+      "DemoJobRequest": {
+        "type": "object",
+        "description": "Request to enqueue a demo job.",
+        "properties": {
+          "fail": {
+            "type": "boolean",
+            "description": "Fail permanently after the last step."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deduplicates enqueues (1–256 characters)."
+          },
+          "step_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delay per step in milliseconds (0–60000).",
+            "default": 200,
+            "maximum": 60000,
+            "minimum": 0
+          },
+          "steps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of progress steps (1–1000).",
+            "default": 5,
+            "maximum": 1000,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "EnqueueResponse": {
+        "type": "object",
+        "description": "Response of an enqueue.",
+        "required": [
+          "id",
+          "duplicate"
+        ],
+        "properties": {
+          "duplicate": {
+            "type": "boolean",
+            "description": "Whether the idempotency key matched an existing job."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The job ID (new, or existing for a duplicate idempotency key)."
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "Stable machine-readable error code.",
+        "enum": [
+          "invalid_input",
+          "not_found",
+          "already_exists",
+          "conflict",
+          "unauthenticated",
+          "permission_denied",
+          "policy_violation",
+          "precondition_failed",
+          "rate_limited",
+          "cancelled",
+          "timeout",
+          "unavailable",
+          "internal"
+        ]
+      },
+      "FieldError": {
+        "type": "object",
+        "description": "OpenAPI schema of [`FieldError`].",
+        "required": [
+          "field",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable machine code of the failure."
+          },
+          "field": {
+            "type": "string",
+            "description": "Path of the offending field (e.g. `steps`, `domains/0`)."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable explanation."
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "description": "Liveness response.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `ok`.",
+            "example": "ok"
+          }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "description": "A job as returned by the API (payload and worker internals omitted).",
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "attempts",
+          "max_attempts",
+          "priority",
+          "run_at",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Times the job has been claimed."
+          },
+          "cancel_requested_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When cancellation was requested."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the job reached a terminal state."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Job ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Job kind (e.g. `dev.demo`)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Error of the last failed attempt."
+          },
+          "max_attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempt budget."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Higher runs first."
+          },
+          "progress_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last reported progress message."
+          },
+          "progress_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Last reported progress (0–100)."
+          },
+          "run_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Not claimable before this time."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the current/last attempt started."
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState",
+            "description": "Current state."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last update."
+          }
+        }
+      },
+      "JobState": {
+        "type": "string",
+        "description": "Lifecycle state of a job.",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "JobStreamMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The full current job.",
+            "required": [
+              "job",
+              "type"
+            ],
+            "properties": {
+              "job": {
+                "$ref": "#/components/schemas/Job",
+                "description": "The job."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "snapshot"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The job entered a new state.",
+            "required": [
+              "job_id",
+              "kind",
+              "state",
+              "attempt",
+              "type"
+            ],
+            "properties": {
+              "attempt": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Attempt counter after the transition."
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Error that caused the transition, if any."
+              },
+              "job_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Job ID."
+              },
+              "kind": {
+                "type": "string",
+                "description": "Job kind."
+              },
+              "state": {
+                "$ref": "#/components/schemas/JobState",
+                "description": "New state."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "state"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Progress reported by the handler.",
+            "required": [
+              "job_id",
+              "kind",
+              "message",
+              "type"
+            ],
+            "properties": {
+              "job_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Job ID."
+              },
+              "kind": {
+                "type": "string",
+                "description": "Job kind."
+              },
+              "message": {
+                "type": "string",
+                "description": "Status message."
+              },
+              "percent": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "0–100, if known.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "progress"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A message on the job event WebSocket (server → client, JSON text frames).\n\nThe first message is always a `snapshot`. `state` and `progress` follow\nas they happen; another `snapshot` is sent whenever the server re-reads\nthe job (after missed events). After a terminal `state` (or a terminal\nsnapshot) the server closes with code 1000; on shutdown with 1001."
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details (wire format).",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode",
+                "description": "Stable machine-readable error code. Absent for plain HTTP errors\n(e.g. 405, 413) that have no domain code."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Explanation specific to this occurrence. Safe to show to users."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "description": "Field-level validation failures (for `invalid_input`)."
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request path this problem occurred on."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Correlation ID of the request (matches the `x-request-id` header)."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status code.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Short, generic summary of the problem type."
+          },
+          "type": {
+            "type": "string",
+            "description": "URI identifying the problem type (`https://kubeify.dev/problems/{code}`,\nor `about:blank` for plain HTTP errors)."
+          }
+        }
+      },
+      "ReadyChecks": {
+        "type": "object",
+        "description": "Readiness checks.",
+        "required": [
+          "database",
+          "migrations"
+        ],
+        "properties": {
+          "database": {
+            "$ref": "#/components/schemas/CheckStatus",
+            "description": "Postgres answers queries."
+          },
+          "migrations": {
+            "$ref": "#/components/schemas/CheckStatus",
+            "description": "Every migration known to this binary is applied."
+          }
+        }
+      },
+      "ReadyResponse": {
+        "type": "object",
+        "description": "Readiness response.",
+        "required": [
+          "status",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "$ref": "#/components/schemas/ReadyChecks",
+            "description": "Individual checks."
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `ready` on success.",
+            "example": "ready"
+          }
+        }
+      },
+      "VersionResponse": {
+        "type": "object",
+        "description": "Build information.",
+        "required": [
+          "version",
+          "git_commit",
+          "build_date",
+          "api_version"
+        ],
+        "properties": {
+          "api_version": {
+            "type": "string",
+            "description": "API major version.",
+            "example": "v1"
+          },
+          "build_date": {
+            "type": "string",
+            "description": "Build date (RFC 3339; the commit date for reproducible builds), or `unknown`."
+          },
+          "git_commit": {
+            "type": "string",
+            "description": "Git commit the binary was built from, or `unknown`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Semantic version of the server.",
+            "example": "0.1.0"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "system",
+      "description": "Health, readiness, version and API metadata."
+    },
+    {
+      "name": "jobs",
+      "description": "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"
+    },
+    {
+      "name": "dev",
+      "description": "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"
+    }
+  ]
+}

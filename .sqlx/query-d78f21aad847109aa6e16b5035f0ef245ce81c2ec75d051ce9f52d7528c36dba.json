@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id AS \"id: JobId\"\n               FROM jobs j\n               JOIN unnest($1::uuid[], $2::uuid[]) AS r(id, lease_id)\n                 ON j.id = r.id AND j.lease_id = r.lease_id\n               WHERE j.state = 'running' AND j.cancel_requested_at IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: JobId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d78f21aad847109aa6e16b5035f0ef245ce81c2ec75d051ce9f52d7528c36dba"
+}

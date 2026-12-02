@@ -1,0 +1,563 @@
+//! Job workers.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use kubeify_core::JobId;
+use sqlx::postgres::PgListener;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use super::handler::{CancelReason, ContextInner, JobContext, JobError, JobRegistry};
+use super::{Backoff, CHANNEL_AVAILABLE, CHANNEL_CANCEL, ClaimedJob, Finish, JobQueue};
+use crate::DbError;
+
+/// Worker settings.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// Name recorded in `jobs.locked_by` (e.g. `"{hostname}/{instance-id}"`).
+    pub name: String,
+    /// Maximum jobs run concurrently by this worker.
+    pub concurrency: usize,
+    /// Fallback polling interval when no notification arrives.
+    pub poll_interval: Duration,
+    /// Lease length; a job whose worker stops heartbeating for this long is
+    /// recovered by other workers.
+    pub lease_duration: Duration,
+    /// Heartbeat period. Must be well below `lease_duration`.
+    pub heartbeat_interval: Duration,
+    /// How often this worker looks for expired leases.
+    pub reap_interval: Duration,
+    /// Retry backoff policy.
+    pub backoff: Backoff,
+    /// On shutdown, how long running handlers may keep running before their
+    /// tokens are cancelled (with [`CancelReason::Shutdown`]).
+    pub shutdown_grace: Duration,
+    /// After cancelling, how long to wait for handlers to return before
+    /// aborting them and releasing their jobs.
+    pub cancel_grace: Duration,
+}
+
+impl WorkerConfig {
+    /// Defaults with the given worker name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            concurrency: 4,
+            poll_interval: Duration::from_secs(5),
+            lease_duration: Duration::from_secs(60),
+            heartbeat_interval: Duration::from_secs(15),
+            reap_interval: Duration::from_secs(15),
+            backoff: Backoff::default(),
+            shutdown_grace: Duration::from_secs(30),
+            cancel_grace: Duration::from_secs(10),
+        }
+    }
+
+    fn validate(&self) -> Result<(), DbError> {
+        let err = |m: &str| Err(DbError::Config(m.to_owned()));
+        if self.name.is_empty() {
+            return err("worker name must not be empty");
+        }
+        if self.concurrency == 0 {
+            return err("worker concurrency must be at least 1");
+        }
+        if self.poll_interval.is_zero() || self.reap_interval.is_zero() {
+            return err("poll and reap intervals must be positive");
+        }
+        if self.heartbeat_interval.is_zero() || self.heartbeat_interval * 2 > self.lease_duration {
+            return err("heartbeat_interval must be positive and at most half of lease_duration");
+        }
+        Ok(())
+    }
+}
+
+/// Executes jobs from a [`JobQueue`] using a [`JobRegistry`].
+#[derive(Debug)]
+pub struct Worker {
+    queue: JobQueue,
+    registry: Arc<JobRegistry>,
+    config: WorkerConfig,
+}
+
+/// Running worker. Dropping it does **not** stop the worker; call
+/// [`WorkerHandle::shutdown`].
+#[derive(Debug)]
+pub struct WorkerHandle {
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl WorkerHandle {
+    /// Stops claiming, lets running jobs finish within the grace periods,
+    /// releases the rest back to the queue, and waits for the worker to exit.
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        if let Err(e) = self.task.await {
+            tracing::error!(error = %e, "job worker task failed");
+        }
+    }
+
+    /// The token that triggers shutdown (e.g. to tie it to a server-wide one).
+    #[must_use]
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Aborts the worker immediately without releasing jobs, as if the
+    /// process crashed. Leases expire and other workers recover the jobs.
+    pub fn abort(self) {
+        self.task.abort();
+    }
+}
+
+type InFlight = Arc<Mutex<HashMap<JobId, Arc<ContextInner>>>>;
+
+/// Aborts the wrapped task when dropped, so helper tasks never outlive the
+/// worker task that owns them (e.g. when it is aborted).
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Worker {
+    /// Creates a worker. Fails on invalid config or an empty registry.
+    pub fn new(
+        queue: JobQueue,
+        registry: JobRegistry,
+        config: WorkerConfig,
+    ) -> Result<Self, DbError> {
+        config.validate()?;
+        if registry.kinds().is_empty() {
+            return Err(DbError::Config("job registry has no handlers".to_owned()));
+        }
+        Ok(Self {
+            queue,
+            registry: Arc::new(registry),
+            config,
+        })
+    }
+
+    /// Starts the worker on the current Tokio runtime.
+    pub fn spawn(self) -> WorkerHandle {
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(self.run(shutdown.clone()));
+        WorkerHandle { shutdown, task }
+    }
+
+    async fn run(self, shutdown: CancellationToken) {
+        let kinds = self.registry.kinds();
+        let inflight: InFlight = Arc::default();
+        let wake = Arc::new(Notify::new());
+        let sem = Arc::new(Semaphore::new(self.config.concurrency));
+        let listener_stop = CancellationToken::new();
+        let listening = CancellationToken::new();
+        let mut listener = AbortOnDrop(tokio::spawn(listen(
+            self.queue.clone(),
+            self.registry.clone(),
+            inflight.clone(),
+            wake.clone(),
+            listening.clone(),
+            listener_stop.clone(),
+        )));
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        let mut last_reap: Option<Instant> = None;
+        let mut db_errors: u32 = 0;
+        tracing::info!(worker = %self.config.name, ?kinds, concurrency = self.config.concurrency, "job worker started");
+
+        // Don't claim before cancellation notifications can be received, so
+        // a cancel issued right after a claim is never missed. If the
+        // listener can't connect, fall back to polling + heartbeats.
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = listening.cancelled() => {}
+            () = tokio::time::sleep(LISTENER_STARTUP_WAIT) => {
+                tracing::warn!("job listener not ready; claiming with polling only");
+            }
+        }
+
+        while !shutdown.is_cancelled() {
+            while tasks.try_join_next().is_some() {}
+
+            if last_reap.is_none_or(|t| t.elapsed() >= self.config.reap_interval) {
+                last_reap = Some(Instant::now());
+                if let Err(e) = self.queue.reap_expired().await {
+                    tracing::warn!(error = %e, "reaping expired job leases failed");
+                }
+            }
+
+            let free = sem.available_permits();
+            let mut claimed_any = false;
+            if free > 0 {
+                match self
+                    .queue
+                    .claim(&kinds, free, &self.config.name, self.config.lease_duration)
+                    .await
+                {
+                    Ok(jobs) => {
+                        db_errors = 0;
+                        claimed_any = !jobs.is_empty();
+                        for job in jobs {
+                            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                                // Cannot happen (we claimed at most `free`), but never drop a
+                                // claimed job: give it back.
+                                let _ = self.queue.finish(&job, Finish::Release).await;
+                                continue;
+                            };
+                            let ctx = Arc::new(ContextInner {
+                                id: job.id,
+                                kind: job.kind.clone(),
+                                attempt: u32::try_from(job.attempts).unwrap_or(0),
+                                max_attempts: u32::try_from(job.max_attempts).unwrap_or(1),
+                                lease_id: job.lease_id,
+                                token: CancellationToken::new(),
+                                reason: OnceLock::new(),
+                                queue: self.queue.clone(),
+                            });
+                            lock(&inflight).insert(job.id, ctx.clone());
+                            let exec = Execution {
+                                queue: self.queue.clone(),
+                                registry: self.registry.clone(),
+                                config: self.config.clone(),
+                                inflight: inflight.clone(),
+                            };
+                            let span = tracing::info_span!(
+                                "job",
+                                job_id = %job.id,
+                                kind = %job.kind,
+                                attempt = job.attempts
+                            );
+                            tasks.spawn(
+                                async move {
+                                    exec.run(job, ctx).await;
+                                    drop(permit);
+                                }
+                                .instrument(span),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        db_errors = db_errors.saturating_add(1);
+                        tracing::warn!(error = %e, "claiming jobs failed");
+                    }
+                }
+            }
+            if claimed_any {
+                continue;
+            }
+
+            let idle = if db_errors > 0 {
+                (self.config.poll_interval * db_errors.min(6)).min(Duration::from_secs(30))
+            } else {
+                self.config.poll_interval
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = wake.notified() => {}
+                () = tokio::time::sleep(idle) => {}
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+
+        self.drain(&mut tasks, &inflight).await;
+        listener_stop.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut listener.0).await;
+        tracing::info!(worker = %self.config.name, "job worker stopped");
+    }
+
+    async fn drain(&self, tasks: &mut JoinSet<()>, inflight: &InFlight) {
+        if tasks.is_empty() {
+            return;
+        }
+        tracing::info!(running = tasks.len(), "waiting for running jobs to finish");
+        let all = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(self.config.shutdown_grace, all)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let running: Vec<Arc<ContextInner>> = lock(inflight).values().cloned().collect();
+        tracing::warn!(
+            running = running.len(),
+            "shutdown grace elapsed; cancelling running jobs"
+        );
+        for ctx in &running {
+            ctx.cancel(CancelReason::Shutdown);
+        }
+        let all = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(self.config.cancel_grace, all)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let leftover: Vec<Arc<ContextInner>> = lock(inflight).drain().map(|(_, c)| c).collect();
+        for ctx in leftover {
+            let job = ClaimedJob {
+                id: ctx.id,
+                kind: ctx.kind.clone(),
+                payload: serde_json::Value::Null,
+                attempts: 0,
+                max_attempts: 0,
+                lease_id: ctx.lease_id,
+            };
+            match self.queue.finish(&job, Finish::Release).await {
+                Ok(_) => {
+                    tracing::warn!(job_id = %ctx.id, "aborted unresponsive job and released it")
+                }
+                Err(e) => {
+                    tracing::error!(job_id = %ctx.id, error = %e, "failed to release job; its lease will expire")
+                }
+            }
+        }
+    }
+}
+
+/// Upper bound on how long a starting worker waits for its LISTEN connection
+/// before it starts claiming anyway (relying on polling and heartbeats).
+const LISTENER_STARTUP_WAIT: Duration = Duration::from_secs(10);
+
+/// Listens for wake-ups and cancellation requests.
+///
+/// Notifications are transient: anything sent while the LISTEN connection is
+/// not established (before the first connect, or while it reconnects after
+/// e.g. a reset connection) is lost. So after every (re)connect — once
+/// `LISTEN` is active again — this re-checks the database for cancellations
+/// of in-flight jobs and wakes the claim loop ([`resync`]). Heartbeats remain
+/// the last-resort fallback.
+///
+/// `listening` is cancelled (as a one-shot "ready" signal) after the first
+/// successful connect and resync.
+async fn listen(
+    queue: JobQueue,
+    registry: Arc<JobRegistry>,
+    inflight: InFlight,
+    wake: Arc<Notify>,
+    listening: CancellationToken,
+    stop: CancellationToken,
+) {
+    loop {
+        let Some(mut listener) = connect_listener(queue.pool(), &stop).await else {
+            return;
+        };
+        resync(&queue, &inflight, &wake).await;
+        listening.cancel();
+        loop {
+            // `try_recv` (unlike `recv`) reports a transparent reconnect as
+            // `Ok(None)`, so we know notifications may have been missed.
+            let n = tokio::select! {
+                () = stop.cancelled() => return,
+                n = listener.try_recv() => n,
+            };
+            match n {
+                Ok(Some(n)) if n.channel() == CHANNEL_AVAILABLE => {
+                    if n.payload().is_empty() || registry.contains(n.payload()) {
+                        wake.notify_one();
+                    }
+                }
+                Ok(Some(n)) if n.channel() == CHANNEL_CANCEL => {
+                    if let Ok(id) = n.payload().parse::<JobId>()
+                        && let Some(ctx) = lock(&inflight).get(&id)
+                    {
+                        tracing::info!(job_id = %id, "cancellation requested");
+                        ctx.cancel(CancelReason::Requested);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::warn!("job listener connection was lost and re-established");
+                    resync(&queue, &inflight, &wake).await;
+                }
+                Err(e) => {
+                    // Start over with a fresh listener (and resync once it is up).
+                    tracing::warn!(error = %e, "job listener error; reconnecting");
+                    drop(listener);
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Connects a listener and subscribes to the queue channels, retrying until
+/// it succeeds or `stop` fires (`None`).
+async fn connect_listener(pool: &sqlx::PgPool, stop: &CancellationToken) -> Option<PgListener> {
+    loop {
+        let attempt = async {
+            let mut l = PgListener::connect_with(pool).await?;
+            l.listen_all([CHANNEL_AVAILABLE, CHANNEL_CANCEL]).await?;
+            Ok::<_, sqlx::Error>(l)
+        };
+        tokio::select! {
+            () = stop.cancelled() => return None,
+            res = attempt => match res {
+                Ok(l) => return Some(l),
+                Err(e) => {
+                    tracing::warn!(error = %e, "job listener connect failed; relying on polling");
+                    tokio::select! {
+                        () = stop.cancelled() => return None,
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Catches up on notifications that may have been missed while the listener
+/// was not connected: trips the token of every in-flight job whose
+/// cancellation was requested, and wakes the claim loop.
+async fn resync(queue: &JobQueue, inflight: &InFlight, wake: &Notify) {
+    wake.notify_one();
+    let running: Vec<(JobId, uuid::Uuid)> = lock(inflight)
+        .values()
+        .map(|c| (c.id, c.lease_id))
+        .collect();
+    if running.is_empty() {
+        return;
+    }
+    match queue.cancel_requested(&running).await {
+        Ok(ids) => {
+            for id in ids {
+                let ctx = lock(inflight).get(&id).cloned();
+                if let Some(ctx) = ctx
+                    && !ctx.token.is_cancelled()
+                {
+                    tracing::info!(job_id = %id, "cancellation requested (observed on listener resync)");
+                    ctx.cancel(CancelReason::Requested);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "re-checking job cancellations failed; heartbeats will catch up");
+        }
+    }
+}
+
+struct Execution {
+    queue: JobQueue,
+    registry: Arc<JobRegistry>,
+    config: WorkerConfig,
+    inflight: InFlight,
+}
+
+impl Execution {
+    async fn run(self, job: ClaimedJob, ctx: Arc<ContextInner>) {
+        let heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
+            self.queue.clone(),
+            ctx.clone(),
+            self.config.heartbeat_interval,
+            self.config.lease_duration,
+        )));
+
+        let result = match self.registry.get(&job.kind) {
+            Some(handler) => {
+                let fut = handler.call(job.payload.clone(), JobContext { inner: ctx.clone() });
+                // Run in its own task so a panicking handler fails the attempt
+                // instead of taking the worker down.
+                let mut handler_task = AbortOnDrop(tokio::spawn(fut));
+                match (&mut handler_task.0).await {
+                    Ok(r) => r,
+                    Err(e) if e.is_panic() => Err(JobError::retryable("job handler panicked")),
+                    Err(_) => Err(JobError::retryable("job handler task was aborted")),
+                }
+            }
+            None => Err(JobError::permanent(format!(
+                "no handler for job kind '{}'",
+                job.kind
+            ))),
+        };
+        drop(heartbeat);
+        lock(&self.inflight).remove(&job.id);
+
+        let reason = ctx.reason.get().copied();
+        let finish = match (result, reason) {
+            (_, Some(CancelReason::LeaseLost)) => {
+                tracing::warn!(job_id = %job.id, "lease lost; discarding result");
+                return;
+            }
+            (Ok(()), _) => Finish::Succeeded,
+            (Err(_), Some(CancelReason::Shutdown)) => Finish::Release,
+            (Err(e), Some(CancelReason::Requested)) => Finish::Cancelled(match e {
+                JobError::Cancelled => None,
+                other => Some(other.to_string()),
+            }),
+            (Err(JobError::Cancelled), None) => Finish::Cancelled(None),
+            (Err(JobError::Permanent { message }), None) => Finish::Failed(message),
+            (
+                Err(JobError::Retryable {
+                    message,
+                    retry_after,
+                }),
+                None,
+            ) => {
+                if job.attempts >= job.max_attempts {
+                    Finish::Failed(format!(
+                        "{message} (gave up after {} attempts)",
+                        job.attempts
+                    ))
+                } else {
+                    let attempt = u32::try_from(job.attempts).unwrap_or(1);
+                    Finish::Retry {
+                        error: message,
+                        delay: retry_after.unwrap_or_else(|| self.config.backoff.delay(attempt)),
+                    }
+                }
+            }
+        };
+        let label = match &finish {
+            Finish::Succeeded => "succeeded",
+            Finish::Failed(_) => "failed",
+            Finish::Cancelled(_) => "cancelled",
+            Finish::Retry { .. } => "retry scheduled",
+            Finish::Release => "released",
+        };
+        match self.queue.finish(&job, finish).await {
+            Ok(true) => {
+                tracing::info!(job_id = %job.id, kind = %job.kind, outcome = label, "job finished")
+            }
+            Ok(false) => {
+                tracing::warn!(job_id = %job.id, "job lease lost before completion was recorded")
+            }
+            Err(e) => {
+                tracing::error!(job_id = %job.id, error = %e, "recording job outcome failed; lease will expire and the job will be retried")
+            }
+        }
+    }
+}
+
+async fn heartbeat_loop(queue: JobQueue, ctx: Arc<ContextInner>, every: Duration, lease: Duration) {
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        match queue.heartbeat(ctx.id, ctx.lease_id, lease).await {
+            Ok(Some(true)) => ctx.cancel(CancelReason::Requested),
+            Ok(Some(false)) => {}
+            Ok(None) => {
+                ctx.cancel(CancelReason::LeaseLost);
+                return;
+            }
+            Err(e) => tracing::warn!(job_id = %ctx.id, error = %e, "job heartbeat failed"),
+        }
+    }
+}

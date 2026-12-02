@@ -1,0 +1,74 @@
+# kubeify-server: static musl binary on distroless/static, non-root (uid 65532).
+#
+# Where the binary comes from (build arg BIN_SOURCE):
+#   build     (default) compile from source inside this build. Local/dev use.
+#   prebuilt  copy <arch>/kubeify-server from the named build context "dist".
+#             The release workflow uses this so the image carries exactly the
+#             same bytes as the signed release binary.
+#
+#   docker buildx build -f deploy/docker/server.Dockerfile -t kubeify-server:dev .
+#   docker buildx build -f deploy/docker/server.Dockerfile \
+#     --build-arg BIN_SOURCE=prebuilt --build-context dist=dist/docker \
+#     --platform linux/amd64,linux/arm64 .
+#
+# Base images are pinned by digest (Docker Hub images through mirror.gcr.io:
+# same digests, no anonymous pull rate limits). Bump tag and digest together
+# (`docker buildx imagetools inspect <image>:<tag>`); Dependabot proposes
+# updates for the gcr.io base.
+
+ARG BIN_SOURCE=build
+
+# --- from source (native build for the target platform) ---------------------
+FROM mirror.gcr.io/library/rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+# The image's toolchain is the pinned one; skip rust-toolchain.toml's extra
+# components/targets (not needed to build).
+ENV RUSTUP_TOOLCHAIN=1.100.0 \
+    CARGO_TERM_COLOR=never \
+    SQLX_OFFLINE=true
+COPY . .
+ARG SOURCE_DATE_EPOCH=0
+ARG KUBEIFY_GIT_COMMIT=unknown
+RUN --mount=type=cache,id=kubeify-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=kubeify-server-target,target=/src/target,sharing=locked \
+    RUSTFLAGS="--remap-path-prefix=/src=/kubeify --remap-path-prefix=/usr/local/cargo=/cargo" \
+    cargo build --release --locked -p kubeify-server \
+ && mkdir -p /out \
+ && cp target/release/kubeify-server /out/kubeify-server
+
+# --- prebuilt release binary ---------------------------------------------------
+FROM scratch AS prebuilt
+ARG TARGETARCH
+COPY --from=dist ${TARGETARCH}/kubeify-server /out/kubeify-server
+
+FROM ${BIN_SOURCE} AS bin
+
+# --- runtime -------------------------------------------------------------------
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime-base
+
+FROM runtime-base
+ARG VERSION=dev
+ARG KUBEIFY_GIT_COMMIT=unknown
+LABEL org.opencontainers.image.title="kubeify-server" \
+      org.opencontainers.image.description="Kubeify control plane" \
+      org.opencontainers.image.source="https://github.com/elitaxis/kubeify" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${KUBEIFY_GIT_COMMIT}"
+COPY --from=bin --chmod=0755 /out/kubeify-server /usr/local/bin/kubeify-server
+# Writable data dir owned by the runtime user (named volumes inherit it).
+COPY --from=runtime-base --chown=65532:65532 /home/nonroot /var/lib/kubeify
+USER 65532:65532
+EXPOSE 8080
+# The API binds 127.0.0.1 by default; runners (the kubeify installer, the dev
+# compose file) set KUBEIFY_SERVER_LISTEN for the isolated container network.
+# `kubeify-server healthcheck` probes GET /readyz on that same address (from
+# the same config/env as `serve`; 0.0.0.0 is probed on 127.0.0.1) and exits
+# 0/1 silently-on-success, so no shell or curl is needed in distroless. The
+# start period covers first-boot migrations. The installer sets an equivalent
+# check explicitly and still verifies /api/v1/ready through Traefik at the end.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=240s --retries=3 \
+    CMD ["/usr/local/bin/kubeify-server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/kubeify-server"]
+CMD ["serve"]

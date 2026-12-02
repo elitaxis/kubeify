@@ -1,0 +1,155 @@
+//! Persisted install state: `/etc/kubeify/install.json` (mode 0600, root).
+//!
+//! Written with `status = installing` before the host is changed and updated
+//! to `installed` (or `failed` plus the failed step) at the end, so an
+//! interrupted install is always visible to `kubeify status` and the next
+//! `kubeify install` (which repairs it).
+
+use std::net::IpAddr;
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::error::{Error, Result};
+use crate::host::{self, FileWriter};
+use crate::stack::Layout;
+use crate::tls::CertInfo;
+
+/// Current state schema.
+pub const STATE_SCHEMA: u32 = 1;
+
+/// Where an install stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Changes in progress (or interrupted).
+    Installing,
+    /// Last install/repair/upgrade completed.
+    Installed,
+    /// Last run failed.
+    Failed,
+}
+
+/// Contents of `install.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallState {
+    /// Schema version.
+    pub schema: u32,
+    /// Status of the last run.
+    pub status: Status,
+    /// Step that failed (when `status = failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<String>,
+    /// Error message of the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Installed (or being installed) version.
+    pub version: Version,
+    /// Version that was fully installed before this run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<Version>,
+    /// Name prefix of Docker objects.
+    pub prefix: String,
+    /// Bootstrap port.
+    pub port: u16,
+    /// Address the port is published on.
+    pub bind: IpAddr,
+    /// Host name or address in the dashboard URL.
+    pub host: String,
+    /// Extra certificate names.
+    #[serde(default)]
+    pub extra_sans: Vec<String>,
+    /// Registry mirror, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    /// Release download base.
+    pub download_url: String,
+    /// Dashboard URL.
+    pub dashboard_url: String,
+    /// Bootstrap certificate metadata.
+    pub tls: Option<CertInfo>,
+    /// Major version of the bundled Postgres data directory.
+    pub postgres_major: u64,
+    /// First install time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub installed_at: OffsetDateTime,
+    /// Last change.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Loads the state if present.
+pub fn load(layout: &Layout) -> Result<Option<InstallState>> {
+    let path = layout.state_file();
+    match host::read_optional(&path)? {
+        None => Ok(None),
+        Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            Error::Invalid(format!(
+                "{} is unreadable ({e}); fix or remove it, then run the installer again",
+                path.display()
+            ))
+        }),
+    }
+}
+
+/// Saves the state atomically (0600).
+pub fn save(writer: &FileWriter, layout: &Layout, state: &InstallState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| Error::Invalid(format!("cannot serialize install state: {e}")))?;
+    writer.write(&layout.state_file(), &bytes, 0o600, Some((0, 0)))
+}
+
+/// Major version from a Postgres image tag like `16.9-alpine`.
+#[must_use]
+pub fn postgres_major(tag: &str) -> Option<u64> {
+    tag.split(['.', '-']).next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Ownership;
+
+    #[test]
+    fn roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        assert!(load(&layout).unwrap().is_none());
+        let now = OffsetDateTime::now_utc();
+        let s = InstallState {
+            schema: STATE_SCHEMA,
+            status: Status::Installed,
+            failed_step: None,
+            error: None,
+            version: "1.0.0".parse().unwrap(),
+            previous_version: None,
+            prefix: "kubeify".into(),
+            port: 8443,
+            bind: "0.0.0.0".parse().unwrap(),
+            host: "203.0.113.7".into(),
+            extra_sans: vec![],
+            registry: None,
+            download_url: "https://example".into(),
+            dashboard_url: "https://203.0.113.7:8443".into(),
+            tls: None,
+            postgres_major: 16,
+            installed_at: now,
+            updated_at: now,
+        };
+        let w = FileWriter {
+            ownership: Ownership::Relaxed,
+        };
+        save(&w, &layout, &s).unwrap();
+        assert_eq!(load(&layout).unwrap(), Some(s));
+        std::fs::write(layout.state_file(), b"{").unwrap();
+        assert!(load(&layout).is_err());
+    }
+
+    #[test]
+    fn parses_postgres_major() {
+        assert_eq!(postgres_major("16.9-alpine"), Some(16));
+        assert_eq!(postgres_major("17-alpine"), Some(17));
+        assert_eq!(postgres_major("latest"), None);
+    }
+}

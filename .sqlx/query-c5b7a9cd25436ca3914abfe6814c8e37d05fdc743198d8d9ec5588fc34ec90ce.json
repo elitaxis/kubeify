@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH next AS (\n                   SELECT id FROM jobs\n                   WHERE state = 'queued' AND run_at <= now() AND kind = ANY($1)\n                   ORDER BY priority DESC, run_at, id\n                   LIMIT $2\n                   FOR UPDATE SKIP LOCKED\n               )\n               UPDATE jobs AS j\n               SET state = 'running',\n                   attempts = j.attempts + 1,\n                   lease_id = gen_random_uuid(),\n                   locked_by = $3,\n                   lease_expires_at = now() + make_interval(secs => $4),\n                   heartbeat_at = now(),\n                   started_at = COALESCE(j.started_at, now()),\n                   progress_percent = NULL,\n                   progress_message = NULL,\n                   updated_at = now()\n               FROM next\n               WHERE j.id = next.id\n               RETURNING j.id AS \"id: JobId\", j.kind, j.payload, j.attempts, j.max_attempts,\n                         j.lease_id AS \"lease_id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: JobId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lease_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "lease_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c5b7a9cd25436ca3914abfe6814c8e37d05fdc743198d8d9ec5588fc34ec90ce"
+}

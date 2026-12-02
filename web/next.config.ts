@@ -1,0 +1,54 @@
+import { execFileSync } from "node:child_process"
+
+import type { NextConfig } from "next"
+
+const apiUrl = process.env.KUBEIFY_API_URL ?? "http://127.0.0.1:8080"
+const isDev = process.env.NODE_ENV === "development"
+
+/** Build ID used when neither KUBEIFY_BUILD_ID nor git is available. */
+const DEV_BUILD_ID = "kubeify-dev"
+const BUILD_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+
+/**
+ * Deterministic build ID so the same commit always yields the same `.next`
+ * output (and so reproducible images): `KUBEIFY_BUILD_ID` (set by the image
+ * build / release workflow), else the current git commit, else a fixed value.
+ * Next.js would otherwise generate a random ID per build.
+ */
+function buildId(): string {
+  const fromEnv = process.env.KUBEIFY_BUILD_ID?.trim()
+  if (fromEnv) {
+    if (!BUILD_ID_RE.test(fromEnv)) {
+      throw new Error(`KUBEIFY_BUILD_ID must match ${BUILD_ID_RE} (got "${fromEnv}")`)
+    }
+    return fromEnv
+  }
+  try {
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    }).trim()
+    if (BUILD_ID_RE.test(commit)) return commit
+  } catch {
+    // No git (e.g. inside an image build without .git): fall through.
+  }
+  return DEV_BUILD_ID
+}
+
+const nextConfig: NextConfig = {
+  output: "standalone",
+  poweredByHeader: false,
+  reactStrictMode: true,
+  typedRoutes: true,
+  allowedDevOrigins: ["127.0.0.1", "localhost"],
+  generateBuildId: async () => buildId(),
+  // In production Traefik serves the Rust API on the same origin, so only dev proxies /api.
+  async rewrites() {
+    if (!isDev) return []
+    return [{ source: "/api/:path*", destination: `${apiUrl}/api/:path*` }]
+  },
+}
+
+export default nextConfig

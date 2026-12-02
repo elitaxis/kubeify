@@ -1,0 +1,137 @@
+#!/bin/sh
+# End-to-end test of install.sh and the kubeify installer on a DISPOSABLE host
+# (a CI runner, or a throwaway VM/container with Docker). It really installs
+# Kubeify (/usr/local/bin, /etc/kubeify, /var/log/kubeify, Docker objects),
+# repairs it, uninstalls it keeping data, reinstalls, then purges everything.
+# Never run it on a workstation (decision D3).
+#
+#   KUBEIFY_E2E_DISPOSABLE_HOST=1 deploy/ci/install-e2e.sh <server-image> <web-image> <kubeify-binary>
+#
+# Runs as a normal user with passwordless sudo and Docker access. A local
+# registry on 127.0.0.1:5000 stands in for ghcr.io/Docker Hub (exercising
+# --registry), and a file:// mirror signed with a throwaway minisign key
+# stands in for GitHub Releases (exercising KUBEIFY_DOWNLOAD_URL and the
+# development-build --dev-trust-key path). Needs: docker, curl, jq, openssl,
+# sudo and `cargo xtask` (override with XTASK=/path/to/xtask).
+set -eu
+
+[ "${KUBEIFY_E2E_DISPOSABLE_HOST:-}" = "1" ] || {
+  echo "refusing to run: this installs and removes Kubeify on this machine." >&2
+  echo "Set KUBEIFY_E2E_DISPOSABLE_HOST=1 only on a throwaway host." >&2
+  exit 2
+}
+[ $# -eq 3 ] || { echo "usage: $0 <server-image> <web-image> <kubeify-binary>" >&2; exit 2; }
+SERVER_IMAGE=$1
+WEB_IMAGE=$2
+BIN=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+XTASK=${XTASK:-cargo xtask}
+REG=127.0.0.1:5000
+PORT=${KUBEIFY_E2E_PORT:-8443}
+WORK=$(mktemp -d)
+VERSION=$("$BIN" version | head -n 1 | cut -d ' ' -f 2)
+MIRROR="$WORK/mirror"
+REL="$MIRROR/download/v$VERSION"
+
+say() { printf '\n=== %s\n' "$*"; }
+fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
+cleanup() {
+  sudo /usr/local/bin/kubeify uninstall --yes --purge >/dev/null 2>&1 || true
+  docker rm -f kubeify-e2e-registry >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+say "local registry on $REG"
+docker run -d --name kubeify-e2e-registry -p "$REG:5000" \
+  mirror.gcr.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c >/dev/null
+i=0
+until curl -fsS "http://$REG/v2/" >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -lt 30 ] || fail "registry did not start"
+  sleep 1
+done
+
+push() { # <local-image> <repository path> -> prints digest
+  docker tag "$1" "$REG/$2:e2e"
+  docker push -q "$REG/$2:e2e" >/dev/null
+  docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REG/$2:e2e" \
+    | grep "^$REG/$2@" | head -n 1 | cut -d @ -f 2
+}
+say "push Kubeify images"
+SERVER_DIGEST=$(push "$SERVER_IMAGE" elitaxis/kubeify-server)
+WEB_DIGEST=$(push "$WEB_IMAGE" elitaxis/kubeify-web)
+[ -n "$SERVER_DIGEST" ] && [ -n "$WEB_DIGEST" ] || fail "could not determine pushed digests"
+
+say "mirror pinned third-party images (digests unchanged)"
+for dep in postgres traefik; do
+  repo=$(jq -r ".dependencies.$dep.repository" "$ROOT/deploy/release/release.json")
+  tag=$(jq -r ".dependencies.$dep.tag" "$ROOT/deploy/release/release.json")
+  digest=$(jq -r ".dependencies.$dep.digest" "$ROOT/deploy/release/release.json")
+  path=${repo#docker.io/}
+  docker buildx imagetools create -t "$REG/$path:$tag" "mirror.gcr.io/$path@$digest"
+  got=$(docker buildx imagetools inspect "$REG/$path:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+  [ "$got" = "$digest" ] || fail "$dep digest changed while mirroring ($got != $digest)"
+done
+
+say "signed release mirror for $VERSION"
+mkdir -p "$REL"
+cp "$BIN" "$REL/kubeify-x86_64-unknown-linux-musl"
+cp "$ROOT/deploy/install/install.sh" "$REL/install.sh"
+(cd "$ROOT" && $XTASK keygen --out "$WORK/key" --unencrypted)
+(cd "$ROOT" && $XTASK release-manifest --version "$VERSION" --dist "$REL" --allow-missing \
+  --server-image "ghcr.io/elitaxis/kubeify-server@$SERVER_DIGEST" \
+  --web-image "ghcr.io/elitaxis/kubeify-web@$WEB_DIGEST" --out "$REL/manifest.json")
+(cd "$ROOT" && MINISIGN_SECRET_KEY=$(cat "$WORK/key/minisign.key") \
+  $XTASK sign-manifest --manifest "$REL/manifest.json" --pubkey "$WORK/key/minisign.pub")
+(cd "$REL" && sha256sum kubeify-x86_64-unknown-linux-musl install.sh manifest.json manifest.json.minisig > SHA256SUMS)
+
+ARGS="--yes --registry $REG --dev-trust-key $WORK/key/minisign.pub --host 127.0.0.1 --port $PORT"
+say "fresh install through install.sh"
+# shellcheck disable=SC2086 # ARGS is a list of flags
+sudo env KUBEIFY_DOWNLOAD_URL="file://$MIRROR" KUBEIFY_NO_COSIGN=1 \
+  sh "$ROOT/deploy/install/install.sh" --version "$VERSION" $ARGS | tee "$WORK/install.out"
+grep -q "is running" "$WORK/install.out" || fail "install did not report success"
+
+say "dashboard over HTTPS with the printed fingerprint"
+# shellcheck disable=SC2024 # read as root, write the copy as this user
+sudo cat /etc/kubeify/traefik/certs/bootstrap.crt > "$WORK/ca.pem"
+want=$(openssl x509 -in "$WORK/ca.pem" -noout -fingerprint -sha256 | cut -d = -f 2)
+grep -q "$want" "$WORK/install.out" || fail "printed fingerprint does not match the served certificate ($want)"
+for path in /api/v1/health /api/v1/ready /; do
+  curl -fsS --cacert "$WORK/ca.pem" -o /dev/null -w "%{http_code} $path\n" "https://localhost:$PORT$path" \
+    || fail "GET $path"
+done
+sudo /usr/local/bin/kubeify status || fail "status reports problems"
+sudo stat -c '%a %U %n' /etc/kubeify /etc/kubeify/install.json /etc/kubeify/secrets/postgres/password
+[ "$(sudo stat -c %a /etc/kubeify)" = 700 ] || fail "/etc/kubeify must be 0700"
+published=$(docker ps --filter label=dev.kubeify.instance=kubeify --format '{{.Names}} {{.Ports}}' | grep -c -- '->' || true)
+[ "$published" = 1 ] || fail "only Traefik may publish ports (found $published)"
+
+say "re-run is a no-op"
+# shellcheck disable=SC2086
+sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR" | tee "$WORK/again.out"
+grep -q "up to date" "$WORK/again.out" || fail "second install was not a no-op"
+
+say "repair after a container is removed"
+docker rm -f kubeify-web >/dev/null
+# shellcheck disable=SC2086
+sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
+sudo /usr/local/bin/kubeify status
+
+say "uninstall keeps data; reinstall reuses it"
+sudo /usr/local/bin/kubeify uninstall --yes
+docker volume inspect kubeify-postgres-data >/dev/null || fail "data volume was removed without --purge"
+[ -z "$(docker ps -aq --filter label=dev.kubeify.instance=kubeify)" ] || fail "containers left after uninstall"
+# shellcheck disable=SC2086
+sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
+curl -fsS --cacert "$WORK/ca.pem" "https://localhost:$PORT/api/v1/ready" >/dev/null || fail "not ready after reinstall"
+
+say "purge removes everything Kubeify created"
+sudo /usr/local/bin/kubeify uninstall --yes --purge
+[ -z "$(docker ps -aq --filter label=dev.kubeify.instance=kubeify)" ] || fail "containers left"
+[ -z "$(docker volume ls -q --filter label=dev.kubeify.instance=kubeify)" ] || fail "volumes left"
+[ -z "$(docker network ls -q --filter label=dev.kubeify.instance=kubeify)" ] || fail "networks left"
+sudo test ! -e /etc/kubeify || fail "/etc/kubeify left behind"
+
+say "PASS"

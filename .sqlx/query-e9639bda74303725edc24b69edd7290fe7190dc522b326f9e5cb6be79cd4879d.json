@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET cancel_requested_at = COALESCE(cancel_requested_at, now()),\n                              cancel_reason = COALESCE(cancel_reason, $2), updated_at = now()\n                       WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e9639bda74303725edc24b69edd7290fe7190dc522b326f9e5cb6be79cd4879d"
+}

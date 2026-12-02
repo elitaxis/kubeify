@@ -1,0 +1,378 @@
+//! Release tag checks, manifest generation and minisign signing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use kubeify_cli::manifest::{
+    self, Artifact, Channel, DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, IMAGE_WEB, ImageRef,
+    Manifest, SCHEMA_VERSION,
+};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+
+use crate::{Context, XError, XResult, workspace_root};
+
+/// Committed minisign public key (embedded into release binaries).
+pub(crate) const PUBKEY_PATH: &str = "deploy/release/minisign.pub";
+/// Committed release settings (third-party image pins, compatibility floor).
+pub(crate) const RELEASE_CONFIG: &str = "deploy/release/release.json";
+/// Binaries in every release.
+pub(crate) const BINARIES: [&str; 3] = ["kubeify", "kubeify-server", "kubeify-agent"];
+/// Targets in every release.
+pub(crate) const TARGETS: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+
+/// `deploy/release/release.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseConfig {
+    #[serde(rename = "$comment", default)]
+    _comment: Option<String>,
+    min_compatible_version: Version,
+    dependencies: BTreeMap<String, ImageRef>,
+}
+
+/// Validates a tag and prints `version=`, `channel=`, `prerelease=`.
+pub(crate) fn check(tag: &str) -> XResult<()> {
+    let (version, channel) = parse_tag(tag, env!("CARGO_PKG_VERSION"))?;
+    println!("version={version}");
+    println!("channel={channel}");
+    println!("prerelease={}", channel == Channel::Beta);
+    Ok(())
+}
+
+fn parse_tag(tag: &str, workspace_version: &str) -> XResult<(Version, Channel)> {
+    let raw = tag.strip_prefix('v').ok_or_else(|| {
+        XError(format!(
+            "release tags look like v1.2.3 or v1.2.3-rc.1, got '{tag}'"
+        ))
+    })?;
+    let version = Version::parse(raw).ctx(format!("tag '{tag}' is not semver"))?;
+    if !version.build.is_empty() {
+        return Err(XError(
+            "build metadata (+...) is not allowed in release tags".into(),
+        ));
+    }
+    let pre = version.pre.as_str();
+    if !pre.is_empty() && !["alpha", "beta", "rc"].iter().any(|p| pre.starts_with(p)) {
+        return Err(XError(format!(
+            "pre-release '{pre}' must start with alpha, beta or rc (e.g. v1.2.0-rc.1)"
+        )));
+    }
+    if raw != workspace_version {
+        return Err(XError(format!(
+            "tag {tag} does not match the workspace version {workspace_version} in Cargo.toml; \
+             bump [workspace.package].version, commit, and tag that commit"
+        )));
+    }
+    let channel = Channel::for_version(&version);
+    Ok((version, channel))
+}
+
+/// `cargo xtask release-manifest` arguments.
+#[derive(Debug, Args)]
+pub(crate) struct ManifestArgs {
+    /// Release version [default: workspace version].
+    #[arg(long)]
+    pub(crate) version: Option<Version>,
+    /// Directory with `<binary>-<target>` files.
+    #[arg(long, default_value = "dist")]
+    pub(crate) dist: PathBuf,
+    /// Server image `repository@sha256:...` (multi-arch index digest).
+    #[arg(long)]
+    pub(crate) server_image: String,
+    /// Web image `repository@sha256:...`.
+    #[arg(long)]
+    pub(crate) web_image: String,
+    /// Base URL of the release downloads.
+    #[arg(long, default_value = kubeify_cli::trust::OFFICIAL_DOWNLOAD_URL)]
+    pub(crate) download_base: String,
+    /// Source commit.
+    #[arg(long, env = "GITHUB_SHA", default_value = "unknown")]
+    pub(crate) commit: String,
+    /// Accept missing binaries (local testing only).
+    #[arg(long)]
+    pub(crate) allow_missing: bool,
+    /// Output path.
+    #[arg(long, default_value = "dist/manifest.json")]
+    pub(crate) out: PathBuf,
+}
+
+fn image(arg: &str, tag: &str) -> XResult<ImageRef> {
+    let (repository, digest) = arg
+        .split_once('@')
+        .ok_or_else(|| XError(format!("image must be repository@sha256:..., got '{arg}'")))?;
+    Ok(ImageRef {
+        repository: repository.to_owned(),
+        tag: tag.to_owned(),
+        digest: digest.to_owned(),
+    })
+}
+
+fn release_time() -> XResult<OffsetDateTime> {
+    match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(s) if !s.is_empty() => {
+            let secs: i64 = s.trim().parse().ctx("SOURCE_DATE_EPOCH")?;
+            OffsetDateTime::from_unix_timestamp(secs)
+                .map_err(|_| XError("SOURCE_DATE_EPOCH out of range".into()))
+        }
+        _ => Ok(OffsetDateTime::now_utc()),
+    }
+}
+
+/// Builds the manifest from the dist directory and arguments.
+pub(crate) fn build_manifest(a: &ManifestArgs, config_path: &Path) -> XResult<Manifest> {
+    let version = match &a.version {
+        Some(v) => v.clone(),
+        None => Version::parse(env!("CARGO_PKG_VERSION")).ctx("workspace version")?,
+    };
+    let config: ReleaseConfig =
+        serde_json::from_slice(&fs::read(config_path).ctx(config_path.display())?)
+            .ctx(config_path.display())?;
+    let base = a.download_base.trim_end_matches('/');
+    let mut binaries: BTreeMap<String, BTreeMap<String, Artifact>> = BTreeMap::new();
+    for bin in BINARIES {
+        for target in TARGETS {
+            let file = format!("{bin}-{target}");
+            let path = a.dist.join(&file);
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) if a.allow_missing => continue,
+                Err(e) => return Err(XError(format!("{}: {e}", path.display()))),
+            };
+            binaries.entry(bin.to_owned()).or_default().insert(
+                target.to_owned(),
+                Artifact {
+                    url: format!("{base}/download/v{version}/{file}"),
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    size: bytes.len() as u64,
+                },
+            );
+        }
+    }
+    let tag = version.to_string();
+    let m = Manifest {
+        schema: SCHEMA_VERSION,
+        channel: Channel::for_version(&version),
+        released_at: release_time()?,
+        min_compatible_version: config.min_compatible_version,
+        git_commit: a.commit.clone(),
+        binaries,
+        images: BTreeMap::from([
+            (IMAGE_SERVER.to_owned(), image(&a.server_image, &tag)?),
+            (IMAGE_WEB.to_owned(), image(&a.web_image, &tag)?),
+        ]),
+        dependencies: config.dependencies,
+        version,
+    };
+    for dep in [DEP_POSTGRES, DEP_TRAEFIK] {
+        m.dependency(dep).ctx(config_path.display())?;
+    }
+    m.validate().ctx("generated manifest")?;
+    Ok(m)
+}
+
+/// `cargo xtask release-manifest`.
+pub(crate) fn write_manifest(a: &ManifestArgs) -> XResult<()> {
+    let m = build_manifest(a, &workspace_root().join(RELEASE_CONFIG))?;
+    let mut json = serde_json::to_vec_pretty(&m).ctx("serialize manifest")?;
+    json.push(b'\n');
+    fs::write(&a.out, json).ctx(a.out.display())?;
+    eprintln!(
+        "wrote {} (Kubeify {}, {} channel)",
+        a.out.display(),
+        m.version,
+        m.channel
+    );
+    Ok(())
+}
+
+fn read_pubkey(path: &Path) -> XResult<minisign_verify::PublicKey> {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root().join(path)
+    };
+    let text = fs::read_to_string(&full).map_err(|e| {
+        XError(format!(
+            "cannot read the release public key {} ({e}). Generate the release key pair and \
+             commit the public key there (docs/release.md)",
+            full.display()
+        ))
+    })?;
+    minisign_verify::PublicKey::decode(&text)
+        .or_else(|_| minisign_verify::PublicKey::from_base64(text.trim()))
+        .ctx(format!("{} is not a minisign public key", full.display()))
+}
+
+fn secret_key() -> XResult<minisign::SecretKey> {
+    let raw = std::env::var("MINISIGN_SECRET_KEY").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Err(XError(
+            "MINISIGN_SECRET_KEY is not set. Add the release signing key as a GitHub Actions \
+             secret named MINISIGN_SECRET_KEY (the full contents of minisign.key) and, if the \
+             key is encrypted, its password as MINISIGN_PASSWORD. See docs/release.md"
+                .into(),
+        ));
+    }
+    let password = std::env::var("MINISIGN_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let sk_box =
+        minisign::SecretKeyBox::from_string(raw.trim()).ctx("MINISIGN_SECRET_KEY is malformed")?;
+    let sk = match password {
+        Some(pw) => sk_box.into_secret_key(Some(pw)),
+        None => sk_box.into_unencrypted_secret_key(),
+    };
+    sk.map_err(|e| {
+        XError(format!(
+            "cannot open MINISIGN_SECRET_KEY ({e}); if the key is password-protected, set \
+             MINISIGN_PASSWORD; if it is set, check that it is correct"
+        ))
+    })
+}
+
+fn sign_bytes(sk: &minisign::SecretKey, bytes: &[u8], comment: &str) -> XResult<String> {
+    minisign::sign(
+        None,
+        sk,
+        bytes,
+        Some(comment),
+        Some("signature from the Kubeify release key"),
+    )
+    .map(minisign::SignatureBox::into_string)
+    .ctx("signing failed")
+}
+
+/// `cargo xtask check-signing-key`.
+pub(crate) fn check_signing_key(pubkey: &Path) -> XResult<()> {
+    let pk = read_pubkey(pubkey)?;
+    let sk = secret_key()?;
+    let probe = b"kubeify release signing key check";
+    let sig = sign_bytes(&sk, probe, "probe")?;
+    let sig = minisign_verify::Signature::decode(&sig).ctx("decode probe signature")?;
+    pk.verify(probe, &sig, false).map_err(|_| {
+        XError(format!(
+            "MINISIGN_SECRET_KEY does not match the committed public key {}; the release would \
+             be unverifiable by installed binaries",
+            pubkey.display()
+        ))
+    })?;
+    eprintln!("signing key OK (matches {})", pubkey.display());
+    Ok(())
+}
+
+/// `cargo xtask sign-manifest`.
+pub(crate) fn sign(manifest_path: &Path, pubkey: &Path) -> XResult<()> {
+    let bytes = fs::read(manifest_path).ctx(manifest_path.display())?;
+    let m = Manifest::parse(&bytes).ctx(manifest_path.display())?;
+    let sk = secret_key()?;
+    let sig = sign_bytes(
+        &sk,
+        &bytes,
+        &Manifest::trusted_comment(&m.version, m.channel),
+    )?;
+    let sig_path = PathBuf::from(format!("{}.minisig", manifest_path.display()));
+    fs::write(&sig_path, &sig).ctx(sig_path.display())?;
+    let pk = read_pubkey(pubkey)?;
+    manifest::verify(&bytes, &sig, &pk, Some(&m.version))
+        .ctx("signature does not verify with the committed public key")?;
+    eprintln!(
+        "wrote {} (verified with {})",
+        sig_path.display(),
+        pubkey.display()
+    );
+    Ok(())
+}
+
+/// `cargo xtask verify-manifest`.
+pub(crate) fn verify(manifest_path: &Path, pubkey: &Path) -> XResult<()> {
+    let bytes = fs::read(manifest_path).ctx(manifest_path.display())?;
+    let sig_path = PathBuf::from(format!("{}.minisig", manifest_path.display()));
+    let sig = fs::read_to_string(&sig_path).ctx(sig_path.display())?;
+    let m =
+        manifest::verify(&bytes, &sig, &read_pubkey(pubkey)?, None).ctx("verification failed")?;
+    println!(
+        "OK: Kubeify {} ({} channel), signed by {}",
+        m.version,
+        m.channel,
+        pubkey.display()
+    );
+    for (name, img) in &m.images {
+        println!("  image {name}: {}", img.pinned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn tags() {
+        assert_eq!(parse_tag("v1.2.3", "1.2.3").unwrap().1, Channel::Stable);
+        assert_eq!(
+            parse_tag("v1.2.3-rc.1", "1.2.3-rc.1").unwrap().1,
+            Channel::Beta
+        );
+        assert_eq!(
+            parse_tag("v0.1.0-alpha.2", "0.1.0-alpha.2").unwrap().1,
+            Channel::Beta
+        );
+        assert!(parse_tag("1.2.3", "1.2.3").is_err());
+        assert!(parse_tag("v1.2.3", "1.2.4").is_err());
+        assert!(parse_tag("v1.2.3-dev", "1.2.3-dev").is_err());
+        assert!(parse_tag("v1.2.3+meta", "1.2.3+meta").is_err());
+    }
+
+    #[test]
+    fn manifest_from_dist_and_committed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        for bin in BINARIES {
+            for t in TARGETS {
+                fs::write(dir.path().join(format!("{bin}-{t}")), format!("{bin}{t}")).unwrap();
+            }
+        }
+        let a = ManifestArgs {
+            version: Some("1.0.0-beta.1".parse().unwrap()),
+            dist: dir.path().to_path_buf(),
+            server_image: format!("ghcr.io/elitaxis/kubeify-server@sha256:{}", "a".repeat(64)),
+            web_image: format!("ghcr.io/elitaxis/kubeify-web@sha256:{}", "b".repeat(64)),
+            download_base: "https://github.com/elitaxis/kubeify/releases/".into(),
+            commit: "deadbeef".into(),
+            allow_missing: false,
+            out: dir.path().join("m.json"),
+        };
+        let m = build_manifest(&a, &workspace_root().join(RELEASE_CONFIG)).unwrap();
+        assert_eq!(m.channel, Channel::Beta);
+        let k = &m.binaries["kubeify"]["aarch64-unknown-linux-musl"];
+        assert_eq!(
+            k.url,
+            "https://github.com/elitaxis/kubeify/releases/download/v1.0.0-beta.1/kubeify-aarch64-unknown-linux-musl"
+        );
+        assert_eq!(
+            k.sha256,
+            hex::encode(Sha256::digest(b"kubeifyaarch64-unknown-linux-musl"))
+        );
+        assert!(m.dependency(DEP_POSTGRES).unwrap().tag.starts_with("16"));
+
+        fs::remove_file(dir.path().join("kubeify-agent-x86_64-unknown-linux-musl")).unwrap();
+        assert!(build_manifest(&a, &workspace_root().join(RELEASE_CONFIG)).is_err());
+    }
+
+    #[test]
+    fn sign_and_verify_with_env_key() {
+        // Exercised through the library helpers rather than process env to
+        // keep tests parallel-safe.
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let sig = sign_bytes(&kp.sk, b"x", "c").unwrap();
+        let pk = minisign_verify::PublicKey::from_base64(&kp.pk.to_base64()).unwrap();
+        let sig = minisign_verify::Signature::decode(&sig).unwrap();
+        assert!(pk.verify(b"x", &sig, false).is_ok());
+    }
+}

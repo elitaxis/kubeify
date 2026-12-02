@@ -1,0 +1,263 @@
+//! HTTP router and middleware stack.
+//!
+//! Layers, outermost first:
+//!
+//! 1. **request ID** — accept a well-formed `x-request-id` or generate a
+//!    UUIDv7; set it on the request, the response and the error context.
+//! 2. **observe** — one tracing span per request (method, matched route,
+//!    path, status, latency, request ID; never headers or bodies), one log
+//!    line, and Prometheus metrics by matched route + status.
+//! 3. **compression** (gzip/br/zstd by `Accept-Encoding`).
+//! 4. **problem safety net** — any 4xx/5xx that isn't already
+//!    problem+json (axum/tower rejections: 405, 413, ...) is rewritten.
+//! 5. **panic catcher** — a panicking handler yields a generic 500.
+//! 6. **security headers** — `nosniff`, `Cache-Control: no-store`.
+//! 7. **timeout** — `server.request_timeout`, then 504 `timeout`.
+//! 8. **body limit** — `server.body_limit`, then 413.
+//! 9. **rate limit** — on `/api/v1` routes except health/readiness.
+
+pub mod rate_limit;
+
+use std::any::Any;
+use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use http::{HeaderName, HeaderValue, StatusCode, header};
+use tower::ServiceBuilder;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::Instrument;
+
+use crate::api;
+use crate::error::{ApiError, PROBLEM_CONTENT_TYPE, REQUEST_CONTEXT, RequestContext};
+use crate::metrics::HttpLabels;
+use crate::state::AppState;
+
+/// The request ID header.
+pub const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// The request ID of the current request (request extension).
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+/// Routes whose successful requests are logged at `debug` (probes, scrapes).
+const QUIET_ROUTES: &[&str] = &[
+    "/api/v1/health",
+    "/api/v1/ready",
+    "/healthz",
+    "/readyz",
+    "/metrics",
+];
+
+/// Builds the complete application router.
+pub fn router(state: AppState) -> Router {
+    let cfg = &state.config.server;
+    let mut api_routes = api::public_router();
+    if cfg.dev_endpoints {
+        api_routes = api_routes.merge(api::dev_router());
+    }
+    if cfg.rate_limit.enabled {
+        let limiter = rate_limit::RateLimiter::new(
+            NonZeroU32::new(cfg.rate_limit.per_second).unwrap_or(NonZeroU32::MIN),
+            NonZeroU32::new(cfg.rate_limit.burst).unwrap_or(NonZeroU32::MIN),
+            cfg.rate_limit.trusted_proxies.clone(),
+            state.metrics.clone(),
+        );
+        api_routes = api_routes.layer(middleware::from_fn_with_state(limiter, rate_limit::layer));
+    }
+
+    let mut root = Router::new()
+        .route("/healthz", get(api::system::health))
+        .route("/readyz", get(api::system::ready));
+    if state.config.telemetry.metrics {
+        root = root.route("/metrics", get(api::system::metrics));
+    }
+
+    let stack = ServiceBuilder::new()
+        .layer(middleware::from_fn(request_id))
+        .layer(middleware::from_fn_with_state(state.clone(), observe))
+        .layer(CompressionLayer::new())
+        .layer(middleware::from_fn(problem_safety_net))
+        .layer(CatchPanicLayer::custom(panic_response))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+        .layer(middleware::from_fn_with_state(cfg.request_timeout, timeout))
+        .layer(RequestBodyLimitLayer::new(cfg.body_limit))
+        .layer(DefaultBodyLimit::max(cfg.body_limit));
+
+    Router::new()
+        .merge(api::system_router())
+        .merge(api_routes)
+        .merge(root)
+        .fallback(not_found)
+        .layer(stack)
+        .with_state(state)
+}
+
+async fn not_found(req: Request) -> ApiError {
+    ApiError::new(
+        kubeify_core::ErrorCode::NotFound,
+        format!("No route for {} {}.", req.method(), req.uri().path()),
+    )
+}
+
+fn valid_request_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Accepts or generates the request ID and scopes the error context.
+pub async fn request_id(mut req: Request, next: Next) -> Response {
+    let id = req
+        .headers()
+        .get(&X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| valid_request_id(s))
+        .map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+    let header_value = HeaderValue::from_str(&id).ok();
+    if let Some(v) = &header_value {
+        req.headers_mut().insert(X_REQUEST_ID, v.clone());
+    }
+    req.extensions_mut().insert(RequestId(id.clone()));
+    let ctx = RequestContext {
+        request_id: id,
+        path: req.uri().path().to_owned(),
+    };
+    let mut response = REQUEST_CONTEXT.scope(ctx, next.run(req)).await;
+    if let Some(v) = header_value {
+        response.headers_mut().insert(X_REQUEST_ID, v);
+    }
+    response
+}
+
+/// Request span, access log and HTTP metrics.
+pub async fn observe(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
+    let request_id = req
+        .extensions()
+        .get::<RequestId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_default();
+    let span = tracing::info_span!(
+        "http_request",
+        http.method = %method,
+        http.route = %route,
+        url.path = %req.uri().path(),
+        request_id = %request_id,
+        http.status_code = tracing::field::Empty,
+        latency_ms = tracing::field::Empty,
+    );
+    let _in_flight = state.metrics.in_flight();
+    let start = Instant::now();
+    let response = next.run(req).instrument(span.clone()).await;
+    let elapsed = start.elapsed();
+    let status = response.status();
+
+    span.record("http.status_code", status.as_u16());
+    span.record("latency_ms", elapsed.as_secs_f64() * 1000.0);
+    span.in_scope(|| {
+        if status.is_server_error() {
+            tracing::error!("request completed");
+        } else if status.is_client_error() {
+            tracing::info!("request completed");
+        } else if QUIET_ROUTES.contains(&route.as_str()) {
+            tracing::debug!("request completed");
+        } else {
+            tracing::info!("request completed");
+        }
+    });
+    state.metrics.observe_http(
+        &HttpLabels {
+            method: method.to_string(),
+            route,
+            status: status.as_u16(),
+        },
+        elapsed,
+    );
+    response
+}
+
+/// Rewrites non-problem error responses as problem+json.
+pub async fn problem_safety_net(req: Request, next: Next) -> Response {
+    let response = next.run(req).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let is_problem = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with(PROBLEM_CONTENT_TYPE));
+    if is_problem {
+        return response;
+    }
+    let detail = match status {
+        StatusCode::METHOD_NOT_ALLOWED => {
+            Some("This route does not support the request method.".to_owned())
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            Some("The request body exceeds the configured size limit.".to_owned())
+        }
+        _ => None,
+    };
+    let allow = response.headers().get(header::ALLOW).cloned();
+    let mut replaced = ApiError::http(status, detail).into_response();
+    if let Some(allow) = allow {
+        replaced.headers_mut().insert(header::ALLOW, allow);
+    }
+    replaced
+}
+
+/// Bounds handler time; on expiry returns 504 `timeout`.
+pub async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => ApiError::from(kubeify_core::Error::Timeout).into_response(),
+    }
+}
+
+fn panic_response(payload: Box<dyn Any + Send + 'static>) -> Response {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_owned());
+    tracing::error!(panic = %message, "request handler panicked");
+    ApiError::internal(std::io::Error::other("request handler panicked")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_request_id;
+
+    #[test]
+    fn request_id_validation() {
+        assert!(valid_request_id("abc-123_x.y:z"));
+        assert!(valid_request_id(&"a".repeat(128)));
+        assert!(!valid_request_id(""));
+        assert!(!valid_request_id(&"a".repeat(129)));
+        assert!(!valid_request_id("has space"));
+        assert!(!valid_request_id("inject\r\nx"));
+        assert!(!valid_request_id("ünicode"));
+    }
+}

@@ -1,0 +1,16 @@
+# Default build-context filter. Each Dockerfile in deploy/docker/ also has a
+# stricter <name>.Dockerfile.dockerignore that BuildKit prefers.
+.git
+**/target
+**/node_modules
+dist
+web/.next
+web/.pnpm-store
+web/test-results
+web/playwright-report
+web/tsconfig.tsbuildinfo
+docs/screenshots
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

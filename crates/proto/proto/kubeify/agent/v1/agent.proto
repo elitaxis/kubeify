@@ -1,0 +1,245 @@
+// Kubeify control plane <-> agent protocol, version 1.
+//
+// Transport and trust model:
+//
+// * `Enrollment` is the only service reachable without a client certificate.
+//   It is exposed on the narrow public join endpoint (decision D7). The agent
+//   pins the control-plane CA using the fingerprint embedded in the join
+//   token, generates its private key locally, and sends only a CSR.
+// * `AgentControl` requires mTLS with the certificate issued by `Enroll` and
+//   is reachable only over the private mesh.
+// * The agent always dials out; the control plane never connects to agents.
+//
+// Compatibility rules: this package is wire-stable once released. Only add
+// fields/variants with new tag numbers; never reuse or renumber tags; mark
+// removed fields `reserved`. Breaking changes go into `kubeify.agent.v2`.
+syntax = "proto3";
+
+package kubeify.agent.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+// ---------------------------------------------------------------------------
+// Enrollment
+// ---------------------------------------------------------------------------
+
+// One-time enrollment of a new server.
+service Enrollment {
+  // Exchanges a single-use join token and a CSR for a signed client
+  // certificate chain and the CA bundle. The token is consumed on success;
+  // replaying it fails with `PERMISSION_DENIED`.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+}
+
+message EnrollRequest {
+  // Single-use, short-lived join token generated in the dashboard.
+  string join_token = 1;
+  // PKCS#10 certificate signing request, DER-encoded. The key pair is
+  // generated on the host and the private key never leaves it.
+  bytes csr_der = 2;
+  // Facts about the enrolling host, used to pre-fill the server record.
+  AgentInfo agent = 3;
+}
+
+message EnrollResponse {
+  // Identifier assigned to this server (UUID). Also the certificate subject.
+  string server_id = 1;
+  // Issued certificate chain, DER-encoded, leaf first.
+  repeated bytes certificate_chain_der = 2;
+  // Trust anchors for verifying the control plane, DER-encoded. May contain
+  // more than one CA during a CA rotation.
+  repeated bytes ca_bundle_der = 3;
+  // Expiry of the leaf certificate; the agent renews well before it.
+  google.protobuf.Timestamp certificate_not_after = 4;
+  // gRPC endpoints (mesh addresses) where `AgentControl` is served, in
+  // preference order. Multiple entries for multi-instance control planes.
+  repeated string control_endpoints = 5;
+}
+
+// Static facts about an agent's host.
+message AgentInfo {
+  // Agent semver, e.g. "1.4.2".
+  string agent_version = 1;
+  string hostname = 2;
+  // `/etc/machine-id`, used to detect re-enrollment of the same machine.
+  string machine_id = 3;
+  // OS identifier and version from os-release, e.g. "ubuntu" / "24.04".
+  string os_id = 4;
+  string os_version = 5;
+  string kernel_version = 6;
+  // "x86_64" or "aarch64".
+  string arch = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Control channel
+// ---------------------------------------------------------------------------
+
+// Long-lived control channel between an enrolled agent and the control plane.
+service AgentControl {
+  // Opened by the agent right after start-up (and re-opened with backoff on
+  // any failure). Both directions carry `Envelope`s. The first agent message
+  // must be `hello`; the control plane answers with `welcome` and then sends
+  // `command`s at any time. The agent streams `progress`, `log_chunk` and a
+  // final `command_result` for each command, correlated by `request_id`.
+  rpc Session(stream Envelope) returns (stream Envelope);
+
+  // Renews the agent's client certificate using its current (still valid)
+  // certificate for authentication. Same response shape as enrollment.
+  rpc RenewCertificate(RenewCertificateRequest) returns (EnrollResponse);
+}
+
+// Frame exchanged on `AgentControl.Session` in both directions.
+message Envelope {
+  // Unique ID of this frame (UUIDv7). Used for de-duplication and logging.
+  string message_id = 1;
+  // Correlates a command with its progress/log/result frames. Set by the
+  // control plane on `command` and `cancel`; echoed by the agent. Empty for
+  // `hello`, `welcome` and `heartbeat`.
+  string request_id = 2;
+  // Sender's wall-clock time (for skew detection and latency metrics).
+  google.protobuf.Timestamp sent_at = 3;
+
+  oneof payload {
+    // agent -> control plane: first frame on every stream.
+    Hello hello = 10;
+    // control plane -> agent: reply to `hello`.
+    Welcome welcome = 11;
+    // both directions: liveness.
+    Heartbeat heartbeat = 12;
+    // control plane -> agent: work to execute.
+    Command command = 13;
+    // agent -> control plane: terminal outcome of a command.
+    CommandResult command_result = 14;
+    // agent -> control plane: progress of a running command.
+    Progress progress = 15;
+    // agent -> control plane: output of a running command.
+    LogChunk log_chunk = 16;
+    // control plane -> agent: request cooperative cancellation of a command.
+    Cancel cancel = 17;
+  }
+}
+
+message Hello {
+  AgentInfo agent = 1;
+  // Highest protocol revision the agent understands (this file = 1).
+  uint32 protocol_version = 2;
+  // Optional features the agent supports, e.g. "docker", "k3s", "wireguard".
+  repeated string capabilities = 3;
+  // Commands still running from a previous stream (after a reconnect), so the
+  // control plane can re-attach instead of re-issuing them.
+  repeated string in_flight_request_ids = 4;
+}
+
+message Welcome {
+  // Protocol revision both sides will use.
+  uint32 protocol_version = 1;
+  // How often the agent must send heartbeats; missing three marks it offline.
+  google.protobuf.Duration heartbeat_interval = 2;
+  // The control-plane instance that accepted the stream (for diagnostics).
+  string instance_id = 3;
+}
+
+message Heartbeat {
+  // Monotonic per-stream counter.
+  uint64 sequence = 1;
+  // Number of commands currently executing on the agent.
+  uint32 running_commands = 2;
+}
+
+// A unit of work for the agent. New command kinds are added as new `kind`
+// variants; agents reply `UNSUPPORTED` to kinds they don't know.
+message Command {
+  // Abort (as `TIMED_OUT`) if not finished in time. Unset = no deadline.
+  google.protobuf.Duration timeout = 1;
+  // Commands with the same idempotency key must have the same effect when
+  // repeated (e.g. after a reconnect); agents may short-circuit duplicates.
+  string idempotency_key = 2;
+
+  oneof kind {
+    // Round-trip check; answered with `pong`.
+    Ping ping = 10;
+    // Collect current host facts and resource usage.
+    GetHostFacts get_host_facts = 11;
+  }
+}
+
+message Ping {}
+
+message GetHostFacts {}
+
+// Terminal outcome of a command. Exactly one per `Command`.
+message CommandResult {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_SUCCEEDED = 1;
+    STATUS_FAILED = 2;
+    STATUS_CANCELLED = 3;
+    STATUS_TIMED_OUT = 4;
+    // The agent does not understand the command kind.
+    STATUS_UNSUPPORTED = 5;
+  }
+
+  Status status = 1;
+  // Human-readable error for non-success statuses. Must not contain secrets.
+  string error_message = 2;
+  // Stable machine code for failures (mirrors kubeify-core error codes).
+  string error_code = 3;
+
+  oneof output {
+    Pong pong = 10;
+    HostFacts host_facts = 11;
+  }
+}
+
+message Pong {}
+
+message HostFacts {
+  AgentInfo agent = 1;
+  uint32 cpu_cores = 2;
+  uint64 memory_total_bytes = 3;
+  uint64 memory_available_bytes = 4;
+  uint64 disk_total_bytes = 5;
+  uint64 disk_available_bytes = 6;
+  google.protobuf.Duration uptime = 7;
+}
+
+// Progress of a running command.
+message Progress {
+  // 0-100. Omitted when the total amount of work is unknown.
+  optional uint32 percent = 1;
+  // Short plain-language status, e.g. "Pulling image (3/7 layers)".
+  string message = 2;
+}
+
+// A chunk of command output.
+message LogChunk {
+  enum Stream {
+    STREAM_UNSPECIFIED = 0;
+    STREAM_STDOUT = 1;
+    STREAM_STDERR = 2;
+    // Messages produced by the agent itself about the command.
+    STREAM_SYSTEM = 3;
+  }
+
+  Stream stream = 1;
+  // Raw bytes (not necessarily UTF-8 or line-aligned). Secrets are redacted
+  // by the agent before sending.
+  bytes data = 2;
+  // Byte offset of `data` within this stream, for gap detection and resume.
+  uint64 offset = 3;
+}
+
+// Requests cooperative cancellation of the command named by the envelope's
+// `request_id`. The agent still sends a `command_result` (usually
+// `STATUS_CANCELLED`, or the real outcome if it finished first).
+message Cancel {
+  // Why it was cancelled (shown in the UI).
+  string reason = 1;
+}
+
+message RenewCertificateRequest {
+  // New CSR, DER-encoded; agents rotate their key on every renewal.
+  bytes csr_der = 1;
+}

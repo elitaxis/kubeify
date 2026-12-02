@@ -1,0 +1,77 @@
+# Local development stack: Postgres 16 + kubeify-server + kubeify-web, with a
+# plain-HTTP Traefik on 127.0.0.1:8000 serving the dashboard and /api on one
+# origin (browsers treat http://localhost as a secure context, so Secure
+# cookies work). Everything listens on 127.0.0.1 only. See deploy/dev/README.md.
+#
+#   docker compose -f deploy/dev/compose.yaml up -d --build      # everything
+#   docker compose -f deploy/dev/compose.yaml up -d postgres     # database only
+#
+# NOT for production: fixed development password, no TLS. Production installs
+# use `kubeify install` (docs/install.md).
+
+name: kubeify-dev
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=64m,uid=65532,gid=65532,mode=0700"]
+
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: kubeify
+      POSTGRES_PASSWORD: kubeify-dev-only
+      POSTGRES_DB: kubeify
+    ports: ["127.0.0.1:${KUBEIFY_DEV_POSTGRES_PORT:-5432}:5432"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "kubeify", "-d", "kubeify"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  server:
+    image: ${KUBEIFY_SERVER_IMAGE:-kubeify-server:dev}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/server.Dockerfile
+    <<: *hardening
+    environment:
+      KUBEIFY_DATABASE_URL: postgres://kubeify:kubeify-dev-only@postgres:5432/kubeify?sslmode=disable
+      # Bind all interfaces of the container's own network namespace; the host
+      # port below is loopback-only.
+      KUBEIFY_SERVER_LISTEN: 0.0.0.0:8080
+      KUBEIFY_SERVER_ALLOW_PUBLIC_BIND: "true"
+      KUBEIFY_SERVER_PUBLIC_BASE_URL: http://localhost:8000
+      KUBEIFY_LOG_FORMAT: pretty
+    ports: ["127.0.0.1:${KUBEIFY_DEV_SERVER_PORT:-8080}:8080"]
+    volumes: ["server-data:/var/lib/kubeify"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    image: ${KUBEIFY_WEB_IMAGE:-kubeify-web:dev}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/web.Dockerfile
+    <<: *hardening
+    tmpfs:
+      - "/tmp:size=64m,uid=65532,gid=65532,mode=0700"
+      - "/app/.next/cache:size=64m,uid=65532,gid=65532,mode=0700"
+    ports: ["127.0.0.1:${KUBEIFY_DEV_WEB_PORT:-3000}:3000"]
+
+  edge:
+    image: mirror.gcr.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
+    <<: *hardening
+    user: "65532:65532"
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    volumes: ["./traefik:/etc/traefik:ro"]
+    ports: ["127.0.0.1:${KUBEIFY_DEV_PORT:-8000}:8000"]
+    depends_on: [server, web]
+
+volumes:
+  postgres-data:
+  server-data:

@@ -1,0 +1,207 @@
+# Releasing Kubeify
+
+Releases are built, signed and published by
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) when a `v*`
+tag is pushed. Nothing is signed or published from a developer machine.
+
+## What a release contains
+
+| Artifact | Where | Signed with |
+|---|---|---|
+| `kubeify`, `kubeify-server`, `kubeify-agent` for `x86_64`/`aarch64` (static musl) | GitHub Release, named `<bin>-<target>` | cosign keyless (`<file>.sigstore.json`) and SLSA provenance |
+| `install.sh` | GitHub Release | cosign keyless and SLSA provenance |
+| `manifest.json`: version, channel, date, binary URLs + SHA-256, images by digest, `min_compatible_version` | GitHub Release | **minisign** (`manifest.json.minisig`, decision D6), cosign keyless |
+| `SHA256SUMS` (every file above) | GitHub Release | cosign keyless (`SHA256SUMS.sigstore.json`) |
+| `sbom-server.spdx.json`, `sbom-web.spdx.json` | GitHub Release | (also attached to the images) |
+| `ghcr.io/elitaxis/kubeify-server`, `ghcr.io/elitaxis/kubeify-web` (`linux/amd64` + `linux/arm64`) | ghcr.io: immutable `X.Y.Z` tag, moving `stable` or `beta` tag | cosign keyless signature, SPDX SBOM attestation (syft), SLSA provenance (GitHub attestations, also pushed to the registry) |
+
+Channels: `vX.Y.Z` is **stable** and becomes the GitHub "latest" release.
+`vX.Y.Z-alpha.N`, `-beta.N` and `-rc.N` are **beta** and are marked as
+pre-releases. The moving `stable`/`beta` image tags move only after the GitHub
+Release has been created. Kubeify itself always deploys by digest, never by
+those tags.
+
+## Pipeline
+
+1. **prepare**
+   - `cargo xtask release-check` checks that the tag is semver and equals
+     `[workspace.package].version`.
+   - Checks that `deploy/release/minisign.pub` is committed.
+   - Fails if `MINISIGN_SECRET_KEY` is missing or does not match that public
+     key (`cargo xtask check-signing-key`).
+2. **binaries** (x86_64, aarch64): `cargo xtask dist` builds the release
+   binaries with `cargo-zigbuild` (pinned zig) and these reproducibility
+   settings:
+   - `--locked` and the pinned toolchain
+   - `--remap-path-prefix`
+   - `SOURCE_DATE_EPOCH` = commit time
+   - fat LTO, one codegen unit, stripped
+   - `KUBEIFY_RELEASE_PUBKEY` from `deploy/release/minisign.pub` and
+     `KUBEIFY_REQUIRE_RELEASE_KEY=1`, so the build **fails** if the key is
+     missing
+3. **images**: each image is built on a native runner for its architecture.
+   - `kubeify-server` copies the exact release binary into
+     `distroless/static:nonroot`.
+   - `kubeify-web` is the Next.js standalone build on
+     `distroless/nodejs24:nonroot`. Its Next.js build ID is the commit SHA
+     (`KUBEIFY_BUILD_ID` build arg, read by `web/next.config.ts`), not a
+     random per-build value, so a commit always yields the same output.
+   - Each image is pushed by digest, with `rewrite-timestamp` for
+     reproducible layers.
+4. **publish-images** creates the multi-arch index under the version tag, then
+   cosign signs it, attests a syft SPDX SBOM and adds SLSA provenance.
+5. **release**
+   - `cargo xtask release-manifest` writes the manifest with the index
+     digests, and `cargo xtask sign-manifest` signs it with minisign. The
+     signature is checked against the committed public key before anything is
+     published.
+   - cosign `sign-blob` signs the release files, then `SHA256SUMS` is written
+     and signed.
+   - The GitHub Release is created and the `stable`/`beta` image tags move.
+
+## One-time setup (repository owner)
+
+### 1. Generate the minisign release key pair
+
+Do this on a trusted machine, **outside the repository**. Keep the secret key
+offline as well, for example in a password manager.
+
+```sh
+# Official tool (https://jedisct1.github.io/minisign/):
+minisign -G -p kubeify-release.pub -s kubeify-release.key   # prompts for a password
+
+# Or with this repository's helper (refuses to write inside the repo):
+MINISIGN_PASSWORD='<strong password>' cargo xtask keygen --out ~/kubeify-release-key
+```
+
+### 2. Commit the public key
+
+Copy the public key file to `deploy/release/minisign.pub` and commit it. That
+file is what release builds embed: the CLI, and later the agent and the
+self-updater, verify every release manifest against it, offline. Changing it
+means older binaries will not trust newer releases, so rotate deliberately (see
+below).
+
+### 3. Add the repository secrets
+
+In GitHub, open Settings → Secrets and variables → Actions:
+
+| Secret | Value |
+|---|---|
+| `MINISIGN_SECRET_KEY` | Full contents of the secret key file (both lines). |
+| `MINISIGN_PASSWORD` | The key's password. Omit it only for an unencrypted key, which is not recommended. |
+
+No other secrets are needed:
+
+- ghcr.io pushes use the workflow's `GITHUB_TOKEN`
+- cosign and attestations use GitHub OIDC (keyless)
+
+### 4. Repository settings
+
+- Actions → General → Workflow permissions: the workflow requests what it
+  needs per job (`contents: write`, `packages: write`, `id-token: write`,
+  `attestations: write`), so the default *read* permission is fine.
+- After the first release, open each package page on ghcr.io
+  (`kubeify-server`, `kubeify-web`) → Package settings and set the visibility to
+  **Public**, so servers can pull without credentials. Also link each package to
+  the repository if GitHub has not done so.
+- Recommended: protect `v*` tags (Settings → Rules → Rulesets) so only
+  maintainers can create them, and protect `main`.
+
+## Cutting a release
+
+```sh
+# 1. Set the version in Cargo.toml ([workspace.package] version), e.g. 0.2.0-rc.1
+cargo update --workspace          # refresh Cargo.lock for the new version
+git commit -am "Release 0.2.0-rc.1"
+# 2. Tag that commit and push the tag
+git tag -s v0.2.0-rc.1 -m "Kubeify 0.2.0-rc.1"
+git push origin v0.2.0-rc.1
+```
+
+Watch the **Release** workflow. If it fails before the **release** job, nothing
+user-visible was published. Delete the tag, fix the problem and tag again.
+Images pushed by digest without a tag are harmless.
+
+Other files to keep current:
+
+- `deploy/release/release.json`: `min_compatible_version` (raise it when an
+  upgrade path needs an intermediate release), and the pinned Postgres and
+  Traefik images (tag plus multi-arch index digest; see
+  `docker buildx imagetools inspect postgres:16-alpine`). A Postgres **major**
+  change needs a data-migration path first; the installer refuses one.
+
+### Rehearsing locally
+
+All of this works without secrets:
+
+```sh
+cargo xtask keygen --out target/devkey --unencrypted        # throwaway key
+cargo xtask dist --target x86_64-unknown-linux-musl --dev   # needs zig + cargo-zigbuild
+cargo xtask release-manifest --allow-missing \
+  --server-image ghcr.io/elitaxis/kubeify-server@sha256:<64 hex> \
+  --web-image ghcr.io/elitaxis/kubeify-web@sha256:<64 hex>
+MINISIGN_SECRET_KEY="$(cat target/devkey/minisign.key)" \
+  cargo xtask sign-manifest --pubkey target/devkey/minisign.pub
+cargo xtask verify-manifest --pubkey target/devkey/minisign.pub
+```
+
+The CI job **Images and installer end-to-end** runs
+[`deploy/ci/install-e2e.sh`](../deploy/ci/install-e2e.sh) on a disposable
+runner. It goes through `install.sh` and `kubeify install` → repair →
+uninstall → reinstall → purge. It uses a local registry (`--registry`), a
+`file://` release mirror and a throwaway key.
+
+## Development builds and the embedded key
+
+| Build | Embedded key | Can install |
+|---|---|---|
+| Release (`KUBEIFY_RELEASE_PUBKEY` set, as in CI) | The release key | Official releases (and mirrors of them) |
+| Local `cargo build` (no key) | None | Nothing by default. With `--dev-trust-key <minisign.pub>` it accepts a test mirror signed with that key, prints a loud warning, and always refuses the official release location. |
+
+A development binary can never "verify" a real release with a key someone
+else controls. A release binary never accepts `--dev-trust-key`.
+`kubeify version` shows which kind you have.
+
+## Verifying a release (users)
+
+```sh
+V=0.2.0
+BASE=https://github.com/elitaxis/kubeify/releases/download/v$V
+ID='^https://github\.com/elitaxis/kubeify/\.github/workflows/release\.yml@refs/tags/v'
+ISSUER=https://token.actions.githubusercontent.com
+curl -fsSLO "$BASE/SHA256SUMS" -O "$BASE/SHA256SUMS.sigstore.json" \
+     -O "$BASE/kubeify-x86_64-unknown-linux-musl" \
+     -O "$BASE/manifest.json" -O "$BASE/manifest.json.minisig"
+
+# 1. Checksums, and the cosign signature over them
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER" SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+
+# 2. The release manifest, with the minisign public key from the repository
+curl -fsSLO https://raw.githubusercontent.com/elitaxis/kubeify/main/deploy/release/minisign.pub
+minisign -Vm manifest.json -p minisign.pub    # trusted comment: kubeify-release-manifest version=… channel=…
+
+# 3. Images: signature, SBOM attestation, provenance
+IMG=$(jq -r '.images.server | "\(.repository)@\(.digest)"' manifest.json)
+cosign verify --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER" "$IMG"
+cosign verify-attestation --type spdxjson \
+  --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER" "$IMG" > /dev/null
+gh attestation verify "oci://$IMG" --repo elitaxis/kubeify
+
+# 4. Provenance of a binary
+gh attestation verify kubeify-x86_64-unknown-linux-musl --repo elitaxis/kubeify
+```
+
+## Rotating the minisign key
+
+1. Generate a new pair and commit the new `minisign.pub`.
+2. Replace `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`.
+3. Cut a release.
+
+Binaries from older releases trust only the old key, so they cannot verify
+manifests signed with the new one. Users must install the new release with
+`install.sh`, which still checks SHA-256 and cosign. The self-updater (Phase 8)
+will support a signed key-transition record so installed systems can follow a
+rotation automatically.

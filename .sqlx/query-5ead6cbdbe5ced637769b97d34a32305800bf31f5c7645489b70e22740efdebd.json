@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET progress_percent = $3, progress_message = $4, updated_at = now()\n               WHERE id = $1 AND lease_id = $2 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ead6cbdbe5ced637769b97d34a32305800bf31f5c7645489b70e22740efdebd"
+}

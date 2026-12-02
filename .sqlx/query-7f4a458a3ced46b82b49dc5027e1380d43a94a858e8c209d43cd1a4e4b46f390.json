@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET idempotency_key = NULL, updated_at = now()\n                       WHERE kind = $1 AND idempotency_key = $2\n                         AND finished_at IS NOT NULL\n                         AND finished_at < now() - make_interval(secs => $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f4a458a3ced46b82b49dc5027e1380d43a94a858e8c209d43cd1a4e4b46f390"
+}

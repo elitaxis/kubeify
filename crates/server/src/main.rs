@@ -1,0 +1,244 @@
+//! `kubeify-server` binary.
+//!
+//! ```text
+//! kubeify-server serve              # migrate, then run the control plane
+//! kubeify-server migrate            # apply pending migrations and exit
+//! kubeify-server openapi            # print the OpenAPI document
+//! kubeify-server check-config       # validate and print the effective config (redacted)
+//! kubeify-server config-reference   # print every setting as a Markdown table
+//! kubeify-server healthcheck        # probe the local /readyz (container HEALTHCHECK)
+//! ```
+//!
+//! Exit codes: 0 success, 1 runtime failure, 2 invalid configuration.
+//! `healthcheck` exits 0 (ready, no output) or 1 (not ready / any error).
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use kubeify_server::config::{self, CONFIG_PATH_ENV, Config};
+use kubeify_server::{Server, api, healthcheck, server, telemetry};
+
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("KUBEIFY_GIT_COMMIT"),
+    ", built ",
+    env!("KUBEIFY_BUILD_DATE"),
+    ")"
+);
+
+#[derive(Debug, Parser)]
+#[command(name = "kubeify-server", version = LONG_VERSION, about = "Kubeify control plane")]
+struct Cli {
+    /// Configuration file [default: /etc/kubeify/server.toml if it exists].
+    #[arg(long, global = true, env = CONFIG_PATH_ENV, value_name = "PATH")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum Command {
+    /// Apply migrations (unless disabled) and run the API, job workers and
+    /// leader-elected maintenance until SIGTERM/SIGINT.
+    Serve,
+    /// Apply pending database migrations and exit.
+    Migrate,
+    /// Print the OpenAPI document (JSON) to stdout.
+    Openapi,
+    /// Validate the configuration and print it with secrets redacted.
+    CheckConfig,
+    /// Print every configuration key and environment variable (Markdown).
+    ConfigReference,
+    /// Probe `GET /readyz` on the address `serve` listens on (same config
+    /// file and `KUBEIFY_*` environment; wildcard binds are probed on
+    /// loopback). Exits 0 when ready (silently), 1 otherwise. For container
+    /// HEALTHCHECKs.
+    Healthcheck {
+        /// Overall probe timeout (e.g. `3s`, `500ms`).
+        #[arg(long, default_value = "3s", value_parser = config::parse_duration)]
+        timeout: Duration,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Openapi => return out(&api::spec_json()),
+        Command::ConfigReference => return out(&config::reference_markdown()),
+        Command::Healthcheck { timeout } => return health(cli.config.as_deref(), timeout),
+        Command::Serve | Command::Migrate | Command::CheckConfig => {}
+    }
+
+    let loaded = match config::load(cli.config.as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("kubeify-server: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Command::CheckConfig = cli.command {
+        let mut text = String::new();
+        if let Some(f) = &loaded.file {
+            text.push_str(&format!("# loaded {}\n", f.display()));
+        }
+        for w in &loaded.warnings {
+            text.push_str(&format!("# warning: {w}\n"));
+        }
+        text.push_str(&format!("{:#?}\n", loaded.config));
+        return out(&text);
+    }
+
+    let (instance_id, id_warning) = server::resolve_instance_id(&loaded.config.server);
+    // Before the runtime: the OTLP exporter's blocking client must not be
+    // created inside it.
+    let guard = match telemetry::init(
+        &loaded.config.log,
+        &loaded.config.telemetry,
+        &instance_id.to_string(),
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("kubeify-server: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(f) = &loaded.file {
+        tracing::info!(path = %f.display(), "loaded configuration file");
+    }
+    for w in loaded.warnings.iter().chain(id_warning.iter()) {
+        tracing::warn!("{w}");
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(async {
+        match cli.command {
+            Command::Serve => serve(loaded.config, instance_id).await,
+            Command::Migrate => migrate(&loaded.config).await,
+            Command::Openapi
+            | Command::CheckConfig
+            | Command::ConfigReference
+            | Command::Healthcheck { .. } => ExitCode::SUCCESS,
+        }
+    });
+    drop(runtime);
+    guard.shutdown();
+    code
+}
+
+/// Writes to stdout; a closed pipe (e.g. `| head`) is not an error.
+fn out(text: &str) -> ExitCode {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kubeify-server: cannot write output: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `healthcheck`: no output on success; one line on stderr on failure.
+fn health(config_path: Option<&std::path::Path>, timeout: Duration) -> ExitCode {
+    let loaded = match config::load(config_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("kubeify-server healthcheck: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let addr = healthcheck::probe_addr(loaded.config.server.listen);
+    match healthcheck::check(addr, timeout) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kubeify-server healthcheck: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(config: Config, instance_id: kubeify_core::InstanceId) -> ExitCode {
+    let running = match Server::start(config, instance_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "start-up failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    running.run_until(shutdown_signal()).await;
+    ExitCode::SUCCESS
+}
+
+async fn migrate(config: &Config) -> ExitCode {
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:migrate").await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "migration failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = server::migrate(&pool, &config.database).await;
+    pool.close().await;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "migration failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Resolves on the first SIGINT/SIGTERM. A second signal exits immediately.
+async fn shutdown_signal() {
+    wait_for_signal().await;
+    tokio::spawn(async {
+        wait_for_signal().await;
+        tracing::warn!("second signal received; exiting immediately");
+        std::process::exit(130);
+    });
+}
+
+async fn wait_for_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %e, "cannot listen for SIGINT");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => tracing::info!("received SIGINT"),
+        () = terminate => tracing::info!("received SIGTERM"),
+    }
+}

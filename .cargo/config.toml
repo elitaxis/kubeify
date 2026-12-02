@@ -1,0 +1,3 @@
+[alias]
+# `cargo xtask <command>`: release and developer tasks (see xtask/src/main.rs).
+xtask = "run --quiet --package xtask --"

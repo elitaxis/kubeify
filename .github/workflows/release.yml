@@ -1,0 +1,350 @@
+# Release pipeline for tags v<semver> (see docs/release.md).
+#
+#   prepare ─▶ binaries (x86_64, aarch64) ─▶ images (per arch, native runners)
+#                                             ─▶ publish-images (index, cosign sign, SBOM, provenance)
+#                                                  ─▶ release (manifest + minisign, SHA256SUMS,
+#                                                     cosign bundles, GitHub Release, channel tags)
+#
+# `-alpha`, `-beta` and `-rc` tags are pre-releases on the beta channel; plain
+# X.Y.Z tags are stable. Third-party actions are pinned by commit SHA.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  SQLX_OFFLINE: "true"
+  IMAGE_PREFIX: ghcr.io/elitaxis
+  ZIG_VERSION: 0.15.2
+  CARGO_ZIGBUILD: cargo-zigbuild@0.24.1
+
+jobs:
+  prepare:
+    name: Validate tag and signing key
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      epoch: ${{ steps.meta.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xtask
+      - id: meta
+        name: Tag must be semver and match Cargo.toml
+        run: |
+          cargo xtask release-check --tag "$GITHUB_REF_NAME" | tee -a "$GITHUB_OUTPUT"
+          echo "epoch=$(git log -1 --format=%ct)" | tee -a "$GITHUB_OUTPUT"
+      - name: Release public key is committed
+        run: |
+          if [ ! -s deploy/release/minisign.pub ]; then
+            echo "::error file=deploy/release/minisign.pub::Missing the minisign release public key. Generate the key pair and commit minisign.pub (docs/release.md)."
+            exit 1
+          fi
+      - name: MINISIGN_SECRET_KEY is set and matches the public key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error title=Missing secret MINISIGN_SECRET_KEY::Add the minisign release secret key as the repository secret MINISIGN_SECRET_KEY (and MINISIGN_PASSWORD if it is encrypted). See docs/release.md."
+            exit 1
+          fi
+          cargo xtask check-signing-key
+
+  binaries:
+    name: Binaries (${{ matrix.target }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ env.CARGO_ZIGBUILD }}
+      - name: Reproducible release build (embeds the minisign public key)
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+          KUBEIFY_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          KUBEIFY_RELEASE_PUBKEY="$(cat deploy/release/minisign.pub)"
+          export KUBEIFY_RELEASE_PUBKEY
+          cargo xtask dist --target "${{ matrix.target }}" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  images:
+    name: Image ${{ matrix.component }} (${{ matrix.arch }})
+    needs: [prepare, binaries]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        component: [server, web]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release binary
+        if: matrix.component == 'server'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist
+      - name: Stage it for the image (same bytes as the signed binary)
+        if: matrix.component == 'server'
+        run: |
+          mkdir -p "dist/docker/${{ matrix.arch }}"
+          cp "dist/kubeify-server-${{ matrix.target }}" "dist/docker/${{ matrix.arch }}/kubeify-server"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        name: Build and push by digest
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+        with:
+          context: .
+          file: deploy/docker/${{ matrix.component }}.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            ${{ matrix.component == 'server' && 'BIN_SOURCE=prebuilt' || '' }}
+            VERSION=${{ needs.prepare.outputs.version }}
+            KUBEIFY_GIT_COMMIT=${{ github.sha }}
+            KUBEIFY_BUILD_ID=${{ github.sha }}
+            SOURCE_DATE_EPOCH=${{ needs.prepare.outputs.epoch }}
+          build-contexts: ${{ matrix.component == 'server' && 'dist=dist/docker' || '' }}
+          labels: org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          outputs: type=image,name=${{ env.IMAGE_PREFIX }}/kubeify-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+          # SBOM and provenance are attached to the final multi-arch index
+          # by publish-images (cosign + GitHub attestations).
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}-${{ matrix.arch }}
+      - name: Record digest
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.component }}-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.component }}-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  publish-images:
+    name: Publish ${{ matrix.component }} (index, signature, SBOM, provenance)
+    needs: [prepare, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        component: [server, web]
+    env:
+      IMAGE: ghcr.io/elitaxis/kubeify-${{ matrix.component }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.component }}-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: index
+        name: Multi-arch index with the immutable version tag
+        run: |
+          set --
+          for f in digests/*; do set -- "$@" "$IMAGE@$(cat "$f")"; done
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$@"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "$IMAGE@$digest"
+      - name: cosign sign (keyless, GitHub OIDC)
+        run: cosign sign --yes "${{ steps.index.outputs.ref }}"
+      - name: SBOM (SPDX, syft)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.index.outputs.ref }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.component }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: cosign attest SBOM
+        run: cosign attest --yes --type spdxjson --predicate "sbom-${{ matrix.component }}.spdx.json" "${{ steps.index.outputs.ref }}"
+      - name: SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+      - name: Record the pinned reference
+        run: echo "${{ steps.index.outputs.ref }}" > "image-${{ matrix.component }}.ref"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.component }}
+          path: |
+            image-${{ matrix.component }}.ref
+            sbom-${{ matrix.component }}.spdx.json
+          if-no-files-found: error
+
+  release:
+    name: Manifest, checksums, signatures, GitHub Release
+    needs: [prepare, binaries, publish-images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xtask
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+      - name: Release manifest (images by digest)
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+        run: |
+          cp deploy/install/install.sh dist/install.sh
+          cp images/sbom-*.spdx.json dist/
+          cargo xtask release-manifest --version "$VERSION" --dist dist \
+            --server-image "$(cat images/image-server.ref)" \
+            --web-image "$(cat images/image-web.ref)" \
+            --commit "$GITHUB_SHA" --out dist/manifest.json
+          cat dist/manifest.json
+      - name: Sign the manifest (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: cargo xtask sign-manifest --manifest dist/manifest.json
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: cosign sign-blob (binaries, install.sh, manifest)
+        run: |
+          cd dist
+          for f in kubeify-*-unknown-linux-musl install.sh manifest.json; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - name: SHA256SUMS (all release files) and its signature
+        run: |
+          cd dist
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: SLSA provenance for release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/kubeify-*-unknown-linux-musl
+            dist/install.sh
+            dist/manifest.json
+      - name: Release notes
+        run: |
+          {
+            echo "Kubeify $VERSION ($CHANNEL channel)"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://github.com/elitaxis/kubeify/releases/download/v$VERSION/install.sh | sh"
+            echo '```'
+            echo
+            echo "Images (deploy by digest):"
+            echo
+            echo "- \`$(cat images/image-server.ref)\`"
+            echo "- \`$(cat images/image-web.ref)\`"
+            echo
+            echo "Verify downloads and images: see docs/release.md (\"Verifying a release\")."
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Create the GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          name: Kubeify ${{ env.VERSION }}
+          body_path: ${{ runner.temp }}/notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
+          files: dist/*
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the ${{ env.CHANNEL }} channel tag (only after the release exists)
+        run: |
+          for c in server web; do
+            ref=$(cat "images/image-$c.ref")
+            docker buildx imagetools create -t "${ref%@*}:$CHANNEL" "$ref"
+          done

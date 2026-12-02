@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET state = 'cancelled', cancel_requested_at = now(),\n                              cancel_reason = $2, finished_at = now(), updated_at = now()\n                       WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "24f553526affc58723d947a01d0a00c7811748df993bea6c590e27cc8dbb37a2"
+}

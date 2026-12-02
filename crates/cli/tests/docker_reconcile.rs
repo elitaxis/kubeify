@@ -1,0 +1,270 @@
+//! Runs the real reconciler against the local Docker daemon.
+//!
+//! Uses a throwaway instance prefix (`kubeify-it-<random>`), a temp state
+//! directory and a random loopback port; never the real install paths. Real
+//! Postgres and Traefik images run with the installer's own specs and host
+//! files; `traefik/whoami` stands in for kubeify-server and kubeify-web
+//! (their images are not published yet). Images come from `mirror.gcr.io`
+//! through the same registry-rewrite path as `kubeify install --registry`.
+//!
+//! Skips when Docker is unreachable unless `KUBEIFY_REQUIRE_DOCKER=1` (CI).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)]
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::panic::AssertUnwindSafe;
+use std::time::Duration;
+
+use futures::FutureExt;
+use kubeify_cli::commands::install::{probe_dashboard, write_host_files};
+use kubeify_cli::docker::{ContainerSpec, DockerApi, Engine, LABEL_INSTANCE};
+use kubeify_cli::host::{FileWriter, Ownership};
+use kubeify_cli::manifest::ImageRef;
+use kubeify_cli::reconcile::{self, ApplyOptions, ContainerAction};
+use kubeify_cli::stack::{self, Layout, Names, Stack, StackConfig};
+
+const MIRROR: &str = "mirror.gcr.io";
+// Same digests as deploy/release/dependencies.json.
+const POSTGRES: &str = "docker.io/library/postgres";
+const POSTGRES_DIGEST: &str =
+    "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d";
+const TRAEFIK: &str = "docker.io/library/traefik";
+const TRAEFIK_DIGEST: &str =
+    "sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17";
+const WHOAMI: &str = "docker.io/traefik/whoami";
+const WHOAMI_DIGEST: &str =
+    "sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab";
+
+fn pinned(repo: &str, digest: &str) -> String {
+    ImageRef {
+        repository: repo.into(),
+        tag: String::new(),
+        digest: digest.into(),
+    }
+    .with_registry(MIRROR)
+    .pinned()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A whoami container answering on `port` as `alias` on the internal network.
+fn standin(cfg: &StackConfig, alias: &str, port: u16, name_tag: &str) -> ContainerSpec {
+    let mut spec = stack::web_container(cfg, &pinned(WHOAMI, WHOAMI_DIGEST));
+    spec.name = Names::new(&cfg.prefix).container(alias);
+    spec.component = alias.into();
+    spec.cmd = Some(vec![
+        "--port".into(),
+        port.to_string(),
+        "--name".into(),
+        name_tag.into(),
+    ]);
+    spec.env = vec![];
+    spec.tmpfs = BTreeMap::new();
+    spec.networks = vec![(
+        Names::new(&cfg.prefix).internal_network(),
+        vec![alias.into()],
+    )];
+    spec.ready_timeout_s = 60;
+    spec
+}
+
+fn test_stack(cfg: &StackConfig, web_tag: &str) -> Stack {
+    let names = Names::new(&cfg.prefix);
+    Stack {
+        instance: cfg.prefix.clone(),
+        networks: stack::networks(&cfg.prefix),
+        volumes: vec![kubeify_cli::docker::VolumeSpec {
+            name: names.postgres_volume(),
+            labels: BTreeMap::from([
+                (LABEL_INSTANCE.into(), cfg.prefix.clone()),
+                (kubeify_cli::docker::LABEL_MANAGED.into(), "true".into()),
+            ]),
+        }],
+        containers: vec![
+            stack::postgres_container(cfg, &pinned(POSTGRES, POSTGRES_DIGEST)),
+            standin(cfg, "server", 8080, "server-standin"),
+            standin(cfg, "web", 3000, web_tag),
+            stack::traefik_container(cfg, &pinned(TRAEFIK, TRAEFIK_DIGEST)),
+        ],
+    }
+}
+
+fn get(url: &str, cert_pem: &[u8]) -> Result<String, String> {
+    let cert = ureq::tls::Certificate::from_pem(cert_pem).map_err(|e| e.to_string())?;
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::new_with_certs(&[cert]))
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())
+}
+
+async fn get_retry(url: String, cert: Vec<u8>) -> String {
+    let mut last = String::new();
+    for _ in 0..30 {
+        let (u, c) = (url.clone(), cert.clone());
+        match tokio::task::spawn_blocking(move || get(&u, &c))
+            .await
+            .unwrap()
+        {
+            Ok(body) => return body,
+            Err(e) => last = e,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("GET {url} never succeeded: {last}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_real_stack_against_docker() {
+    let engine = match Engine::connect() {
+        Ok(e) if e.version().await.is_ok() => e,
+        _ if std::env::var("KUBEIFY_REQUIRE_DOCKER").is_ok_and(|v| v == "1") => {
+            panic!("Docker is required (KUBEIFY_REQUIRE_DOCKER=1) but unreachable")
+        }
+        _ => {
+            eprintln!("skipping: Docker is not reachable");
+            return;
+        }
+    };
+    let prefix = format!("kubeify-it-{}", kubeify_cli::host::random_hex(4).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(&dir.path().join("etc"));
+    let cfg = StackConfig {
+        prefix: prefix.clone(),
+        layout: layout.clone(),
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: free_port(),
+        public_url: String::new(),
+        version: "0.0.0-test".into(),
+    };
+
+    let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))
+        .catch_unwind()
+        .await;
+
+    // Always clean up, including volumes.
+    let names = Names::new(&prefix);
+    let nets: Vec<String> = stack::networks(&prefix)
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    let vols = vec![names.postgres_volume()];
+    let removed = reconcile::remove_instance(&engine, &prefix, &nets, Some(&vols)).await;
+    let left = engine
+        .list_containers(&[(LABEL_INSTANCE, &prefix)])
+        .await
+        .unwrap();
+
+    if let Err(panic) = body {
+        std::panic::resume_unwind(panic);
+    }
+    let removed = removed.unwrap();
+    assert_eq!(removed.containers.len(), 4, "{removed:?}");
+    assert_eq!(removed.networks.len(), 2);
+    assert_eq!(removed.volumes.len(), 1);
+    assert!(left.is_empty());
+    assert!(
+        engine
+            .volume(&names.postgres_volume())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
+    let writer = FileWriter {
+        ownership: Ownership::Relaxed,
+    };
+    let sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+    let cert = write_host_files(
+        &writer,
+        layout,
+        &sans,
+        None,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let opts = ApplyOptions {
+        poll: Duration::from_millis(500),
+        stable_polls: 3,
+        timeout_scale: 1.0,
+    };
+    let say = |m: &str| eprintln!("  {m}");
+
+    // Fresh install.
+    let desired = test_stack(cfg, "web-v1");
+    let plan = reconcile::plan(engine, &desired).await.unwrap();
+    assert_eq!(plan.create_networks.len(), 2);
+    assert!(
+        plan.containers
+            .iter()
+            .all(|(_, a)| *a == ContainerAction::Create),
+        "{plan}"
+    );
+    reconcile::apply(engine, &desired, &plan, opts, &say)
+        .await
+        .unwrap();
+
+    // Traefik terminates TLS with the generated certificate and routes /api to
+    // the server and everything else to the web app.
+    let pem = std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap();
+    let der = ureq::tls::Certificate::from_pem(&pem).unwrap();
+    assert_eq!(
+        kubeify_cli::tls::fingerprint(der.der()),
+        cert.sha256_fingerprint
+    );
+    let base = format!("https://127.0.0.1:{}", cfg.port);
+    let api = get_retry(format!("{base}/api/v1/health"), pem.clone()).await;
+    assert!(api.contains("Name: server-standin"), "{api}");
+    let web = get_retry(format!("{base}/projects"), pem.clone()).await;
+    assert!(web.contains("Name: web-v1"), "{web}");
+    // The installer's own end-to-end check passes too.
+    let (b, p) = (format!("https://localhost:{}", cfg.port), pem.clone());
+    tokio::task::spawn_blocking(move || probe_dashboard(&b, &p, 10, Duration::from_millis(500)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Idempotent: nothing to do on a second run.
+    let again = reconcile::plan(engine, &desired).await.unwrap();
+    assert!(again.is_noop(), "{again}");
+
+    // A changed spec recreates only that container; the database keeps running.
+    let changed = test_stack(cfg, "web-v2");
+    let plan = reconcile::plan(engine, &changed).await.unwrap();
+    let touched: Vec<_> = plan
+        .containers
+        .iter()
+        .filter(|(_, a)| *a != ContainerAction::Keep)
+        .collect();
+    assert_eq!(touched.len(), 1, "{plan}");
+    assert!(touched[0].0.ends_with("-web"));
+    reconcile::apply(engine, &changed, &plan, opts, &say)
+        .await
+        .unwrap();
+    let web = get_retry(format!("{base}/"), pem).await;
+    assert!(web.contains("Name: web-v2"), "{web}");
+}

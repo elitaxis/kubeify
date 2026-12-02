@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO leader_terms (name, term, holder) VALUES ($1, 1, $2)\n                   ON CONFLICT (name) DO UPDATE\n                   SET term = leader_terms.term + 1, holder = EXCLUDED.holder, acquired_at = now()\n                   RETURNING term",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "term",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "leader_terms",
+            "name": "term"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e11f434f21346e63867f78fb31c38a19dfc392537eb480aafd225a251162c984"
+}
