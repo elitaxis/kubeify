@@ -33,6 +33,11 @@ pub enum DbError {
     /// Two handlers were registered for the same job kind.
     #[error("a handler for job kind '{0}' is already registered")]
     DuplicateKind(String),
+
+    /// The write conflicts with a row another owner holds (e.g. a mesh
+    /// address still in use by another server).
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl DbError {
@@ -64,6 +69,7 @@ impl From<DbError> for kubeify_core::Error {
             DbError::Sqlx(
                 sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
             ) => Self::Unavailable("database".to_owned()),
+            DbError::Conflict(m) => Self::Conflict(m.clone()),
             _ => Self::internal(err),
         }
     }

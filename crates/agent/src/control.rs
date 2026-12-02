@@ -139,18 +139,23 @@ pub async fn run(
 ) -> Result<Exit, AgentError> {
     let config = AgentConfig::load(&paths)?;
     let identity = Identity::load(&paths)?;
-    let executor = Executor::new(FactsSource {
-        docker_socket: config.docker_socket.clone(),
-        root: "/".into(),
-    })
-    .with_network(mesh.clone(), firewall.clone())
-    .with_docker({
+    let rt = {
         let rt = crate::docker::Runtime::new(config.docker_socket.clone(), paths.state_dir.clone());
         match &config.docker_certs_dir {
             Some(d) => rt.with_certs_dir(d),
             None => rt,
         }
-    });
+    };
+    let executor = Executor::new(FactsSource {
+        docker_socket: config.docker_socket.clone(),
+        root: "/".into(),
+    })
+    .with_network(mesh.clone(), firewall.clone())
+    .with_docker(rt.clone());
+    // Per-org BuildKit daemons: stop idle ones, drop the least recently
+    // used orgs' state beyond the cap (and the shared builder of earlier
+    // releases).
+    tokio::spawn(crate::docker::build::builder_sweeper(rt, stop.clone()));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control
@@ -240,15 +245,15 @@ pub async fn run(
                 // Another holder of this identity renewed it: only joining
                 // again helps. Keep trying slowly (the admin may also have
                 // restored the right identity).
-                tracing::error!(%endpoint, reason = %why, "the control plane refused this certificate as superseded");
+                tracing::error!(%endpoint, reason = %why, "the control plane refused this certificate for good (superseded or never confirmed)");
                 status.set(
                     State::Suspended,
                     &endpoint,
                     "",
                     Some(format!(
-                        "suspended: the control plane refused this server's certificate as \
-                         superseded ({why}); if its identity was copied, remove the server and \
-                         join it again"
+                        "suspended: the control plane refused this server's certificate for \
+                         good ({why}); if its identity was copied, remove the server and join it \
+                         again"
                     )),
                 );
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -369,6 +374,7 @@ async fn session(
                     .max_decoding_message_size(8 * 1024 * 1024);
             }
             Err(e) if is_denied(&e) => return Ok(End::Decommissioned(e.to_string())),
+            Err(AgentError::RenewalRefused(why)) => return Ok(End::Superseded(why)),
             Err(e) => tracing::warn!(error = %e, "certificate renewal failed; will retry"),
         }
     }
@@ -406,6 +412,7 @@ async fn session(
                     Ok(End::Renewed)
                 }
                 Err(e) if is_denied(&e) => Ok(End::Decommissioned(e.to_string())),
+                Err(AgentError::RenewalRefused(why)) => Ok(End::Superseded(why)),
                 Err(e) => Ok(End::Lost(
                     format!("certificate renewal failed: {e}"),
                     Duration::ZERO,
@@ -538,6 +545,7 @@ async fn session(
                             identity = i;
                         }
                         Err(e) if is_denied(&e) => break End::Decommissioned(e.to_string()),
+                        Err(AgentError::RenewalRefused(why)) => break End::Superseded(why),
                         Err(e) => tracing::warn!(error = %e, "certificate renewal failed; will retry"),
                     }
                 }
@@ -609,6 +617,13 @@ fn is_superseded(s: &tonic::Status) -> bool {
     s.code() == tonic::Code::FailedPrecondition && s.message().contains("superseded")
 }
 
+/// A renewal the control plane will never grant (superseded, or replaced
+/// with successors never confirmed: "can no longer renew").
+fn is_renewal_refused(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::FailedPrecondition
+        && (s.message().contains("can no longer renew") || s.message().contains("superseded"))
+}
+
 /// Asks the join endpoint where the control plane is now
 /// (`Enrollment.LocateControl`, presenting the node certificate; the join
 /// endpoint is verified against the CA bundle like the control endpoint).
@@ -632,6 +647,8 @@ pub async fn locate(
         .map_err(|s| {
             if s.code() == tonic::Code::PermissionDenied {
                 AgentError::Decommissioned(s.message().to_owned())
+            } else if is_renewal_refused(&s) {
+                AgentError::RenewalRefused(s.message().to_owned())
             } else {
                 AgentError::Refused(status_text(&s))
             }
@@ -667,6 +684,8 @@ pub async fn renew(
         .map_err(|s| {
             if s.code() == tonic::Code::PermissionDenied {
                 AgentError::Decommissioned(s.message().to_owned())
+            } else if is_renewal_refused(&s) {
+                AgentError::RenewalRefused(s.message().to_owned())
             } else {
                 AgentError::Refused(status_text(&s))
             }

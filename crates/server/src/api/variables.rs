@@ -62,6 +62,9 @@ struct Owner {
     /// Environments whose resolution depends on this owner.
     environments: Vec<EnvironmentId>,
     label: String,
+    /// The project `shared.GROUP` references are looked up in (`None`: an
+    /// org-level group, whose references may meet any project's groups).
+    project: Option<ProjectId>,
 }
 
 async fn env_owner(state: &AppState, caller: &Caller, id: Uuid) -> Result<Owner, ApiError> {
@@ -75,6 +78,7 @@ async fn env_owner(state: &AppState, caller: &Caller, id: Uuid) -> Result<Owner,
             .in_environment(e.id),
         environments: vec![e.id],
         label: format!("environment {}", e.slug),
+        project: Some(e.project_id),
     })
 }
 
@@ -87,6 +91,7 @@ async fn resource_owner(state: &AppState, caller: &Caller, id: Uuid) -> Result<O
         audit: crate::deploy::ops::resource_audit(&r),
         environments: vec![r.environment_id],
         label: format!("resource {}", r.slug),
+        project: Some(r.project_id),
     })
 }
 
@@ -140,6 +145,7 @@ async fn group_owner(state: &AppState, caller: &Caller, id: Uuid) -> Result<Owne
         audit: group_audit(&g),
         environments: environments.into_iter().collect(),
         label: format!("group {}", g.slug),
+        project: g.project_id,
     })
 }
 
@@ -283,6 +289,70 @@ fn check_value(fields: &mut Fields, field: &str, value: &str) {
     }
 }
 
+/// Refuses `${{ shared.GROUP.NAME }}` references (in `values`, as
+/// `(field, value)`) to groups the caller cannot read
+/// (`reference_group_forbidden`, 422). A reference only resolves through a
+/// group attached to the consuming resource (and attaching checks read
+/// access), but refusing it at write time keeps a later attachment by
+/// someone else from handing the author a group they were never allowed
+/// to see.
+async fn check_group_references(
+    state: &AppState,
+    caller: &Caller,
+    o: &Owner,
+    values: &[(String, &str)],
+) -> Result<(), ApiError> {
+    let mut wanted: Vec<(&str, String)> = Vec::new();
+    for (field, v) in values {
+        for r in vars::references(v).unwrap_or_default() {
+            if let vars::Reference::Shared { group, .. } = r {
+                wanted.push((field.as_str(), group));
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let groups = db::list_groups(&state.pool, o.org).await?;
+    let mut fields = Fields::default();
+    let mut reported = BTreeSet::new();
+    for (field, slug) in wanted {
+        let same: Vec<&VariableGroup> = groups.iter().filter(|g| g.slug == slug).collect();
+        // The groups the reference can meet: in a project, its own group
+        // shadows the org one; an org-level group's variables are resolved
+        // in every project, so any group with the slug.
+        let candidates: Vec<&VariableGroup> = match o.project {
+            Some(p) => {
+                let own: Vec<&VariableGroup> = same
+                    .iter()
+                    .copied()
+                    .filter(|g| g.project_id == Some(p))
+                    .collect();
+                if own.is_empty() {
+                    same.into_iter()
+                        .filter(|g| g.project_id.is_none())
+                        .collect()
+                } else {
+                    own
+                }
+            }
+            None => same,
+        };
+        let forbidden = candidates.iter().any(|g| {
+            kubeify_core::authz::authorize(&caller.actor, Permission::EnvRead, &group_target(g))
+                .is_err()
+        });
+        if forbidden && reported.insert((field.to_owned(), slug.clone())) {
+            fields.push(
+                field,
+                "reference_group_forbidden",
+                format!("you cannot read the shared group '{slug}'"),
+            );
+        }
+    }
+    fields.finish()
+}
+
 /// Checks that the environments affected by a change still resolve
 /// without cycles or syntax errors, with the not-yet-written definitions in
 /// `pending` applied on top of what is stored. Returns warnings (unknown
@@ -306,7 +376,7 @@ async fn check_resolution(
         apply_pending(&mut scope, state, owner, &env, pending).await?;
         for (resource, e) in vars::check_scope(&scope) {
             match e {
-                vars::ResolveError::Unknown { .. } => {
+                vars::ResolveError::Unknown { .. } | vars::ResolveError::NotAttached { .. } => {
                     warnings.push(format!("{resource}: {e}"));
                 }
                 other => errors.push(kubeify_core::FieldError {
@@ -415,6 +485,13 @@ async fn create_impl(
         ))
         .into());
     }
+    check_group_references(
+        state,
+        caller,
+        &o,
+        &[("value".to_owned(), req.value.as_str())],
+    )
+    .await?;
     let id = VariableId::generate();
     let def = vars::VarDef {
         name: name.as_str().to_owned(),
@@ -533,6 +610,12 @@ async fn import_impl(
         check_value(&mut fields, &format!("dotenv/{i}"), v);
     }
     fields.finish()?;
+    let refs: Vec<(String, &str)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, v))| (format!("dotenv/{i}"), v.as_str()))
+        .collect();
+    check_group_references(state, caller, &o, &refs).await?;
     let existing = db::list_variables(&state.pool, o.owner).await?;
     if existing.len() + pairs.len() > MAX_VARIABLES + existing.len().min(pairs.len()) {
         return Err(CoreError::Conflict(format!(
@@ -1034,6 +1117,9 @@ pub async fn update_variable(
         check_value(&mut fields, "value", val);
     }
     fields.finish()?;
+    if let Some(val) = &req.value {
+        check_group_references(&state, &caller, &o, &[("value".to_owned(), val.as_str())]).await?;
+    }
     let Some(name) = name else {
         return Err(CoreError::internal(std::io::Error::other("validated input missing")).into());
     };
@@ -1675,7 +1761,12 @@ pub async fn set_attached_groups(
     }
     let errors: Vec<kubeify_core::FieldError> = vars::check_scope(&loaded.scope)
         .into_iter()
-        .filter(|(_, e)| !matches!(e, vars::ResolveError::Unknown { .. }))
+        .filter(|(_, e)| {
+            !matches!(
+                e,
+                vars::ResolveError::Unknown { .. } | vars::ResolveError::NotAttached { .. }
+            )
+        })
         .map(|(res, e)| kubeify_core::FieldError {
             field: format!("variables/{}", e.variable()),
             code: e.code().to_owned(),

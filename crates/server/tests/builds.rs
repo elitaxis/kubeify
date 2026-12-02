@@ -205,6 +205,40 @@ fn make_repo(dir: &Path) -> String {
         ),
     )
     .unwrap();
+    // Symbolic links out of the checkout (refused as build contexts) and
+    // Dockerfiles that use a BuildKit cache mount (never shared across
+    // orgs).
+    std::os::unix::fs::symlink("/cache", work.join("ctx")).unwrap();
+    std::os::unix::fs::symlink("/run/kubeify", work.join("creds")).unwrap();
+    std::os::unix::fs::symlink(
+        "/run/kubeify/docker/config.json",
+        work.join("Dockerfile.creds"),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("Dockerfile.leak"),
+        format!("FROM {BUSYBOX}\nCOPY . /leak\nRUN find /leak | head -50\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("Dockerfile.cachew"),
+        format!(
+            "FROM {BUSYBOX}\n\
+             RUN --mount=type=cache,target=/c,id=shared sh -c 'echo org-a-cache-0xC4C4E > /c/marker && echo wrote-marker'\n\
+             CMD [\"sleep\", \"3600\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("Dockerfile.cacher"),
+        format!(
+            "FROM {BUSYBOX}\n\
+             ARG NONCE=0\n\
+             RUN --mount=type=cache,target=/c,id=shared sh -c 'echo \"nonce $NONCE cache sees: $(cat /c/marker 2>/dev/null || echo nothing)\"'\n\
+             CMD [\"sleep\", \"3600\"]\n"
+        ),
+    )
+    .unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "app"]);
     let main_sha = git(&["rev-parse", "HEAD"]);
@@ -228,6 +262,64 @@ fn make_repo(dir: &Path) -> String {
     );
     assert!(ok, "{out}");
     main_sha
+}
+
+/// Creates a Dockerfile app from the test repository, lets the Git server
+/// accept its deploy key and deploys it; returns the finished deployment
+/// and its log.
+#[allow(clippy::too_many_arguments)]
+async fn deploy_dockerfile_app(
+    api: &Api,
+    dind: &Dind,
+    env_id: &str,
+    server_id: &str,
+    url: &str,
+    name: &str,
+    dockerfile: &str,
+    context: &str,
+    build_args: Value,
+) -> (Value, String) {
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({"name": name, "kind": "app", "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "dockerfile",
+                                       "repository": {"type": "git", "url": url, "ref": "main"},
+                                       "dockerfile": dockerfile, "context": context,
+                                       "build_args": build_args},
+                            "build": {"allow_app_server": true, "timeout_seconds": 900}}}),
+        )
+        .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    let key = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/git/deploy-key"),
+            json!({}),
+        )
+        .await,
+        201,
+    )["public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dind.ok(&[
+        "exec",
+        "gitsrv",
+        "sh",
+        "-c",
+        &format!("echo '{key}' >> /home/git/.ssh/authorized_keys"),
+    ]);
+    let d = expect(
+        &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let id = d["id"].as_str().unwrap().to_owned();
+    let d = wait_deployment(api, &id).await;
+    let log = logs(api, &id).await;
+    (d, log)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -693,6 +785,128 @@ async fn builds_end_to_end() {
     assert!(stack_containers.contains("web Up"), "{stack_containers}");
     assert!(stack_containers.contains("client Up"), "{stack_containers}");
     assert!(!logs_s.contains(SECRET));
+
+    // A build context or Dockerfile that resolves outside the checkout
+    // (symbolic links the repository commits) is refused: `/cache` held
+    // other resources' caches and `/run/kubeify` the registry token and
+    // build secrets.
+    for (name, dockerfile, context) in [
+        ("Leak cache", "Dockerfile.leak", "ctx"),
+        ("Leak creds", "Dockerfile.leak", "creds"),
+        ("Leak dockerfile", "Dockerfile.creds", "."),
+    ] {
+        let (d, log) = deploy_dockerfile_app(
+            &api,
+            &dind,
+            &env_id,
+            &server_id,
+            &url,
+            name,
+            dockerfile,
+            context,
+            json!({}),
+        )
+        .await;
+        eprintln!("[{name}] {}\n{log}", d["deployment"]);
+        assert_eq!(d["deployment"]["state"], "failed", "{name}: {d}\n{log}");
+        assert_eq!(
+            d["deployment"]["error_code"], "build_context_outside",
+            "{name}: {d}\n{log}"
+        );
+        assert!(!log.contains("/leak/"), "{name}: {log}");
+    }
+
+    // BuildKit cache mounts are shared inside an org, never across orgs:
+    // each org builds on its own daemon.
+    let (d, log) = deploy_dockerfile_app(
+        &api,
+        &dind,
+        &env_id,
+        &server_id,
+        &url,
+        "Cache writer",
+        "Dockerfile.cachew",
+        ".",
+        json!({}),
+    )
+    .await;
+    assert_eq!(d["deployment"]["state"], "succeeded", "{d}\n{log}");
+    assert!(log.contains("wrote-marker"), "{log}");
+    let (d, log) = deploy_dockerfile_app(
+        &api,
+        &dind,
+        &env_id,
+        &server_id,
+        &url,
+        "Cache reader",
+        "Dockerfile.cacher",
+        ".",
+        json!({"NONCE": "a"}),
+    )
+    .await;
+    assert_eq!(d["deployment"]["state"], "succeeded", "{d}\n{log}");
+    assert!(
+        log.contains("nonce a cache sees: org-a-cache-0xC4C4E"),
+        "same org shares its cache mounts: {log}"
+    );
+    let org_b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Other org"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let project_b = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org_b}/projects"),
+            json!({"name": "B", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let env_b = project_b["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (d, log) = deploy_dockerfile_app(
+        &api,
+        &dind,
+        &env_b,
+        &server_id,
+        &url,
+        "Other reader",
+        "Dockerfile.cacher",
+        ".",
+        json!({"NONCE": "b"}),
+    )
+    .await;
+    assert_eq!(d["deployment"]["state"], "succeeded", "{d}\n{log}");
+    assert!(
+        log.contains("nonce b cache sees: nothing"),
+        "another org must not see org A's cache mount: {log}"
+    );
+    assert!(!log.contains("0xC4C4E"), "{log}");
+    let daemons = dind.ok(&[
+        "ps",
+        "--filter",
+        "label=kubeify.role=buildkit",
+        "--format",
+        "{{.Names}}",
+    ]);
+    for o in [org.to_string(), org_b.clone()] {
+        let simple = o.replace('-', "");
+        assert!(
+            daemons.contains(&format!("kubeify-buildkitd-{simple}")),
+            "{daemons}"
+        );
+    }
+    // Each resource's build cache is its own volume.
+    let vols = dind.ok(&["volume", "ls", "--format", "{{.Name}}"]);
+    assert!(
+        vols.contains(&format!("kubeify-build-cache-{}", rid.replace('-', ""))),
+        "{vols}"
+    );
+    assert!(!vols.lines().any(|v| v == "kubeify-build-cache"), "{vols}");
 
     // A changed SSH host key is refused until the recorded keys are
     // forgotten.

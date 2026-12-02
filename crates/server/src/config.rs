@@ -649,13 +649,19 @@ pub const KEYS: &[Key] = &[
         "deploy.builder_cache_gb",
         Kind::Int,
         "20",
-        "Size (GiB) each build server's BuildKit daemon garbage-collects its own layer cache down to.",
+        "Size (GiB) each org's BuildKit daemon on a build server garbage-collects its own layer cache down to (one daemon per org; the least recently used orgs' state is dropped beyond 8 per server).",
     ),
     key(
         "deploy.git_timeout",
         Kind::Duration,
         "2m",
         "Longest a Git lookup (resolving a ref, reading the compose file, scanning host keys) may take.",
+    ),
+    key(
+        "deploy.allowed_internal_hosts",
+        Kind::List,
+        "",
+        "Git servers and registries (`host` or `host:port`) builds may use although they resolve to the private mesh or the control plane's internal network. Loopback, link-local and cloud metadata addresses are refused regardless.",
     ),
     key(
         "deploy.registry_bind",
@@ -887,6 +893,9 @@ pub struct DeployConfig {
     pub registry_gc_interval: Duration,
     /// Bind address override of the managed registry (tests/dev).
     pub registry_bind: Option<String>,
+    /// Git servers/registries allowed although they resolve to the mesh or
+    /// the internal network (`host` or `host:port`).
+    pub allowed_internal_hosts: Vec<String>,
 }
 
 /// Agent endpoints, the internal CA and server health settings.
@@ -1595,6 +1604,13 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
         registry_bind: r
             .string("deploy.registry_bind")
             .filter(|s| s.parse::<std::net::IpAddr>().is_ok()),
+        allowed_internal_hosts: r
+            .list("deploy.allowed_internal_hosts")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
         rollout_timeout: r.duration(
             "deploy.rollout_timeout",
             Duration::from_secs(30 * 60),

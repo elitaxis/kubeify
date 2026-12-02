@@ -76,6 +76,14 @@ const fn nz(n: u32) -> std::num::NonZeroU32 {
 
 /// Certificate renewals allowed per server and hour (agents renew at half
 /// of the certificate's lifetime; the rest is retries).
+///
+/// The limiter is in memory and **per control-plane instance**: with N
+/// instances an agent can renew up to N times as often, and a restart
+/// resets it. It only damps load. The hard bound on what a copied or
+/// misbehaving identity can mint lives in the database and holds across
+/// instances: the last acknowledged certificate may renew at most
+/// `MAX_PENDING_RENEWALS` times within `PENDING_RENEWAL_WINDOW` while
+/// none of its successors is confirmed (`session::pending_renewal_allowed`).
 pub const RENEW_PER_HOUR: std::num::NonZeroU32 = nz(6);
 /// Burst of [`RENEW_PER_HOUR`].
 pub const RENEW_BURST: std::num::NonZeroU32 = nz(3);
@@ -139,7 +147,8 @@ pub struct Inner {
     mesh_pushed: Mutex<HashMap<ServerId, (uuid::Uuid, i64, u64)>>,
     relay: Arc<mesh::relay::RelayHub>,
     enroll_limiter: RateLimiter,
-    /// `RenewCertificate` per server.
+    /// `RenewCertificate` per server (this instance only; see
+    /// [`RENEW_PER_HOUR`]).
     renew_limiter: KeyedLimiter<ServerId>,
     /// `POST /servers/{id}/ping` per caller.
     ping_limiter: KeyedLimiter<String>,

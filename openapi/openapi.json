@@ -15601,6 +15601,13 @@
             "type": "string",
             "description": "Host name."
           },
+          "listening_ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListeningPortView"
+            },
+            "description": "Ports something listens on (TCP) or is bound to (UDP); never handed\nout as published host ports."
+          },
           "memory_available_bytes": {
             "type": "integer",
             "format": "int64",
@@ -16344,6 +16351,26 @@
           }
         },
         "additionalProperties": false
+      },
+      "ListeningPortView": {
+        "type": "object",
+        "description": "A port in use on the host.",
+        "required": [
+          "port",
+          "protocol"
+        ],
+        "properties": {
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Port.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tcp` or `udp`."
+          }
+        }
       },
       "LogLineView": {
         "type": "object",
@@ -19825,7 +19852,7 @@
         "properties": {
           "control_endpoint_public": {
             "type": "boolean",
-            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`)."
+            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`). Also `true` when this\ncontrol plane runs without the agent subsystem (no master key):\nthere is then no mesh control endpoint at all, so \"public\" is the\nconservative answer rather than a statement that agents connect."
           },
           "last_error": {
             "type": [
@@ -19878,7 +19905,7 @@
           },
           "control_endpoint_public": {
             "type": "boolean",
-            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`)."
+            "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`). Also `true` when this\ncontrol plane runs without the agent subsystem (no master key):\nthere is then no mesh control endpoint at all, so \"public\" is the\nconservative answer rather than a statement that agents connect."
           },
           "endpoints": {
             "type": "array",

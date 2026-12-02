@@ -1096,6 +1096,14 @@ pub async fn set_org_registry(
         }
     };
     fields.finish()?;
+    if let Some(url) = &row.external_url {
+        let address = url.split('/').next().unwrap_or_default();
+        let (host, port) = match address.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
+            _ => (address.to_owned(), 443),
+        };
+        crate::deploy::git::check_host_literal(&state, "external_url", &host, port).await?;
+    }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::put_org_registry(m.conn(), &row).await?;
     m.commit(

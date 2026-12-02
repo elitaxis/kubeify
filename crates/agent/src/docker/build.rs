@@ -1,17 +1,27 @@
 //! Builds (Phase 3): Git fetches and BuildKit builds on a build server.
 //!
 //! ```text
-//!  kubeify-buildkitd   BuildKit daemon (privileged, Kubeify-managed, pinned image)
-//!    state volume      its own layer cache (garbage-collected to a size)
+//!  kubeify-buildkitd-<org>  one BuildKit daemon per org (privileged,
+//!                           Kubeify-managed, pinned image), started on the
+//!                           org's first build, stopped when idle
+//!    state volume      the org's layer cache and `RUN --mount=type=cache`
+//!                      store (garbage-collected to a size; least recently
+//!                      used orgs' state is dropped beyond a count)
 //!    socket volume     /run/buildkit/buildkitd.sock (never a TCP port: RUN
 //!                      steps share the daemon's network and must not reach it)
 //!  kubeify-build-<id>  one container per build (same image: git, ssh, buildctl)
 //!    /workspace        scratch volume: the checkout at the pinned commit
-//!    /cache            per resource/branch cache exports (LRU, size-capped)
+//!    /cache            this resource's cache volume only (per branch inside;
+//!                      LRU, size-capped)
 //!    /run/kubeify      tmpfs (0700): deploy key, known_hosts, HTTPS token,
 //!                      registry credentials, BuildKit secrets — written
 //!                      through `docker exec` stdin, never in argv/env
 //! ```
+//!
+//! The build context and Dockerfile directory are resolved inside the build
+//! container (`realpath`) and must stay under `/workspace`: a repository
+//! that commits `ctx -> /cache` or `ctx -> /run/kubeify` is refused
+//! (`build_context_outside`), and only the resolved paths reach BuildKit.
 //!
 //! Host keys: with recorded keys the fetch uses them with strict checking;
 //! without (first use) the agent scans the host, uses exactly those keys
@@ -41,8 +51,16 @@ use super::{Report, Runtime, RuntimeError, docker_status, list_managed, stage, s
 
 /// The BuildKit socket inside the daemon and build containers.
 const SOCKET_DIR: &str = "/run/buildkit";
-/// Volume sharing the BuildKit socket.
-const SOCKET_VOLUME: &str = "kubeify-buildkit-run";
+/// A daemon with no build for this long is stopped (its state is kept).
+pub const BUILDER_IDLE_STOP: Duration = Duration::from_secs(15 * 60);
+/// Most org builders whose state is kept on a build server; beyond it the
+/// least recently used org's daemon and state are removed.
+pub const MAX_ORG_BUILDERS: usize = 8;
+/// How often the agent checks for idle builders.
+pub const BUILDER_SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
+/// File (agent state directory) recording when each org's builder was
+/// last used.
+const BUILDERS_FILE: &str = "builders.json";
 /// Where secrets live inside a build container (tmpfs).
 const SECRETS_DIR: &str = "/run/kubeify";
 /// Most bytes of a file read from a repository.
@@ -253,10 +271,61 @@ fn buildkitd_config(registry: Option<&pb::BuildRegistry>) -> String {
     out
 }
 
-/// Starts (or reuses) the BuildKit daemon. A configuration change
-/// recreates it only when no build is running.
+/// The BuildKit daemon of one org and its volumes.
+#[derive(Debug, Clone)]
+pub(crate) struct Builder {
+    /// Org (hyphenated UUID, label value).
+    pub(crate) org: String,
+    /// Daemon container.
+    pub(crate) container: String,
+    /// State volume.
+    pub(crate) state: String,
+    /// Socket volume.
+    pub(crate) socket: String,
+}
+
+impl Builder {
+    pub(crate) fn of(org: &str) -> Result<Self, RuntimeError> {
+        let id = uuid::Uuid::parse_str(org)
+            .map_err(|_| RuntimeError::new("invalid_command", "the build names no valid org"))?;
+        Ok(Self {
+            org: id.to_string(),
+            container: naming::buildkit_container(id),
+            state: naming::buildkit_state_volume(id),
+            socket: naming::buildkit_socket_volume(id),
+        })
+    }
+
+    fn labels(&self, extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut l = labels(&[
+            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+            (naming::LABEL_BUILD_ORG, &self.org),
+        ]);
+        for (k, v) in extra {
+            l.insert((*k).to_owned(), (*v).to_owned());
+        }
+        l
+    }
+
+    /// Whether a build of this org runs now.
+    async fn busy(&self, docker: &Docker) -> Result<bool, RuntimeError> {
+        Ok(!list_managed(
+            docker,
+            &[
+                (naming::LABEL_ROLE, naming::ROLE_BUILD),
+                (naming::LABEL_BUILD_ORG, &self.org),
+            ],
+        )
+        .await?
+        .is_empty())
+    }
+}
+
+/// Starts (or reuses) an org's BuildKit daemon. A configuration change
+/// recreates it only when none of the org's builds is running.
 async fn ensure_buildkitd(
     docker: &Docker,
+    b: &Builder,
     image: &str,
     keep_bytes: u64,
     registry: Option<&pb::BuildRegistry>,
@@ -268,18 +337,12 @@ async fn ensure_buildkitd(
         labels(&[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]),
     )
     .await?;
-    ensure_volume(
-        docker,
-        naming::BUILDKIT_STATE_VOLUME,
-        &[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)],
-    )
-    .await?;
-    ensure_volume(
-        docker,
-        SOCKET_VOLUME,
-        &[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)],
-    )
-    .await?;
+    let own = [
+        (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+        (naming::LABEL_BUILD_ORG, b.org.as_str()),
+    ];
+    ensure_volume(docker, &b.state, &own).await?;
+    ensure_volume(docker, &b.socket, &own).await?;
     let config = buildkitd_config(registry);
     let keep_mb = (keep_bytes / (1024 * 1024)).max(512);
     let mut h = sha2::Sha256::new();
@@ -292,7 +355,7 @@ async fn ensure_buildkitd(
     let hash = hex(&h.finalize()[..12]);
     let current = docker
         .inspect_container(
-            naming::BUILDKIT_CONTAINER,
+            &b.container,
             None::<bollard::query_parameters::InspectContainerOptions>,
         )
         .await
@@ -305,9 +368,7 @@ async fn ensure_buildkitd(
             .and_then(|l| l.get(naming::LABEL_CONFIG_HASH))
             .is_some_and(|v| *v == hash);
         let running = c.state.as_ref().and_then(|s| s.running) == Some(true);
-        let busy = !list_managed(docker, &[(naming::LABEL_ROLE, naming::ROLE_BUILD)])
-            .await?
-            .is_empty();
+        let busy = b.busy(docker).await?;
         if same || busy {
             if !same {
                 report.log(
@@ -318,19 +379,19 @@ async fn ensure_buildkitd(
             if !running {
                 docker
                     .start_container(
-                        naming::BUILDKIT_CONTAINER,
+                        &b.container,
                         None::<bollard::query_parameters::StartContainerOptions>,
                     )
                     .await
                     .map_err(|e| RuntimeError::docker("builder_failed", "starting BuildKit", &e))?;
             }
-            return wait_buildkitd(docker).await;
+            return wait_buildkitd(docker, b).await;
         }
         report.log(
             pb::log_chunk::Stream::System,
             "[build] updating the BuildKit daemon",
         );
-        force_remove(docker, naming::BUILDKIT_CONTAINER).await;
+        force_remove(docker, &b.container).await;
     }
     super::pull(docker, image, None, &super::ops::Quiet).await?;
     let body = ContainerCreateBody {
@@ -343,30 +404,29 @@ async fn ensure_buildkitd(
             "--oci-worker-gc".into(),
             format!("--oci-worker-gc-keepstorage={keep_mb}"),
         ]),
-        labels: Some(labels(&[
-            (naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
-            (naming::LABEL_CONFIG_HASH, &hash),
-        ])),
+        labels: Some(b.labels(&[(naming::LABEL_CONFIG_HASH, &hash)])),
         host_config: Some(HostConfig {
             // BuildKit needs privileges to create build containers
             // (namespaces, overlay mounts). It is Kubeify's own
             // infrastructure, never a user workload.
             privileged: Some(true),
             network_mode: Some(naming::BUILD_NETWORK.to_owned()),
+            // Started on demand and stopped when idle: not restarted by
+            // the Engine on its own.
             restart_policy: Some(RestartPolicy {
-                name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+                name: Some(RestartPolicyNameEnum::NO),
                 maximum_retry_count: None,
             }),
             mounts: Some(vec![
                 Mount {
                     target: Some("/var/lib/buildkit".into()),
-                    source: Some(naming::BUILDKIT_STATE_VOLUME.into()),
+                    source: Some(b.state.clone()),
                     typ: Some(MountTypeEnum::VOLUME),
                     ..Default::default()
                 },
                 Mount {
                     target: Some(SOCKET_DIR.into()),
-                    source: Some(SOCKET_VOLUME.into()),
+                    source: Some(b.socket.clone()),
                     typ: Some(MountTypeEnum::VOLUME),
                     ..Default::default()
                 },
@@ -379,7 +439,7 @@ async fn ensure_buildkitd(
     match docker
         .create_container(
             Some(bollard::query_parameters::CreateContainerOptions {
-                name: Some(naming::BUILDKIT_CONTAINER.to_owned()),
+                name: Some(b.container.clone()),
                 platform: String::new(),
             }),
             body,
@@ -387,8 +447,8 @@ async fn ensure_buildkitd(
         .await
     {
         Ok(_) => {}
-        // Created concurrently by another build.
-        Err(e) if docker_status(&e) == Some(409) => return wait_buildkitd(docker).await,
+        // Created concurrently by another build of the org.
+        Err(e) if docker_status(&e) == Some(409) => return wait_buildkitd(docker, b).await,
         Err(e) => {
             return Err(RuntimeError::docker(
                 "builder_failed",
@@ -411,7 +471,7 @@ async fn ensure_buildkitd(
     }
     docker
         .upload_to_container(
-            naming::BUILDKIT_CONTAINER,
+            &b.container,
             Some(bollard::query_parameters::UploadToContainerOptions {
                 path: "/".to_owned(),
                 ..Default::default()
@@ -422,23 +482,23 @@ async fn ensure_buildkitd(
         .map_err(|e| RuntimeError::docker("builder_failed", "configuring BuildKit", &e))?;
     docker
         .start_container(
-            naming::BUILDKIT_CONTAINER,
+            &b.container,
             None::<bollard::query_parameters::StartContainerOptions>,
         )
         .await
         .map_err(|e| RuntimeError::docker("builder_failed", "starting BuildKit", &e))?;
-    wait_buildkitd(docker).await
+    wait_buildkitd(docker, b).await
 }
 
 /// Waits until the daemon answers on its socket.
-async fn wait_buildkitd(docker: &Docker) -> Result<(), RuntimeError> {
+async fn wait_buildkitd(docker: &Docker, b: &Builder) -> Result<(), RuntimeError> {
     let never = CancellationToken::new();
     let none = Scrubber::default();
     let mut last = String::new();
     for _ in 0..60 {
         if let Ok(r) = quiet(
             docker,
-            naming::BUILDKIT_CONTAINER,
+            &b.container,
             &[
                 "buildctl",
                 "--addr",
@@ -464,6 +524,160 @@ async fn wait_buildkitd(docker: &Docker) -> Result<(), RuntimeError> {
     ))
 }
 
+/// When each org's builder was last used (unix seconds), kept in the
+/// agent's state directory.
+fn load_builders(state_dir: &std::path::Path) -> BTreeMap<String, i64> {
+    std::fs::read(state_dir.join(BUILDERS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn touch_builder(state_dir: &std::path::Path, org: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else {
+        return;
+    };
+    let mut m = load_builders(state_dir);
+    m.insert(
+        org.to_owned(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
+    if let Ok(b) = serde_json::to_vec(&m) {
+        let tmp = state_dir.join(format!("{BUILDERS_FILE}.tmp"));
+        if std::fs::write(&tmp, b).is_ok() {
+            let _ = std::fs::rename(&tmp, state_dir.join(BUILDERS_FILE));
+        }
+    }
+}
+
+/// Stops org builders idle for [`BUILDER_IDLE_STOP`], removes the daemon
+/// and state of the least recently used orgs beyond [`MAX_ORG_BUILDERS`]
+/// (never one with a build running) and the shared daemon, state and
+/// cache of earlier releases. Returns the containers stopped or removed.
+pub async fn sweep_builders(rt: &Runtime) -> Result<Vec<String>, RuntimeError> {
+    let docker = rt.client()?;
+    let used = load_builders(rt.state_dir());
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let idle = i64::try_from(BUILDER_IDLE_STOP.as_secs()).unwrap_or(900);
+    let mut out = Vec::new();
+    // Every org with a daemon or state volume here.
+    let mut orgs: BTreeMap<String, i64> = BTreeMap::new();
+    for c in list_managed(&docker, &[(naming::LABEL_ROLE, naming::ROLE_BUILDKIT)]).await? {
+        if let Some(org) = c
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(naming::LABEL_BUILD_ORG))
+        {
+            orgs.insert(org.clone(), used.get(org).copied().unwrap_or(0));
+        }
+    }
+    let vols = docker
+        .list_volumes(Some(bollard::query_parameters::ListVolumesOptions {
+            filters: Some(HashMap::from([(
+                "label".to_owned(),
+                vec![
+                    format!("{}=true", naming::LABEL_MANAGED),
+                    format!("{}={}", naming::LABEL_ROLE, naming::ROLE_BUILDKIT),
+                ],
+            )])),
+        }))
+        .await
+        .map_err(|e| RuntimeError::docker("builder_failed", "listing volumes", &e))?;
+    for v in vols.volumes.unwrap_or_default() {
+        if let Some(org) = v.labels.get(naming::LABEL_BUILD_ORG) {
+            orgs.insert(org.clone(), used.get(org).copied().unwrap_or(0));
+        }
+    }
+    let mut by_age: Vec<(i64, String)> = orgs.into_iter().map(|(o, t)| (t, o)).collect();
+    by_age.sort();
+    let excess = by_age.len().saturating_sub(MAX_ORG_BUILDERS);
+    for (i, (last, org)) in by_age.iter().enumerate() {
+        let Ok(b) = Builder::of(org) else {
+            continue;
+        };
+        if b.busy(&docker).await? {
+            continue;
+        }
+        if i < excess {
+            force_remove(&docker, &b.container).await;
+            remove_volume(&docker, &b.state).await;
+            remove_volume(&docker, &b.socket).await;
+            out.push(b.container);
+        } else if now - last >= idle {
+            let running = docker
+                .inspect_container(
+                    &b.container,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
+                .await
+                .ok()
+                .and_then(|c| c.state.and_then(|s| s.running))
+                == Some(true);
+            if running {
+                let _ = docker
+                    .stop_container(
+                        &b.container,
+                        Some(bollard::query_parameters::StopContainerOptions {
+                            t: Some(10),
+                            signal: None,
+                        }),
+                    )
+                    .await;
+                out.push(b.container);
+            }
+        }
+    }
+    // The shared builder and cache of earlier releases (any org's cache
+    // mounts and layers lived together there).
+    let legacy_busy = !list_managed(&docker, &[(naming::LABEL_ROLE, naming::ROLE_BUILD)])
+        .await?
+        .is_empty();
+    if !legacy_busy
+        && docker
+            .inspect_container(
+                naming::LEGACY_BUILDKIT_CONTAINER,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .is_ok()
+    {
+        force_remove(&docker, naming::LEGACY_BUILDKIT_CONTAINER).await;
+        out.push(naming::LEGACY_BUILDKIT_CONTAINER.to_owned());
+    }
+    if !legacy_busy {
+        for v in [
+            naming::LEGACY_BUILDKIT_STATE_VOLUME,
+            naming::LEGACY_BUILDKIT_SOCKET_VOLUME,
+            naming::LEGACY_BUILD_CACHE_VOLUME,
+        ] {
+            if docker.inspect_volume(v).await.is_ok() {
+                remove_volume(&docker, v).await;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Runs [`sweep_builders`] every [`BUILDER_SWEEP_EVERY`] until `stop`.
+pub async fn builder_sweeper(rt: Runtime, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(BUILDER_SWEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        match sweep_builders(&rt).await {
+            Ok(done) if !done.is_empty() => {
+                tracing::info!(builders = ?done, "stopped or removed idle BuildKit daemons");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "cannot sweep BuildKit daemons"),
+        }
+    }
+}
+
 fn log_config() -> HostConfigLogConfig {
     HostConfigLogConfig {
         typ: Some("json-file".into()),
@@ -478,6 +692,16 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// What a build container mounts besides its workspace and secrets.
+#[derive(Debug, Default)]
+struct Mounts {
+    /// This resource's cache volume, at `/cache` (with its resource ID,
+    /// for the volume's label).
+    cache: Option<(String, String)>,
+    /// The org builder whose socket it uses.
+    builder: Option<Builder>,
+}
+
 /// A build container with its workspace; removed (with the workspace) by
 /// [`Workspace::close`].
 struct Workspace {
@@ -490,22 +714,21 @@ impl Workspace {
         docker: &Docker,
         image: &str,
         id: &str,
-        with_cache: bool,
-        with_socket: bool,
+        with: Mounts,
     ) -> Result<Self, RuntimeError> {
         let container = format!("kubeify-build-{id}");
         let volume = format!("kubeify-build-{id}-ws");
         // Leftovers of an interrupted attempt.
         force_remove(docker, &container).await;
-        ensure_volume(
-            docker,
-            &volume,
-            &[
-                (naming::LABEL_ROLE, naming::ROLE_BUILD),
-                (naming::LABEL_BUILD, id),
-            ],
-        )
-        .await?;
+        let org = with.builder.as_ref().map(|b| b.org.clone());
+        let mut own: Vec<(&str, &str)> = vec![
+            (naming::LABEL_ROLE, naming::ROLE_BUILD),
+            (naming::LABEL_BUILD, id),
+        ];
+        if let Some(o) = &org {
+            own.push((naming::LABEL_BUILD_ORG, o));
+        }
+        ensure_volume(docker, &volume, &own).await?;
         super::ensure_network(
             docker,
             naming::BUILD_NETWORK,
@@ -530,24 +753,27 @@ impl Workspace {
                 ..Default::default()
             },
         ];
-        if with_cache {
+        if let Some((cache, resource)) = &with.cache {
             ensure_volume(
                 docker,
-                naming::BUILD_CACHE_VOLUME,
-                &[(naming::LABEL_ROLE, naming::ROLE_BUILD)],
+                cache,
+                &[
+                    (naming::LABEL_ROLE, naming::ROLE_BUILD),
+                    (naming::LABEL_RESOURCE, resource),
+                ],
             )
             .await?;
             mounts.push(Mount {
                 target: Some("/cache".into()),
-                source: Some(naming::BUILD_CACHE_VOLUME.into()),
+                source: Some(cache.clone()),
                 typ: Some(MountTypeEnum::VOLUME),
                 ..Default::default()
             });
         }
-        if with_socket {
+        if let Some(b) = &with.builder {
             mounts.push(Mount {
                 target: Some(SOCKET_DIR.into()),
-                source: Some(SOCKET_VOLUME.into()),
+                source: Some(b.socket.clone()),
                 typ: Some(MountTypeEnum::VOLUME),
                 ..Default::default()
             });
@@ -560,10 +786,7 @@ impl Workspace {
                 "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done".into(),
             ]),
             working_dir: Some("/workspace".into()),
-            labels: Some(labels(&[
-                (naming::LABEL_ROLE, naming::ROLE_BUILD),
-                (naming::LABEL_BUILD, id),
-            ])),
+            labels: Some(labels(&own)),
             host_config: Some(HostConfig {
                 network_mode: Some(naming::BUILD_NETWORK.to_owned()),
                 mounts: Some(mounts),
@@ -681,17 +904,54 @@ fn git_error(stderr: &str) -> RuntimeError {
     } else {
         "git_fetch_failed"
     };
-    let tail: Vec<&str> = stderr
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(4)
-        .collect();
-    let msg = tail.into_iter().rev().collect::<Vec<_>>().join(" / ");
-    RuntimeError::new(
-        code,
-        format!("git: {}", msg.chars().take(600).collect::<String>()),
-    )
+    // One short line: never the remote's own output (`remote: ...`), which
+    // could be anything a probed service answers.
+    let msg = kubeify_core::validate::net::short_summary(stderr, 200);
+    RuntimeError::new(code, format!("git: {msg}"))
+}
+
+/// Refuses a Git or registry host that resolves to an address Kubeify
+/// never connects user-supplied hosts to (loopback, link-local/metadata)
+/// or to its private networks (`internal`) unless `allowed`. Names that do
+/// not resolve are left to the tool, which reports them.
+async fn check_host(
+    what: &str,
+    host: &str,
+    port: u16,
+    internal: &[String],
+    allowed: &[String],
+) -> Result<(), RuntimeError> {
+    use kubeify_core::validate::net;
+    let bare = host.trim_matches(['[', ']']);
+    let addrs: Vec<std::net::IpAddr> = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((bare, port)),
+        )
+        .await
+        {
+            Ok(Ok(it)) => it.map(|a| a.ip()).collect(),
+            _ => return Ok(()),
+        },
+    };
+    let listed = net::host_allowed(bare, port, allowed);
+    for ip in addrs {
+        let reason = match net::fixed_reason(ip) {
+            Some(r) => Some(r),
+            None if listed => None,
+            None => net::refused_reason(ip, internal),
+        };
+        if let Some(r) = reason {
+            return Err(RuntimeError::new(
+                "host_not_allowed",
+                format!(
+                    "the {what} {bare} resolves to {r}; it is not used (an instance admin can allow private-network hosts with deploy.allowed_internal_hosts)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 const FETCH_SCRIPT: &str = r#"set -eu
@@ -944,6 +1204,14 @@ pub async fn resolve(
         .as_ref()
         .ok_or_else(|| RuntimeError::new("invalid_command", "no source"))?;
     let url = parse_git_url(src)?;
+    check_host(
+        "Git host",
+        &url.host,
+        url.port,
+        &src.internal_networks,
+        &src.allowed_hosts,
+    )
+    .await?;
     for p in &cmd.read_any {
         kubeify_core::deploy::build::check_repo_path(p)
             .map_err(|m| RuntimeError::new("repo_path_invalid", m))?;
@@ -955,7 +1223,13 @@ pub async fn resolve(
         .filter(char::is_ascii_alphanumeric)
         .take(32)
         .collect();
-    let ws = Workspace::open(&docker, &src.helper_image, &format!("r{id}"), false, false).await?;
+    let ws = Workspace::open(
+        &docker,
+        &src.helper_image,
+        &format!("r{id}"),
+        Mounts::default(),
+    )
+    .await?;
     let out = async {
         let (keys, scanned) =
             prepare_git(&docker, &ws, src, &url, Vec::new(), cancel, &scrub, report).await?;
@@ -1075,6 +1349,24 @@ fn valid_cache_key(k: &str) -> bool {
         })
 }
 
+/// Host and port of a registry address (`host[:port]`, IPv6 in brackets;
+/// 443 by default).
+fn registry_host(address: &str) -> (String, u16) {
+    if let Some(rest) = address.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(443);
+        return (h.to_owned(), port);
+    }
+    match address.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
+        _ => (address.to_owned(), 443),
+    }
+}
+
 /// `docker config.json` for pushing.
 fn docker_config(r: &pb::BuildRegistry) -> Vec<u8> {
     use base64::Engine as _;
@@ -1120,12 +1412,12 @@ async fn supported_platforms(
     .unwrap_or_default()
 }
 
-/// Evicts the least recently used branch caches of a resource until it
-/// fits `max_bytes` (the cache in use is kept).
+/// Evicts the least recently used branch caches of the resource whose
+/// cache volume is mounted at `/cache` until it fits `max_bytes` (the
+/// cache in use is kept).
 async fn evict_cache(
     docker: &Docker,
     ws: &Workspace,
-    resource: &str,
     keep: &str,
     max_bytes: u64,
     cancel: &CancellationToken,
@@ -1138,9 +1430,7 @@ async fn evict_cache(
         &[
             "/bin/sh",
             "-c",
-            "cd \"/cache/$1\" 2>/dev/null || exit 0; for d in */; do d=${d%/}; [ -d \"$d\" ] || continue; s=$(du -sk \"$d\" | cut -f1); t=$(stat -c %Y \"$d/.last-used\" 2>/dev/null || stat -c %Y \"$d\"); echo \"$t $s $d\"; done",
-            "lru",
-            resource,
+            "cd /cache 2>/dev/null || exit 0; for d in */; do d=${d%/}; [ -d \"$d\" ] || continue; s=$(du -sk \"$d\" | cut -f1); t=$(stat -c %Y \"$d/.last-used\" 2>/dev/null || stat -c %Y \"$d\"); echo \"$t $s $d\"; done",
         ],
         cancel,
         &none,
@@ -1167,10 +1457,10 @@ async fn evict_cache(
         if total <= max_bytes {
             break;
         }
-        if name == keep || !valid_cache_key(&format!("{resource}/{name}")) {
+        if name == keep || !valid_cache_key(&format!("x/{name}")) {
             continue;
         }
-        let path = format!("/cache/{resource}/{name}");
+        let path = format!("/cache/{name}");
         if quiet(docker, &ws.container, &["rm", "-rf", &path], cancel, &none)
             .await
             .is_ok()
@@ -1276,9 +1566,42 @@ pub async fn build(
             ));
         }
     }
-    let cache = (!cmd.cache_key.is_empty() && cmd.cache_max_bytes > 0)
+    check_host(
+        "Git host",
+        &url.host,
+        url.port,
+        &src.internal_networks,
+        &src.allowed_hosts,
+    )
+    .await?;
+    // An external registry (the managed one, on the mesh, has a CA bundle).
+    if registry.ca_pem.is_empty() {
+        let (host, port) = registry_host(&registry.address);
+        check_host(
+            "registry",
+            &host,
+            port,
+            &src.internal_networks,
+            &src.allowed_hosts,
+        )
+        .await?;
+    }
+    let builder = Builder::of(&cmd.org_id)?;
+    // `<resource>/<branch>`: the resource names the cache volume, the
+    // branch the directory inside it.
+    let cache: Option<(String, String, String)> = (!cmd.cache_key.is_empty()
+        && cmd.cache_max_bytes > 0)
         .then(|| cmd.cache_key.clone())
-        .filter(|k| valid_cache_key(k));
+        .filter(|k| valid_cache_key(k))
+        .and_then(|k| {
+            let (res, branch) = k.split_once('/')?;
+            let id = uuid::Uuid::parse_str(res).ok()?;
+            Some((
+                naming::build_cache_volume(id),
+                id.to_string(),
+                branch.to_owned(),
+            ))
+        });
     let mut secrets = git_scrubber(src);
     secrets.extend(cmd.secrets.values().cloned());
     secrets.extend(
@@ -1290,47 +1613,112 @@ pub async fn build(
     let docker = rt.client()?;
 
     stage(report, 5, "build", "preparing the builder");
+    touch_builder(rt.state_dir(), &builder.org);
     ensure_buildkitd(
         &docker,
+        &builder,
         &cmd.buildkit_image,
         cmd.builder_keep_bytes,
         Some(registry),
         report,
     )
     .await?;
-    let ws = Workspace::open(&docker, &cmd.buildkit_image, &id, cache.is_some(), true).await?;
-    let out = build_in(
+    let ws = Workspace::open(
         &docker,
-        &ws,
-        cmd,
-        src,
-        &url,
-        registry,
-        cache.as_deref(),
-        &scrub,
-        report,
-        cancel,
+        &cmd.buildkit_image,
+        &id,
+        Mounts {
+            cache: cache.as_ref().map(|(v, r, _)| (v.clone(), r.clone())),
+            builder: Some(builder.clone()),
+        },
+    )
+    .await?;
+    let branch = cache.as_ref().map(|(_, _, b)| b.as_str());
+    let out = build_in(
+        &docker, &ws, cmd, src, &url, registry, branch, &scrub, report, cancel,
     )
     .await;
-    if let (Some(key), Ok(_)) = (&cache, &out) {
-        let (resource, branch) = key.split_once('/').unwrap_or((key.as_str(), ""));
+    if let (Some(branch), Ok(_)) = (branch, &out) {
         let never = CancellationToken::new();
-        evict_cache(
-            &docker,
-            &ws,
-            resource,
-            branch,
-            cmd.cache_max_bytes,
-            &never,
-            report,
-        )
-        .await;
+        evict_cache(&docker, &ws, branch, cmd.cache_max_bytes, &never, report).await;
     }
     ws.close(&docker).await;
+    touch_builder(rt.state_dir(), &builder.org);
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
     out
+}
+
+/// Resolves the build context and the Dockerfile inside the build
+/// container (`realpath`, following every symlink the repository commits)
+/// and requires both to stay under `/workspace`. Returns the resolved
+/// context, the Dockerfile's directory and its file name.
+async fn resolve_build_paths(
+    docker: &Docker,
+    ws: &Workspace,
+    context: &str,
+    dockerfile: &str,
+    cancel: &CancellationToken,
+    scrub: &Scrubber,
+) -> Result<(String, String, String), RuntimeError> {
+    const SCRIPT: &str = r#"ctx=$(realpath "/workspace/$1" 2>/dev/null) && [ -d "$ctx" ] || { echo "missing:no directory $1 in the repository"; exit 1; }
+df=$(realpath "/workspace/$2" 2>/dev/null) && [ -f "$df" ] || { echo "missing:no file $2 in the repository"; exit 1; }
+case "$ctx/" in /workspace/*) ;; *) echo "outside:the build context $1 resolves outside the repository (a symbolic link?)"; exit 1;; esac
+case "$df" in /workspace/?*) ;; *) echo "outside:the Dockerfile $2 resolves outside the repository (a symbolic link?)"; exit 1;; esac
+printf 'ok:%s
+ok:%s
+' "$ctx" "$df""#;
+    let r = quiet(
+        docker,
+        &ws.container,
+        &["/bin/sh", "-c", SCRIPT, "check", context, dockerfile],
+        cancel,
+        scrub,
+    )
+    .await?;
+    let out = r.stdout.trim_end();
+    if r.code != 0 {
+        let (code, msg) = match out.split_once(':') {
+            Some(("outside", m)) => ("build_context_outside", m),
+            Some((_, m)) => ("build_context_missing", m),
+            None => ("build_context_missing", out),
+        };
+        return Err(RuntimeError::new(
+            code,
+            msg.chars().take(300).collect::<String>(),
+        ));
+    }
+    parse_build_paths(out).ok_or_else(|| {
+        RuntimeError::new(
+            "build_context_outside",
+            "the build context or Dockerfile path cannot be used",
+        )
+    })
+}
+
+/// Parses (and re-checks) the resolved paths printed by
+/// [`resolve_build_paths`]'s script.
+fn parse_build_paths(out: &str) -> Option<(String, String, String)> {
+    let lines: Vec<&str> = out.lines().collect();
+    let [ctx, df] = lines.as_slice() else {
+        return None;
+    };
+    let ctx = ctx.strip_prefix("ok:")?;
+    let df = df.strip_prefix("ok:")?;
+    let inside = |p: &str| {
+        (p == "/workspace" || p.starts_with("/workspace/"))
+            && !p.split('/').any(|c| c == ".." || c == ".")
+            && !p.chars().any(char::is_control)
+    };
+    if !inside(ctx) || !inside(df) || df == "/workspace" {
+        return None;
+    }
+    let (dir, name) = df.rsplit_once('/')?;
+    if name.is_empty() || !inside(dir) {
+        return None;
+    }
+    Some((ctx.to_owned(), dir.to_owned(), name.to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1396,24 +1784,8 @@ async fn build_in(
         } else {
             format!(" ({})", img.component)
         };
-        let (df_dir, df_name) = match img.dockerfile.rsplit_once('/') {
-            Some((d, f)) => (d.to_owned(), f.to_owned()),
-            None => (".".to_owned(), img.dockerfile.clone()),
-        };
-        let check = quiet(
-            docker,
-            &ws.container,
-            &["/bin/sh", "-c", "test -d \"/workspace/$1\" || { echo \"no directory $1 in the repository\"; exit 1; }; test -f \"/workspace/$2\" || { echo \"no file $2 in the repository\"; exit 1; }", "check", &img.context, &img.dockerfile],
-            cancel,
-            scrub,
-        )
-        .await?;
-        if check.code != 0 {
-            return Err(RuntimeError::new(
-                "build_context_missing",
-                check.stdout.trim().to_owned(),
-            ));
-        }
+        let (context, df_dir, df_name) =
+            resolve_build_paths(docker, ws, &img.context, &img.dockerfile, cancel, scrub).await?;
         let mut args: Vec<String> = vec![
             "buildctl".into(),
             "--addr".into(),
@@ -1422,9 +1794,9 @@ async fn build_in(
             "--progress=plain".into(),
             "--frontend=dockerfile.v0".into(),
             "--local".into(),
-            format!("context=/workspace/{}", img.context),
+            format!("context={context}"),
             "--local".into(),
-            format!("dockerfile=/workspace/{df_dir}"),
+            format!("dockerfile={df_dir}"),
             "--opt".into(),
             format!("filename={df_name}"),
             "--output".into(),
@@ -1457,6 +1829,7 @@ async fn build_in(
                 img.component.as_str()
             };
             let dir = format!("/cache/{key}/{comp}");
+            // `key` is the branch: the volume at /cache is this resource's.
             let exists = quiet(
                 docker,
                 &ws.container,
@@ -1603,39 +1976,70 @@ async fn build_in(
     Ok(result)
 }
 
-/// `BuildCacheClear`: removes cache directories of a resource.
+/// `BuildCacheClear`: removes a resource's build cache (its whole cache
+/// volume, or one branch directory in it).
 pub async fn clear_cache(
     rt: &Runtime,
     cmd: &pb::BuildCacheClear,
     image: &str,
 ) -> Result<pb::DockerRemoved, RuntimeError> {
-    let resource: String = cmd.resource_id.to_ascii_lowercase();
-    let resource_ok =
-        !resource.is_empty() && resource.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
-    if !resource_ok || (!cmd.cache_key.is_empty() && !valid_cache_key(&cmd.cache_key)) {
-        return Err(RuntimeError::new("invalid_command", "bad cache key"));
-    }
+    let Ok(resource) = uuid::Uuid::parse_str(&cmd.resource_id) else {
+        return Err(RuntimeError::new("invalid_command", "bad resource ID"));
+    };
+    let branch = match cmd.cache_key.split_once('/') {
+        _ if cmd.cache_key.is_empty() => None,
+        Some((res, branch))
+            if valid_cache_key(&cmd.cache_key)
+                && uuid::Uuid::parse_str(res).ok() == Some(resource) =>
+        {
+            Some(branch.to_owned())
+        }
+        _ => return Err(RuntimeError::new("invalid_command", "bad cache key")),
+    };
     let docker = rt.client()?;
-    let exists = docker
-        .inspect_volume(naming::BUILD_CACHE_VOLUME)
-        .await
-        .is_ok();
-    if !exists {
+    let volume = naming::build_cache_volume(resource);
+    if docker.inspect_volume(&volume).await.is_err() {
         return Ok(pb::DockerRemoved::default());
     }
-    let path = if cmd.cache_key.is_empty() {
-        format!("/cache/{}", resource.replace('-', ""))
-    } else {
-        format!("/cache/{}", cmd.cache_key)
+    let Some(branch) = branch else {
+        // Everything: the volume goes (it is recreated by the next build).
+        return match docker
+            .remove_volume(
+                &volume,
+                Some(bollard::query_parameters::RemoveVolumeOptions { force: false }),
+            )
+            .await
+        {
+            Ok(()) => Ok(pb::DockerRemoved {
+                containers: 0,
+                volumes: 1,
+                images: 0,
+            }),
+            Err(e) if docker_status(&e) == Some(404) => Ok(pb::DockerRemoved::default()),
+            Err(e) => Err(RuntimeError::docker(
+                "build_cache_busy",
+                "removing the build cache (a build may be using it)",
+                &e,
+            )),
+        };
     };
     let mut rnd = [0_u8; 6];
     let _ = getrandom::fill(&mut rnd);
-    let ws = Workspace::open(&docker, image, &format!("cc{}", hex(&rnd)), true, false).await?;
+    let ws = Workspace::open(
+        &docker,
+        image,
+        &format!("cc{}", hex(&rnd)),
+        Mounts {
+            cache: Some((volume, resource.to_string())),
+            builder: None,
+        },
+    )
+    .await?;
     let never = CancellationToken::new();
     let r = quiet(
         &docker,
         &ws.container,
-        &["rm", "-rf", &path],
+        &["rm", "-rf", &format!("/cache/{branch}")],
         &never,
         &Scrubber::default(),
     )
@@ -1677,6 +2081,87 @@ pub fn valid_tag(repository: &str, tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_build_paths_stay_in_the_workspace() {
+        assert_eq!(
+            parse_build_paths("ok:/workspace\nok:/workspace/Dockerfile"),
+            Some((
+                "/workspace".into(),
+                "/workspace".into(),
+                "Dockerfile".into()
+            ))
+        );
+        assert_eq!(
+            parse_build_paths("ok:/workspace/app\nok:/workspace/docker/prod.Dockerfile"),
+            Some((
+                "/workspace/app".into(),
+                "/workspace/docker".into(),
+                "prod.Dockerfile".into()
+            ))
+        );
+        for bad in [
+            "ok:/cache\nok:/workspace/Dockerfile",
+            "ok:/workspace\nok:/run/kubeify/docker/config.json",
+            "ok:/workspacex\nok:/workspace/Dockerfile",
+            "ok:/workspace\nok:/workspace",
+            "ok:/workspace/../cache\nok:/workspace/D",
+            "ok:/workspace\nok:/workspace/D\nok:/extra",
+            "/workspace\n/workspace/D",
+        ] {
+            assert_eq!(parse_build_paths(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_git_and_registry_hosts_are_refused() {
+        let internal = vec!["10.213.128.0/17".to_owned()];
+        for (host, code) in [
+            ("127.0.0.1", "host_not_allowed"),
+            ("169.254.169.254", "host_not_allowed"),
+            ("10.213.128.1", "host_not_allowed"),
+            ("[fd00:ec2::254]", "host_not_allowed"),
+            ("localhost", "host_not_allowed"),
+        ] {
+            let e = check_host("Git host", host, 22, &internal, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, code, "{host}");
+        }
+        // Ordinary LAN hosts are fine; mesh hosts only when allowlisted;
+        // loopback never.
+        check_host("Git host", "10.0.0.5", 22, &internal, &[])
+            .await
+            .unwrap();
+        check_host(
+            "Git host",
+            "10.213.128.1",
+            22,
+            &internal,
+            &["10.213.128.1".into()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            check_host(
+                "Git host",
+                "127.0.0.1",
+                22,
+                &internal,
+                &["127.0.0.1".into()]
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(registry_host("ghcr.io"), ("ghcr.io".into(), 443));
+        assert_eq!(registry_host("10.0.0.5:5000"), ("10.0.0.5".into(), 5000));
+        assert_eq!(registry_host("[fd00::1]:5000"), ("fd00::1".into(), 5000));
+        // Remote chatter never reaches the user.
+        let e = git_error(
+            "remote: <h1>Internal admin</h1>\nremote: build 1.2\nfatal: repository 'x' not found\n",
+        );
+        assert_eq!(e.message, "git: fatal: repository 'x' not found");
+    }
 
     #[test]
     fn ls_remote_parsing() {

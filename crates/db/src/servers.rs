@@ -1528,6 +1528,25 @@ pub async fn append_log(
     Ok(true)
 }
 
+/// Replaces the data of one stored output chunk (used to scrub secret
+/// values out of it).
+pub async fn replace_log_chunk(
+    conn: &mut PgConnection,
+    id: AgentCommandId,
+    seq: i32,
+    data: &[u8],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE agent_command_logs SET data = $3 WHERE command_id = $1 AND seq = $2",
+        id as AgentCommandId,
+        seq,
+        data,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// One stored output chunk.
 #[derive(Debug, Clone)]
 pub struct CommandLog {

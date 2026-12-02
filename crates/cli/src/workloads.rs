@@ -5,6 +5,12 @@
 //! the installer runs (`dev.kubeify.*` labels), which `uninstall` handles
 //! separately.
 //!
+//! An object counts only when it also carries what Kubeify itself puts on
+//! its objects — a resource or environment ID (`kubeify.resource`,
+//! `kubeify.environment`, UUIDs) or a Kubeify system role (edge, probe,
+//! build, BuildKit, registry, file helper) — so a foreign container that
+//! merely copies `kubeify.managed=true` is never removed.
+//!
 //! `kubeify uninstall --purge` lists exactly these objects, asks before
 //! removing containers and networks, and deletes volumes (application and
 //! database data) only after a separate confirmation that `--yes` never
@@ -91,10 +97,16 @@ pub trait WorkloadDocker: Send + Sync {
         &self,
         labels: &[(&str, &str)],
     ) -> Result<Vec<(String, HashMap<String, String>, bool)>>;
-    /// Networks carrying every label.
-    async fn networks(&self, labels: &[(&str, &str)]) -> Result<Vec<String>>;
-    /// Volumes carrying every label.
-    async fn volumes(&self, labels: &[(&str, &str)]) -> Result<Vec<String>>;
+    /// Networks carrying every label (name, labels).
+    async fn networks(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<(String, HashMap<String, String>)>>;
+    /// Volumes carrying every label (name, labels).
+    async fn volumes(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<(String, HashMap<String, String>)>>;
     /// Force-removes a container (missing is fine).
     async fn remove_container(&self, name: &str) -> Result<()>;
     /// Removes a network (missing is fine).
@@ -150,17 +162,26 @@ impl WorkloadDocker for Docker {
             .collect())
     }
 
-    async fn networks(&self, labels: &[(&str, &str)]) -> Result<Vec<String>> {
+    async fn networks(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<(String, HashMap<String, String>)>> {
         let list = self
             .list_networks(Some(bollard::query_parameters::ListNetworksOptions {
                 filters: Some(filters(labels)),
             }))
             .await
             .map_err(|e| docker_err("listing networks", &e))?;
-        Ok(list.into_iter().filter_map(|n| n.name).collect())
+        Ok(list
+            .into_iter()
+            .filter_map(|n| n.name.map(|name| (name, n.labels.unwrap_or_default())))
+            .collect())
     }
 
-    async fn volumes(&self, labels: &[(&str, &str)]) -> Result<Vec<String>> {
+    async fn volumes(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<(String, HashMap<String, String>)>> {
         let list = self
             .list_volumes(Some(bollard::query_parameters::ListVolumesOptions {
                 filters: Some(filters(labels)),
@@ -171,7 +192,7 @@ impl WorkloadDocker for Docker {
             .volumes
             .unwrap_or_default()
             .into_iter()
-            .map(|v| v.name)
+            .map(|v| (v.name, v.labels))
             .collect())
     }
 
@@ -216,12 +237,38 @@ impl WorkloadDocker for Docker {
     }
 }
 
+/// Roles of Kubeify's own per-server objects (no resource ID).
+const SYSTEM_ROLES: &[&str] = &[
+    naming::ROLE_EDGE,
+    naming::ROLE_PROBE,
+    naming::ROLE_BUILD,
+    naming::ROLE_BUILDKIT,
+    naming::ROLE_REGISTRY,
+    naming::ROLE_FILES,
+];
+
+/// Whether a `kubeify.managed=true` object really is Kubeify's: it carries
+/// a resource or environment ID, or a Kubeify system role.
+fn is_kubeify_object(labels: &HashMap<String, String>) -> bool {
+    let uuid = |k: &str| {
+        labels
+            .get(k)
+            .is_some_and(|v| v.parse::<kubeify_core::ResourceId>().is_ok())
+    };
+    uuid(naming::LABEL_RESOURCE)
+        || uuid(naming::LABEL_ENVIRONMENT)
+        || labels
+            .get(naming::LABEL_ROLE)
+            .is_some_and(|r| SYSTEM_ROLES.contains(&r.as_str()))
+}
+
 /// Lists managed workloads (narrowed by `scope` labels, for tests).
 pub async fn inventory(d: &dyn WorkloadDocker, scope: &[(&str, &str)]) -> Result<Inventory> {
     let mut containers: Vec<Container> = d
         .containers(scope)
         .await?
         .into_iter()
+        .filter(|(_, labels, _)| is_kubeify_object(labels))
         .map(|(name, labels, running)| Container {
             role: labels
                 .get(naming::LABEL_ROLE)
@@ -236,10 +283,17 @@ pub async fn inventory(d: &dyn WorkloadDocker, scope: &[(&str, &str)]) -> Result
         })
         .collect();
     containers.sort_by(|a, b| (&a.role, &a.name).cmp(&(&b.role, &b.name)));
-    let mut networks = d.networks(scope).await?;
-    networks.sort();
-    let mut volumes = d.volumes(scope).await?;
-    volumes.sort();
+    let keep = |v: Vec<(String, HashMap<String, String>)>| -> Vec<String> {
+        let mut out: Vec<String> = v
+            .into_iter()
+            .filter(|(_, l)| is_kubeify_object(l))
+            .map(|(n, _)| n)
+            .collect();
+        out.sort();
+        out
+    };
+    let networks = keep(d.networks(scope).await?);
+    let volumes = keep(d.volumes(scope).await?);
     Ok(Inventory {
         containers,
         networks,
@@ -304,24 +358,30 @@ pub(crate) mod tests {
                 .map(|(n, x)| (n.clone(), x.clone(), true))
                 .collect())
         }
-        async fn networks(&self, l: &[(&str, &str)]) -> Result<Vec<String>> {
+        async fn networks(
+            &self,
+            l: &[(&str, &str)],
+        ) -> Result<Vec<(String, HashMap<String, String>)>> {
             Ok(self
                 .networks
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|(_, x)| matches(x, l))
-                .map(|(n, _)| n.clone())
+                .cloned()
                 .collect())
         }
-        async fn volumes(&self, l: &[(&str, &str)]) -> Result<Vec<String>> {
+        async fn volumes(
+            &self,
+            l: &[(&str, &str)],
+        ) -> Result<Vec<(String, HashMap<String, String>)>> {
             Ok(self
                 .volumes
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|(_, x)| matches(x, l))
-                .map(|(n, _)| n.clone())
+                .cloned()
                 .collect())
         }
         async fn remove_container(&self, name: &str) -> Result<()> {
@@ -347,6 +407,8 @@ pub(crate) mod tests {
         m
     }
 
+    const RESOURCE: &str = "01900000-0000-7000-8000-000000000001";
+
     pub(crate) fn fake_host() -> Fake {
         let f = Fake::default();
         f.containers.lock().unwrap().extend([
@@ -354,8 +416,15 @@ pub(crate) mod tests {
                 "web-a1-0".to_owned(),
                 managed(&[
                     ("kubeify.role", "replica"),
+                    ("kubeify.resource", RESOURCE),
                     ("kubeify.resource.slug", "web"),
                 ]),
+            ),
+            // Copies Kubeify's managed label but carries no resource ID or
+            // system role: not Kubeify's.
+            (
+                "impostor".to_owned(),
+                managed(&[("kubeify.role", "replica"), ("kubeify.resource", "web")]),
             ),
             (
                 "kubeify-edge".to_owned(),
@@ -370,12 +439,20 @@ pub(crate) mod tests {
             ("my-own-nginx".to_owned(), HashMap::new()),
         ]);
         f.networks.lock().unwrap().extend([
-            ("kubeify-env-1".to_owned(), managed(&[])),
+            (
+                "kubeify-env-1".to_owned(),
+                managed(&[("kubeify.environment", RESOURCE)]),
+            ),
             ("bridge".to_owned(), HashMap::new()),
+            ("impostor-net".to_owned(), managed(&[])),
         ]);
         f.volumes.lock().unwrap().extend([
-            ("kubeify-r1-data".to_owned(), managed(&[])),
+            (
+                "kubeify-r1-data".to_owned(),
+                managed(&[("kubeify.resource", RESOURCE)]),
+            ),
             ("my-data".to_owned(), HashMap::new()),
+            ("impostor-data".to_owned(), managed(&[])),
         ]);
         f
     }
@@ -411,15 +488,23 @@ pub(crate) mod tests {
             .iter()
             .map(|c| c.0.clone())
             .collect();
-        assert_eq!(names, vec!["kubeify-server", "my-own-nginx"]);
-        assert_eq!(f.volumes.lock().unwrap().len(), 2);
-        assert_eq!(f.networks.lock().unwrap().len(), 1, "bridge stays");
+        assert_eq!(names, vec!["impostor", "kubeify-server", "my-own-nginx"]);
+        assert_eq!(f.volumes.lock().unwrap().len(), 3);
+        assert_eq!(
+            f.networks.lock().unwrap().len(),
+            2,
+            "bridge and the impostor stay"
+        );
 
         // With explicit volume removal.
         let inv = inventory(&f, &[]).await.unwrap();
         let r = purge(&f, &inv, true).await.unwrap();
         assert_eq!(r.volumes, vec!["kubeify-r1-data"]);
-        assert_eq!(f.volumes.lock().unwrap().len(), 1, "my-data stays");
+        assert_eq!(
+            f.volumes.lock().unwrap().len(),
+            2,
+            "my-data and the impostor stay"
+        );
         assert!(inventory(&f, &[]).await.unwrap().is_empty());
     }
 }

@@ -23,16 +23,15 @@ import { MANAGE_REASON, useServerAccess } from "./access"
 import { labelsFromText } from "./add-server-dialog"
 import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } from "./model"
 import { UpdatedAgo } from "./parts"
+import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
 import styles from "./servers.module.css"
 
 export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
 
 // One line each: what the tab will hold and when, with no controls that don't work yet.
-const later: Record<Exclude<ServerTab, "overview" | "settings">, string> = {
-  workloads: "The apps and databases placed on this server show here once Docker deployments arrive in Phase 3.",
+const later: Record<"updates", string> = {
   updates: "OS packages, Docker, containerd and agent updates, with maintenance windows, arrive in Phase 8.",
-  terminal: "A root shell on this server, opened from the browser, arrives with the web terminal in Phase 3.",
 }
 
 export function ServerHeader({
@@ -72,7 +71,7 @@ export function ServerHeader({
   )
 }
 
-export function LaterTab({ tab }: { tab: Exclude<ServerTab, "overview" | "settings"> }) {
+export function LaterTab({ tab }: { tab: "updates" }) {
   return <p className={styles.later}>{later[tab]}</p>
 }
 
@@ -238,8 +237,12 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
             <OverviewTab server={server} canManage={canManage} now={now} />
           ) : value === "settings" ? (
             <ServerSettings key={`${server.name}-${labelList(server.labels).join(",")}`} server={server} canManage={canManage} />
+          ) : value === "workloads" ? (
+            <WorkloadsTab server={server} />
+          ) : value === "terminal" ? (
+            <HostShellTab server={server} />
           ) : (
-            <LaterTab tab={value as Exclude<ServerTab, "overview" | "settings">} />
+            <LaterTab tab="updates" />
           )
         }
       </ResourceTabs>

@@ -35,7 +35,8 @@ use kubeify_proto::agent::v1 as pb;
 use tokio_util::sync::CancellationToken;
 
 use super::edge::{self, ResourceRoutes, Route};
-use super::{Report, Runtime, RuntimeError, mask, stage};
+use super::{Report, Runtime, RuntimeError, stage};
+use kubeify_core::deploy::build::Scrubber;
 
 /// A replica found on the server.
 #[derive(Debug, Clone)]
@@ -47,18 +48,19 @@ struct Existing {
     running: bool,
 }
 
-/// Masks secret values in everything reported.
-struct Masked<'a> {
-    inner: &'a dyn Report,
-    secrets: Vec<String>,
+/// Masks secret values in everything reported (hook output, the log
+/// tails of failed replicas, progress).
+pub(crate) struct Masked<'a> {
+    pub(crate) inner: &'a dyn Report,
+    pub(crate) scrub: Scrubber,
 }
 
 impl Report for Masked<'_> {
     fn progress(&self, percent: Option<u32>, message: String) {
-        self.inner.progress(percent, mask(&message, &self.secrets));
+        self.inner.progress(percent, self.scrub.scrub(&message));
     }
     fn log(&self, stream: pb::log_chunk::Stream, line: &str) {
-        self.inner.log(stream, &mask(line, &self.secrets));
+        self.inner.log(stream, &self.scrub.scrub(line));
     }
 }
 
@@ -566,32 +568,15 @@ pub async fn rollout(
         ));
     };
     let edge_settings = cmd.edge.clone().unwrap_or_default();
-    let secrets: Vec<String> = w
-        .secret_env
-        .iter()
-        .filter_map(|k| w.env.get(k).cloned())
-        .chain(
-            w.files
-                .iter()
-                .filter(|f| f.secret)
-                .map(|f| String::from_utf8_lossy(&f.content).into_owned()),
-        )
-        .chain(
-            cmd.registry_auth
-                .as_ref()
-                .map(|a| a.password.clone())
-                .filter(|p| !p.is_empty()),
-        )
-        .chain(
-            cmd.registry_auth
-                .as_ref()
-                .map(|a| a.registry_token.clone())
-                .filter(|p| !p.is_empty()),
-        )
-        .collect();
+    let scrub = super::workload_scrubber(
+        w,
+        cmd.registry_auth
+            .iter()
+            .flat_map(|a| [a.password.clone(), a.registry_token.clone()]),
+    );
     let report = Masked {
         inner: report,
-        secrets,
+        scrub,
     };
     let mut stages = Stages(Vec::new());
     let fail = |e: RuntimeError, kept: bool, stages: Stages| {

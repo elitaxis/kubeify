@@ -1290,6 +1290,21 @@ pub async fn max_log_seq<'e>(e: impl PgExecutor<'e>, resource: Uuid) -> Result<i
     .await?)
 }
 
+/// Forgets the payload and result of every finished volume file command
+/// that still has them (a crash or a dropped request between the command
+/// finishing and [`forget_command_data`]). Returns how many were cleared.
+pub async fn forget_finished_file_commands<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE agent_commands SET payload = ''::BYTEA, result = NULL
+           WHERE kind = 'docker_volume_files'
+             AND state NOT IN ('pending', 'running')
+             AND (octet_length(payload) > 0 OR result IS NOT NULL)"#
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
+}
+
 /// Forgets the payload and result of a finished agent command (volume file
 /// contents must not linger in `agent_commands`).
 pub async fn forget_command_data<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {

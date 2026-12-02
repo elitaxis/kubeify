@@ -5,6 +5,12 @@
 //! can never hold the same port). Ports asked for explicitly must be free
 //! and not reserved; otherwise the lowest free port of the server's range
 //! is assigned.
+//!
+//! Besides the fixed [`RESERVED_HOST_PORTS`], the control plane passes the
+//! ports in use on the host itself (`in_use`): what the agent reports as
+//! listening there (another program, the bootstrap port, the registry, the
+//! mesh) plus the configured WireGuard port and the managed registry port
+//! of the server it runs on.
 
 use std::collections::BTreeSet;
 
@@ -32,6 +38,10 @@ pub enum PortAllocError {
     /// Already allocated.
     #[error("host port {0} is already in use on this server")]
     Taken(u16),
+    /// Something else on the host listens on it (or Kubeify's own
+    /// services do: WireGuard, the registry, the bootstrap port).
+    #[error("host port {0} is used by another program on this server")]
+    InUseOnHost(u16),
     /// The range is full.
     #[error("no free host port left in {0}-{1}")]
     Exhausted(u16, u16),
@@ -51,6 +61,16 @@ pub fn check_range(start: u16, end: u16) -> Result<(), PortAllocError> {
 
 /// Checks an explicitly requested port.
 pub fn check_explicit(port: u16, taken: &BTreeSet<u16>) -> Result<(), PortAllocError> {
+    check_explicit_on_host(port, taken, &BTreeSet::new())
+}
+
+/// Checks an explicitly requested port against the allocations (`taken`)
+/// and what is in use on the host (`in_use`).
+pub fn check_explicit_on_host(
+    port: u16,
+    taken: &BTreeSet<u16>,
+    in_use: &BTreeSet<u16>,
+) -> Result<(), PortAllocError> {
     if port < 1024 {
         return Err(PortAllocError::Privileged(port));
     }
@@ -60,20 +80,54 @@ pub fn check_explicit(port: u16, taken: &BTreeSet<u16>) -> Result<(), PortAllocE
     if taken.contains(&port) {
         return Err(PortAllocError::Taken(port));
     }
+    if in_use.contains(&port) {
+        return Err(PortAllocError::InUseOnHost(port));
+    }
     Ok(())
 }
 
 /// The lowest free, non-reserved port of `start..=end`.
 pub fn pick(start: u16, end: u16, taken: &BTreeSet<u16>) -> Result<u16, PortAllocError> {
+    pick_on_host(start, end, taken, &BTreeSet::new())
+}
+
+/// The lowest port of `start..=end` that is neither reserved, allocated
+/// (`taken`) nor in use on the host (`in_use`).
+pub fn pick_on_host(
+    start: u16,
+    end: u16,
+    taken: &BTreeSet<u16>,
+    in_use: &BTreeSet<u16>,
+) -> Result<u16, PortAllocError> {
     check_range(start, end)?;
     (start..=end)
-        .find(|p| !taken.contains(p) && !RESERVED_HOST_PORTS.contains(p))
+        .find(|p| !taken.contains(p) && !in_use.contains(p) && !RESERVED_HOST_PORTS.contains(p))
         .ok_or(PortAllocError::Exhausted(start, end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_listeners_are_skipped() {
+        let taken = BTreeSet::from([20000]);
+        let in_use = BTreeSet::from([20001, 20003]);
+        assert_eq!(pick_on_host(20000, 20010, &taken, &in_use), Ok(20002));
+        assert_eq!(
+            check_explicit_on_host(20003, &taken, &in_use),
+            Err(PortAllocError::InUseOnHost(20003))
+        );
+        assert_eq!(
+            check_explicit_on_host(20000, &taken, &in_use),
+            Err(PortAllocError::Taken(20000))
+        );
+        assert_eq!(check_explicit_on_host(20004, &taken, &in_use), Ok(()));
+        assert_eq!(
+            pick_on_host(20000, 20001, &taken, &in_use),
+            Err(PortAllocError::Exhausted(20000, 20001))
+        );
+    }
 
     #[test]
     fn allocation() {

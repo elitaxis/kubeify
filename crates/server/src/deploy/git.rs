@@ -229,7 +229,64 @@ pub async fn source_spec(
         https_user: s.https_user.clone(),
         known_hosts: known_hosts(state, org, &parsed).await?,
         helper_image: state.config.deploy.buildkit_image.clone(),
+        internal_networks: internal_networks(state).await?,
+        allowed_hosts: state.config.deploy.allowed_internal_hosts.clone(),
     })
+}
+
+/// Networks user-supplied Git and registry hosts must not resolve to: the
+/// mesh overlay (and a tailnet's ranges) and the control plane's internal
+/// Docker network (`agent.mesh.avoid_cidrs`, set by the installer).
+pub async fn internal_networks(state: &AppState) -> Result<Vec<String>, CoreError> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(cidr) = kubeify_db::mesh::settings(&state.pool)
+        .await?
+        .and_then(|m| m.overlay_cidr)
+    {
+        out.push(cidr);
+    }
+    if let Some(a) = &state.agents {
+        let mesh = &a.config().mesh;
+        out.extend(mesh.avoid_cidrs.iter().map(ToString::to_string));
+        if mesh.provider == kubeify_core::mesh::Provider::Tailscale {
+            out.extend(mesh.tailscale_prefixes.iter().map(ToString::to_string));
+        }
+    }
+    out.retain(|c| !c.is_empty());
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Refuses a Git or registry host given as an IP literal that is never
+/// allowed (loopback, link-local/metadata) or lies in Kubeify's private
+/// networks unless allowlisted (`422`). Host names are checked by the
+/// agent when it resolves them, right before connecting.
+pub async fn check_host_literal(
+    state: &AppState,
+    field: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), CoreError> {
+    use kubeify_core::validate::net;
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() else {
+        return Ok(());
+    };
+    let reason = match net::fixed_reason(ip) {
+        Some(r) => Some(r),
+        None if net::host_allowed(host, port, &state.config.deploy.allowed_internal_hosts) => None,
+        None => net::refused_reason(ip, &internal_networks(state).await?),
+    };
+    match reason {
+        Some(r) => Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: field.to_owned(),
+            code: "host_not_allowed".to_owned(),
+            message: format!(
+                "{host} is {r}; Git servers and registries there are not allowed (an instance admin can allow private-network hosts with deploy.allowed_internal_hosts)"
+            ),
+        }])),
+        None => Ok(()),
+    }
 }
 
 /// A host key problem, as a stable code and a message for the user.

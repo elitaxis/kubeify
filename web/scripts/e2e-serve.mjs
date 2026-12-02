@@ -3,6 +3,7 @@
 // /api/* goes to kubeify-server, everything else to the Next.js server.
 import { spawn } from "node:child_process"
 import http from "node:http"
+import net from "node:net"
 import { fileURLToPath } from "node:url"
 
 const port = Number(process.env.PORT ?? 3100)
@@ -38,6 +39,22 @@ function forward(request, response, targetPort) {
 const server = http.createServer((request, response) => {
   forward(request, response, request.url?.startsWith("/api/") ? apiPort : webPort)
 })
+// WebSockets (live logs, deploy events, terminals) upgrade through the same origin, like Traefik.
+server.on("upgrade", (request, socket, head) => {
+  const targetPort = request.url?.startsWith("/api/") ? apiPort : webPort
+  const upstream = net.connect(targetPort, "127.0.0.1", () => {
+    const headers = Object.entries({ ...request.headers, "x-forwarded-for": request.socket.remoteAddress ?? "127.0.0.1", "x-forwarded-proto": "http" })
+      .map(([name, value]) => `${name}: ${Array.isArray(value) ? value.join(", ") : value}`)
+      .join("\r\n")
+    upstream.write(`${request.method} ${request.url} HTTP/1.1\r\n${headers}\r\n\r\n`)
+    if (head?.length) upstream.write(head)
+    upstream.pipe(socket)
+    socket.pipe(upstream)
+  })
+  upstream.on("error", () => socket.destroy())
+  socket.on("error", () => upstream.destroy())
+})
+
 server.listen(port, "127.0.0.1")
 
 for (const signal of ["SIGINT", "SIGTERM"]) {

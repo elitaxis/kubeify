@@ -1,0 +1,328 @@
+import { randomUUID } from "node:crypto"
+import { expect, test, type Browser, type Page } from "@playwright/test"
+import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
+import { phaseThreeShots, review, settledPage } from "../support/ui"
+
+// Resources, deploys, variables and operations against the real API. There is no agent in this suite, so
+// the pool gets one agentless server row to place resources on: deploys stay queued or fail honestly.
+test.describe.configure({ mode: "serial" })
+
+const baseURL = "http://localhost:3100"
+const serverId = randomUUID()
+const serverName = unique("e2e-host")
+let projectId = ""
+let appId = ""
+let gitAppId = ""
+let viewerState = ""
+
+async function signedIn(page: Page, path: string) {
+  await page.goto(path)
+  await settledPage(page)
+}
+
+test.beforeAll(async ({}, testInfo) => {
+  sql(
+    `INSERT INTO servers (id, name, status, hostname, facts, last_seen_at) VALUES ('${serverId}', '${serverName}', 'online', '${serverName}', '{"docker": {"state": "running"}, "memory_total_bytes": 8589934592}'::jsonb, now())`,
+  )
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(owner)
+  const created = await owner.send<{ project: { id: string }; environments: { id: string }[] }>("POST", `/orgs/${org.id}/projects`, { name: unique("shop"), environments: ["production", "staging"] })
+  projectId = created.project.id
+  const detail = await owner.get<{ environments: { id: string; slug: string }[] }>(`/projects/${projectId}`)
+  const staging = detail.environments.find((env) => env.slug === "staging")!.id
+
+  // The Git app lives in staging, so production starts empty.
+  const git = await owner.send<{ id: string }>("POST", `/environments/${staging}/resources`, {
+    kind: "app",
+    name: "billing",
+    placement: { server_id: serverId },
+    spec: { source: { type: "dockerfile", repository: { type: "git", url: "git@git.example.com:acme/billing.git", ref: "main" } } },
+  })
+  gitAppId = git.id
+
+  const { items: roles } = await owner.get<{ items: { id: string; key: string }[] }>(`/orgs/${org.id}/roles`)
+  const email = `${unique("viewer3")}@larchwood.example`
+  const invite = await owner.send<{ token: string }>("POST", `/orgs/${org.id}/invites`, { email, role_id: roles.find((role) => role.key === "viewer")!.id, send_email: false })
+  await owner.dispose()
+  const viewer = await Api.as(undefined, baseURL)
+  const password = "quiet meadow pebble lantern"
+  await viewer.send("POST", "/auth/signup", { email, password, display_name: "Vic Viewer", invite_token: invite.token }, 202)
+  await viewer.send("POST", "/auth/login", { email, password })
+  viewerState = testInfo.outputPath("viewer-state.json")
+  await viewer.context.storageState({ path: viewerState })
+  await viewer.dispose()
+})
+
+test("an empty environment offers New resource; creating an image app lands on its page", async ({ page }) => {
+  await signedIn(page, `/projects/${projectId}`)
+  await expect(page.getByRole("navigation", { name: "Environments" }).getByRole("link", { name: /production/ })).toBeVisible()
+  const empty = page.getByRole("region", { name: /Nothing in production yet/ })
+  await expect(empty).toBeVisible()
+  await review(page, "project-empty", phaseThreeShots)
+
+  await page.getByRole("link", { name: "New resource" }).click()
+  await expect(page).toHaveURL(/\/new\?environment=production/)
+  await settledPage(page)
+  await review(page, "new-resource-app", phaseThreeShots)
+
+  await page.getByLabel("Name", { exact: true }).fill("web")
+  await page.getByLabel("Image").fill("mirror.gcr.io/library/nginx:1.27")
+  await page.getByRole("combobox", { name: "Server" }).click()
+  await page.getByRole("option", { name: serverName }).click()
+  await page.getByRole("button", { name: "Add port" }).click()
+  await page.getByLabel("Container port").fill("80")
+  await page.getByRole("button", { name: "Create app" }).click()
+
+  await expect(page).toHaveURL(/\/resources\/[0-9a-f-]+$/)
+  appId = page.url().split("/").pop()!
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()
+  await expect(page.getByText("Not deployed yet").first()).toBeVisible()
+  const tabs = page.getByRole("tablist", { name: "web" })
+  for (const tab of ["Overview", "Deployments", "Logs", "Terminal", "Environment", "Domains", "Settings"]) await expect(tabs.getByRole("tab", { name: tab })).toBeVisible()
+  await expect(page.getByRole("region", { name: "Networking" }).getByText("web:80")).toBeVisible()
+  await review(page, "resource-overview-new", phaseThreeShots)
+
+  // The project's table and band now show it.
+  await signedIn(page, `/projects/${projectId}`)
+  await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("link", { name: /web/ })).toBeVisible()
+})
+
+test("deploying shows the dry run first, then the deploy's honest state without an agent", async ({ page }) => {
+  await signedIn(page, `/resources/${appId}`)
+  await page.getByRole("button", { name: "Deploy", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Deploy web" })
+  await expect(dialog.getByText("Starts the first release")).toBeVisible()
+  await dialog.getByRole("button", { name: "Deploy" }).click()
+
+  await expect(page).toHaveURL(/\/deployments\/[0-9a-f-]+$/)
+  await expect(page.getByRole("heading", { level: 1, name: "Deploy #1" })).toBeVisible()
+  // No agent can pick it up: it waits in the queue, or fails saying the agent is unavailable.
+  await expect(page.getByRole("list", { name: "Deploy #1 stages" }).or(page.getByRole("list", { name: /Deploy #1 stages/ })).first()).toBeVisible()
+  await expect(page.locator("main")).toContainText(/Queued|Rolling out|Failed/)
+  await settledPage(page)
+  await review(page, "deployment-pending", phaseThreeShots)
+
+  await signedIn(page, `/resources/${appId}/deployments`)
+  await expect(page.getByRole("table", { name: "Deployments of web" }).getByRole("link", { name: "#1" })).toBeVisible()
+  await review(page, "resource-deployments", phaseThreeShots)
+})
+
+test("variables: add, mask a secret and reveal it, edit with a preview, import .env, delete", async ({ page }) => {
+  await signedIn(page, `/resources/${appId}/environment`)
+  const variables = page.getByRole("table", { name: "Variables of web", exact: true })
+
+  await page.getByRole("button", { name: "Add variable" }).click()
+  let dialog = page.getByRole("dialog", { name: "Add variable" })
+  await dialog.getByLabel("Name").fill("LOG_LEVEL")
+  await dialog.locator('[contenteditable="true"]').fill("info")
+  await dialog.getByRole("button", { name: "Add variable" }).click()
+  await expect(variables.getByRole("row", { name: /LOG_LEVEL/ })).toContainText("info")
+
+  await page.getByRole("button", { name: "Add variable" }).click()
+  dialog = page.getByRole("dialog", { name: "Add variable" })
+  await dialog.getByLabel("Name").fill("API_KEY")
+  await dialog.getByRole("switch", { name: "Secret" }).click()
+  await dialog.getByLabel("Value").fill("sk_live_e2e_42")
+  await dialog.getByRole("button", { name: "Add variable" }).click()
+  const secretRow = variables.getByRole("row", { name: /API_KEY/ })
+  await expect(secretRow.getByLabel("API_KEY hidden")).toBeVisible()
+  await expect(secretRow).not.toContainText("sk_live_e2e_42")
+  await secretRow.getByRole("button", { name: "Reveal API_KEY" }).click()
+  await expect(secretRow).toContainText("sk_live_e2e_42")
+
+  await page.getByRole("button", { name: "Actions for LOG_LEVEL" }).click()
+  await page.getByRole("menuitem", { name: "Edit…" }).click()
+  dialog = page.getByRole("dialog", { name: "Edit LOG_LEVEL" })
+  const editor = dialog.locator('[contenteditable="true"]')
+  await editor.click()
+  await editor.press("ControlOrMeta+a")
+  await editor.pressSequentially("debug")
+  await expect(dialog.getByRole("table", { name: "Variable changes" })).toContainText("debug")
+  await dialog.getByRole("button", { name: "Save variable" }).click()
+  await expect(variables.getByRole("row", { name: /LOG_LEVEL/ })).toContainText("debug")
+
+  await page.getByRole("button", { name: "More variable actions" }).click()
+  await page.getByRole("menuitem", { name: "Import .env…" }).click()
+  dialog = page.getByRole("dialog", { name: "Import .env" })
+  await dialog.getByLabel("Contents").fill("# shared\nexport REGION=ams\nWORKERS='4'\n")
+  await dialog.getByRole("button", { name: "Import 2 variables" }).click()
+  await expect(variables.getByRole("row", { name: /REGION/ })).toContainText("ams")
+  await expect(variables.getByRole("row", { name: /WORKERS/ })).toContainText("4")
+  await expect(page.getByRole("table", { name: "Effective variables of web" }).getByRole("row", { name: /REGION/ })).toBeVisible()
+  await review(page, "resource-environment", phaseThreeShots)
+
+  await page.getByRole("button", { name: "Actions for WORKERS" }).click()
+  await page.getByRole("menuitem", { name: "Delete…" }).click()
+  await page.getByRole("alertdialog", { name: "Delete WORKERS?" }).getByRole("button", { name: "Delete variable" }).click()
+  await expect(variables.getByRole("row", { name: /WORKERS/ })).toHaveCount(0)
+})
+
+test("compose validation shows problems inline and the parsed services", async ({ page }) => {
+  await signedIn(page, `/projects/${projectId}/new?environment=production`)
+  await page.getByRole("radio", { name: "Compose" }).click()
+  const editor = page.getByLabel("compose.yaml")
+  await editor.fill("services:\n  web:\n    privileged: true\n")
+  const problems = page.getByRole("list", { name: "Problems in the compose file" })
+  await expect(problems).toBeVisible()
+  await expect(problems.getByRole("listitem").first()).toContainText("services/web")
+  await review(page, "new-resource-compose-errors", phaseThreeShots)
+
+  await editor.fill('services:\n  web:\n    image: nginx:1.27\n    ports:\n      - "80"\n    depends_on: [cache]\n  cache:\n    image: valkey/valkey:8\n')
+  const services = page.getByRole("table", { name: "Services in the compose file" })
+  await expect(services.getByRole("row", { name: /^web nginx/ })).toBeVisible()
+  await expect(services.getByRole("row", { name: /^cache valkey/ })).toContainText("valkey/valkey:8")
+  await expect(problems).toHaveCount(0)
+})
+
+test("a deploy key is generated once and its public key shown to copy", async ({ page }) => {
+  await signedIn(page, `/resources/${gitAppId}/settings`)
+  const access = page.getByRole("region", { name: "Repository access" })
+  await access.getByRole("button", { name: "Generate deploy key" }).click()
+  await expect(access.getByText("Add this key to the repository’s deploy keys (read access)")).toBeVisible()
+  await expect(access.locator("code").filter({ hasText: /^ssh-ed25519 / })).toBeVisible()
+  await expect(access.getByRole("button", { name: "Check connection" })).toBeVisible()
+  await review(page, "resource-settings-deploy-key", phaseThreeShots)
+
+  // After a reload the one-time notice is gone; the key stays listed with its fingerprint.
+  await signedIn(page, `/resources/${gitAppId}/settings`)
+  await expect(access.getByText("Add this key to the repository’s deploy keys (read access)")).toHaveCount(0)
+  await expect(access.getByText(/SHA256:/)).toBeVisible()
+  await expect(access.getByRole("button", { name: "Generate deploy key" })).toHaveCount(0)
+})
+
+test("the scheduled job form checks the schedule before saving", async ({ page }) => {
+  await signedIn(page, `/resources/${appId}/settings`)
+  await page.getByRole("region", { name: "Scheduled jobs" }).getByRole("button", { name: "New job" }).click()
+  const dialog = page.getByRole("dialog", { name: "New scheduled job" })
+  await dialog.getByRole("button", { name: "Create job" }).click()
+  await expect(dialog.getByText("Enter a name.")).toBeVisible()
+  await expect(dialog.getByText("Enter the command to run.")).toBeVisible()
+
+  await dialog.getByLabel("Name").fill("nightly-report")
+  await dialog.getByLabel("Schedule").fill("0 25 * * *")
+  await expect(dialog.getByText("Hours go from 0 to 23.")).toBeVisible()
+  await dialog.getByLabel("Schedule").fill("0 2 * * *")
+  await expect(dialog.getByText("Every day at 02:00")).toBeVisible()
+  await dialog.getByLabel("Command").fill('sh -c "echo report"')
+  await review(page, "cron-form", phaseThreeShots)
+  await dialog.getByRole("button", { name: "Create job" }).click()
+  const jobs = page.getByRole("table", { name: "Scheduled jobs" })
+  await expect(jobs.getByRole("row", { name: /nightly-report/ })).toContainText("Every day at 02:00")
+  await settledPage(page)
+  await review(page, "resource-settings", phaseThreeShots)
+})
+
+test("a database is created from the catalogue and shows a masked connection", async ({ page }) => {
+  await signedIn(page, `/projects/${projectId}/new?environment=production&kind=database`)
+  await expect(page.getByRole("radiogroup").first()).toBeVisible()
+  await page.getByRole("radio", { name: "PostgreSQL" }).click()
+  await expect(page.getByRole("combobox", { name: "Version" })).toContainText("(default)")
+  await review(page, "new-resource-database", phaseThreeShots)
+  await page.getByLabel("Name", { exact: true }).fill("orders-db")
+  await page.getByRole("combobox", { name: "Server" }).click()
+  await page.getByRole("option", { name: serverName }).click()
+  await page.getByRole("button", { name: "Create database" }).click()
+
+  await expect(page).toHaveURL(/\/resources\/[0-9a-f-]+$/)
+  await settledPage(page)
+  const connection = page.getByRole("region", { name: "Connection" })
+  await expect(connection.getByLabel("password hidden")).toBeVisible()
+  await expect(connection.getByText("${{ orders-db.DATABASE_URL }}")).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Reachable from the internet" })).not.toBeChecked()
+  await review(page, "database-overview", phaseThreeShots)
+})
+
+test("the remaining tabs: logs, terminal and the Domains placeholder", async ({ page }) => {
+  await signedIn(page, `/resources/${appId}/domains`)
+  await expect(page.getByText("Domains and TLS arrive in Phase 5.")).toBeVisible()
+  await review(page, "resource-domains", phaseThreeShots)
+
+  await page.goto(`/resources/${appId}/logs`)
+  await expect(page.getByRole("region", { name: "Logs of web" })).toBeVisible()
+  await expect(page.getByRole("group", { name: "Log filters" })).toBeVisible()
+  await settledPage(page)
+  await review(page, "resource-logs-empty", phaseThreeShots)
+
+  await signedIn(page, `/resources/${appId}/terminal`)
+  await expect(page.getByRole("region", { name: /^Terminal:/ })).toBeVisible()
+  await review(page, "resource-terminal", phaseThreeShots)
+})
+
+test("server Workloads and Terminal, and the new settings pages", async ({ page }) => {
+  await signedIn(page, `/servers/${serverId}/workloads`)
+  await expect(page.getByRole("region", { name: /Containers/ })).toBeVisible()
+  await review(page, "server-workloads", phaseThreeShots)
+
+  await signedIn(page, `/servers/${serverId}/terminal`)
+  await expect(page.getByText(`Root shell on ${serverName}. Everything is audited.`)).toBeVisible()
+  await review(page, "server-terminal", phaseThreeShots)
+
+  for (const [path, heading, shot] of [
+    ["/settings/registry", "Registry and Git", "settings-registry-git"],
+    ["/settings/terminal-sessions", "Terminal sessions", "settings-terminal-sessions"],
+    ["/settings/instance/registry", "Registry", "settings-instance-registry"],
+    ["/settings/instance/operations", "Terminals and logs", "settings-instance-operations"],
+  ] as const) {
+    await signedIn(page, path)
+    await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible()
+    await review(page, shot, phaseThreeShots)
+  }
+})
+
+async function asViewer(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ storageState: viewerState, viewport: { width: 1280, height: 800 } })
+  return context.newPage()
+}
+
+test("a Viewer sees resources but no deploy, write, reveal or terminal controls", async ({ browser }) => {
+  const page = await asViewer(browser)
+  await signedIn(page, `/projects/${projectId}`)
+  await expect(page.getByRole("link", { name: "New resource" })).toHaveCount(0)
+  await expect(page.getByRole("table", { name: "Resources in production" }).getByRole("link", { name: /web/ })).toBeVisible()
+
+  await signedIn(page, `/resources/${appId}`)
+  await expect(page.getByRole("heading", { level: 1, name: "web" })).toBeVisible()
+  await expect(page.getByRole("button", { name: /^(Deploy|Redeploy|Deploy changes)$/ })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "More actions for web" })).toHaveCount(0)
+
+  await signedIn(page, `/resources/${appId}/environment`)
+  await expect(page.getByRole("button", { name: "Add variable" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Actions for LOG_LEVEL" })).toHaveCount(0)
+  const secret = page.getByRole("table", { name: "Variables of web", exact: true }).getByRole("row", { name: /API_KEY/ })
+  await expect(secret.getByRole("button", { name: "Reveal API_KEY" })).toBeDisabled()
+  await expect(secret).toContainText("Needs env:read_secret.")
+  await review(page, "viewer-environment", phaseThreeShots)
+
+  await signedIn(page, `/resources/${appId}/terminal`)
+  await expect(page.getByText("Opening a terminal needs the terminal:open permission.")).toBeVisible()
+  await expect(page.getByRole("button", { name: "Open terminal" })).toHaveCount(0)
+
+  await signedIn(page, `/resources/${appId}/settings`)
+  await expect(page.getByRole("button", { name: "Delete app" })).toHaveCount(0)
+  await expect(page.getByRole("region", { name: "Scheduled jobs" }).getByRole("button", { name: "New job" })).toHaveCount(0)
+  await page.context().close()
+})
+
+test("populated states from the gallery: release timeline, deploy log, logs and terminal", async ({ page }) => {
+  await page.goto("/_gallery/screens/resource-sample")
+  await settledPage(page)
+  await expect(page.getByRole("list", { name: /Deploy #1482 stages/ })).toBeVisible()
+  await expect(page.getByRole("table", { name: "Replicas" }).getByRole("row")).toHaveCount(4)
+  await review(page, "sample-resource-overview", phaseThreeShots)
+
+  await page.getByRole("tab", { name: "Deployments" }).click()
+  await review(page, "sample-resource-deployments", phaseThreeShots)
+  await page.getByRole("tab", { name: "Logs" }).click()
+  await expect(page.getByRole("region", { name: "Logs of api" })).toBeVisible()
+  await review(page, "sample-resource-logs", phaseThreeShots)
+  await page.getByRole("tab", { name: "Terminal" }).click()
+  await expect(page.locator(".xterm")).toBeVisible()
+  await review(page, "sample-resource-terminal", phaseThreeShots)
+
+  await page.goto("/_gallery/screens/deployment-sample")
+  await settledPage(page)
+  await expect(page.getByRole("heading", { level: 1, name: "Deploy #1483" })).toBeVisible()
+  await expect(page.getByRole("region", { name: "Log for deploy #1483" })).toBeVisible()
+  await review(page, "sample-deployment", phaseThreeShots)
+})

@@ -430,7 +430,10 @@ pub struct ServerMeshView {
     /// The node's report (interface, key, endpoints, error).
     pub report: Option<MeshReport>,
     /// Agents still reach the control plane over the public route (see
-    /// `MeshSettings.control_endpoint_public`).
+    /// `MeshSettings.control_endpoint_public`). Also `true` when this
+    /// control plane runs without the agent subsystem (no master key):
+    /// there is then no mesh control endpoint at all, so "public" is the
+    /// conservative answer rather than a statement that agents connect.
     pub control_endpoint_public: bool,
     /// Peers with handshake age.
     pub peers: Vec<MeshPeerView>,
@@ -622,7 +625,10 @@ pub struct ServerFirewallView {
     /// rules and retries every 30 s); `null` when the last apply worked.
     pub last_error: Option<String>,
     /// Agents still reach the control plane over the public route (see
-    /// `MeshSettings.control_endpoint_public`).
+    /// `MeshSettings.control_endpoint_public`). Also `true` when this
+    /// control plane runs without the agent subsystem (no master key):
+    /// there is then no mesh control endpoint at all, so "public" is the
+    /// conservative answer rather than a statement that agents connect.
     pub control_endpoint_public: bool,
 }
 

@@ -21,7 +21,9 @@ export const orgSettings: SubnavGroup = {
     // Every member sees Members: without member:read it shows only their own roles, which is where they leave.
     { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users", "leave"] },
     { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
+    { href: "/settings/registry" as Route, label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
     { href: "/settings/audit" as Route, label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
+    { href: "/settings/terminal-sessions" as Route, label: "Terminal sessions", keywords: ["shell", "recordings", "exec"], permission: "audit:read" },
   ],
 }
 
@@ -32,6 +34,8 @@ export const instanceSettings: SubnavGroup = {
     { href: "/settings/instance/providers" as Route, label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
     { href: "/settings/instance/orgs" as Route, label: "Organizations", keywords: ["orgs", "default organization", "tenants"] },
     { href: "/settings/instance/network" as Route, label: "Private network", keywords: ["mesh", "wireguard", "tailscale", "headscale", "overlay", "key rotation"] },
+    { href: "/settings/instance/registry" as Route, label: "Registry", keywords: ["images", "garbage collection", "gc"] },
+    { href: "/settings/instance/operations" as Route, label: "Terminals and logs", keywords: ["host shell", "recording", "log retention"] },
     { href: "/settings/instance/mail" as Route, label: "Mail", keywords: ["smtp", "resend", "email"] },
     { href: "/settings/instance/keys" as Route, label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
     { href: "/settings/instance/audit" as Route, label: "Instance audit log", keywords: ["history", "events"] },

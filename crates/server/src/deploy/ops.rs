@@ -128,6 +128,13 @@ pub async fn start(
                 &spec,
             )
             .await?;
+            crate::api::resources::check_registry_images(
+                state,
+                resource.org_id,
+                resource.id,
+                &spec,
+            )
+            .await?;
             let snap = snapshot::build(state, resource, &spec, project, env).await?;
             Source {
                 config: snap.config,

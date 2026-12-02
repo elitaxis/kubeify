@@ -539,10 +539,53 @@ pub async fn token(
     )))
 }
 
+/// The error for an image in another resource's managed-registry
+/// repository (422).
+#[must_use]
+pub fn foreign_repository_error(field: &str, image: &str) -> CoreError {
+    CoreError::InvalidInput(vec![kubeify_core::error::FieldError {
+        field: field.to_owned(),
+        code: "registry_repository_not_owned".to_owned(),
+        message: format!(
+            "{image} is in the managed registry but not one of this resource's own repositories; a resource may only pull images built for it"
+        ),
+    }])
+}
+
+/// Refuses `image` when it lives in the managed registry under a
+/// repository the resource does not own (another resource's, project's or
+/// org's built images). Images elsewhere are not this check's business.
+pub async fn check_pull_scope(
+    state: &AppState,
+    org: OrgId,
+    resource: kubeify_core::ResourceId,
+    image: &str,
+    field: &str,
+) -> Result<(), CoreError> {
+    let Ok(r) = ImageRef::parse(image) else {
+        return Ok(());
+    };
+    let reg = db::managed_registry(&state.pool).await?;
+    if reg.address.as_deref() == Some(r.registry())
+        && !kubeify_core::deploy::naming::owns_registry_repository(
+            org.as_uuid(),
+            resource.as_uuid(),
+            r.repository(),
+        )
+    {
+        return Err(foreign_repository_error(field, image));
+    }
+    Ok(())
+}
+
 /// Pull credentials for `image` when it lives in the managed registry (a
-/// short-lived token for its repository plus the CA bundle).
+/// short-lived token for its repository plus the CA bundle). Only the
+/// resource's own repositories get a token; any other managed-registry
+/// repository is refused ([`foreign_repository_error`]).
 pub async fn pull_auth(
     state: &AppState,
+    org: OrgId,
+    resource: kubeify_core::ResourceId,
     image: &str,
 ) -> Result<Option<pb::RegistryAuth>, CoreError> {
     let Ok(r) = ImageRef::parse(image) else {
@@ -551,6 +594,13 @@ pub async fn pull_auth(
     let reg = db::managed_registry(&state.pool).await?;
     if reg.address.as_deref() != Some(r.registry()) {
         return Ok(None);
+    }
+    if !kubeify_core::deploy::naming::owns_registry_repository(
+        org.as_uuid(),
+        resource.as_uuid(),
+        r.repository(),
+    ) {
+        return Err(foreign_repository_error("image", image));
     }
     let token = token(
         state,

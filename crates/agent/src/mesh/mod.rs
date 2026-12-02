@@ -196,11 +196,14 @@ pub fn firewall_inputs(a: &MeshAssignment) -> MeshInputs {
                     .filter_map(|s| s.parse::<IpAddr>().ok())
                     .collect(),
                 wg_open: c.open_port,
+                overlay: firewall::plan::network_of(&c.address).into_iter().collect(),
             },
             Err(_) => MeshInputs::default(),
         },
+        // Tailscale's address ranges (CGNAT and its IPv6 ULA prefix).
         "tailscale" => MeshInputs {
             interface: Some(TAILSCALE_INTERFACE.to_owned()),
+            overlay: vec!["100.64.0.0/10".to_owned(), "fd7a:115c:a1e0::/48".to_owned()],
             ..MeshInputs::default()
         },
         _ => MeshInputs::default(),

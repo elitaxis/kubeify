@@ -1,0 +1,583 @@
+"use client"
+
+import { ArrowDown, ArrowUp, Plus } from "lucide-react"
+import { useMemo, useState } from "react"
+import type { TokenInputValue } from "@ui-sdk/react/token-input"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { DataTable, type Column } from "@/components/ui/data-table"
+import { ConfirmDialog, TaskDialog } from "@/components/ui/dialog"
+import { ChangeList } from "@/components/ui/diff-view"
+import { CheckboxField, FormField, ReferenceInput, referenceCodec, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { Section } from "@/components/ui/section"
+import { SecretValue } from "@/components/ui/secret-value"
+import { SidePanel } from "@/components/ui/side-panel"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import type {
+  ExportResult,
+  ItemList,
+  ResolvedVariable,
+  ResolvedVariables,
+  Resource,
+  RevealedVariable,
+  Variable,
+  VariableGroup,
+  VariableHistory,
+  VariableWriteResult,
+} from "@/lib/api/types"
+import { invalidate, useApi } from "@/lib/data"
+import { formatRelative } from "@/lib/format"
+import { useResource } from "./resource-screen"
+import styles from "./resources.module.css"
+
+const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+function flags(variable: Pick<Variable, "build" | "runtime">): string {
+  return [variable.build ? "Build" : null, variable.runtime ? "Runtime" : null].filter(Boolean).join(" · ") || "Neither"
+}
+
+function tokensToText(value: TokenInputValue): string {
+  return value.map((part) => (typeof part === "string" ? part : referenceCodec.format(part))).join("")
+}
+
+const revealVariable = async (id: string) => (await api.post<RevealedVariable>(`/variables/${id}/reveal`)).value
+
+export function EnvironmentTab() {
+  const { resource, perms } = useResource()
+  if (resource.kind === "volume") return <p className={styles.later}>Volumes have no variables.</p>
+  if (!perms.can("env:read")) return <p className={styles.later}>Reading variables needs the env:read permission.</p>
+  return <EnvironmentPanel />
+}
+
+function EnvironmentPanel() {
+  const { resource, perms } = useResource()
+  const ownKey = `/resources/${resource.id}/variables`
+  const own = useApi<ItemList<Variable>>(ownKey)
+  const resolved = useApi<ResolvedVariables>(`/resources/${resource.id}/variables/resolved`)
+  const [editing, setEditing] = useState<Variable | "new" | null>(null)
+  const [deleting, setDeleting] = useState<Variable | null>(null)
+  const [dialog, setDialog] = useState<"import" | "export" | "history" | null>(null)
+  const [warnings, setWarnings] = useState<string[]>([])
+  const canWrite = perms.can("env:write")
+  const canReveal = perms.can("env:read_secret")
+
+  const refresh = (result?: VariableWriteResult) => {
+    setWarnings(result?.warnings ?? [])
+    return invalidate(ownKey, `/resources/${resource.id}/variables/resolved`, `/resources/${resource.id}/deploy/preview`)
+  }
+
+  const columns: Column<Variable>[] = [
+    { key: "name", header: "Name", cell: (row) => row.name, mono: true, sortValue: (row) => row.name },
+    {
+      key: "value",
+      header: "Value",
+      cell: (row) =>
+        row.secret ? (
+          <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Needs env:read_secret." />
+        ) : (
+          <span className="mono" translate="no">
+            {row.value}
+          </span>
+        ),
+    },
+    { key: "flags", header: "Used at", cell: (row) => `${flags(row)}${row.secret ? " · Secret" : ""}`, muted: true, hideOnNarrow: true },
+    { key: "updated", header: "Updated", cell: (row) => formatRelative(row.updated_at), muted: true, align: "end", hideOnNarrow: true, sortValue: (row) => row.updated_at },
+    ...(canWrite
+      ? [
+          {
+            key: "actions",
+            header: "",
+            align: "end" as const,
+            width: "3rem",
+            cell: (row: Variable) => (
+              <ActionMenu
+                label={`Actions for ${row.name}`}
+                items={[
+                  { id: "edit", label: "Edit…", onSelect: () => setEditing(row) },
+                  { id: "delete", label: "Delete…", danger: true, separated: true, onSelect: () => setDeleting(row) },
+                ]}
+              />
+            ),
+          },
+        ]
+      : []),
+  ]
+
+  const menu = [
+    ...(canWrite ? [{ id: "import", label: "Import .env…", onSelect: () => setDialog("import") }] : []),
+    { id: "export", label: "Export .env…", onSelect: () => setDialog("export") },
+    { id: "history", label: "Change history", onSelect: () => setDialog("history") },
+  ]
+
+  return (
+    <div className={styles.panel}>
+      {warnings.length > 0 ? (
+        <Notice tone="warning" title="Saved, but a deploy would fail until this is fixed" live>
+          {warnings.join(" ")}
+        </Notice>
+      ) : null}
+      {resolved.data?.errors.length ? (
+        <Notice tone="danger" title={resolved.data.errors.length === 1 ? "1 variable doesn’t resolve" : `${resolved.data.errors.length} variables don’t resolve`}>
+          {resolved.data.errors.map((problem) => problem.message).join(" ")}
+        </Notice>
+      ) : null}
+      <Section
+        id="variables"
+        title="Variables"
+        description={own.data ? String(own.data.items.length) : undefined}
+        actions={
+          <span className={styles.inline}>
+            {canWrite ? (
+              <Button size="sm" onClick={() => setEditing("new")}>
+                <Plus aria-hidden="true" />
+                Add variable
+              </Button>
+            ) : null}
+            <ActionMenu label="More variable actions" items={menu} />
+          </span>
+        }
+      >
+        {own.error ? (
+          <LoadError error={own.error} onRetry={() => own.reload()} what="variables" />
+        ) : (
+          <DataTable
+            label={`Variables of ${resource.name}`}
+            columns={columns}
+            rows={own.data?.items ?? []}
+            rowKey={(row) => row.id}
+            loading={own.loading && !own.data}
+            empty="No variables of its own. Inherited ones are below."
+          />
+        )}
+        <p className={`${styles.note} ${styles.after}`}>
+          Values can reference others: <span className="mono">{"${{ NAME }}"}</span>, <span className="mono">{"${{ environment.NAME }}"}</span>,{" "}
+          <span className="mono">{"${{ shared.GROUP.NAME }}"}</span> or <span className="mono">{"${{ other-resource.NAME }}"}</span>. Type $ in a value to pick one. Saving doesn’t
+          redeploy; the next deploy shows every change first.
+        </p>
+      </Section>
+      <AttachedGroups />
+      <Inherited />
+      <Effective resolved={resolved.data?.items} loading={resolved.loading && !resolved.data} error={resolved.error} onRetry={() => resolved.reload()} />
+      {editing ? (
+        <VariableDialog
+          key={editing === "new" ? "new" : editing.id}
+          variable={editing === "new" ? null : editing}
+          existing={own.data?.items ?? []}
+          resolved={resolved.data?.items ?? []}
+          onClose={() => setEditing(null)}
+          onSaved={refresh}
+        />
+      ) : null}
+      {deleting ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => (open ? undefined : setDeleting(null))}
+          title={`Delete ${deleting.name}?`}
+          description="It disappears from the next deploy. Variables that reference it stop resolving, and the change history keeps the old value (except for secrets)."
+          confirmLabel="Delete variable"
+          tone="danger"
+          onConfirm={async () => {
+            await api.delete(`/variables/${deleting.id}`)
+            notify.success(`Deleted ${deleting.name}`)
+            setDeleting(null)
+            await refresh()
+          }}
+        />
+      ) : null}
+      <ImportDialog open={dialog === "import"} onOpenChange={(open) => setDialog(open ? "import" : null)} onImported={refresh} />
+      <ExportDialog open={dialog === "export"} onOpenChange={(open) => setDialog(open ? "export" : null)} canReveal={canReveal} />
+      <HistoryPanel open={dialog === "history"} onOpenChange={(open) => setDialog(open ? "history" : null)} />
+    </div>
+  )
+}
+
+function referenceItems(resolved: readonly ResolvedVariable[], resources: readonly Resource[], self: string) {
+  const items = resolved.map((item) => ({
+    value: item.source.kind === "environment" ? `environment.${item.name}` : item.source.kind === "group" ? `shared.${item.source.slug}.${item.name}` : item.name,
+    label: item.source.kind === "environment" ? `environment.${item.name}` : item.source.kind === "group" ? `shared.${item.source.slug}.${item.name}` : item.name,
+  }))
+  for (const other of resources) {
+    if (other.slug === self || other.kind === "volume") continue
+    const names = other.kind === "database" ? ["DATABASE_URL", "KUBEIFY_HOSTNAME"] : ["KUBEIFY_HOSTNAME"]
+    for (const name of names) items.push({ value: `${other.slug}.${name}`, label: `${other.slug}.${name}` })
+  }
+  const seen = new Set<string>()
+  return items.filter((item) => {
+    if (seen.has(item.value)) return false
+    seen.add(item.value)
+    return true
+  })
+}
+
+function VariableDialog({
+  variable,
+  existing,
+  resolved,
+  onClose,
+  onSaved,
+}: {
+  variable: Variable | null
+  existing: readonly Variable[]
+  resolved: readonly ResolvedVariable[]
+  onClose: () => void
+  onSaved: (result: VariableWriteResult) => Promise<void>
+}) {
+  const { resource } = useResource()
+  const siblings = useApi<ItemList<Resource>>(`/environments/${resource.environment_id}/resources`)
+  const [name, setName] = useState(variable?.name ?? "")
+  const [value, setValue] = useState(variable?.secret ? "" : (variable?.value ?? ""))
+  const [secret, setSecret] = useState(variable?.secret ?? false)
+  const [build, setBuild] = useState(variable?.build ?? false)
+  const [runtime, setRuntime] = useState(variable?.runtime ?? true)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const references = useMemo(() => referenceItems(resolved, siblings.data?.items ?? [], resource.slug), [resolved, siblings.data, resource.slug])
+
+  const trimmed = name.trim()
+  const nameError = trimmed && !NAME_RE.test(trimmed) ? "Letters, digits and _ only, not starting with a digit." : trimmed.startsWith("KUBEIFY_") ? "KUBEIFY_ is reserved." : undefined
+  const duplicate = !variable && existing.some((item) => item.name === trimmed) ? "A variable with this name already exists here." : undefined
+  const keepSecret = Boolean(variable?.secret && secret && value === "")
+  const changes = variable
+    ? [
+        ...(trimmed !== variable.name ? [{ key: "name", from: variable.name, to: trimmed }] : []),
+        ...(!keepSecret && (variable.secret || secret ? value !== "" || secret !== variable.secret : value !== (variable.value ?? ""))
+          ? [{ key: trimmed || variable.name, from: variable.secret ? "secret" : (variable.value ?? ""), to: secret ? "new secret value" : value }]
+          : []),
+        ...(flags({ build, runtime }) !== flags(variable) ? [{ key: "used at", from: flags(variable), to: flags({ build, runtime }) }] : []),
+        ...(secret !== variable.secret ? [{ key: "secret", from: variable.secret ? "yes" : "no", to: secret ? "yes" : "no" }] : []),
+      ]
+    : []
+
+  return (
+    <TaskDialog
+      open
+      onOpenChange={(open) => (open ? undefined : onClose())}
+      size="lg"
+      title={variable ? `Edit ${variable.name}` : "Add variable"}
+      description={variable?.secret ? "Secret values are write-only here: leave the value empty to keep it." : undefined}
+      submitLabel={variable ? "Save variable" : "Add variable"}
+      submitDisabled={!trimmed || Boolean(nameError || duplicate) || (Boolean(variable) && changes.length === 0)}
+      onSubmit={async () => {
+        setErrors({})
+        try {
+          const body = variable
+            ? {
+                ...(trimmed !== variable.name ? { name: trimmed } : {}),
+                ...(keepSecret ? {} : { value }),
+                secret,
+                build,
+                runtime,
+              }
+            : { name: trimmed, value, secret, build, runtime }
+          const result = variable
+            ? await api.patch<VariableWriteResult>(`/variables/${variable.id}`, body)
+            : await api.post<VariableWriteResult>(`/resources/${resource.id}/variables`, body)
+          notify.success(variable ? `Saved ${trimmed}` : `Added ${trimmed}`, { description: "It applies with the next deploy." })
+          await onSaved(result)
+        } catch (caught) {
+          const byField = fieldErrors(caught)
+          if (caught instanceof ApiError && caught.status === 409) byField.name ??= "A variable with this name already exists here."
+          setErrors(byField)
+          if (Object.keys(byField).length > 0) return false
+          throw caught
+        }
+      }}
+    >
+      <FormField label="Name" error={nameError ?? duplicate ?? errors.name}>
+        <TextInput mono value={name} onValueChange={(next: string) => setName(next)} spellCheck={false} autoCapitalize="off" autoFocus={!variable} placeholder="DATABASE_URL" name="variable-name" />
+      </FormField>
+      {secret ? (
+        <FormField label="Value" error={errors.value} description={variable?.secret ? "Leave empty to keep the stored value." : undefined}>
+          <TextInput mono type="password" value={value} onValueChange={(next: string) => setValue(next)} autoComplete="new-password" name="variable-value" />
+        </FormField>
+      ) : (
+        <FormField label="Value" error={errors.value} description="Type $ to reference another variable.">
+          <ReferenceInput references={references} defaultValue={referenceCodec.parse(value)} onValueChange={(next) => setValue(tokensToText(next))} placeholder="Value" />
+        </FormField>
+      )}
+      <SwitchField label="Secret" description="Encrypted, masked everywhere, never logged. Revealing it is audited." checked={secret} onCheckedChange={(checked: boolean) => setSecret(checked)} />
+      <CheckboxField label="Available at build time" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} description="Secret build variables become BuildKit secrets, not build arguments." />
+      <CheckboxField label="Available at runtime" checked={runtime} onCheckedChange={(checked) => setRuntime(checked === true)} />
+      {changes.length > 0 ? (
+        <div>
+          <p className={styles.note}>What changes with the next deploy</p>
+          <ChangeList label="Variable changes" changes={changes} />
+        </div>
+      ) : null}
+    </TaskDialog>
+  )
+}
+
+function ImportDialog({ open, onOpenChange, onImported }: { open: boolean; onOpenChange: (open: boolean) => void; onImported: (result: VariableWriteResult) => Promise<void> }) {
+  const { resource } = useResource()
+  const [text, setText] = useState("")
+  const [secret, setSecret] = useState(false)
+  const [overwrite, setOverwrite] = useState(false)
+  const [build, setBuild] = useState(false)
+  const lines = text.split("\n").filter((line) => /^\s*(export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/.test(line)).length
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next) setText("")
+        onOpenChange(next)
+      }}
+      size="lg"
+      title="Import .env"
+      description="NAME=value lines; quotes, export and comments are fine."
+      submitLabel={lines ? `Import ${lines} ${lines === 1 ? "variable" : "variables"}` : "Import"}
+      submitDisabled={lines === 0}
+      onSubmit={async () => {
+        const result = await api.post<VariableWriteResult>(`/resources/${resource.id}/variables/import`, { dotenv: text, secret, overwrite, build, runtime: true })
+        notify.success(result.items.length === 1 ? "Imported 1 variable" : `Imported ${result.items.length} variables`, { description: "They apply with the next deploy." })
+        await onImported(result)
+      }}
+    >
+      <FormField label="Contents">
+        <textarea className={styles.code} value={text} onChange={(event) => setText(event.target.value)} spellCheck={false} name="dotenv" placeholder={"DATABASE_URL=postgres://…\nLOG_LEVEL=info"} />
+      </FormField>
+      <CheckboxField label="Store new variables as secrets" checked={secret} onCheckedChange={(checked) => setSecret(checked === true)} />
+      <CheckboxField label="Also available at build time" checked={build} onCheckedChange={(checked) => setBuild(checked === true)} />
+      <CheckboxField label="Replace variables that already exist" description="Otherwise they are skipped." checked={overwrite} onCheckedChange={(checked) => setOverwrite(checked === true)} />
+    </TaskDialog>
+  )
+}
+
+function ExportDialog({ open, onOpenChange, canReveal }: { open: boolean; onOpenChange: (open: boolean) => void; canReveal: boolean }) {
+  const { resource } = useResource()
+  const [reveal, setReveal] = useState(false)
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Export .env"
+      description="Downloads this resource’s own variables."
+      submitLabel="Download"
+      onSubmit={async () => {
+        const result = await api.get<ExportResult>(`/resources/${resource.id}/variables/export`, { query: { reveal: reveal || undefined } })
+        const url = URL.createObjectURL(new Blob([result.dotenv], { type: "text/plain" }))
+        const link = document.createElement("a")
+        link.href = url
+        link.download = `${resource.slug}.env`
+        link.click()
+        URL.revokeObjectURL(url)
+      }}
+    >
+      {canReveal ? (
+        <CheckboxField label="Include secret values" description="Recorded in the audit log. Otherwise secrets are left empty." checked={reveal} onCheckedChange={(checked) => setReveal(checked === true)} />
+      ) : (
+        <p className={styles.muted}>Secret values are left empty: including them needs env:read_secret.</p>
+      )}
+    </TaskDialog>
+  )
+}
+
+function HistoryPanel({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { resource } = useResource()
+  const history = useApi<VariableHistory>(open ? `/resources/${resource.id}/variables/history` : null)
+  return (
+    <SidePanel open={open} onOpenChange={onOpenChange} title="Change history" description={`Variables of ${resource.name}, newest first`}>
+      {history.error ? (
+        <LoadError error={history.error} onRetry={() => history.reload()} what="the history" />
+      ) : !history.data ? (
+        <SkeletonLines lines={5} label="Loading history…" />
+      ) : history.data.items.length === 0 ? (
+        <p className={styles.muted}>No changes yet.</p>
+      ) : (
+        <DataTable
+          label="Variable changes"
+          dense
+          rows={history.data.items}
+          rowKey={(row) => String(row.id)}
+          columns={[
+            {
+              key: "change",
+              header: "Change",
+              cell: (row) => (
+                <span>
+                  <span className="mono">{row.name}</span> {row.action === "create" ? "added" : row.action === "delete" ? "deleted" : "changed"}
+                  {!row.secret && row.action === "update" && row.old_value !== row.new_value ? (
+                    <span className={styles.muted}>
+                      {" "}
+                      {row.old_value ?? "—"} → {row.new_value ?? "—"}
+                    </span>
+                  ) : null}
+                </span>
+              ),
+            },
+            { key: "who", header: "By", cell: (row) => row.actor_label, muted: true },
+            { key: "when", header: "When", cell: (row) => formatRelative(row.at), muted: true, align: "end" },
+          ]}
+        />
+      )}
+    </SidePanel>
+  )
+}
+
+function AttachedGroups() {
+  const { resource, perms } = useResource()
+  const key = `/resources/${resource.id}/variable-groups`
+  const attached = useApi<ItemList<VariableGroup>>(key)
+  const all = useApi<ItemList<VariableGroup>>(`/orgs/${resource.org_id}/variable-groups`)
+  const [picking, setPicking] = useState(false)
+  const [choice, setChoice] = useState<string | null>(null)
+  const canWrite = perms.can("env:write")
+  const groups = attached.data?.items ?? []
+  const available = (all.data?.items ?? []).filter((group) => (!group.project_id || group.project_id === resource.project_id) && !groups.some((item) => item.id === group.id))
+
+  const save = async (ids: string[], message: string) => {
+    try {
+      await api.put(key, { group_ids: ids })
+      notify.success(message, { description: "It applies with the next deploy." })
+      await invalidate(key, `/resources/${resource.id}/variables/resolved`, `/resources/${resource.id}/deploy/preview`)
+    } catch (caught) {
+      notify.error("Couldn’t change the groups", { description: errorMessage(caught) })
+    }
+  }
+  const move = (index: number, by: number) => {
+    const ids = groups.map((group) => group.id)
+    const [item] = ids.splice(index, 1)
+    if (!item) return
+    ids.splice(index + by, 0, item)
+    void save(ids, "Order saved")
+  }
+
+  return (
+    <Section
+      id="shared-groups"
+      title="Shared groups"
+      description={groups.length ? String(groups.length) : undefined}
+      actions={
+        canWrite && available.length > 0 ? (
+          <Button size="sm" onClick={() => {
+              setChoice(null)
+              setPicking(true)
+            }}>
+            Attach group
+          </Button>
+        ) : undefined
+      }
+    >
+      <DataTable
+        label="Attached variable groups"
+        dense
+        rows={groups}
+        rowKey={(row) => row.id}
+        loading={attached.loading && !attached.data}
+        empty={(all.data?.items.length ?? 0) === 0 ? "This organization has no shared variable groups." : "No groups attached. Later groups win when names clash; the resource’s own variables win over all."}
+        columns={[
+          { key: "name", header: "Group", cell: (row) => row.name },
+          { key: "slug", header: "Reference", cell: (row) => `shared.${row.slug}.NAME`, mono: true, muted: true, hideOnNarrow: true },
+          { key: "level", header: "Level", cell: (row) => (row.project_id ? "Project" : "Organization"), muted: true, hideOnNarrow: true },
+          ...(canWrite
+            ? [
+                {
+                  key: "actions",
+                  header: "",
+                  align: "end" as const,
+                  cell: (row: VariableGroup) => {
+                    const index = groups.findIndex((group) => group.id === row.id)
+                    return (
+                      <span className={styles.reorder}>
+                        <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${row.name} up`} disabled={index === 0} onClick={() => move(index, -1)}>
+                          <ArrowUp aria-hidden="true" />
+                        </Button>
+                        <Button variant="ghost" size="sm" iconOnly aria-label={`Move ${row.name} down`} disabled={index === groups.length - 1} onClick={() => move(index, 1)}>
+                          <ArrowDown aria-hidden="true" />
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => void save(groups.filter((group) => group.id !== row.id).map((group) => group.id), `Detached ${row.name}`)}>
+                          Detach
+                        </Button>
+                      </span>
+                    )
+                  },
+                },
+              ]
+            : []),
+        ]}
+      />
+      <TaskDialog
+        open={picking}
+        onOpenChange={setPicking}
+        title="Attach a shared group"
+        description="Its variables apply to this resource, after the environment’s and before its own."
+        submitLabel="Attach"
+        submitDisabled={!choice}
+        onSubmit={() => (choice ? save([...groups.map((group) => group.id), choice], "Group attached") : undefined)}
+      >
+        <FormField label="Group">
+          <SelectInput options={available.map((group) => ({ value: group.id, label: `${group.name} (${group.project_id ? "project" : "organization"})` }))} value={choice} onValueChange={setChoice} />
+        </FormField>
+      </TaskDialog>
+    </Section>
+  )
+}
+
+function Inherited() {
+  const { resource, perms } = useResource()
+  const vars = useApi<ItemList<Variable>>(`/environments/${resource.environment_id}/variables`)
+  const canReveal = perms.can("env:read_secret")
+  return (
+    <Section id="inherited" title="From the environment" description={vars.data ? `${vars.data.items.length} · read-only here` : undefined}>
+      {vars.error ? (
+        <LoadError error={vars.error} onRetry={() => vars.reload()} what="environment variables" />
+      ) : (
+        <DataTable
+          label="Environment variables"
+          dense
+          rows={vars.data?.items ?? []}
+          rowKey={(row) => row.id}
+          loading={vars.loading && !vars.data}
+          empty="The environment defines no variables."
+          columns={[
+            { key: "name", header: "Name", cell: (row) => row.name, mono: true },
+            {
+              key: "value",
+              header: "Value",
+              cell: (row) =>
+                row.secret ? (
+                  <SecretValue label={row.name} onReveal={() => revealVariable(row.id)} canReveal={canReveal} deniedReason="Needs env:read_secret." />
+                ) : (
+                  <span className="mono">{row.value}</span>
+                ),
+            },
+            { key: "flags", header: "Used at", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
+          ]}
+        />
+      )}
+    </Section>
+  )
+}
+
+const sourceLabel = (item: ResolvedVariable) =>
+  item.source.kind === "group" ? `Group ${item.source.slug}` : item.source.kind === "environment" ? "Environment" : item.source.kind === "builtin" ? "Kubeify" : "This resource"
+
+function Effective({ resolved, loading, error, onRetry }: { resolved?: ResolvedVariable[]; loading: boolean; error: unknown; onRetry: () => void }) {
+  const { resource } = useResource()
+  return (
+    <Section id="effective" title="Effective variables" description="what the next deploy gets">
+      {error ? (
+        <LoadError error={error} onRetry={onRetry} what="the effective variables" />
+      ) : (
+        <DataTable
+          label={`Effective variables of ${resource.name}`}
+          dense
+          rows={resolved ?? []}
+          rowKey={(row) => row.name}
+          loading={loading}
+          columns={[
+            { key: "name", header: "Name", cell: (row) => row.name, mono: true, sortValue: (row) => row.name },
+            { key: "value", header: "Value", cell: (row) => (row.secret ? <span className={styles.faint}>Secret</span> : <span className="mono">{row.value}</span>) },
+            { key: "source", header: "From", cell: sourceLabel, muted: true, sortValue: sourceLabel },
+            { key: "flags", header: "Used at", cell: (row) => flags(row), muted: true, hideOnNarrow: true },
+          ]}
+        />
+      )}
+    </Section>
+  )
+}
+

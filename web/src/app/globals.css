@@ -181,3 +181,10 @@ svg.lucide {
     display: none !important;
   }
 }
+
+/* xterm draws dim text at half the foreground's alpha in a stylesheet it injects later, which drops below AA;
+   the secondary text color keeps it quieter and readable (only !important outranks the injected rule). */
+.xterm .xterm-rows .xterm-dim {
+  opacity: 1;
+  color: var(--color-text-2) !important;
+}

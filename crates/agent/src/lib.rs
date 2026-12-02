@@ -75,6 +75,12 @@ pub enum AgentError {
     /// This server was removed from Kubeify.
     #[error("this server was removed from Kubeify: {0}")]
     Decommissioned(String),
+
+    /// The control plane will never renew this certificate again (it was
+    /// superseded, or replaced and its successors never confirmed): only
+    /// joining again (or restoring the right identity) helps.
+    #[error("the control plane will not renew this certificate: {0}")]
+    RenewalRefused(String),
 }
 
 impl AgentError {

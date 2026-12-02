@@ -381,6 +381,50 @@ pub async fn docker_disk(socket: &str) -> Option<pb::DockerDiskUsage> {
     })
 }
 
+/// Most listening ports reported.
+const MAX_LISTENING: usize = 4096;
+
+/// Ports in `/proc/net/{tcp,tcp6}` (state `0A`, listening) and
+/// `/proc/net/{udp,udp6}` (state `07`, bound), as `(port, protocol)`.
+#[must_use]
+pub fn parse_proc_net(text: &str, protocol: &str) -> Vec<(u16, String)> {
+    let want = if protocol == "udp" { "07" } else { "0A" };
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let local = it.nth(1)?;
+            let state = it.nth(1)?;
+            if state != want {
+                return None;
+            }
+            let port = u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok()?;
+            (port != 0).then(|| (port, protocol.to_owned()))
+        })
+        .collect()
+}
+
+/// Ports something listens on or is bound to on this host.
+#[must_use]
+pub fn listening_ports() -> Vec<pb::ListeningPort> {
+    let mut all = std::collections::BTreeSet::new();
+    for (file, proto) in [
+        ("/proc/net/tcp", "tcp"),
+        ("/proc/net/tcp6", "tcp"),
+        ("/proc/net/udp", "udp"),
+        ("/proc/net/udp6", "udp"),
+    ] {
+        all.extend(parse_proc_net(&read(file), proto));
+    }
+    all.into_iter()
+        .take(MAX_LISTENING)
+        .map(|(port, protocol)| pb::ListeningPort {
+            port: u32::from(port),
+            protocol,
+        })
+        .collect()
+}
+
 /// Everything for the `host_facts` command.
 pub async fn host_facts(src: &FactsSource) -> pb::HostFacts {
     let (cores, model) = cpu_info();
@@ -403,6 +447,7 @@ pub async fn host_facts(src: &FactsSource) -> pb::HostFacts {
         containerd_version: containerd,
         time_sync: Some(time_sync().await),
         cgroup_version: cgroup_version(),
+        listening_ports: listening_ports(),
     }
 }
 
@@ -469,6 +514,19 @@ mod tests {
         assert_eq!(idle, 80);
         assert_eq!(total, 100);
         assert!(parse_cpu_times("intr 1 2").is_none());
+    }
+
+    #[test]
+    fn proc_net_parsing() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0
+   1: 0100007F:1F91 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 2 1 0 100 0 0 10 0
+";
+        assert_eq!(parse_proc_net(tcp, "tcp"), vec![(8080, "tcp".to_owned())]);
+        let udp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+  10: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 3 2 0 0
+";
+        assert_eq!(parse_proc_net(udp, "udp"), vec![(51820, "udp".to_owned())]);
     }
 
     #[tokio::test]

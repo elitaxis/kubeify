@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET payload = ''::BYTEA, result = NULL\n           WHERE kind = 'docker_volume_files'\n             AND state NOT IN ('pending', 'running')\n             AND (octet_length(payload) > 0 OR result IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "737b2d8f67bc4ac7365eb6dc9e6a81f3696397afc916fa3dba551ccffeba97e0"
+}

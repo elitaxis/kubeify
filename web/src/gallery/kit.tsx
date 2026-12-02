@@ -136,6 +136,8 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: mockRoutes.server, title: "Server overview", note: "Workloads, updates and usage" },
   { href: "/_gallery/screens/server-pool", title: "Servers (Phase 2)", note: "The real list, with sample servers" },
   { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
+  { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, replicas, deployments, logs, terminal" },
+  { href: "/_gallery/screens/deployment-sample", title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
 ]
 
 const sparkStart = Date.UTC(2026, 11, 1, 12)
@@ -568,7 +570,7 @@ export function KitGallery() {
             <LogViewer label="Runtime log for api" lines={stableLog} height="22rem" status="api in production, all replicas" fileName="api-production" />
           </Specimen>
           <Specimen name="TerminalFrame" note="xterm.js mounts into the host later">
-            <TerminalFrame target={["api", "production", "ams-1"]} connection={{ tone: "success", label: "Connected" }} height="12rem" actions={<Button size="sm" variant="ghost">Disconnect</Button>}>
+            <TerminalFrame target={["api", "production", "ams-1"]} connection={{ tone: "success", label: "Connected" }} height="12rem" note="Audited" actions={<Button size="sm" variant="ghost">Disconnect</Button>}>
               <TerminalPlaceholder
                 lines={[
                   { text: "Connected to api-7f9c4-2xk8q on ams-1 as app (uid 1000).", dim: true },

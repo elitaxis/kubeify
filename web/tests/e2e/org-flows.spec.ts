@@ -27,7 +27,8 @@ test("create a project, then an environment in it", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: project })).toBeVisible()
   const table = page.getByRole("table", { name: "Environments", exact: true })
   await expect(table.getByRole("row")).toHaveCount(3)
-  await expect(table.getByText("No resources yet").first()).toBeVisible()
+  // Each environment's status lives in the band above the resources.
+  await expect(page.getByRole("navigation", { name: "Environments" }).getByText("No resources").first()).toBeVisible()
 
   // The project shows up nested under Projects in the sidebar.
   await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: project })).toHaveAttribute("aria-current", "true")

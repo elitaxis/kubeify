@@ -11,6 +11,7 @@ pub mod domain;
 pub mod env;
 pub mod image;
 pub mod name;
+pub mod net;
 pub mod port;
 
 pub use cron::{CronError, CronSchedule};

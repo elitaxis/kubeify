@@ -6,8 +6,10 @@ import { expect, type Page } from "@playwright/test"
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]
 export const phaseOneShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-1")}/`
 export const phaseTwoShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-2")}/`
+export const phaseThreeShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-3")}/`
 mkdirSync(phaseOneShots, { recursive: true })
 mkdirSync(phaseTwoShots, { recursive: true })
+mkdirSync(phaseThreeShots, { recursive: true })
 
 export async function settledPage(page: Page) {
   await page.waitForFunction(() => document.readyState === "complete" && document.documentElement.hasAttribute("data-hydrated"))

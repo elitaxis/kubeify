@@ -171,6 +171,14 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - `ResourceTabs` passes `defaultValue` only when uncontrolled (ui-sdk warned when both were set).
 - Polled screens (servers) show a quiet "Updated 8 s ago" in the page head meta, turning to warning text with ", couldn’t refresh" when the last poll failed; the data stays on screen. `usePolling(key, ms)` and `useNow(ms)` in `src/lib/data.ts` drive it.
 
+### API changes in Phase 3
+
+- `TerminalFrame`: new `note` (a quiet line such as "Audited"); the fixed "Recorded to Activity" text is gone, since recording is an instance setting. xterm.js (`@xterm/xterm` 5.5.0 + `@xterm/addon-fit` 0.10.0) mounts through `hostRef`; `features/operations/terminal-session.tsx` has the live session (`TerminalSession`) and the asciicast player (`RecordingPlayer`), themed from the tokens. Dim terminal text uses `--color-text-2` (xterm's half-alpha dim fails AA).
+- Live data: `useJsonStream(url, onMessage, { reconnect })` and `socketUrl(path, query)` in `src/lib/stream.ts` for the deploy events, live logs and (directly) terminals.
+- Resource pages share one context (`useResource()` in `features/resources/resource-screen.tsx`); each tab is a route. A tab's content takes loaded data as props where the gallery needs populated states (`OverviewView`, `DeploymentTable`, `DeploymentView`).
+- Long settings tabs use one `Section layout="aside"` per concern, each with its own Save; saving never redeploys. The header turns "Redeploy" into "Deploy changes" with the count of changes, and the deploy dialog shows the dry-run diff (spec §10).
+- Live container data comes from the server's agent; when the server has no connection (`connected_since` is empty) screens say so instead of waiting for the request to time out.
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -184,8 +192,8 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ## Design gallery (development only)
 
-`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, project overview, app resource, deploy log, servers list and server overview. Two more pages, `/_gallery/screens/server-pool` and `/_gallery/screens/server-host`, render the real Phase 2 server components (`src/features/servers/`) with sample servers, so populated states can be reviewed before an agent joins. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
+`/_gallery` renders every component with sample data, plus screen mocks: first-run setup, sign-in, projects list, project overview, app resource, deploy log, servers list and server overview. `/_gallery/screens/resource-sample` and `/_gallery/screens/deployment-sample` render the real Phase 3 resource tabs and deploy page with sample data (release timeline, replicas, deployments, logs, a replayed terminal session, a deploy in progress with its build log and config diff). Two more pages, `/_gallery/screens/server-pool` and `/_gallery/screens/server-host`, render the real Phase 2 server components (`src/features/servers/`) with sample servers, so populated states can be reviewed before an agent joins. Gallery routes use the `.gallery.tsx` extension and only become pages when `next.config.ts` enables them (`pnpm dev`, or `KUBEIFY_GALLERY=1`), so release builds never contain them. Gallery-only code lives in `web/src/gallery/`.
 
 ## Screenshots
 
-`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` (populated states from the sample-data pages carry `sample` in the file name), and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.
+`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` and the Phase 3 resource, deploy, variable, settings and server operations screens to `docs/screenshots/phase-3/` (populated states from the sample-data pages carry `sample` in the file name), and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.

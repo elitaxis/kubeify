@@ -417,6 +417,13 @@ pub struct BackupHook {
     pub content_type: &'static str,
 }
 
+/// Writes the MongoDB password into a private config file (`$d/c.yaml`,
+/// YAML single-quoted) for `--config`, instead of `-p` on the command line
+/// (visible in the process list). `printf` is a shell builtin and `sed`
+/// reads the value from stdin, so the value is never in a process's
+/// arguments; the directory is private (`umask 077`) and removed on exit.
+const MONGO_CONFIG: &str = r#"umask 077 && d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && printf "password: '%s'\n" "$(printf '%s' "$MONGO_INITDB_ROOT_PASSWORD" | sed "s/'/''/g")" > "$d/c.yaml""#;
+
 /// The backup hook of an engine.
 #[must_use]
 pub fn backup_hook(engine: Engine) -> BackupHook {
@@ -450,12 +457,12 @@ pub fn backup_hook(engine: Engine) -> BackupHook {
         },
         Engine::Mongodb => BackupHook {
             method: "mongodump",
-            dump: sh(
-                "mongodump --archive --gzip -u \"$MONGO_INITDB_ROOT_USERNAME\" -p \"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin",
-            ),
-            restore: sh(
-                "mongorestore --archive --gzip --drop -u \"$MONGO_INITDB_ROOT_USERNAME\" -p \"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin",
-            ),
+            dump: sh(&format!(
+                "{MONGO_CONFIG} && mongodump --config \"$d/c.yaml\" --archive --gzip -u \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin"
+            )),
+            restore: sh(&format!(
+                "{MONGO_CONFIG} && mongorestore --config \"$d/c.yaml\" --archive --gzip --drop -u \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin"
+            )),
             content_type: "application/gzip",
         },
         Engine::Redis | Engine::Valkey => BackupHook {
@@ -562,5 +569,76 @@ mod tests {
         }
         assert_eq!(database_name("my-app"), "my_app");
         assert_eq!(backup_hook(Engine::Postgres).method, "pg_dump");
+    }
+
+    /// The MongoDB hooks hand the password over in a private config file,
+    /// never as an argument; the file holds it verbatim (YAML-quoted) and
+    /// is gone afterwards.
+    #[test]
+    fn mongo_hooks_keep_the_password_off_the_command_line() {
+        let h = backup_hook(Engine::Mongodb);
+        for script in [&h.dump[2], &h.restore[2]] {
+            assert!(!script.contains(" -p "), "{script}");
+            assert!(script.contains("--config"), "{script}");
+        }
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "kubeify-mongo-hook-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stand-ins print their arguments and the config file they get.
+        for tool in ["mongodump", "mongorestore"] {
+            let p = dir.join(tool);
+            std::fs::write(
+                &p,
+                "#!/bin/sh\necho \"ARGS: $*\"\nfor a in \"$@\"; do case \"$a\" in *.yaml) cat \"$a\"; ls -l \"$a\" | cut -c1-10; echo \"DIR: $(dirname \"$a\")\";; esac; done\n",
+            )
+            .unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let pw = "it's p@ss \"w0rd\" $HOME";
+        for script in [&h.dump[2], &h.restore[2]] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("MONGO_INITDB_ROOT_USERNAME", "root")
+                .env("MONGO_INITDB_ROOT_PASSWORD", pw)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{text} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let args = text.lines().next().unwrap();
+            assert!(!args.contains("p@ss"), "{args}");
+            assert!(
+                text.contains("password: 'it''s p@ss \"w0rd\" $HOME'"),
+                "{text}"
+            );
+            assert!(text.contains("-rw-------"), "{text}");
+            let tmp = text.lines().find_map(|l| l.strip_prefix("DIR: ")).unwrap();
+            assert!(!std::path::Path::new(tmp).exists(), "removed: {tmp}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

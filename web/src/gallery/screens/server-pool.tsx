@@ -269,8 +269,10 @@ export function ServerHostSample() {
             />
           ) : value === "settings" ? (
             <p>Settings are shown on a real server.</p>
+          ) : value === "updates" ? (
+            <LaterTab tab="updates" />
           ) : (
-            <LaterTab tab={value as "workloads" | "updates" | "terminal"} />
+            <p>Workloads and the host shell are shown on a real server.</p>
           )
         }
       </ResourceTabs>

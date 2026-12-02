@@ -34,6 +34,7 @@ use bollard::Docker;
 use bollard::models::ExecConfig;
 use bollard::query_parameters::ListContainersOptions;
 use futures::StreamExt;
+use kubeify_core::deploy::build::Scrubber;
 use kubeify_core::deploy::naming;
 use kubeify_proto::agent::v1 as pb;
 
@@ -104,16 +105,31 @@ pub fn stage(report: &dyn Report, percent: u32, stage: &str, detail: &str) {
     );
 }
 
-/// Replaces every secret value in `line` with `[redacted]`.
+/// Replaces every secret value in `line` with `[redacted]` (multi-line
+/// values line by line; see [`Scrubber`]). Prefer building one
+/// [`Scrubber`] for many lines.
 #[must_use]
 pub fn mask(line: &str, secrets: &[String]) -> String {
-    let mut out = line.to_owned();
-    for s in secrets {
-        if s.len() >= 4 && out.contains(s.as_str()) {
-            out = out.replace(s.as_str(), "[redacted]");
-        }
-    }
-    out
+    Scrubber::new(secrets).scrub(line)
+}
+
+/// The scrubber for a workload's secret values: secret environment
+/// variables and secret files (whole and line by line, so a key file a
+/// hook prints line by line is masked too).
+#[must_use]
+pub fn workload_scrubber(w: &pb::Workload, extra: impl IntoIterator<Item = String>) -> Scrubber {
+    Scrubber::new(
+        w.secret_env
+            .iter()
+            .filter_map(|k| w.env.get(k).cloned())
+            .chain(
+                w.files
+                    .iter()
+                    .filter(|f| f.secret)
+                    .map(|f| String::from_utf8_lossy(&f.content).into_owned()),
+            )
+            .chain(extra),
+    )
 }
 
 /// Where the Docker Engine looks for per-registry CA certificates.
@@ -144,6 +160,12 @@ impl Runtime {
     pub fn with_certs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.certs_dir = dir.into();
         self
+    }
+
+    /// The agent's state directory.
+    #[must_use]
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.state_dir
     }
 
     /// Connects to the Docker Engine (a Unix socket; `tcp://` only for
@@ -402,6 +424,63 @@ pub async fn pull(
     })
 }
 
+/// Creates the Docker networks a command will attach containers to
+/// (environment, compose-stack and build networks) ahead of it, so the host
+/// firewall can classify their bridges before anything runs on them.
+/// Returns whether the command uses such networks.
+pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
+    use pb::command::Kind;
+    let Ok(docker) = rt.client() else {
+        return false;
+    };
+    let workload = match kind {
+        Kind::DockerRollout(r) => r.workload.as_ref(),
+        Kind::DockerRunJob(j) => j.workload.as_ref(),
+        Kind::BuildImage(b) => {
+            // The managed registry (it has a CA bundle) is on the mesh:
+            // the build network may reach it on its port, nothing else.
+            if let Some(port) = b
+                .registry
+                .as_ref()
+                .filter(|r| !r.ca_pem.is_empty())
+                .and_then(|r| r.address.rsplit_once(':'))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+            {
+                let _ = std::fs::write(
+                    rt.state_dir().join(crate::firewall::REGISTRY_PORT_FILE),
+                    port.to_string(),
+                );
+            }
+            let labels = HashMap::from([
+                (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (
+                    naming::LABEL_ROLE.to_owned(),
+                    naming::ROLE_BUILDKIT.to_owned(),
+                ),
+            ]);
+            return ensure_network(&docker, naming::BUILD_NETWORK, labels)
+                .await
+                .is_ok();
+        }
+        _ => None,
+    };
+    let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
+        return false;
+    };
+    let mut labels = rollout::base_labels(w);
+    labels.remove(naming::LABEL_RESOURCE);
+    labels.remove(naming::LABEL_RESOURCE_SLUG);
+    let mut ok = ensure_network(&docker, &w.network, labels.clone())
+        .await
+        .is_ok();
+    for n in &w.extra_networks {
+        let mut l = labels.clone();
+        l.insert(naming::LABEL_RESOURCE.to_owned(), w.resource_id.clone());
+        ok &= ensure_network(&docker, &n.name, l).await.is_ok();
+    }
+    ok
+}
+
 /// Ensures a user-defined bridge network exists.
 pub async fn ensure_network(
     docker: &Docker,
@@ -564,6 +643,39 @@ pub async fn tail_logs(docker: &Docker, name: &str, lines: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_scrubber_masks_env_files_and_extra_values() {
+        let w = pb::Workload {
+            env: [
+                ("TOKEN".to_owned(), "tok-123456".to_owned()),
+                ("PLAIN".to_owned(), "visible-value".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            secret_env: vec!["TOKEN".to_owned()],
+            files: vec![pb::FileSpec {
+                path: "/run/key.pem".to_owned(),
+                content:
+                    b"-----BEGIN KEY-----\nAAAAsecretline1\nBBBBsecretline2\n-----END KEY-----\n"
+                        .to_vec(),
+                secret: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let s = workload_scrubber(&w, Some("registry-pass".to_owned()));
+        assert_eq!(
+            s.scrub("[pre_deploy] tok-123456 visible-value registry-pass"),
+            "[pre_deploy] [redacted] visible-value [redacted]"
+        );
+        // A hook printing the key file line by line.
+        assert_eq!(
+            s.scrub("[pre_deploy] AAAAsecretline1"),
+            "[pre_deploy] [redacted]"
+        );
+        assert_eq!(s.scrub("BBBBsecretline2"), "[redacted]");
+    }
 
     #[test]
     fn masking_and_filters() {

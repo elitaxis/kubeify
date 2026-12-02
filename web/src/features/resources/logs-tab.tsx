@@ -1,0 +1,269 @@
+"use client"
+
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { TaskDialog } from "@/components/ui/dialog"
+import { FormField, NumberField, SearchInput, Segmented, SelectInput, SwitchField } from "@/components/ui/forms"
+import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
+import { Notice } from "@/components/ui/notice"
+import { notify } from "@/components/ui/toast"
+import { apiFetch, api } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import type { ContainerList, LogStreamMessage, LogUsage, ResourceLogPage } from "@/lib/api/types"
+import { useApi } from "@/lib/data"
+import { socketUrl, useJsonStream } from "@/lib/stream"
+import { agentConnected, formatBytes, resourceLogLine } from "./model"
+import { useResource } from "./resource-screen"
+import styles from "./resources.module.css"
+
+const MAX_LINES = 10_000
+
+const ranges = [
+  { value: "live", label: "Live" },
+  { value: "15", label: "Last 15 minutes" },
+  { value: "60", label: "Last hour" },
+  { value: "360", label: "Last 6 hours" },
+  { value: "1440", label: "Last 24 hours" },
+  { value: "10080", label: "Last 7 days" },
+] as const
+
+const levels = [
+  { value: "all", label: "All levels" },
+  { value: "debug", label: "Debug and up" },
+  { value: "info", label: "Info and up" },
+  { value: "warn", label: "Warnings and errors" },
+  { value: "error", label: "Errors only" },
+]
+
+interface Filters {
+  q: string
+  regex: boolean
+  stream: string
+  level: string
+  replica: string
+  range: string
+}
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), ms)
+    return () => window.clearTimeout(timer)
+  }, [value, ms])
+  return debounced
+}
+
+function filterQuery(filters: Filters) {
+  return {
+    q: filters.q.trim() || undefined,
+    regex: filters.q.trim() && filters.regex ? true : undefined,
+    stream: filters.stream === "all" ? undefined : filters.stream,
+    level: filters.level === "all" ? undefined : filters.level,
+    replica: filters.replica === "all" ? undefined : filters.replica,
+  }
+}
+
+export function LogsTab() {
+  const { resource, perms } = useResource()
+  if (resource.kind === "volume") return <p className={styles.later}>Volumes don’t write logs.</p>
+  if (!perms.can("log:read")) return <p className={styles.later}>Reading logs needs the log:read permission.</p>
+  return <LogsPanel />
+}
+
+function LogsPanel() {
+  const { resource, servers } = useResource()
+  const connected = agentConnected(servers.find((server) => server.id === resource.server_id))
+  const containers = useApi<ContainerList>(resource.current_deployment_id && connected ? `/resources/${resource.id}/containers` : null)
+  const replicas = useMemo(() => [...new Set((containers.data?.status?.containers ?? []).map((item) => item.replica))].sort((a, b) => a - b), [containers.data])
+  const [filters, setFilters] = useState<Filters>({ q: "", regex: false, stream: "all", level: "all", replica: "all", range: "live" })
+  const q = useDebounced(filters.q, 400)
+  const applied = useMemo(() => ({ ...filters, q }), [filters, q])
+  const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }))
+
+  return (
+    <div className={styles.panel}>
+      <div className={styles.toolbar} role="group" aria-label="Log filters">
+        <div className={styles.grow}>
+          <SearchInput aria-label="Filter lines" placeholder={filters.regex ? "Regular expression" : "Filter lines"} value={filters.q} onValueChange={(value: string) => set({ q: value })} spellCheck={false} />
+        </div>
+        <SwitchField label="Regex" checked={filters.regex} onCheckedChange={(checked: boolean) => set({ regex: checked })} />
+        <Segmented
+          aria-label="Stream"
+          value={filters.stream}
+          onValueChange={(value) => set({ stream: String(value) })}
+          options={[
+            { value: "all", label: "All" },
+            { value: "stdout", label: "stdout" },
+            { value: "stderr", label: "stderr" },
+          ]}
+        />
+        <div className={styles.filterSelect}>
+          <SelectInput aria-label="Level" options={levels} value={filters.level} onValueChange={(value) => set({ level: value ?? "all" })} />
+        </div>
+        {replicas.length > 1 ? (
+          <div className={styles.filterSelect}>
+            <SelectInput
+              aria-label="Replica"
+              options={[{ value: "all", label: "All replicas" }, ...replicas.map((replica) => ({ value: String(replica), label: `Replica ${replica}` }))]}
+              value={filters.replica}
+              onValueChange={(value) => set({ replica: value ?? "all" })}
+            />
+          </div>
+        ) : null}
+        <div className={styles.filterSelect}>
+          <SelectInput aria-label="Time range" options={ranges} value={filters.range} onValueChange={(value) => set({ range: value ?? "live" })} />
+        </div>
+      </div>
+      {applied.range === "live" ? (
+        <LiveLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} />
+      ) : (
+        <HistoryLogs key={JSON.stringify(applied)} filters={applied} showReplica={replicas.length > 1} />
+      )}
+      <LogSettings />
+    </div>
+  )
+}
+
+function LiveLogs({ filters, showReplica }: { filters: Filters; showReplica: boolean }) {
+  const { resource } = useResource()
+  const [lines, setLines] = useState<LogLine[]>([])
+  const [skipped, setSkipped] = useState(0)
+  const url = useMemo(() => socketUrl(`/resources/${resource.id}/logs/live`, { tail: 200, ...filterQuery(filters) }), [resource.id, filters])
+  const state = useJsonStream<LogStreamMessage>(
+    url,
+    (message) => {
+      if (message.type === "gap") {
+        setSkipped((current) => current + message.skipped)
+        return
+      }
+      const incoming = message.lines.map((line) => resourceLogLine(line, showReplica))
+      setLines((current) => {
+        const seen = new Set(current.slice(-incoming.length - 200).map((line) => line.id))
+        const next = [...current, ...incoming.filter((line) => !seen.has(line.id))]
+        return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next
+      })
+    },
+    { reconnect: true },
+  )
+  return (
+    <>
+      {skipped > 0 ? (
+        <Notice tone="warning" title={`Some lines were skipped (${skipped.toLocaleString("en-US")})`}>
+          The stream couldn’t keep up. Pick a time range to search the history.
+        </Notice>
+      ) : null}
+      <LogViewer
+        label={`Logs of ${resource.name}`}
+        lines={lines}
+        height="clamp(20rem, 62vh, 48rem)"
+        live={state === "open"}
+        status={state === "open" ? "Following live · times in UTC" : state === "error" ? "Disconnected, reconnecting…" : "Connecting…"}
+        fileName={`${resource.slug}-logs`}
+      />
+    </>
+  )
+}
+
+function HistoryLogs({ filters, showReplica }: { filters: Filters; showReplica: boolean }) {
+  const { resource } = useResource()
+  const [lines, setLines] = useState<LogLine[]>([])
+  const [cursor, setCursor] = useState<string | null | undefined>(undefined)
+  const [limited, setLimited] = useState(false)
+  const [error, setError] = useState<unknown>(null)
+  const [loading, setLoading] = useState(false)
+  const [since] = useState(() => new Date(Date.now() - Number(filters.range) * 60_000).toISOString())
+
+  const load = useCallback(
+    async (before?: string) => {
+      setLoading(true)
+      setError(null)
+      try {
+        const page = await apiFetch<ResourceLogPage>(`/resources/${resource.id}/logs`, {
+          query: { ...filterQuery(filters), since, before, limit: 500 },
+        })
+        const older = page.items.map((line) => resourceLogLine(line, showReplica)).reverse()
+        setLines((current) => (before ? [...older, ...current] : older))
+        setCursor(page.next_before ?? null)
+        setLimited(page.scan_limited)
+      } catch (caught) {
+        setError(caught)
+      } finally {
+        setLoading(false)
+      }
+    },
+    [resource.id, filters, since, showReplica],
+  )
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), 0)
+    return () => window.clearTimeout(timer)
+  }, [load])
+
+  return (
+    <>
+      {error ? <Notice tone="danger" title="Couldn’t search the logs">{errorMessage(error)}</Notice> : null}
+      {limited ? <Notice tone="warning" title="The search stopped early">It looked at its limit of lines. Load older to keep searching, or narrow the range.</Notice> : null}
+      <LogViewer label={`Logs of ${resource.name}`} lines={lines} height="clamp(20rem, 62vh, 48rem)" status={loading ? "Searching…" : "History · times in UTC"} fileName={`${resource.slug}-logs`} />
+      {cursor ? (
+        <div>
+          <Button size="sm" disabled={loading} onClick={() => void load(cursor)}>
+            Load older
+          </Button>
+        </div>
+      ) : null}
+    </>
+  )
+}
+
+function LogSettings() {
+  const { resource, perms } = useResource()
+  const usage = useApi<LogUsage>(`/resources/${resource.id}/log-settings`)
+  const [open, setOpen] = useState(false)
+  const [days, setDays] = useState<number | null>(null)
+  const [mb, setMb] = useState<number | null>(null)
+  const data = usage.data
+  if (!data) return null
+  return (
+    <>
+    <p className={styles.note}>
+      Stored {formatBytes(data.bytes)} of {formatBytes(data.effective_max_bytes)} · {data.lines.toLocaleString("en-US")} lines · kept {data.effective_retention_days} days
+      {data.dropped > 0 ? <span className={styles.warning}> · {data.dropped.toLocaleString("en-US")} lines dropped by rate limits</span> : null}
+      {perms.can("resource:update") ? (
+        <>
+          {" · "}
+          <button
+            type="button"
+            className={`link ${styles.linkButton}`}
+            onClick={() => {
+              setDays(data.settings.retention_days ?? null)
+              setMb(data.settings.max_bytes ? Math.round(data.settings.max_bytes / 1024 ** 2) : null)
+              setOpen(true)
+            }}
+          >
+            Change retention
+          </button>
+        </>
+      ) : null}
+    </p>
+      <TaskDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Log retention"
+            description="Leave a field empty to use the instance default."
+            submitLabel="Save"
+            onSubmit={async () => {
+              await api.put(`/resources/${resource.id}/log-settings`, { retention_days: days, max_bytes: mb ? mb * 1024 ** 2 : null })
+              notify.success("Log retention saved")
+              await usage.reload()
+            }}
+          >
+            <FormField label="Days to keep" description="1–90, never longer than the instance keeps logs.">
+              <NumberField value={days} onValueChange={(value: number | null) => setDays(value)} min={1} max={90} />
+            </FormField>
+            <FormField label="Size cap (MB)">
+              <NumberField value={mb} onValueChange={(value: number | null) => setMb(value)} min={1} />
+            </FormField>
+          </TaskDialog>
+    </>
+  )
+}

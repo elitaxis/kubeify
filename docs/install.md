@@ -287,7 +287,7 @@ Later phases route apps and the panel domain on 80/443. Agents never listen
 on any TCP port.
 
 **Builds.** The installer does not change for builds: the agent starts the
-BuildKit daemon (`kubeify-buildkitd`) on a build server and the registry on
+BuildKit daemon of the org (`kubeify-buildkitd-<org>`, one per org that builds there; idle ones stop after 15 minutes) on a build server and the registry on
 the control-plane host the first time something is built, pulling the
 pinned images from `mirror.gcr.io` (override with `deploy.buildkit_image`
 / `deploy.registry_image`, e.g. for air-gapped mirrors). Label servers that
@@ -467,7 +467,9 @@ curl -fsSL <url> | sh -s -- --uninstall
 
 **Workloads.** Apps, databases, scheduled-job runs, the edge router, the
 probe and file helpers, build and registry containers — everything the
-agent created carries `kubeify.managed=true`. Without `--purge`, uninstall
+agent created carries `kubeify.managed=true` plus a resource or environment
+ID or a Kubeify system role (both are required; a container that only
+copies the managed label is not Kubeify's). Without `--purge`, uninstall
 only says how many there are and leaves them running. With `--purge` it
 lists every such container (name, role, resource, running or stopped) and
 network, asks before removing them (`--yes` answers that), and lists the
