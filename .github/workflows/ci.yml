@@ -147,7 +147,7 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck (POSIX sh)
-        run: shellcheck --version && shellcheck -s sh deploy/install/install.sh deploy/ci/*.sh
+        run: shellcheck --version && shellcheck -s sh deploy/install/install.sh deploy/ci/*.sh deploy/test/*.sh
       - name: install.sh stays short
         run: |
           lines=$(wc -l < deploy/install/install.sh)
@@ -230,3 +230,45 @@ jobs:
       - name: Install log
         if: always()
         run: sudo cat /var/log/kubeify/install.log || true
+
+  installer-distros:
+    # Fresh Ubuntu, Debian, Rocky and AlmaLinux in systemd containers, on
+    # native x86_64 and aarch64 runners: preflight table and JSON, dry run
+    # (changes nothing), then the real Docker CE install from
+    # download.docker.com with the pinned key fingerprint (deploy/test/distros.sh).
+    name: Installer on fresh distros (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      ZIG_VERSION: 0.15.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: distros-${{ matrix.arch }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: Static kubeify CLI (development build)
+        run: cargo zigbuild --release --locked --target "${{ matrix.target }}" -p kubeify-cli
+      - name: Preflight, dry run and Docker install on each distribution
+        run: >-
+          deploy/test/distros.sh --arch "${{ matrix.arch }}" --install-docker
+          "target/${{ matrix.target }}/release/kubeify"
+          ubuntu-22.04 ubuntu-24.04 debian-12 debian-13 rocky-9 rocky-10 alma-9 alma-10

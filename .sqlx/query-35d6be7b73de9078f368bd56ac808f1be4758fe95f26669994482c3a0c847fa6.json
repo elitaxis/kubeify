@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_identities (id, user_id, provider_id, subject, email, email_verified,\n                                        display_name, last_login_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "35d6be7b73de9078f368bd56ac808f1be4758fe95f26669994482c3a0c847fa6"
+}

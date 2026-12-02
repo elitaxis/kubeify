@@ -26,6 +26,7 @@ use crate::docker::{
 };
 use crate::error::Result;
 use crate::manifest::{DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, IMAGE_WEB, Manifest};
+use crate::secrets;
 use crate::traefik;
 
 /// Default name prefix of a real install.
@@ -122,6 +123,20 @@ impl Layout {
     }
 }
 
+/// Where the control plane's database lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DatabaseMode {
+    /// The bundled Postgres container (default).
+    #[default]
+    Bundled,
+    /// An external server; its URL is in the server secrets directory
+    /// (`database-url`). The server also joins the edge network for egress.
+    External,
+}
+
+/// File name of the external database URL in the server secrets directory.
+pub const DATABASE_URL_FILE: &str = "database-url";
+
 /// Install-specific settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackConfig {
@@ -139,6 +154,8 @@ pub struct StackConfig {
     pub version: String,
     /// IPv4 CIDR of the internal network (the only trusted proxy range).
     pub internal_subnet: String,
+    /// Bundled or external database.
+    pub database: DatabaseMode,
 }
 
 /// Everything to create.
@@ -300,14 +317,33 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             "KUBEIFY_SERVER_RATE_LIMIT_TRUSTED_PROXIES={}",
             cfg.internal_subnet
         ),
-        "KUBEIFY_DATABASE_HOST=postgres".to_owned(),
-        "KUBEIFY_DATABASE_PORT=5432".to_owned(),
-        format!("KUBEIFY_DATABASE_USER={DB_NAME}"),
-        format!("KUBEIFY_DATABASE_NAME={DB_NAME}"),
-        format!("KUBEIFY_DATABASE_PASSWORD_FILE={SECRETS_MOUNT}/database-password"),
-        "KUBEIFY_DATABASE_SSLMODE=disable".to_owned(),
         "KUBEIFY_LOG_FORMAT=json".to_owned(),
+        // Secrets as files, never as values (crate::secrets).
+        format!("{}={}", secrets::MASTER_KEY_ENV, secrets::MASTER_KEY_MOUNT),
+        format!(
+            "{}={}",
+            secrets::SETUP_TOKEN_HASH_ENV,
+            secrets::SETUP_TOKEN_HASH_PATH
+        ),
     ];
+    let mut networks = vec![(n.internal_network(), vec!["server".into()])];
+    match cfg.database {
+        DatabaseMode::Bundled => env.extend([
+            "KUBEIFY_DATABASE_HOST=postgres".to_owned(),
+            "KUBEIFY_DATABASE_PORT=5432".to_owned(),
+            format!("KUBEIFY_DATABASE_USER={DB_NAME}"),
+            format!("KUBEIFY_DATABASE_NAME={DB_NAME}"),
+            format!("KUBEIFY_DATABASE_PASSWORD_FILE={SECRETS_MOUNT}/database-password"),
+            "KUBEIFY_DATABASE_SSLMODE=disable".to_owned(),
+        ]),
+        DatabaseMode::External => {
+            env.push(format!(
+                "KUBEIFY_DATABASE_URL_FILE={SECRETS_MOUNT}/{DATABASE_URL_FILE}"
+            ));
+            // The internal network has no egress; the edge network does.
+            networks.push((n.edge_network(), vec![]));
+        }
+    }
     env.sort();
     ContainerSpec {
         name: n.container("server"),
@@ -316,7 +352,7 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         cmd: Some(vec!["serve".into()]),
         env,
         user: Some(format!("{NONROOT_UID}:{NONROOT_UID}")),
-        networks: vec![(n.internal_network(), vec!["server".into()])],
+        networks,
         mounts: vec![
             MountSpec::Volume {
                 name: n.server_volume(),
@@ -324,6 +360,10 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
                 read_only: false,
             },
             bind(cfg.layout.server_secrets(), SECRETS_MOUNT),
+            bind(
+                secrets::master_key_path(&cfg.layout),
+                secrets::MASTER_KEY_MOUNT,
+            ),
         ],
         ports: vec![],
         // `kubeify-server healthcheck` probes its own /readyz (database
@@ -453,22 +493,30 @@ pub fn network_names(prefix: &str) -> Vec<String> {
 #[must_use]
 pub fn build(cfg: &StackConfig, images: &Images) -> Stack {
     let n = Names::new(&cfg.prefix);
+    let bundled = cfg.database == DatabaseMode::Bundled;
+    let mut volumes = Vec::new();
+    let mut containers = Vec::new();
+    if bundled {
+        volumes.push(n.postgres_volume());
+        containers.push(postgres_container(cfg, &images.postgres));
+    }
+    volumes.push(n.server_volume());
+    containers.extend([
+        server_container(cfg, &images.server),
+        web_container(cfg, &images.web),
+        traefik_container(cfg, &images.traefik),
+    ]);
     Stack {
         instance: cfg.prefix.clone(),
         networks: networks(cfg),
-        volumes: [n.postgres_volume(), n.server_volume()]
+        volumes: volumes
             .into_iter()
             .map(|name| VolumeSpec {
                 name,
                 labels: object_labels(&cfg.prefix),
             })
             .collect(),
-        containers: vec![
-            postgres_container(cfg, &images.postgres),
-            server_container(cfg, &images.server),
-            web_container(cfg, &images.web),
-            traefik_container(cfg, &images.traefik),
-        ],
+        containers,
     }
 }
 
@@ -485,6 +533,7 @@ pub(crate) mod tests {
             public_url: "https://203.0.113.7:8443".into(),
             version: "1.0.0".into(),
             internal_subnet: DEFAULT_INTERNAL_SUBNET.into(),
+            database: DatabaseMode::Bundled,
         }
     }
 
@@ -522,6 +571,7 @@ pub(crate) mod tests {
         );
         for c in &s.containers {
             if c.component != "traefik" {
+                // (with the bundled database every backend is internal-only)
                 assert_eq!(c.networks.len(), 1, "{}", c.name);
                 assert_eq!(c.networks[0].0, "kubeify-internal");
             }
@@ -582,6 +632,50 @@ pub(crate) mod tests {
                 .any(|e| e.starts_with("KUBEIFY_DATABASE_PASSWORD="))
         );
         assert!(s.read_only);
+    }
+
+    #[test]
+    fn master_key_and_setup_token_are_files() {
+        let s = server_container(&config("k"), "img");
+        assert!(s.env.contains(&format!(
+            "KUBEIFY_SECRETS_MASTER_KEY_FILE={}",
+            secrets::MASTER_KEY_MOUNT
+        )));
+        assert!(s.env.contains(
+            &"KUBEIFY_SETUP_TOKEN_HASH_FILE=/run/secrets/kubeify/setup-token-hash".to_owned()
+        ));
+        assert!(s.mounts.contains(&MountSpec::Bind {
+            source: "/etc/kubeify/secrets/master-key".into(),
+            target: "/run/secrets/kubeify-master-key".into(),
+            read_only: true,
+        }));
+    }
+
+    #[test]
+    fn external_database_drops_the_bundled_postgres() {
+        let mut cfg = config("k");
+        cfg.database = DatabaseMode::External;
+        let s = build(&cfg, &images());
+        assert!(s.containers.iter().all(|c| c.component != "postgres"));
+        assert_eq!(s.volumes.len(), 1);
+        let server = s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap();
+        assert!(
+            server.env.contains(
+                &"KUBEIFY_DATABASE_URL_FILE=/run/secrets/kubeify/database-url".to_owned()
+            )
+        );
+        assert!(
+            !server
+                .env
+                .iter()
+                .any(|e| e.starts_with("KUBEIFY_DATABASE_HOST="))
+        );
+        assert_eq!(server.networks.len(), 2, "egress through the edge network");
+        assert!(server.ports.is_empty());
     }
 
     #[test]

@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT registration_mode, registration_domains, soft_delete_retention_days,\n                  audit_retention_days, updated_at, updated_by AS \"updated_by: UserId\"\n           FROM instance_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "registration_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "registration_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "registration_domains",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "registration_domains"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "soft_delete_retention_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "soft_delete_retention_days"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "audit_retention_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "audit_retention_days"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "instance_settings",
+            "name": "updated_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "13552b583da8459431f3328e97a3913c6031f861a719b51de82c06e4547d2c5b"
+}

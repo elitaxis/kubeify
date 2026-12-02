@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::prompt::{self, Answer};
 use crate::reconcile;
 use crate::stack::{self, DEFAULT_PREFIX, Layout, Names};
-use crate::state;
+use crate::state::{self, DatabaseState};
 use crate::ui;
 
 /// Runs `kubeify uninstall`.
@@ -23,11 +23,28 @@ pub async fn run(cli: &Cli, args: &UninstallArgs) -> Result<ExitCode> {
     tracing::info!("kubeify uninstall started");
     let layout = Layout::new(&cli.state_dir);
     let (engine, _) = super::connect_docker().await?;
-    let prefix = state::load(&layout)
-        .ok()
-        .flatten()
-        .map_or_else(|| DEFAULT_PREFIX.to_owned(), |s| s.prefix);
-    uninstall(&engine, &layout, &prefix, args).await
+    let st = state::load(&layout).ok().flatten();
+    let prefix = st
+        .as_ref()
+        .map_or_else(|| DEFAULT_PREFIX.to_owned(), |s| s.prefix.clone());
+    let result = uninstall(&engine, &layout, &prefix, args).await;
+    if result.is_ok()
+        && let Some(st) = &st
+    {
+        if let DatabaseState::External { redacted_url } = &st.database {
+            ui::out(&format!(
+                "The external database ({redacted_url}) was not touched; drop it yourself if \
+                 you no longer need it."
+            ));
+        }
+        if !st.prerequisites_installed.is_empty() {
+            ui::out(&format!(
+                "Prerequisites the installer added are kept: {}.",
+                st.prerequisites_installed.join(", ")
+            ));
+        }
+    }
+    result
 }
 
 async fn uninstall(
@@ -64,10 +81,14 @@ async fn uninstall(
         summary.push_str(&format!("  * volume {v}\n"));
     }
     summary.push_str(&format!(
-        "  * {} (database password, certificates, settings)\n",
+        "  * {} (database password, secrets master key, certificates, settings)\n",
         layout.base.display()
     ));
-    summary.push_str("Docker itself and all other containers are not touched.");
+    summary.push_str(
+        "Docker itself, other containers and prerequisites the installer added (Docker, \
+         wireguard-tools, time sync) are not touched. No firewall rules were changed by the \
+         installer, so none are reverted.",
+    );
     ui::out(&summary);
 
     let answer = if args.yes {
@@ -82,8 +103,8 @@ async fn uninstall(
         true
     } else if args.purge || !args.yes {
         prompt::confirm_destructive(
-            "Also DELETE all Kubeify data (database, server data, secrets and certificates)? \
-             This cannot be undone.",
+            "Also DELETE all Kubeify data (database, server data, the secrets master key and \
+             certificates)? This cannot be undone.",
         )?
     } else {
         false

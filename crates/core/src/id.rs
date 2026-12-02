@@ -142,6 +142,58 @@ define_id!(
     "instance"
 );
 
+define_id!(
+    /// A role (built-in or custom).
+    RoleId,
+    "role"
+);
+define_id!(
+    /// A role assignment of a user at a scope.
+    MembershipId,
+    "membership"
+);
+define_id!(
+    /// A pending invitation.
+    InviteId,
+    "invite"
+);
+define_id!(
+    /// An audit log entry.
+    AuditEventId,
+    "audit event"
+);
+define_id!(
+    /// An API token (issued by the authentication layer).
+    ApiTokenId,
+    "API token"
+);
+define_id!(
+    /// A data encryption key (envelope encryption).
+    DataKeyId,
+    "data key"
+);
+
+define_id!(
+    /// A sign-in session.
+    SessionId,
+    "session"
+);
+define_id!(
+    /// A registered passkey (WebAuthn credential).
+    PasskeyId,
+    "passkey"
+);
+define_id!(
+    /// A configured sign-in provider (OAuth / OpenID Connect).
+    AuthProviderId,
+    "sign-in provider"
+);
+define_id!(
+    /// A user's linked external identity.
+    IdentityId,
+    "identity"
+);
+
 /// Returns `true` if `uuid` is a version-7 (time-ordered) UUID.
 #[must_use]
 pub fn is_v7(uuid: &Uuid) -> bool {

@@ -108,6 +108,15 @@ sudo stat -c '%a %U %n' /etc/kubeify /etc/kubeify/install.json /etc/kubeify/secr
 published=$(docker ps --filter label=dev.kubeify.instance=kubeify --format '{{.Names}} {{.Ports}}' | grep -c -- '->' || true)
 [ "$published" = 1 ] || fail "only Traefik may publish ports (found $published)"
 
+say "setup token printed once (only its hash stored); master key is a 0400 file"
+TOKEN=$(sed -n 's/^ *Setup token: \(kubeify_setup_[a-z2-7]*\)$/\1/p' "$WORK/install.out")
+[ -n "$TOKEN" ] || fail "no setup token printed"
+[ "$(sudo cat /etc/kubeify/secrets/server/setup-token-hash)" = "$(printf '%s' "$TOKEN" | sha256sum | cut -d ' ' -f 1)" ] \
+  || fail "stored setup-token hash does not match the printed token"
+if sudo grep -q kubeify_setup_ /var/log/kubeify/install.log; then fail "the setup token leaked into the install log"; fi
+[ "$(sudo stat -c %a /etc/kubeify/secrets/master-key)" = 400 ] || fail "master key must be 0400"
+MASTER_KEY=$(sudo sha256sum /etc/kubeify/secrets/master-key)
+
 say "re-run is a no-op"
 # shellcheck disable=SC2086
 sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR" | tee "$WORK/again.out"
@@ -126,6 +135,7 @@ docker volume inspect kubeify-postgres-data >/dev/null || fail "data volume was 
 # shellcheck disable=SC2086
 sudo /usr/local/bin/kubeify install $ARGS --download-url "file://$MIRROR"
 curl -fsS --cacert "$WORK/ca.pem" "https://localhost:$PORT/api/v1/ready" >/dev/null || fail "not ready after reinstall"
+[ "$(sudo sha256sum /etc/kubeify/secrets/master-key)" = "$MASTER_KEY" ] || fail "the master key changed on reinstall"
 
 say "purge removes everything Kubeify created"
 sudo /usr/local/bin/kubeify uninstall --yes --purge

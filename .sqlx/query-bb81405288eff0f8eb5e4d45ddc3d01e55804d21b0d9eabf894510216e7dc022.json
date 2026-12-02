@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET auth_methods = ARRAY(SELECT DISTINCT unnest(auth_methods || $2))\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb81405288eff0f8eb5e4d45ddc3d01e55804d21b0d9eabf894510216e7dc022"
+}

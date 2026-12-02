@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22.1"
 bollard.workspace = true
 clap.workspace = true
 futures.workspace = true
@@ -32,7 +33,9 @@ rustix.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11.0"
 sha2.workspace = true
+sqlx = { workspace = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls"] }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true

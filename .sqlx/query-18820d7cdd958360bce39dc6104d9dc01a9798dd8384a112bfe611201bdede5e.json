@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE instance_settings\n           SET registration_mode = $1, registration_domains = $2,\n               soft_delete_retention_days = $3, audit_retention_days = $4,\n               updated_at = now(), updated_by = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "18820d7cdd958360bce39dc6104d9dc01a9798dd8384a112bfe611201bdede5e"
+}

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.org_id AS \"org_id: OrgId\" FROM memberships m\n           WHERE m.user_id = $1 AND m.project_id IS NULL AND m.role_id = $2\n             AND NOT EXISTS (\n                 SELECT 1 FROM memberships o JOIN users u ON u.id = o.user_id\n                 WHERE o.org_id = m.org_id AND o.project_id IS NULL AND o.role_id = $2\n                   AND o.user_id <> $1 AND u.status = 'active' AND u.deleted_at IS NULL)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "org_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "52e848edfaf70cb666cc539dba3edf940449efe1e155e1738be8af5e516493b3"
+}

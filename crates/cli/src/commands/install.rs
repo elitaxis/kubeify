@@ -1,43 +1,56 @@
 //! `kubeify install`: install, repair or upgrade the control plane.
 //!
-//! Phase 0 scope: requires Docker to be installed already (Phase 1 adds the
-//! full preflight with ask-before-install). Steps:
+//! Steps:
 //!
-//! 1. Check this server (Linux, root, architecture).
-//! 2. Connect to Docker; read any existing installation.
-//! 3. Download the release manifest and verify its minisign signature.
-//! 4. Plan the changes (printed; `--dry-run` stops here) and confirm.
-//! 5. Write configuration, secrets and the bootstrap certificate.
-//! 6. Pull images by digest.
-//! 7. Create/replace/start containers in order, waiting for each to be ready.
-//! 8. Record the installation.
+//! 1. Preflight: check this server (read-only) and show the table.
+//! 2. Install missing prerequisites (Docker Engine, wireguard-tools, time
+//!    sync) — each explained and asked for separately; `--yes` accepts,
+//!    `--dry-run` only prints the plan.
+//! 3. Connect to Docker; read any existing installation.
+//! 4. Download the release manifest and verify its minisign signature.
+//! 5. Plan the changes (printed; `--dry-run` stops here) and confirm.
+//! 6. Write configuration, secrets (database password, secrets master key,
+//!    setup-token hash) and the bootstrap certificate.
+//! 7. Pull images by digest.
+//! 8. Create/replace/start containers in order, waiting for each to be ready.
+//! 9. Record the installation; print the dashboard URL, certificate
+//!    fingerprint and (first install) the one-time setup token.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use semver::Version;
 use time::OffsetDateTime;
 
-use crate::cli::{Cli, InstallArgs};
+use crate::cli::{Cli, InstallArgs, TargetArgs};
 use crate::docker::DockerApi;
 use crate::error::{Error, Result};
+use crate::extdb;
 use crate::host::{self, FileWriter, Ownership};
 use crate::manifest::{DEP_POSTGRES, MANIFEST_FILE, Manifest, SIGNATURE_FILE};
+use crate::preflight::facts::{EngineState, Facts, GatherOptions, SystemProbe};
+use crate::preflight::{self, Database, Fixable, Mesh, Mode, Report};
+use crate::prereq::{self, SystemExecutor};
 use crate::prompt::{self, Answer};
 use crate::reconcile::{self, ApplyOptions, ContainerAction, Plan};
 use crate::release::ReleaseSource;
+use crate::secrets::{self, MasterKeyPlan, SetupToken};
 use crate::stack::{
-    self, DEFAULT_PORT, DEFAULT_PREFIX, Images, Layout, NONROOT_UID, POSTGRES_UID, StackConfig,
+    self, DATABASE_URL_FILE, DEFAULT_PORT, DEFAULT_PREFIX, DatabaseMode, Images, Layout,
+    NONROOT_UID, POSTGRES_UID, StackConfig,
 };
-use crate::state::{self, InstallState, STATE_SCHEMA, Status};
+use crate::state::{self, DatabaseState, InstallState, STATE_SCHEMA, Status};
 use crate::tls::{self, CertInfo};
 use crate::traefik;
 use crate::trust;
 use crate::ui;
 
-const STEPS: [&str; 8] = [
-    "Check this server",
+const STEPS: [&str; 9] = [
+    "Preflight",
+    "Install prerequisites",
     "Connect to Docker",
     "Download and verify the release manifest",
     "Plan changes",
@@ -46,6 +59,160 @@ const STEPS: [&str; 8] = [
     "Start containers",
     "Record the installation",
 ];
+/// Index of the first step that changes Kubeify's own files and containers.
+const FIRST_CHANGING_STEP: usize = 5;
+
+/// The database the install uses (the URL is secret).
+#[derive(Clone, PartialEq, Eq)]
+pub enum DatabaseSetting {
+    /// Bundled container.
+    Bundled,
+    /// External server.
+    External {
+        /// Full URL (secret: never printed or logged).
+        url: String,
+    },
+}
+
+impl std::fmt::Debug for DatabaseSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bundled => f.write_str("Bundled"),
+            Self::External { url } => write!(f, "External({})", extdb::redact(url)),
+        }
+    }
+}
+
+impl DatabaseSetting {
+    /// For the install state.
+    #[must_use]
+    pub fn state(&self) -> DatabaseState {
+        match self {
+            Self::Bundled => DatabaseState::Bundled,
+            Self::External { url } => DatabaseState::External {
+                redacted_url: extdb::redact(url),
+            },
+        }
+    }
+    fn mode(&self) -> DatabaseMode {
+        match self {
+            Self::Bundled => DatabaseMode::Bundled,
+            Self::External { .. } => DatabaseMode::External,
+        }
+    }
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Bundled => None,
+            Self::External { url } => Some(url),
+        }
+    }
+}
+
+/// What the preflight checks against: flags, else the previous install's
+/// values, else defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// `--mode`.
+    pub mode: Mode,
+    /// `--mesh`.
+    pub mesh: Mesh,
+    /// Bootstrap port.
+    pub port: u16,
+    /// Database.
+    pub database: DatabaseSetting,
+    /// `--kubeconfig`.
+    pub kubeconfig: Option<PathBuf>,
+}
+
+impl Target {
+    /// Resolves the target. `stored_url` reads the external database URL
+    /// recorded by a previous install (root only).
+    pub fn resolve(
+        args: &TargetArgs,
+        previous: Option<&InstallState>,
+        stored_url: &dyn Fn() -> Result<Option<String>>,
+    ) -> Result<Self> {
+        let port = args
+            .port
+            .or(previous.map(|p| p.port))
+            .unwrap_or(DEFAULT_PORT);
+        if port == 0 {
+            return Err(Error::Invalid("--port must be between 1 and 65535".into()));
+        }
+        let flag_url = match (&args.database_url, &args.database_url_file) {
+            (Some(u), _) => Some(u.trim().to_owned()),
+            (None, Some(f)) => Some(
+                std::fs::read_to_string(f)
+                    .map_err(|e| Error::io(f, e))?
+                    .trim()
+                    .to_owned(),
+            ),
+            (None, None) => None,
+        };
+        if let Some(u) = &flag_url {
+            extdb::validate(u).map_err(Error::Invalid)?;
+        }
+        let previous_db = previous.map(|p| &p.database);
+        let database = match (flag_url, previous_db) {
+            (Some(_), Some(DatabaseState::Bundled)) => {
+                return Err(Error::Conflict(
+                    "this installation uses the bundled database; moving it to an external \
+                     server needs a data migration (dump and restore) that the installer does \
+                     not perform. Omit --database-url"
+                        .into(),
+                ));
+            }
+            (Some(url), _) => DatabaseSetting::External { url },
+            (None, Some(DatabaseState::External { .. })) => match stored_url()? {
+                Some(url) => DatabaseSetting::External { url },
+                None => {
+                    return Err(Error::Conflict(
+                        "this installation uses an external database but its URL file is \
+                         missing; pass --database-url-file again"
+                            .into(),
+                    ));
+                }
+            },
+            (None, _) => DatabaseSetting::Bundled,
+        };
+        Ok(Self {
+            mode: args.mode.or(previous.map(|p| p.mode)).unwrap_or_default(),
+            mesh: args.mesh.or(previous.map(|p| p.mesh)).unwrap_or_default(),
+            port,
+            database,
+            kubeconfig: args
+                .kubeconfig
+                .clone()
+                .or_else(|| previous.and_then(|p| p.kubeconfig.clone())),
+        })
+    }
+
+    /// Preflight options.
+    #[must_use]
+    pub fn preflight_options(&self) -> preflight::Options {
+        preflight::Options {
+            mode: self.mode,
+            mesh: self.mesh,
+            port: self.port,
+            database: match self.database {
+                DatabaseSetting::Bundled => Database::Bundled,
+                DatabaseSetting::External { .. } => Database::External,
+            },
+        }
+    }
+
+    /// What to gather.
+    #[must_use]
+    pub fn gather_options(&self, prefix: &str) -> GatherOptions {
+        GatherOptions {
+            prefix: prefix.to_owned(),
+            kubeconfig: (self.mode == Mode::K8s)
+                .then(|| self.kubeconfig.clone())
+                .flatten(),
+            database_url: self.database.url().map(str::to_owned),
+        }
+    }
+}
 
 /// Effective settings: flags, else the previous install's values, else
 /// defaults.
@@ -65,6 +232,8 @@ pub struct Settings {
     pub download_url: String,
     /// IPv4 CIDR of the internal Docker network.
     pub internal_subnet: String,
+    /// Panel domain stored for later (`--domain`).
+    pub panel_domain: Option<String>,
 }
 
 impl Settings {
@@ -72,6 +241,7 @@ impl Settings {
     /// internal network (so an install that predates recording it keeps it).
     pub fn resolve(
         args: &InstallArgs,
+        target: &Target,
         previous: Option<&InstallState>,
         detected_host: Option<String>,
         existing_subnet: Option<String>,
@@ -92,13 +262,6 @@ impl Settings {
                 extra_sans.push(s.clone());
             }
         }
-        let port = args
-            .port
-            .or(previous.map(|p| p.port))
-            .unwrap_or(DEFAULT_PORT);
-        if port == 0 {
-            return Err(Error::Invalid("--port must be between 1 and 65535".into()));
-        }
         let internal_subnet = match args
             .internal_subnet
             .clone()
@@ -108,9 +271,13 @@ impl Settings {
             Some(s) => parse_internal_subnet(&s)?,
             None => stack::DEFAULT_INTERNAL_SUBNET.to_owned(),
         };
+        let panel_domain = match &args.domain {
+            Some(d) => Some(parse_domain(d)?),
+            None => previous.and_then(|p| p.panel_domain.clone()),
+        };
         Ok(Self {
             internal_subnet,
-            port,
+            port: target.port,
             bind: args
                 .bind
                 .or(previous.map(|p| p.bind))
@@ -127,12 +294,19 @@ impl Settings {
                 .clone()
                 .or_else(|| previous.map(|p| p.download_url.clone()))
                 .unwrap_or_else(|| trust::OFFICIAL_DOWNLOAD_URL.to_owned()),
+            panel_domain,
         })
     }
 
     /// The stack configuration for these settings.
     #[must_use]
-    pub fn stack_config(&self, prefix: &str, layout: &Layout, version: &Version) -> StackConfig {
+    pub fn stack_config(
+        &self,
+        prefix: &str,
+        layout: &Layout,
+        version: &Version,
+        database: DatabaseMode,
+    ) -> StackConfig {
         StackConfig {
             prefix: prefix.to_owned(),
             layout: layout.clone(),
@@ -141,6 +315,7 @@ impl Settings {
             public_url: self.dashboard_url(),
             version: version.to_string(),
             internal_subnet: self.internal_subnet.clone(),
+            database,
         }
     }
 
@@ -177,6 +352,28 @@ impl Settings {
             IpAddr::V6(v6) => format!("https://[{v6}]:{}", self.port),
             IpAddr::V4(v4) => format!("https://{v4}:{}", self.port),
         }
+    }
+}
+
+/// Validates `--domain`: a DNS name with at least two labels, no scheme,
+/// port or path. Returned lowercase.
+fn parse_domain(d: &str) -> Result<String> {
+    let d = d.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ok = d.len() <= 253
+        && d.contains('.')
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if ok {
+        Ok(d)
+    } else {
+        Err(Error::Invalid(format!(
+            "--domain: '{d}' is not a domain name such as panel.example.com (no https://, port or path)"
+        )))
     }
 }
 
@@ -256,22 +453,35 @@ pub fn write_host_files(
     sans: &[String],
     previous_tls: Option<&CertInfo>,
     now: OffsetDateTime,
+    database: &DatabaseSetting,
 ) -> Result<CertInfo> {
     let pg = Some((POSTGRES_UID, POSTGRES_UID));
     let nonroot = Some((NONROOT_UID, NONROOT_UID));
     writer.ensure_dir(&layout.base, Some((0, 0)))?;
     writer.ensure_dir(&layout.base.join("secrets"), Some((0, 0)))?;
-    writer.ensure_dir(&layout.postgres_secrets(), pg)?;
     writer.ensure_dir(&layout.server_secrets(), nonroot)?;
 
-    let pg_file = layout.postgres_secrets().join("password");
-    let server_file = layout.server_secrets().join("database-password");
-    let password = match host::read_optional(&pg_file)? {
-        Some(p) if !p.is_empty() => p,
-        _ => host::random_hex(24)?.into_bytes(),
-    };
-    writer.write(&pg_file, &password, 0o400, pg)?;
-    writer.write(&server_file, &password, 0o400, nonroot)?;
+    match database {
+        DatabaseSetting::Bundled => {
+            writer.ensure_dir(&layout.postgres_secrets(), pg)?;
+            let pg_file = layout.postgres_secrets().join("password");
+            let server_file = layout.server_secrets().join("database-password");
+            let password = match host::read_optional(&pg_file)? {
+                Some(p) if !p.is_empty() => p,
+                _ => host::random_hex(24)?.into_bytes(),
+            };
+            writer.write(&pg_file, &password, 0o400, pg)?;
+            writer.write(&server_file, &password, 0o400, nonroot)?;
+        }
+        DatabaseSetting::External { url } => {
+            writer.write(
+                &layout.server_secrets().join(DATABASE_URL_FILE),
+                url.as_bytes(),
+                0o400,
+                nonroot,
+            )?;
+        }
+    }
 
     let tdir = layout.traefik_dir();
     writer.ensure_dir(&tdir, nonroot)?;
@@ -373,22 +583,29 @@ pub fn check_compatibility(previous: Option<&InstallState>, manifest: &Manifest)
     Ok(())
 }
 
+/// Inputs of [`is_up_to_date`] beyond the container plan.
+struct UpToDate<'a> {
+    settings: &'a Settings,
+    target: &'a Target,
+    version: &'a Version,
+    plan_noop: bool,
+    cert_sans: &'a [String],
+    /// A secret (master key, setup token) or prerequisite still needs work.
+    pending: bool,
+    now: OffsetDateTime,
+}
+
 /// Whether a re-run has nothing to do: the containers match (`plan_noop`)
 /// and nothing that lives outside them changed either — the recorded
-/// settings, and the bootstrap certificate (names from `--san`/`--host`,
-/// upcoming expiry).
-fn is_up_to_date(
-    previous: Option<&InstallState>,
-    settings: &Settings,
-    version: &Version,
-    plan_noop: bool,
-    cert_sans: &[String],
-    now: OffsetDateTime,
-) -> bool {
-    plan_noop
+/// settings, secrets, and the bootstrap certificate (names from
+/// `--san`/`--host`, upcoming expiry).
+fn is_up_to_date(previous: Option<&InstallState>, u: &UpToDate<'_>) -> bool {
+    let settings = u.settings;
+    u.plan_noop
+        && !u.pending
         && previous.is_some_and(|p| {
             p.status == Status::Installed
-                && p.version == *version
+                && p.version == *u.version
                 && p.port == settings.port
                 && p.bind == settings.bind
                 && p.host == settings.host
@@ -397,9 +614,15 @@ fn is_up_to_date(
                 && p.internal_subnet.as_deref() == Some(settings.internal_subnet.as_str())
                 && p.download_url == settings.download_url
                 && p.dashboard_url == settings.dashboard_url()
+                && p.panel_domain == settings.panel_domain
+                && p.mode == u.target.mode
+                && p.mesh == u.target.mesh
+                && p.kubeconfig == u.target.kubeconfig
+                && p.database == u.target.database.state()
+                && p.master_key_created_at.is_some()
                 && p.tls
                     .as_ref()
-                    .is_some_and(|t| t.reusable_for(cert_sans, now))
+                    .is_some_and(|t| t.reusable_for(u.cert_sans, u.now))
         })
 }
 
@@ -415,7 +638,6 @@ pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
     let layout = Layout::new(&cli.state_dir);
     let root = host::is_root();
 
-    // 1. Check this server.
     let s = STEPS[0];
     ui::step(1, total, s);
     host::check_platform().map_err(|e| e.in_step(s))?;
@@ -430,14 +652,22 @@ pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
         "kubeify install started"
     );
 
-    let result = install(cli, args, &layout, root).await;
+    let prereqs_touched = Cell::new(false);
+    let result = install(cli, args, &layout, root, &prereqs_touched).await;
     if let Err(e) = &result {
         ui::error(&e.to_string(), log_file.as_deref());
-        if e.step().is_some_and(|s| STEPS[4..].contains(&s)) {
+        if e.step()
+            .is_some_and(|s| STEPS[FIRST_CHANGING_STEP..].contains(&s))
+        {
             ui::out(
                 "\nNothing was deleted. Fix the problem above, then run `kubeify install` again: \
                  it resumes and repairs the partial installation. `kubeify status` shows what is \
                  running; `kubeify uninstall` removes it.",
+            );
+        } else if prereqs_touched.get() {
+            ui::out(
+                "\nKubeify itself was not installed. Prerequisites installed before the failure \
+                 stay installed (see above); fix the problem and run the installer again.",
             );
         } else {
             ui::out("\nNo changes were made to this server.");
@@ -447,19 +677,117 @@ pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
     result
 }
 
-async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> Result<ExitCode> {
+/// Steps 1–2: preflight, then ask-before-install. Returns the facts and
+/// report to continue with and the titles of the remedies applied.
+async fn preflight_and_prerequisites(
+    args: &InstallArgs,
+    target: &Target,
+    prefix: &str,
+    touched: &Cell<bool>,
+) -> Result<(Facts, Report, Vec<String>)> {
     let total = STEPS.len();
-    let now = OffsetDateTime::now_utc();
-    let target = version()?;
+    let probe = SystemProbe;
+    let (facts, report) = super::preflight::check(&probe, target, prefix).await;
+    super::preflight::print_report(&report);
 
-    // 2. Docker + existing state.
     let s = STEPS[1];
     ui::step(2, total, s);
-    let (engine, info) = super::connect_docker().await.map_err(|e| e.in_step(s))?;
-    ui::detail(&format!(
-        "Docker Engine {} (API {})",
-        info.version, info.api_version
-    ));
+    let remedies = prereq::plan(&report, &facts);
+    if remedies.is_empty() {
+        ui::detail("nothing to install");
+        let blocked = super::preflight::print_manual_steps(&report, &remedies, &[]);
+        if blocked && !args.dry_run {
+            return Err(blocked_error().in_step(STEPS[0]));
+        }
+        return Ok((facts, report, Vec::new()));
+    }
+    if args.dry_run {
+        super::preflight::ask_and_fix(
+            &remedies,
+            super::preflight::FixMode::DryRun,
+            &SystemExecutor,
+        )?;
+        super::preflight::print_manual_steps(&report, &remedies, &[]);
+        return Ok((facts, report, Vec::new()));
+    }
+    // Install nothing when something that cannot be fixed automatically
+    // blocks the install anyway.
+    if report.blocking().count() > 0 {
+        super::preflight::print_manual_steps(&report, &remedies, &[]);
+        return Err(blocked_error().in_step(STEPS[0]));
+    }
+    let answer = if args.yes {
+        Answer::AssumeYes
+    } else {
+        Answer::Interactive
+    };
+    let outcome = match super::preflight::ask_and_fix(
+        &remedies,
+        super::preflight::FixMode::Apply(answer),
+        &SystemExecutor,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            if !matches!(e, Error::Aborted(_)) {
+                touched.set(true);
+            }
+            return Err(e.in_step(s));
+        }
+    };
+    if !outcome.installed.is_empty() {
+        touched.set(true);
+    }
+    let docker_changed = remedies.iter().any(|r| {
+        matches!(r.fix, Fixable::InstallDocker | Fixable::StartDocker)
+            && outcome.installed.contains(&r.title)
+    });
+    if docker_changed {
+        ui::detail("waiting for the Docker Engine API");
+        if !super::preflight::wait_for_docker(&probe, prefix, Duration::from_secs(90)).await {
+            return Err(Error::DockerUnavailable(
+                "Docker was installed but its API did not answer within 90 seconds; check \
+                 `systemctl status docker`"
+                    .into(),
+            )
+            .in_step(s));
+        }
+    }
+    let (facts, report) = if outcome.installed.is_empty() {
+        (facts, report)
+    } else {
+        ui::out("\nPreflight after installing prerequisites:");
+        let (f, r) = super::preflight::check(&probe, target, prefix).await;
+        super::preflight::print_report(&r);
+        (f, r)
+    };
+    if super::preflight::print_manual_steps(&report, &remedies, &outcome.declined) {
+        return Err(blocked_error().in_step(STEPS[0]));
+    }
+    Ok((facts, report, outcome.installed))
+}
+
+fn blocked_error() -> Error {
+    Error::Conflict(
+        "the preflight found problems that block the install; follow the manual steps above, \
+         then run the installer again"
+            .into(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+async fn install(
+    cli: &Cli,
+    args: &InstallArgs,
+    layout: &Layout,
+    root: bool,
+    touched: &Cell<bool>,
+) -> Result<ExitCode> {
+    let total = STEPS.len();
+    let now = OffsetDateTime::now_utc();
+    let target_version = version()?;
+
+    // 1–2. Preflight and prerequisites.
+    let s = STEPS[0];
     let previous = match state::load(layout) {
         Ok(p) => p,
         Err(e) if !root => {
@@ -470,19 +798,50 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         }
         Err(e) => return Err(e.in_step(s)),
     };
+    let target = Target::resolve(&args.target, previous.as_ref(), &|| {
+        super::preflight::stored_database_url(layout)
+    })
+    .map_err(|e| e.in_step(s))?;
+    let prefix = previous
+        .as_ref()
+        .map_or_else(|| DEFAULT_PREFIX.to_owned(), |p| p.prefix.clone());
+    let (facts, report, installed_now) =
+        preflight_and_prerequisites(args, &target, &prefix, touched).await?;
+    if args.dry_run {
+        if report.blocking().count() > 0 {
+            ui::out("\nDry run: the install would stop here until the problems above are fixed.");
+            return Ok(ExitCode::FAILURE);
+        }
+        if !matches!(facts.docker.engine, EngineState::Running { .. }) {
+            ui::out(&format!(
+                "\nDry run: Docker Engine is not running yet, so the plan stops here. After the \
+                 prerequisites, install would verify the signed release manifest and create the \
+                 containers {prefix}-postgres, {prefix}-server, {prefix}-web and {prefix}-traefik \
+                 (only Traefik publishes a port: {}/tcp). Nothing was changed.",
+                target.port
+            ));
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    // 3. Docker + existing state.
+    let s = STEPS[2];
+    ui::step(3, total, s);
+    let (engine, info) = super::connect_docker().await.map_err(|e| e.in_step(s))?;
+    ui::detail(&format!(
+        "Docker Engine {} (API {})",
+        info.version, info.api_version
+    ));
     if let Some(p) = &previous {
         ui::detail(&format!(
             "found an existing installation: Kubeify {} ({:?})",
             p.version, p.status
         ));
     }
-    let prefix = previous
-        .as_ref()
-        .map_or_else(|| DEFAULT_PREFIX.to_owned(), |p| p.prefix.clone());
 
-    // 3. Manifest.
-    let s = STEPS[2];
-    ui::step(3, total, s);
+    // 4. Manifest.
+    let s = STEPS[3];
+    ui::step(4, total, s);
     let existing_subnet = engine
         .network(&stack::Names::new(&prefix).internal_network())
         .await
@@ -490,6 +849,7 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         .and_then(|n| n.subnet);
     let settings = Settings::resolve(
         args,
+        &target,
         previous.as_ref(),
         host::primary_ip().map(|ip| ip.to_string()),
         existing_subnet,
@@ -517,9 +877,9 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
     let source = ReleaseSource::new(&settings.download_url);
     ui::detail(&format!(
         "fetching {}",
-        source.file_url(&target, MANIFEST_FILE)
+        source.file_url(&target_version, MANIFEST_FILE)
     ));
-    let fetch_version = target.clone();
+    let fetch_version = target_version.clone();
     let (manifest, manifest_bytes, signature) =
         tokio::task::spawn_blocking(move || source.fetch_manifest(&fetch_version, &key))
             .await
@@ -533,20 +893,56 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
     ));
     check_compatibility(previous.as_ref(), &manifest).map_err(|e| e.in_step(s))?;
 
-    // 4. Plan.
-    let s = STEPS[3];
-    ui::step(4, total, s);
-    check_secret_consistency(&engine, layout, &prefix)
-        .await
-        .map_err(|e| e.in_step(s))?;
+    // 5. Plan.
+    let s = STEPS[4];
+    ui::step(5, total, s);
+    let names = stack::Names::new(&prefix);
+    let db_has_data = match &target.database {
+        DatabaseSetting::Bundled => {
+            check_secret_consistency(&engine, layout, &prefix)
+                .await
+                .map_err(|e| e.in_step(s))?;
+            engine
+                .volume(&names.postgres_volume())
+                .await
+                .map_err(|e| Error::from(e).in_step(s))?
+                .is_some()
+        }
+        DatabaseSetting::External { .. } => facts
+            .database
+            .as_ref()
+            .and_then(|d| d.result.as_ref().ok())
+            .is_some_and(|i| i.initialized),
+    };
+    let mk_path = secrets::master_key_path(layout);
+    let master_key = if root {
+        let file = host::read_optional(&mk_path).map_err(|e| e.in_step(s))?;
+        Some(
+            secrets::plan_master_key(
+                file.as_deref(),
+                previous
+                    .as_ref()
+                    .is_some_and(|p| p.master_key_created_at.is_some()),
+                db_has_data,
+                previous.is_some(),
+                &mk_path,
+            )
+            .map_err(|e| e.in_step(s))?,
+        )
+    } else {
+        None
+    };
+    let token_hash = secrets::setup_token_hash_path(layout);
+    let issue_token = root && (args.new_setup_token || !token_hash.exists());
+
     let images =
         Images::from_manifest(&manifest, settings.registry.as_deref()).map_err(|e| e.in_step(s))?;
-    let cfg = settings.stack_config(&prefix, layout, &manifest.version);
+    let cfg = settings.stack_config(&prefix, layout, &manifest.version, target.database.mode());
     let desired = stack::build(&cfg, &images);
     let plan = reconcile::plan(&engine, &desired)
         .await
         .map_err(|e| e.in_step(s))?;
-    let traefik_name = stack::Names::new(&prefix).container("traefik");
+    let traefik_name = names.container("traefik");
     let traefik_kept = plan
         .containers
         .iter()
@@ -578,20 +974,28 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         Some(p) => format!("Upgrade Kubeify {} -> {}:", p.version, manifest.version),
     };
     ui::out(&format!("\n{first_line}\n{plan}"));
-    ui::out(&format!(
-        "  Dashboard: {} (port {} is the only one opened on this host)\n  Config and secrets: {}\n",
-        settings.dashboard_url(),
-        settings.port,
-        layout.base.display()
+    ui::out(&plan_details(
+        &settings,
+        &target,
+        layout,
+        master_key,
+        issue_token,
+        root,
     ));
 
     let up_to_date = is_up_to_date(
         previous.as_ref(),
-        &settings,
-        &manifest.version,
-        plan.is_noop(),
-        &settings.cert_sans(host::hostname()),
-        now,
+        &UpToDate {
+            settings: &settings,
+            target: &target,
+            version: &manifest.version,
+            plan_noop: plan.is_noop(),
+            cert_sans: &settings.cert_sans(host::hostname()),
+            pending: master_key != Some(MasterKeyPlan::Keep)
+                || issue_token
+                || !installed_now.is_empty(),
+            now,
+        },
     );
     if args.dry_run {
         ui::out("Dry run: nothing was changed.");
@@ -617,7 +1021,7 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         return Err(Error::Aborted("cancelled; nothing was changed".into()).in_step(s));
     }
 
-    // 5..8 change the host; record progress so failures are visible.
+    // 6..9 change the host; record progress so failures are visible.
     let writer = FileWriter {
         ownership: if root {
             Ownership::Strict
@@ -625,6 +1029,15 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
             Ownership::Relaxed
         },
     };
+    let mut prerequisites_installed = previous
+        .as_ref()
+        .map(|p| p.prerequisites_installed.clone())
+        .unwrap_or_default();
+    for p in installed_now {
+        if !prerequisites_installed.contains(&p) {
+            prerequisites_installed.push(p);
+        }
+    }
     let mut st = InstallState {
         schema: STATE_SCHEMA,
         status: Status::Installing,
@@ -651,6 +1064,14 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
             .ok()
             .and_then(|d| state::postgres_major(&d.tag))
             .unwrap_or(0),
+        mode: target.mode,
+        mesh: target.mesh,
+        panel_domain: settings.panel_domain.clone(),
+        database: target.database.state(),
+        kubeconfig: target.kubeconfig.clone(),
+        master_key_created_at: previous.as_ref().and_then(|p| p.master_key_created_at),
+        setup_token_issued_at: previous.as_ref().and_then(|p| p.setup_token_issued_at),
+        prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
     };
@@ -658,18 +1079,23 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
         &engine,
         &writer,
         layout,
-        &settings,
-        &manifest_bytes,
-        &signature,
-        &desired,
-        &plan,
+        &HostChange {
+            settings: &settings,
+            database: &target.database,
+            manifest_bytes: &manifest_bytes,
+            signature: &signature,
+            desired: &desired,
+            plan: &plan,
+            master_key,
+            issue_token,
+        },
         &mut st,
         now,
     )
     .await;
     match outcome {
-        Ok(()) => {
-            print_summary(&st, cli.log_file.as_path());
+        Ok(token) => {
+            print_summary(&st, cli.log_file.as_path(), token.as_ref());
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
@@ -687,41 +1113,102 @@ async fn install(cli: &Cli, args: &InstallArgs, layout: &Layout, root: bool) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The non-container part of the plan.
+fn plan_details(
+    settings: &Settings,
+    target: &Target,
+    layout: &Layout,
+    master_key: Option<MasterKeyPlan>,
+    issue_token: bool,
+    root: bool,
+) -> String {
+    let mut s = format!(
+        "  Dashboard:    {} (port {} is the only one opened on this host)\n",
+        settings.dashboard_url(),
+        settings.port
+    );
+    s.push_str(&format!(
+        "  Database:     {}\n",
+        match &target.database {
+            DatabaseSetting::Bundled => "bundled PostgreSQL container".to_owned(),
+            DatabaseSetting::External { url } => format!("external, {}", extdb::redact(url)),
+        }
+    ));
+    s.push_str(&format!(
+        "  Mode:         {} (mesh: {}, set up when a second server joins)\n",
+        target.mode.as_str(),
+        target.mesh.as_str()
+    ));
+    if let Some(d) = &settings.panel_domain {
+        s.push_str(&format!(
+            "  Panel domain: {d} (stored; enable it in Settings once DNS points here)\n"
+        ));
+    }
+    let mk = secrets::master_key_path(layout);
+    s.push_str(&match master_key {
+        Some(MasterKeyPlan::Create) => format!(
+            "  Master key:   create {} (encrypts stored secrets; back it up)\n",
+            mk.display()
+        ),
+        Some(MasterKeyPlan::Keep) => format!("  Master key:   keep {}\n", mk.display()),
+        None => "  Master key:   (run as root to check)\n".to_owned(),
+    });
+    s.push_str(if issue_token {
+        "  Setup token:  a new one-time token is printed at the end\n"
+    } else if root {
+        "  Setup token:  unchanged (issue a new one with --new-setup-token)\n"
+    } else {
+        "  Setup token:  (run as root to check)\n"
+    });
+    s.push_str(&format!(
+        "  Config and secrets: {}\n",
+        layout.base.display()
+    ));
+    s
+}
+
+/// What [`change_host`] applies.
+struct HostChange<'a> {
+    settings: &'a Settings,
+    database: &'a DatabaseSetting,
+    manifest_bytes: &'a [u8],
+    signature: &'a str,
+    desired: &'a stack::Stack,
+    plan: &'a Plan,
+    master_key: Option<MasterKeyPlan>,
+    issue_token: bool,
+}
+
 async fn change_host(
     docker: &dyn DockerApi,
     writer: &FileWriter,
     layout: &Layout,
-    settings: &Settings,
-    manifest_bytes: &[u8],
-    signature: &str,
-    desired: &stack::Stack,
-    plan: &Plan,
+    c: &HostChange<'_>,
     st: &mut InstallState,
     now: OffsetDateTime,
-) -> Result<()> {
+) -> Result<Option<SetupToken>> {
     let total = STEPS.len();
 
-    let s = STEPS[4];
-    ui::step(5, total, s);
+    let s = STEPS[5];
+    ui::step(6, total, s);
     let files = (|| {
         writer.ensure_dir(&layout.base, Some((0, 0)))?;
         state::save(writer, layout, st)?;
         writer.ensure_dir(&layout.release_dir(), Some((0, 0)))?;
         writer.write(
             &layout.release_dir().join(MANIFEST_FILE),
-            manifest_bytes,
+            c.manifest_bytes,
             0o600,
             Some((0, 0)),
         )?;
         writer.write(
             &layout.release_dir().join(SIGNATURE_FILE),
-            signature.as_bytes(),
+            c.signature.as_bytes(),
             0o600,
             Some((0, 0)),
         )?;
-        let sans = settings.cert_sans(host::hostname());
-        write_host_files(writer, layout, &sans, st.tls.as_ref(), now)
+        let sans = c.settings.cert_sans(host::hostname());
+        write_host_files(writer, layout, &sans, st.tls.as_ref(), now, c.database)
     })();
     let tls_info = files.map_err(|e| e.in_step(s))?;
     ui::detail(&format!(
@@ -729,59 +1216,75 @@ async fn change_host(
         tls_info.sans.join(", ")
     ));
     st.tls = Some(tls_info);
+    if c.master_key == Some(MasterKeyPlan::Create) {
+        secrets::create_master_key(writer, layout).map_err(|e| e.in_step(s))?;
+        st.master_key_created_at = Some(now);
+        ui::detail(&format!(
+            "created the secrets master key {}",
+            secrets::master_key_path(layout).display()
+        ));
+    }
+    let token = if c.issue_token {
+        let t = SetupToken::generate().map_err(|e| e.in_step(s))?;
+        secrets::write_setup_token_hash(writer, layout, &t).map_err(|e| e.in_step(s))?;
+        st.setup_token_issued_at = Some(now);
+        ui::detail("stored the hash of a new one-time setup token");
+        Some(t)
+    } else {
+        None
+    };
     state::save(writer, layout, st).map_err(|e| e.in_step(s))?;
 
-    let s = STEPS[5];
-    ui::step(6, total, s);
+    let s = STEPS[6];
+    ui::step(7, total, s);
     let pulls = Plan {
-        pulls: plan.pulls.clone(),
+        pulls: c.plan.pulls.clone(),
         ..Plan::default()
     };
     if pulls.pulls.is_empty() {
         ui::detail("all images are already present");
     }
-    reconcile::apply(docker, desired, &pulls, ApplyOptions::default(), &|m| {
+    reconcile::apply(docker, c.desired, &pulls, ApplyOptions::default(), &|m| {
         ui::detail(m)
     })
     .await
     .map_err(|e| e.in_step(s))?;
 
-    let s = STEPS[6];
-    ui::step(7, total, s);
+    let s = STEPS[7];
+    ui::step(8, total, s);
     let rest = Plan {
         pulls: Vec::new(),
-        ..plan.clone()
+        ..c.plan.clone()
     };
-    reconcile::apply(docker, desired, &rest, ApplyOptions::default(), &|m| {
+    reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
         ui::detail(m)
     })
     .await
     .map_err(|e| e.in_step(s))?;
-    let local = settings.local_url();
+    let local = c.settings.local_url();
     ui::detail(&format!(
         "checking {local}/api/v1/ready and {local}/ through Traefik"
     ));
     let pem_path = layout.traefik_dir().join("certs/bootstrap.crt");
     let pem = std::fs::read(&pem_path).map_err(|e| Error::io(&pem_path, e).in_step(s))?;
-    tokio::task::spawn_blocking(move || {
-        probe_dashboard(&local, &pem, 90, std::time::Duration::from_secs(2))
-    })
-    .await
-    .map_err(|e| Error::Invalid(format!("check task failed: {e}")).in_step(s))?
-    .map_err(|e| e.in_step(s))?;
+    tokio::task::spawn_blocking(move || probe_dashboard(&local, &pem, 90, Duration::from_secs(2)))
+        .await
+        .map_err(|e| Error::Invalid(format!("check task failed: {e}")).in_step(s))?
+        .map_err(|e| e.in_step(s))?;
     ui::detail("the dashboard and API answer over HTTPS");
 
-    let s = STEPS[7];
-    ui::step(8, total, s);
+    let s = STEPS[8];
+    ui::step(9, total, s);
     st.status = Status::Installed;
     st.failed_step = None;
     st.error = None;
     st.previous_version = None;
     st.updated_at = OffsetDateTime::now_utc();
-    state::save(writer, layout, st).map_err(|e| e.in_step(s))
+    state::save(writer, layout, st).map_err(|e| e.in_step(s))?;
+    Ok(token)
 }
 
-fn print_summary(st: &InstallState, log: &Path) {
+fn print_summary(st: &InstallState, log: &Path, token: Option<&SetupToken>) {
     let fp = st
         .tls
         .as_ref()
@@ -792,14 +1295,44 @@ fn print_summary(st: &InstallState, log: &Path) {
          \x20 Certificate: self-signed bootstrap certificate, SHA-256 fingerprint\n\
          \x20              {fp}\n\
          \x20              Your browser will warn about it once. Continue only if the\n\
-         \x20              fingerprint it shows matches this one.\n\n\
+         \x20              fingerprint it shows matches this one.",
+        version = st.version,
+        url = st.dashboard_url,
+    ));
+    match token {
+        // Printed to the terminal only: never to the install log.
+        Some(t) => ui::secret_out(&format!(
+            "\n  Setup token: {}\n\
+             \x20              Open the dashboard and enter this token to create the owner\n\
+             \x20              account. It is shown only once and stops working when the\n\
+             \x20              owner exists. Lost it before then? Run\n\
+             \x20              `kubeify install --new-setup-token`.",
+            t.expose()
+        )),
+        None => ui::out(
+            "\n  Setup token: unchanged (printed when it was issued). Before the owner account\n\
+             \x20              exists, `kubeify install --new-setup-token` issues a new one.",
+        ),
+    }
+    let mut tail = String::new();
+    if let Some(d) = &st.panel_domain {
+        tail.push_str(&format!(
+            "\n  Panel domain {d} is stored: point its DNS here, then enable it in Settings.\n"
+        ));
+    }
+    if !st.prerequisites_installed.is_empty() {
+        tail.push_str(&format!(
+            "\n  Installed prerequisites (kept on uninstall): {}\n",
+            st.prerequisites_installed.join(", ")
+        ));
+    }
+    ui::out(&format!(
+        "{tail}\n\
          \x20 If the page does not load, allow TCP port {port} in your firewall or\n\
          \x20 cloud security group.\n\n\
          \x20 Status:      kubeify status\n\
          \x20 Uninstall:   kubeify uninstall\n\
          \x20 Install log: {log}",
-        version = st.version,
-        url = st.dashboard_url,
         port = st.port,
         log = log.display(),
     ));
@@ -814,7 +1347,9 @@ mod tests {
         InstallArgs {
             yes: false,
             dry_run: false,
-            port: None,
+            target: TargetArgs::default(),
+            domain: None,
+            new_setup_token: false,
             bind: None,
             host: None,
             sans: vec![],
@@ -844,32 +1379,76 @@ mod tests {
             dashboard_url: "https://kube.example:9443".into(),
             tls: None,
             postgres_major: 16,
+            mode: Mode::Docker,
+            mesh: Mesh::Wireguard,
+            panel_domain: None,
+            database: DatabaseState::Bundled,
+            kubeconfig: None,
+            master_key_created_at: Some(OffsetDateTime::now_utc()),
+            setup_token_issued_at: None,
+            prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
         }
     }
 
+    fn target(a: &InstallArgs, prev: Option<&InstallState>) -> Target {
+        Target::resolve(&a.target, prev, &|| Ok(Some("postgres://k:pw@db/k".into()))).unwrap()
+    }
+
+    fn resolve(
+        a: &InstallArgs,
+        prev: Option<&InstallState>,
+        detected: Option<String>,
+        existing: Option<String>,
+    ) -> Result<Settings> {
+        Settings::resolve(a, &target(a, prev), prev, detected, existing)
+    }
+
+    fn up_to_date(
+        prev: Option<&InstallState>,
+        settings: &Settings,
+        v: &Version,
+        noop: bool,
+        sans: &[String],
+        now: OffsetDateTime,
+    ) -> bool {
+        let t = target(&args(), prev);
+        is_up_to_date(
+            prev,
+            &UpToDate {
+                settings,
+                target: &t,
+                version: v,
+                plan_noop: noop,
+                cert_sans: sans,
+                pending: false,
+                now,
+            },
+        )
+    }
+
     #[test]
     fn settings_prefer_flags_then_previous_then_defaults() {
-        let s = Settings::resolve(&args(), None, Some("203.0.113.7".into()), None).unwrap();
+        let s = resolve(&args(), None, Some("203.0.113.7".into()), None).unwrap();
         assert_eq!(s.port, 8443);
         assert_eq!(s.download_url, trust::OFFICIAL_DOWNLOAD_URL);
         assert_eq!(s.dashboard_url(), "https://203.0.113.7:8443");
 
         let prev = installed("1.0.0");
-        let s = Settings::resolve(&args(), Some(&prev), Some("203.0.113.7".into()), None).unwrap();
+        let s = resolve(&args(), Some(&prev), Some("203.0.113.7".into()), None).unwrap();
         assert_eq!((s.port, s.host.as_str()), (9443, "kube.example"));
         assert_eq!(s.registry.as_deref(), Some("mirror.local"));
 
         let mut a = args();
-        a.port = Some(10443);
+        a.target.port = Some(10443);
         a.sans = vec!["b.example".into()];
-        let s = Settings::resolve(&a, Some(&prev), None, None).unwrap();
+        let s = resolve(&a, Some(&prev), None, None).unwrap();
         assert_eq!(s.port, 10443);
         assert_eq!(s.extra_sans, vec!["a.example", "b.example"]);
 
         assert!(
-            Settings::resolve(&args(), None, None, None).is_err(),
+            resolve(&args(), None, None, None).is_err(),
             "no host detectable"
         );
     }
@@ -879,7 +1458,7 @@ mod tests {
         let resolve = |flag: Option<&str>, prev: Option<&InstallState>, existing: Option<&str>| {
             let mut a = args();
             a.internal_subnet = flag.map(str::to_owned);
-            Settings::resolve(&a, prev, Some("h".into()), existing.map(str::to_owned))
+            resolve(&a, prev, Some("h".into()), existing.map(str::to_owned))
                 .map(|s| s.internal_subnet)
         };
         assert_eq!(
@@ -916,7 +1495,7 @@ mod tests {
     fn ipv6_urls_are_bracketed() {
         let mut a = args();
         a.host = Some("2001:db8::5".into());
-        let s = Settings::resolve(&a, None, None, None).unwrap();
+        let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.dashboard_url(), "https://[2001:db8::5]:8443");
         assert!(s.cert_sans(Some("box".into())).contains(&"box".to_owned()));
     }
@@ -983,27 +1562,20 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let v: Version = "1.0.0".parse().unwrap();
         let mut prev = installed("1.0.0");
-        let settings = Settings::resolve(&args(), Some(&prev), None, None).unwrap();
+        let settings = resolve(&args(), Some(&prev), None, None).unwrap();
         let sans = settings.cert_sans(Some("box".into()));
         let cert = tls::generate(&sans, now).unwrap();
         prev.tls = Some(cert.info.clone());
-        assert!(is_up_to_date(Some(&prev), &settings, &v, true, &sans, now));
-        assert!(!is_up_to_date(
-            Some(&prev),
-            &settings,
-            &v,
-            false,
-            &sans,
-            now
-        ));
-        assert!(!is_up_to_date(None, &settings, &v, true, &sans, now));
+        assert!(up_to_date(Some(&prev), &settings, &v, true, &sans, now));
+        assert!(!up_to_date(Some(&prev), &settings, &v, false, &sans, now));
+        assert!(!up_to_date(None, &settings, &v, true, &sans, now));
 
         // `kubeify install --san new.example` on an otherwise current install.
         let mut a = args();
         a.sans = vec!["new.example".into()];
-        let with_san = Settings::resolve(&a, Some(&prev), None, None).unwrap();
+        let with_san = resolve(&a, Some(&prev), None, None).unwrap();
         let new_sans = with_san.cert_sans(Some("box".into()));
-        assert!(!is_up_to_date(
+        assert!(!up_to_date(
             Some(&prev),
             &with_san,
             &v,
@@ -1015,19 +1587,12 @@ mod tests {
         // A new download URL is recorded too.
         let mut a = args();
         a.download_url = Some("https://other-mirror.example/releases".into());
-        let moved = Settings::resolve(&a, Some(&prev), None, None).unwrap();
-        assert!(!is_up_to_date(Some(&prev), &moved, &v, true, &sans, now));
+        let moved = resolve(&a, Some(&prev), None, None).unwrap();
+        assert!(!up_to_date(Some(&prev), &moved, &v, true, &sans, now));
 
         // A certificate close to expiry is renewed.
         let later = now + time::Duration::days(3650);
-        assert!(!is_up_to_date(
-            Some(&prev),
-            &settings,
-            &v,
-            true,
-            &sans,
-            later
-        ));
+        assert!(!up_to_date(Some(&prev), &settings, &v, true, &sans, later));
     }
 
     #[test]
@@ -1039,7 +1604,8 @@ mod tests {
         };
         let now = OffsetDateTime::now_utc();
         let sans = vec!["localhost".to_owned(), "203.0.113.7".to_owned()];
-        let info = write_host_files(&w, &layout, &sans, None, now).unwrap();
+        let db = DatabaseSetting::Bundled;
+        let info = write_host_files(&w, &layout, &sans, None, now, &db).unwrap();
         let pw = std::fs::read(layout.postgres_secrets().join("password")).unwrap();
         assert_eq!(
             pw,
@@ -1048,7 +1614,7 @@ mod tests {
         assert_eq!(pw.len(), 48);
         let crt = std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap();
 
-        let again = write_host_files(&w, &layout, &sans, Some(&info), now).unwrap();
+        let again = write_host_files(&w, &layout, &sans, Some(&info), now, &db).unwrap();
         assert_eq!(again, info, "certificate reused");
         assert_eq!(
             std::fs::read(layout.traefik_dir().join("certs/bootstrap.crt")).unwrap(),
@@ -1060,9 +1626,151 @@ mod tests {
             "password kept"
         );
 
-        let renamed =
-            write_host_files(&w, &layout, &["new.example".to_owned()], Some(&info), now).unwrap();
+        let renamed = write_host_files(
+            &w,
+            &layout,
+            &["new.example".to_owned()],
+            Some(&info),
+            now,
+            &db,
+        )
+        .unwrap();
         assert_ne!(renamed.sha256_fingerprint, info.sha256_fingerprint);
         assert!(layout.traefik_dir().join("dynamic/bootstrap.yml").exists());
+    }
+
+    #[test]
+    fn target_database_rules() {
+        let mut a = args();
+        a.target.database_url = Some("postgres://u:p@db:5432/k".into());
+        let t = Target::resolve(&a.target, None, &|| Ok(None)).unwrap();
+        assert_eq!(
+            t.database.state(),
+            DatabaseState::External {
+                redacted_url: "postgres://u:***@db:5432/k".into()
+            }
+        );
+        assert!(
+            !format!("{t:?}").contains(":p@"),
+            "Debug never shows the password"
+        );
+        // Bundled -> external needs a migration: refused.
+        let prev = installed("1.0.0");
+        assert!(Target::resolve(&a.target, Some(&prev), &|| Ok(None)).is_err());
+        // External install, no flag: the stored URL is reused.
+        let mut ext = installed("1.0.0");
+        ext.database = DatabaseState::External {
+            redacted_url: "x".into(),
+        };
+        let t = Target::resolve(&TargetArgs::default(), Some(&ext), &|| {
+            Ok(Some("postgres://a:b@c/d".into()))
+        })
+        .unwrap();
+        assert_eq!(t.database.url(), Some("postgres://a:b@c/d"));
+        assert!(Target::resolve(&TargetArgs::default(), Some(&ext), &|| Ok(None)).is_err());
+        a.target.database_url = Some("mysql://x".into());
+        assert!(Target::resolve(&a.target, None, &|| Ok(None)).is_err());
+    }
+
+    #[test]
+    fn mode_mesh_and_domain_are_remembered() {
+        let mut a = args();
+        a.target.mode = Some(Mode::K8s);
+        a.target.mesh = Some(Mesh::Tailscale);
+        a.domain = Some("Panel.Example.com.".into());
+        let s = resolve(&a, None, Some("h".into()), None).unwrap();
+        assert_eq!(s.panel_domain.as_deref(), Some("panel.example.com"));
+        let mut prev = installed("1.0.0");
+        prev.mode = Mode::K8s;
+        prev.panel_domain = Some("panel.example.com".into());
+        let t = target(&args(), Some(&prev));
+        assert_eq!(t.mode, Mode::K8s);
+        assert_eq!(
+            resolve(&args(), Some(&prev), None, None)
+                .unwrap()
+                .panel_domain
+                .as_deref(),
+            Some("panel.example.com")
+        );
+        for bad in [
+            "https://x.example",
+            "x.example:443",
+            "localhost",
+            "a..b",
+            "-a.example",
+        ] {
+            a.domain = Some(bad.into());
+            assert!(resolve(&a, None, Some("h".into()), None).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pending_secrets_or_changed_options_are_not_up_to_date() {
+        let now = OffsetDateTime::now_utc();
+        let v: Version = "1.0.0".parse().unwrap();
+        let mut prev = installed("1.0.0");
+        let settings = resolve(&args(), Some(&prev), None, None).unwrap();
+        let sans = settings.cert_sans(None);
+        prev.tls = Some(tls::generate(&sans, now).unwrap().info);
+        let t = target(&args(), Some(&prev));
+        let u = |pending: bool, t: &Target| {
+            is_up_to_date(
+                Some(&prev),
+                &UpToDate {
+                    settings: &settings,
+                    target: t,
+                    version: &v,
+                    plan_noop: true,
+                    cert_sans: &sans,
+                    pending,
+                    now,
+                },
+            )
+        };
+        assert!(u(false, &t));
+        assert!(!u(true, &t), "setup token or master key pending");
+        let mut a = args();
+        a.target.mesh = Some(Mesh::Tailscale);
+        assert!(!u(false, &target(&a, Some(&prev))));
+        let mut no_key = prev.clone();
+        no_key.master_key_created_at = None;
+        assert!(!is_up_to_date(
+            Some(&no_key),
+            &UpToDate {
+                settings: &settings,
+                target: &t,
+                version: &v,
+                plan_noop: true,
+                cert_sans: &sans,
+                pending: false,
+                now
+            },
+        ));
+    }
+
+    #[test]
+    fn external_database_url_is_a_server_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(&dir.path().join("etc"));
+        let w = FileWriter {
+            ownership: Ownership::Relaxed,
+        };
+        let db = DatabaseSetting::External {
+            url: "postgres://u:p@db/k".into(),
+        };
+        write_host_files(
+            &w,
+            &layout,
+            &["h".to_owned()],
+            None,
+            OffsetDateTime::now_utc(),
+            &db,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout.server_secrets().join(DATABASE_URL_FILE)).unwrap(),
+            "postgres://u:p@db/k"
+        );
+        assert!(!layout.postgres_secrets().exists());
     }
 }

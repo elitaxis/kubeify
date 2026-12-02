@@ -6,7 +6,8 @@
 #   curl -fsSL https://github.com/elitaxis/kubeify/releases/latest/download/install.sh | sh
 #   curl -fsSL <same URL> | sh -s -- --yes --port 9443      # flags for `kubeify install`
 #   curl -fsSL <same URL> | sh -s -- --version 0.2.0        # a specific release
-#   curl -fsSL <same URL> | sh -s -- uninstall              # any other kubeify subcommand
+#   curl -fsSL <same URL> | sh -s -- --dry-run --mode=k8s   # preflight + plan only
+#   curl -fsSL <same URL> | sh -s -- --uninstall            # or any kubeify subcommand
 #
 # Environment:
 #   KUBEIFY_VERSION        release to install (default: latest; same as --version)
@@ -25,6 +26,7 @@ CERT_ISSUER="https://token.actions.githubusercontent.com"
 STEP="read arguments"
 TMP=""
 LOGGING=0
+UNINSTALL=0
 
 log() {
   printf '%s\n' "$*" >&2
@@ -51,7 +53,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
-# Take --version out of the arguments; pass everything else to kubeify.
+# Take --version and --uninstall out of the arguments; pass the rest to kubeify.
 n=$#
 while [ "$n" -gt 0 ]; do
   arg=$1
@@ -65,6 +67,7 @@ while [ "$n" -gt 0 ]; do
       n=$((n - 1))
       ;;
     --version=*) VERSION=${arg#--version=} ;;
+    --uninstall) UNINSTALL=1 ;;
     *) set -- "$@" "$arg" ;;
   esac
 done
@@ -170,11 +173,8 @@ log "installed $("$INSTALL_DIR/kubeify" version | head -n 1)"
 cleanup
 TMP=""
 trap - EXIT INT TERM
+if [ "$UNINSTALL" = 1 ]; then exec "$INSTALL_DIR/kubeify" uninstall "$@"; fi
 case ${1:-} in
-  --uninstall)
-    shift
-    exec "$INSTALL_DIR/kubeify" uninstall "$@"
-    ;;
   install | uninstall | status | version | preflight | join | admin | restore)
     exec "$INSTALL_DIR/kubeify" "$@"
     ;;

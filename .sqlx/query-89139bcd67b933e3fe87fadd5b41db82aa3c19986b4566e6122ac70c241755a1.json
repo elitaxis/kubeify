@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM sessions WHERE user_id = $1\n                          AND ip IS NOT DISTINCT FROM $2::text::inet\n                          AND user_agent IS NOT DISTINCT FROM $3\n                          AND created_at > now() - interval '90 days') AS \"known!\",\n                  EXISTS (SELECT 1 FROM sessions WHERE user_id = $1) AS \"any!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "any!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "89139bcd67b933e3fe87fadd5b41db82aa3c19986b4566e6122ac70c241755a1"
+}

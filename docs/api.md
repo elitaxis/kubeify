@@ -5,9 +5,12 @@ this same API; nothing the UI does is meant to be impossible through it. The
 authoritative reference for every route and schema is the OpenAPI document;
 this page covers the conventions that apply to all of them.
 
-> **Phase 0:** there is no authentication yet (Phase 1 adds sessions, API
-> tokens and RBAC). Routes that would be unsafe without it are only mounted
-> in development (see [Development-only endpoints](#development-only-endpoints)).
+> **Phase 1 status:** authentication (setup, sessions, passwords, TOTP,
+> passkeys, OAuth/OIDC, API tokens), authorization, audit, mail and secrets
+> encryption are built. Unauthenticated job routes are only mounted in
+> development (see [Development-only endpoints](#development-only-endpoints)).
+> The dashboard's step-by-step contract is in
+> [Frontend integration](#frontend-integration).
 
 ## Base path and versioning
 
@@ -83,6 +86,264 @@ method `405`, oversized body `413`):
 - 5xx responses never include internal causes; the cause is logged with the
   same `request_id`.
 
+## Authentication and authorization
+
+- Two credentials (see `docs/security.md`, "Authentication"):
+  - **Browser session**: the `__Host-kubeify_session` cookie
+    (`HttpOnly; Secure; SameSite=Lax`), set by the sign-in routes. Every
+    `POST`/`PUT`/`PATCH`/`DELETE` must also send `X-CSRF-Token: <value of the
+    __Host-kubeify_csrf cookie>` (`403`, `reason: csrf`, otherwise).
+  - **API token**: `Authorization: Bearer kbt_...` (no CSRF token). An
+    invalid, expired or revoked token is `401` (`reason: invalid_token`).
+    Tokens cannot use the account routes except `GET /me`.
+- Unsafe requests carrying an `Origin` other than the dashboard's are
+  refused (`403`, `reason: cross_origin`).
+- Authenticated routes (tags `me`, `account`, `orgs`, `projects`, `members`,
+  `audit`, `instance`) answer `401 unauthenticated` without a valid
+  credential, or for disabled or deleted accounts.
+- Every permission check goes through one policy function (see
+  `docs/security.md` for the permission list and role matrix):
+  - no role anywhere in the org: `404 not_found` for the org and everything
+    in it (other tenants' IDs can't be probed);
+  - member without the permission: `403 permission_denied`, `detail`
+    names it (e.g. `requires 'project:create'`);
+  - granting more than you hold, or touching owners without
+    `owner:manage`: `403`;
+  - removing or demoting the last owner: `409 conflict`.
+- `GET /api/v1/me/permissions?org_id=&project_id=&environment_id=` returns
+  the caller's effective permissions at that scope (inheritance and API
+  token scopes applied), the instance permissions, and whether secrets are
+  `masked` or `revealed`. UIs use it to hide what the API would reject;
+  the API enforces regardless. `GET /api/v1/permissions` is the catalogue.
+
+## Destructive requests
+
+Deleting an org, project or environment takes the object's slug in the
+body: `{"confirm": "<slug>"}` (`422`, code `confirmation_mismatch`,
+otherwise). Projects and environments are soft-deleted: the response
+carries `deleted_at` and `purge_after`; `POST .../restore` brings them back
+until then (`?deleted=true` on the list routes shows them). An org can only
+be deleted once it has no live projects, and never if it is the last one.
+
+## Auditing
+
+Every successful mutation is recorded in the audit log with the actor,
+client IP, user agent, request ID (your `x-request-id`, if sent), action,
+target and a field-level diff with secrets redacted. Read it with
+`GET /api/v1/orgs/{org_id}/audit` (`audit:read`) or
+`GET /api/v1/instance/audit` (`instance:audit`):
+
+- filters: `actor_id`, `action` (exact, or a prefix with a trailing `*`,
+  e.g. `member.*`), `target_type`, `target_id`, `project_id`, `since`,
+  `until` (RFC 3339);
+- pagination: `limit` (1–200, default 50) and the opaque `next_cursor` of
+  the previous page as `cursor`; results are newest first;
+- export: `.../audit/export?format=ndjson|csv` (same filters) streams every
+  matching entry; the export itself is audited.
+
+## Route overview (Phase 1)
+
+| Area | Routes |
+|---|---|
+| Me | `GET /me/permissions`, `GET /permissions` |
+| Orgs | `GET/POST /orgs` (create: instance admins), `GET/PATCH/DELETE /orgs/{org_id}` |
+| Projects | `GET/POST /orgs/{org_id}/projects`, `GET/PATCH/DELETE /projects/{id}`, `POST /projects/{id}/restore` |
+| Environments | `GET/POST /projects/{id}/environments`, `GET/PATCH/DELETE /environments/{id}`, `POST /environments/{id}/restore` |
+| Members | `GET/POST /orgs/{org_id}/members`, `PATCH/DELETE /memberships/{id}` |
+| Roles | `GET/POST /orgs/{org_id}/roles`, `GET/PUT/DELETE /roles/{id}` (custom roles only for writes) |
+| Invites | `GET/POST /orgs/{org_id}/invites`, `DELETE /invites/{id}`; acceptance is part of authentication |
+| Audit | `GET /orgs/{org_id}/audit[/export]`, `GET /instance/audit[/export]` |
+| Instance | `GET/PATCH /instance/settings`, `GET/PUT/DELETE /instance/mail`, `POST /instance/mail/test`, `POST /instance/keys/rotate` |
+| Setup | `GET/POST /setup` |
+| Sign-in (public) | `GET /auth/session`, `GET /auth/providers`, `POST /auth/login`, `POST /auth/login/mfa`, `POST /auth/login/mfa/passkey`, `POST /auth/passkey/options`, `POST /auth/passkey/verify`, `POST /auth/logout` |
+| Sign-up and recovery (public) | `POST /auth/signup`, `POST /auth/email/verify`, `POST /auth/email/resend`, `POST /auth/password/forgot`, `POST /auth/password/reset` |
+| OAuth/OIDC (public) | `POST /auth/oauth/{slug}/start`, `GET /auth/oauth/{slug}/callback` |
+| Account | `GET/PATCH /me`, `POST /me/email/verification`, `POST /me/password`, `POST/DELETE /me/totp`, `POST /me/totp/confirm`, `POST /me/recovery-codes`, `GET/POST /me/passkeys`, `POST /me/passkeys/options`, `PATCH/DELETE /me/passkeys/{id}`, `GET /me/identities`, `DELETE /me/identities/{id}`, `GET /me/sessions`, `DELETE /me/sessions/{id}`, `POST /me/sessions/revoke-all`, `GET/POST /me/tokens`, `DELETE /me/tokens/{id}`, `POST /me/invites/accept` |
+| Sign-in administration | `GET/PATCH /instance/auth`, `GET/POST /instance/auth/providers`, `GET/PATCH/DELETE /instance/auth/providers/{id}` |
+
+All under `/api/v1`; the OpenAPI document has the schemas. Notes:
+
+- Creating an invite returns the single-use `token` and an `accept_url`
+  (`{server.public_base_url}/invite#token=kbi_...`; the token is in the URL
+  fragment so it never reaches server or proxy logs) exactly once; the
+  server keeps only its SHA-256. With a mail provider and
+  `server.public_base_url` configured the invite is also emailed.
+- Mail settings never return secrets (`password_set`, `resend_api_key_set`
+  instead); omit the password/API key on update to keep the stored one.
+  `POST /instance/mail/test` sends synchronously and reports provider
+  errors as `503 unavailable`.
+- Routes that store secrets answer `503` when no master key is configured
+  (`secrets.master_key_file`).
+
+## Frontend integration
+
+How the dashboard (same origin, behind Traefik) talks to the auth API. All
+paths are under `/api/v1`; bodies are JSON; errors are problem+json with a
+stable `code` and, for auth flows, a machine-readable `reason`.
+
+### Cookies and CSRF
+
+- The server sets `__Host-kubeify_session` (HttpOnly, JavaScript never
+  sees it) and `__Host-kubeify_csrf` (readable). Use `fetch(...,
+  { credentials: "same-origin" })` (the default for same-origin requests).
+- On **every** `POST`/`PUT`/`PATCH`/`DELETE`, send
+  `X-CSRF-Token: <current value of the __Host-kubeify_csrf cookie>` when the
+  cookie exists (also on public routes like `/auth/login`: a stale signed-in
+  session would otherwise reject them). Read the cookie right before each
+  request: it changes on sign-in and whenever the session rotates
+  (responses that rotate also return the new `csrf_token`).
+- `GET /auth/session` → `{authenticated, user, csrf_token, session_id,
+  expires_at, two_factor_setup_required}`; never `401`. Call it at start-up.
+- A `401` on any route means "signed out" → go to `/login`. A `403` with
+  `reason: two_factor_setup_required` → go to the 2FA enrollment screen.
+
+### First visit: setup
+
+1. `GET /setup` → `{available, status}`. `status: available` → show the
+   setup screen; `completed` → normal sign-in; `no_token` → explain that the
+   installer's setup token is missing (`kubeify install --new-setup-token`).
+   `GET /auth/providers` also has `setup_available`.
+2. `POST /setup {token, email, password, display_name, org_name}` →
+   `201 {status: "signed_in", user, csrf_token, expires_at}` with cookies.
+   Errors: `401 reason: invalid_setup_token`, `422` (field `errors`, e.g.
+   `password_too_short`), `409 reason: setup_completed`, `429`.
+3. Then offer TOTP or a passkey (below).
+
+### Sign-in page
+
+`GET /auth/providers` → `{password, passkeys, registration_mode,
+providers: [{slug, kind, name}], setup_available}` decides what to show.
+
+**Email + password**
+
+1. `POST /auth/login {email, password}` →
+   - `200 {status: "signed_in", user, csrf_token, expires_at}`: done;
+   - `200 {status: "mfa_required", mfa_token, methods, expires_at}`:
+     `methods` ⊆ `totp`, `passkey`, `recovery_code`;
+   - `401 reason: invalid_credentials` (always this, whatever was wrong);
+   - `412 reason: email_not_verified` (offer `POST /auth/email/resend`);
+   - `403 reason: password_sign_in_disabled`;
+   - `429 reason: locked` (`Retry-After` seconds; also `retry_after`).
+2. Second factor:
+   - TOTP / recovery code: `POST /auth/login/mfa {mfa_token, method:
+     "totp" | "recovery_code", code}`;
+   - passkey: `POST /auth/login/mfa/passkey {mfa_token}` → `{options}`;
+     call `navigator.credentials.get(PublicKeyCredential.
+     parseRequestOptionsFromJSON(options.publicKey))` (or decode the
+     base64url fields yourself), then `POST /auth/login/mfa {mfa_token,
+     method: "passkey", credential: <credential.toJSON()>}`.
+   → `200 signed_in`; wrong code `401 reason: invalid_code` (the same
+   `mfa_token` can be retried up to 5 times); expired/used token
+   `401 reason: challenge_invalid` → restart at step 1.
+
+**Passkey only** (no email typed)
+
+1. `POST /auth/passkey/options` → `{challenge_token, options}`. The options
+   ask for conditional mediation (`mediation: "conditional"`, for autofill
+   UI); for a "Sign in with a passkey" button drop `mediation`.
+2. `navigator.credentials.get(...)` → `POST /auth/passkey/verify
+   {challenge_token, credential}` → `200 signed_in`, or `401 reason:
+   invalid_passkey`. `403 reason: passkeys_disabled` / `412 reason:
+   passkeys_unavailable` (no domain name: passkeys need one).
+
+**OAuth / OIDC providers**
+
+1. `POST /auth/oauth/{slug}/start {mode: "login", return_to: "/projects",
+   invite_token?}` → `{authorize_url}` (also sets a 10-minute binding
+   cookie). Navigate: `window.location.assign(authorize_url)`.
+2. The provider returns to `/api/v1/auth/oauth/{slug}/callback`, which
+   redirects (`303`) into the dashboard:
+   - `return_to` (default `/`): signed in;
+   - `/login/mfa#mfa_token=...&methods=totp,passkey`: read the fragment
+     and continue with the second factor as above;
+   - `/login?error=<reason>`: `oauth_denied`, `oauth_invalid_state`,
+     `oauth_failed`, `provider_unavailable`, `email_missing`,
+     `email_not_verified`, `account_exists` (an account with this email
+     exists but its email isn't verified: sign in another way and link),
+     `account_disabled`, `registration_closed`.
+3. Linking from account settings: same start call with `mode: "link"` (needs
+   the session) and `return_to: "/account/security"`; the callback returns
+   to `return_to?linked=<slug>` or `return_to?error=identity_in_use|...`.
+
+**Sign out**: `POST /auth/logout` → `204`, cookies cleared.
+
+### Sign-up, verification, reset
+
+- `POST /auth/signup {email, password, display_name, invite_token?}` →
+  `201 signed_in` (invite accepted, or open registration without mail), or
+  `202 {status: "verification_required"}` (also for an existing email);
+  `403 reason: registration_closed`; `412 reason: mail_not_configured`.
+- Email links: `/verify-email#token=kbv_...` → `POST /auth/email/verify
+  {token}` → `200 {status: "verified"}` or `412 reason: token_invalid`.
+  `/reset-password#token=kbr_...` → `POST /auth/password/reset {token,
+  password}` → `200 {status: "password_reset"}`, then sign in. Tokens are
+  in the URL fragment: read `location.hash`, never send it in a query.
+- `POST /auth/password/forgot {email}` and `POST /auth/email/resend
+  {email}` → always `202`.
+- Invites: `/invite#token=kbi_...` → signed in: `POST /me/invites/accept
+  {token}`; signed out: sign up with `invite_token` (or sign in, then
+  accept).
+
+### Account security screen
+
+- `GET /me` → profile, `has_password`, `two_factor {enabled, totp,
+  passkeys, recovery_codes_remaining, required}`, `identities`.
+- Password: `POST /me/password {current_password, new_password}` → `200
+  {status, csrf_token}` (other sessions signed out; this one rotated).
+- TOTP: `POST /me/totp` → `{secret, otpauth_uri}` (render the URI as a QR
+  code; show `secret` for manual entry) → `POST /me/totp/confirm {code}` →
+  `{recovery_codes, csrf_token}` (show once, offer download). Disable:
+  `DELETE /me/totp {current_password | totp_code}`; new codes:
+  `POST /me/recovery-codes {current_password | totp_code}`. Within 10
+  minutes of signing in, `{}` is enough.
+- Passkeys: `POST /me/passkeys/options` → `{challenge_token, options}` →
+  `navigator.credentials.create(PublicKeyCredential.
+  parseCreationOptionsFromJSON(options.publicKey))` → `POST /me/passkeys
+  {challenge_token, name, credential: credential.toJSON()}` → `201
+  {passkey, csrf_token}`. `GET /me/passkeys`, `PATCH /me/passkeys/{id}
+  {name}`, `DELETE /me/passkeys/{id} {current_password | totp_code | {}}`.
+- Re-authentication errors: `403 reason: reauthentication_required` (ask
+  for the password or a code) / `reauthentication_failed`. Removal
+  refusals: `409 reason: last_sign_in_method` / `two_factor_required`.
+- Linked identities: `GET /me/identities`, `DELETE /me/identities/{id}`.
+- Sessions: `GET /me/sessions` (`current` marks this browser),
+  `DELETE /me/sessions/{id}`, `POST /me/sessions/revoke-all
+  {keep_current: true}`.
+- API tokens: `GET /me/tokens`; `POST /me/tokens {name, permissions: [...],
+  instance_permissions?: [...], expires_in_days}` → `201 {token, ...}`
+  (show `token` once); `DELETE /me/tokens/{id}`.
+
+### Instance settings (instance admins)
+
+- `GET/PATCH /instance/auth {password_enabled?, passkeys_enabled?,
+  require_two_factor?}`; `409 reason: would_lock_out` when turning off
+  password sign-in would lock the caller out. The view also tells whether
+  passkeys can work here (`passkeys_available`, `webauthn_rp_id`,
+  `passkeys_unavailable_reason`).
+- Providers: `GET/POST /instance/auth/providers`, `GET/PATCH/DELETE
+  /instance/auth/providers/{id}`. Create with `{kind, slug?, name?,
+  enabled?, client_id, client_secret, settings}`; `settings` per kind:
+  `oidc` needs `issuer_url` (issuer or discovery URL), `gitlab` optional
+  `issuer_url`, `github` optional `base_url` (Enterprise), `microsoft`
+  needs `tenant`; OIDC kinds accept `scopes`, `claims {email,
+  email_verified, name, groups}`, `assume_email_verified`, `group_roles
+  [{group, role}]`. The response shows `redirect_uri` to register at the
+  provider and `client_secret_set` (the secret is never returned; omit it
+  on `PATCH` to keep it). Delete with `{"confirm": "<slug>"}`.
+
+### Reason codes
+
+`invalid_credentials`, `invalid_code`, `challenge_invalid`,
+`invalid_passkey`, `invalid_token`, `invalid_setup_token`, `locked`,
+`csrf`, `cross_origin`, `session_required`, `two_factor_setup_required`,
+`two_factor_required`, `reauthentication_required`,
+`reauthentication_failed`, `last_sign_in_method`, `email_not_verified`,
+`token_invalid`, `registration_closed`, `mail_not_configured`,
+`password_sign_in_disabled`, `passkeys_disabled`, `passkeys_unavailable`,
+`setup_completed`, `setup_token_missing`, `would_lock_out`,
+`totp_already_enabled`, `passkey_exists`, plus the OAuth redirect reasons
+above. Branch on `code` first, then `reason`.
+
 ## Request IDs
 
 Send `x-request-id` (1–128 characters of `A–Z a–z 0–9 - _ . :`) to correlate
@@ -102,7 +363,10 @@ in the server's log lines and trace spans for that request.
   grouped by /64.
 - Over the limit: `429` with code `rate_limited` and a `Retry-After` header
   (seconds). Back off for at least that long.
-- Phase 1 adds stricter limits and lockouts on authentication routes.
+- Sign-in, sign-up, setup, recovery and OAuth routes have an additional
+  per-client limit (`auth.rate_limit.per_minute`, default 20/min, burst 10).
+- Failed sign-ins lock the account (5 failures) or client network (50)
+  with doubling backoff: `429`, `reason: locked`, `Retry-After`.
 
 ## WebSockets
 
@@ -115,7 +379,10 @@ messages are ignored.
 Browser handshakes must come from the dashboard's own origin: the `Origin`
 header, when present, must match `server.public_base_url` or the `Host` the
 request was sent to. Other origins (including `null`) get `403
-permission_denied`. Non-browser clients send no `Origin` and are unaffected.
+permission_denied`. A handshake that carries the session cookie must send
+`Origin` (browsers always do; CSRF tokens cannot be attached to WebSocket
+handshakes). Non-browser clients without a cookie send no `Origin` and are
+unaffected.
 
 ## Health, readiness and metrics
 
@@ -140,6 +407,6 @@ warning) these unauthenticated routes are mounted:
 | `GET /api/v1/jobs/{id}/events` | Job event WebSocket. |
 | `POST /api/v1/dev/jobs/demo` | Enqueue a demo job (progress steps, optional failure, idempotency key). |
 
-They are tagged `jobs` and `dev` in the OpenAPI document. Phase 1 mounts the
-first three permanently behind authentication; the demo route stays dev-only.
-Without the flag they answer `404`.
+They are tagged `jobs` and `dev` in the OpenAPI document. Jobs are not yet
+scoped to an org, so these stay dev-only until they are; the demo route
+stays dev-only for good. Without the flag they answer `404`.

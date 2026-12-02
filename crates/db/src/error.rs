@@ -26,9 +26,36 @@ pub enum DbError {
     #[error("invalid job payload: {0}")]
     Payload(#[from] serde_json::Error),
 
+    /// A stored value could not be decoded (e.g. an unknown state string).
+    #[error("{0}")]
+    Decode(String),
+
     /// Two handlers were registered for the same job kind.
     #[error("a handler for job kind '{0}' is already registered")]
     DuplicateKind(String),
+}
+
+impl DbError {
+    /// The violated constraint, if this is a unique violation.
+    #[must_use]
+    pub fn unique_violation(&self) -> Option<&str> {
+        self.constraint_violation(sqlx::error::ErrorKind::UniqueViolation)
+    }
+
+    /// The violated constraint, if this is a foreign-key violation.
+    #[must_use]
+    pub fn foreign_key_violation(&self) -> Option<&str> {
+        self.constraint_violation(sqlx::error::ErrorKind::ForeignKeyViolation)
+    }
+
+    fn constraint_violation(&self, kind: sqlx::error::ErrorKind) -> Option<&str> {
+        match self {
+            Self::Sqlx(sqlx::Error::Database(db)) if db.kind() == kind => {
+                Some(db.constraint().unwrap_or(""))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<DbError> for kubeify_core::Error {

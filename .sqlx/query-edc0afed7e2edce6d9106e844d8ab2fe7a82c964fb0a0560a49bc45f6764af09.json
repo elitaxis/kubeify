@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id: DataKeyId\", org_id AS \"org_id: OrgId\", version, master_key_id,\n                  wrapped_key, active, created_at\n           FROM data_keys WHERE org_id IS NOT DISTINCT FROM $1 AND active",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: DataKeyId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "master_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "master_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "wrapped_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "wrapped_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "active",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "active"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "data_keys",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "edc0afed7e2edce6d9106e844d8ab2fe7a82c964fb0a0560a49bc45f6764af09"
+}

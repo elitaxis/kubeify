@@ -9,9 +9,12 @@ use kubeify_db::PgPool;
 use kubeify_db::queue::JobQueue;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::Auth;
 use crate::config::Config;
 use crate::events::EventHub;
+use crate::mail::MailService;
 use crate::metrics::Metrics;
+use crate::secrets::Keyring;
 
 /// Cheaply cloneable handle to the server's shared state.
 #[derive(Debug, Clone)]
@@ -34,12 +37,22 @@ pub struct Inner {
     pub instance_id: InstanceId,
     /// Cancelled when shutdown starts (closes WebSockets, fails readiness).
     pub shutdown: CancellationToken,
+    /// Envelope encryption of stored secrets.
+    pub keyring: Keyring,
+    /// Mail configuration and delivery.
+    pub mail: MailService,
+    /// Authentication.
+    pub auth: Auth,
     migrations_ok: AtomicBool,
 }
 
 impl AppState {
     /// Bundles the state.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one plain constructor for the shared state; called once at start-up"
+    )]
     pub fn new(
         config: Arc<Config>,
         pool: PgPool,
@@ -47,8 +60,12 @@ impl AppState {
         events: EventHub,
         instance_id: InstanceId,
         shutdown: CancellationToken,
+        keyring: Keyring,
+        mail: MailService,
     ) -> Self {
+        let auth = Auth::new(&config, metrics.clone());
         Self(Arc::new(Inner {
+            auth,
             config,
             queue: JobQueue::new(pool.clone()),
             pool,
@@ -56,6 +73,8 @@ impl AppState {
             events,
             instance_id,
             shutdown,
+            keyring,
+            mail,
             migrations_ok: AtomicBool::new(false),
         }))
     }

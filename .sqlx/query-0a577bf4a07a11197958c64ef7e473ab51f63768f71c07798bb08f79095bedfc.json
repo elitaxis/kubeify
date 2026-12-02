@@ -1,0 +1,51 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM user_passwords WHERE user_id = $1) AS \"password!\",\n                  EXISTS (SELECT 1 FROM totp_credentials\n                          WHERE user_id = $1 AND confirmed_at IS NOT NULL) AS \"totp!\",\n                  (SELECT count(*) FROM passkeys WHERE user_id = $1) AS \"passkeys!\",\n                  (SELECT count(*) FROM user_identities WHERE user_id = $1) AS \"identities!\",\n                  (SELECT count(*) FROM recovery_codes\n                   WHERE user_id = $1 AND used_at IS NULL) AS \"recovery_codes!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "password!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "totp!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "passkeys!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "identities!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "recovery_codes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0a577bf4a07a11197958c64ef7e473ab51f63768f71c07798bb08f79095bedfc"
+}

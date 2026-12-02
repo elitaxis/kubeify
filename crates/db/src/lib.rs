@@ -6,17 +6,28 @@
 //!   cancellation, progress).
 //! - [`leader`]: advisory-lock leader election for singleton work.
 //! - [`lock`]: advisory lock keys shared by the above.
+//! - [`tenancy`]: users, orgs, projects, environments, roles, memberships,
+//!   invites and instance settings.
+//! - [`auth`]: authentication: sessions, passwords, second factors,
+//!   sign-in providers, API tokens, throttling.
+//! - [`audit`]: the append-only audit log.
+//! - [`keys`]: wrapped data encryption keys; [`mail`]: mail provider row.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
 //!
 //! All queries are compile-time checked (`sqlx::query!`). Offline query data
 //! lives in the workspace `.sqlx/` directory; see `docs/migrations.md`.
 
+pub mod audit;
+pub mod auth;
 pub mod error;
+pub mod keys;
 pub mod leader;
 pub mod lock;
+pub mod mail;
 pub mod migrate;
 pub mod pool;
 pub mod queue;
+pub mod tenancy;
 #[cfg(feature = "testing")]
 pub mod testing;
 

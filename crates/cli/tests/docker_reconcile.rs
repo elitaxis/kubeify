@@ -161,6 +161,7 @@ async fn reconcile_real_stack_against_docker() {
         public_url: String::new(),
         version: "0.0.0-test".into(),
         internal_subnet: format!("10.214.{octet}.0/24"),
+        database: kubeify_cli::stack::DatabaseMode::Bundled,
     };
 
     let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))
@@ -205,6 +206,7 @@ async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
         &sans,
         None,
         time::OffsetDateTime::now_utc(),
+        &kubeify_cli::commands::install::DatabaseSetting::Bundled,
     )
     .unwrap();
     let opts = ApplyOptions {

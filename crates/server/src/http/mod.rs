@@ -63,9 +63,29 @@ const QUIET_ROUTES: &[&str] = &[
 /// Builds the complete application router.
 pub fn router(state: AppState) -> Router {
     let cfg = &state.config.server;
-    let mut api_routes = api::public_router();
+    // Authenticated routes: every successful mutation must be audited.
+    let mut auth_routes = api::auth_router();
+    if let Some(limiter) = state.auth.limiter.clone() {
+        auth_routes = auth_routes.layer(middleware::from_fn_with_state(limiter, rate_limit::layer));
+    }
+    let mut api_routes = api::public_router()
+        .merge(auth_routes)
+        .merge(api::authenticated_router().layer(middleware::from_fn(crate::audit::enforce)));
     if cfg.dev_endpoints {
         api_routes = api_routes.merge(api::dev_router());
+    }
+    // Authentication: verifies a session cookie (+ CSRF) or an API token
+    // and inserts exactly one `kubeify_core::authz::Identity` (see
+    // `crate::auth::session` and `crate::actor`).
+    api_routes = api_routes.layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::auth::session::layer,
+    ));
+    // Integration tests only (cargo feature `test-auth`, never in release
+    // builds): an `x-kubeify-test-user` header identity.
+    #[cfg(feature = "test-auth")]
+    {
+        api_routes = api_routes.layer(middleware::from_fn(crate::actor::test_identity::layer));
     }
     let limiter = cfg.rate_limit.enabled.then(|| {
         rate_limit::RateLimiter::new(

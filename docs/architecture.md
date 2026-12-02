@@ -46,8 +46,8 @@ D1–D14. Items are marked **Phase 0** (built) or **later** (planned).
 
 | Crate | Contents | I/O? |
 |---|---|---|
-| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators | none |
-| `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases | Postgres |
+| `crates/core` | typed UUIDv7 IDs, `ErrorCode` taxonomy (stable codes, HTTP status, titles), `Validator` and field validators, **`authz`** (permission catalogue, built-in/custom roles, scopes, `Actor`, the central `authorize` policy), `secret` (non-printing secret types), `registration` (sign-up policy) | none |
+| `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases; typed queries for `tenancy` (users, orgs, projects, environments, roles, memberships, invites, instance settings), `auth` (sessions, passwords, second factors, providers, identities, API tokens, throttling), `audit`, `keys` (wrapped data keys) and `mail` | Postgres |
 | `crates/proto` | gRPC definitions for enrollment and the agent control stream | none |
 | `crates/server` | the `kubeify-server` binary and library (below) | everything |
 | `crates/agent` | `kubeify-agent` | host |
@@ -66,9 +66,15 @@ Dependency direction: `server → db → core`, `server/agent → proto`;
 | `http` | axum router and the tower stack: request ID → tracing/metrics → compression → problem+json safety net → panic catcher → security headers → timeout → per-client rate limit (all `/api` traffic except health/ready, including 404s) → body limit |
 | `error` | `ApiError`: every `kubeify_core::Error` → RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`, `code`, `errors`, `request_id`); 5xx causes are logged, never returned |
 | `api` | `/api/v1` handlers, registered via `utoipa-axum` so routes and the OpenAPI document come from one declaration |
-| `jobs` | job handlers (Phase 0: `dev.demo`), wrapped for spans and metrics |
+| `auth` | authentication: the session/API-token middleware (`auth::session::layer`, the producer of `Identity`), first-admin setup, argon2id passwords, TOTP and recovery codes, passkeys (`webauthn-rs`), OAuth/OIDC providers and linking, lockout and brute-force alerts, `admin reset` (see `docs/security.md`) |
+| `actor` | the `Caller` extractor: turns the authenticated `Identity` into an `Actor` with its grants (the authentication hand-off point, below) plus request metadata for auditing |
+| `audit` | `Mutation` (a transaction that can only commit together with an audit entry), redacted diffs, secret-read and system audit helpers, and the `enforce` middleware that flags unaudited mutations |
+| `secrets` | envelope encryption: master key provider → per-owner data keys → XChaCha20-Poly1305 ciphertexts bound to owner/purpose (see `docs/security.md`) |
+| `mail` | `MailProvider` (SMTP via `lettre`, Resend via `reqwest`), templates, the `mail.send` job |
+| `tenancy` | first-owner bootstrap and invite acceptance (called by authentication), invite tokens, purges |
+| `jobs` | job handlers (`dev.demo`, `mail.send`), wrapped for spans and metrics |
 | `events` | one `LISTEN` connection per instance fanned out to WebSocket subscribers |
-| `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs) |
+| `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `server` | start-up and graceful shutdown |
 
@@ -84,7 +90,11 @@ Dependency direction: `server → db → core`, `server/agent → proto`;
    `database.run_migrations=false`; then run `kubeify-server migrate`
    separately). Concurrent instances wait; old binaries tolerate newer
    migrations (expand/contract).
-5. Start the HTTP server, the job worker, the job event listener and the
+5. Verify the keyring: every stored data key must unwrap with the
+   configured master key (or a listed previous one, in which case it is
+   re-wrapped with the current key). A wrong or missing key fails start-up
+   instead of failing on first use.
+6. Start the HTTP server, the job worker, the job event listener and the
    leader election for the `maintenance` role.
 
 On SIGTERM/SIGINT (a second signal exits immediately): readiness fails and
@@ -117,12 +127,113 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
   and every few seconds.
 - **Phase 0 job routes** (`GET /jobs/{id}`, `POST /jobs/{id}/cancel`, the
   event stream, `POST /dev/jobs/demo`) are unauthenticated and therefore only
-  mounted with `server.dev_endpoints=true`. Phase 1 adds authentication and
-  mounts the first three permanently.
+  mounted with `server.dev_endpoints=true`. Jobs carry no owner yet, so
+  they stay dev-only until job rows are scoped to an org/resource.
+- **Mail** is queued in the caller's transaction (`mail.send`, retried with
+  backoff, 8 attempts); the payload is encrypted with the instance data
+  key so single-use links never sit in `jobs` in plaintext.
 - **Agents (later, Phase 2)**: agents dial out over the mesh to the server's
   gRPC endpoint with mTLS identities from the internal CA; jobs that need a
   host are dispatched over that stream, and results/progress flow back into
   the same job rows and events.
+
+## Tenancy and authorization (Phase 1)
+
+```text
+instance ── instance admins (D4): sign-in providers, mail, registration, self-update, server pool
+   └─ org ── memberships: user × scope → role (one role per user per scope)
+        └─ project ─ environment ─ resource (app, database, service, cron, volume)
+```
+
+- **Data model** (`crates/db/migrations/20261202120000_tenancy.sql`):
+  `instance_settings` (one row: registration mode and domains, soft-delete
+  recovery window, audit retention), `users` (identity-independent fields;
+  primary email unique case-insensitively), `orgs` (a fresh install has
+  exactly one, `is_default`), `projects` and `environments` (soft delete:
+  `deleted_at` + `purge_after`; `environments.protected` is the Phase 4
+  approval flag), `roles` (5 built-in rows with fixed IDs whose permissions
+  live in code, plus per-org custom roles), `memberships` (org/project/
+  environment scope enforced by composite foreign keys), `invites` (SHA-256
+  of a single-use token). `audit_log`, `data_keys` and `mail_settings` are
+  in the two following migrations.
+- **Policy**: `kubeify_core::authz::authorize(actor, permission, target)`
+  is the only place org permissions are decided; `authorize_instance` for
+  instance permissions; `authorize_role_assignment` /
+  `authorize_role_definition` add the no-escalation and owner rules on top.
+  Targets carry their ancestry (org → project → environment → resource) so
+  grants inherit downward without I/O. See `docs/security.md` for the
+  permission list and role matrix.
+- **Visibility**: callers with no role anywhere in an org get `404` for it
+  and everything in it; members lacking a permission get `403` naming it.
+- **Audited mutations**: handlers write through `audit::Mutation`, whose
+  only commit path appends the audit entry in the same transaction.
+  `audit::enforce` (on all authenticated routes) turns a successful
+  `POST/PUT/PATCH/DELETE` that recorded nothing into a `500` in debug
+  builds (an error log in release).
+- **Soft delete**: projects and environments are restorable until
+  `purge_after` (instance setting, default 7 days); the maintenance leader
+  hard-deletes them afterwards and records a `system` audit entry.
+
+### Actor hand-off: how authentication plugs in
+
+Authentication and authorization meet at one contract:
+
+1. `kubeify_server::auth::session::layer`, layered on every `/api` route
+   in `crate::http::router`, verifies the credential (session cookie +
+   CSRF token for writes, or `Authorization: Bearer kbt_...`) and, on
+   success, inserts exactly one `kubeify_core::authz::Identity` into the
+   request extensions:
+   `Identity::User { user_id }` for a session, or
+   `Identity::ApiToken { token_id, user_id, scopes }` for a token
+   (`scopes: TokenScopes` restricts the token to a subset of org and
+   instance permissions; it can never exceed its user). On failure it
+   inserts nothing (and may reject outright, e.g. for a revoked session).
+2. Handlers take `actor::Caller`. Its extractor answers `401
+   unauthenticated` when no `Identity` is present, or when the user is
+   unknown, soft-deleted or `disabled`; otherwise it loads the
+   instance-admin flag and all role grants and builds the `Actor`. The auth
+   layer never loads grants or decides permissions.
+3. First-admin setup calls `kubeify_server::tenancy::bootstrap_first_owner`
+   in the same transaction that creates the first user (creates the default
+   org, makes the user Owner and instance admin, audits it; refuses if any
+   org exists). Invite acceptance calls `tenancy::accept_invite` (pending,
+   unexpired, addressed to the user's email; creates the membership and
+   audits it). Sign-up checks `kubeify_core::registration::RegistrationPolicy`
+   built from `instance_settings`.
+4. Flows without a `Caller` (setup, sign-in, sign-up) audit with
+   `audit::record(conn, principal, label, meta, entry)`; a mutating route
+   that deliberately records nothing returns the `audit::AuditExempt`
+   response extension.
+5. Before disabling or deleting a user, check
+   `kubeify_db::tenancy::orgs_where_sole_owner` (an org must keep an owner).
+
+Account-security routes additionally take `auth::session::SessionCaller`
+(a `Caller` that came through a browser session, not an API token).
+Integration tests can also enable the cargo feature `test-auth` (only
+through `kubeify-server`'s own dev-dependency), which accepts an
+`x-kubeify-test-user: <user id>` header; `src/lib.rs` refuses to compile
+that feature into an optimized build. `tests/auth.rs` exercises the real
+credentials end to end.
+
+### Authentication data (`20261202130000_authentication.sql`)
+
+```text
+users ─┬─ user_passwords      argon2id PHC string
+       ├─ sessions            SHA-256 of the cookie token, idle + absolute expiry, methods, IP, UA
+       ├─ totp_credentials    encrypted secret, last accepted step (replay protection)
+       ├─ recovery_codes      SHA-256, single use
+       ├─ passkeys            WebAuthn credential (public key, counter), name, last use
+       ├─ user_identities ── auth_providers (kind, slug, client ID, encrypted secret, settings)
+       ├─ api_tokens          SHA-256, prefix, scopes, expiry, last use
+       └─ user_tokens         SHA-256 of emailed single-use tokens (verify, reset)
+auth_challenges   pending ceremonies by token hash: mfa, passkey_login/register, oauth (PKCE, nonce, binding)
+auth_throttle     failure counters / locks per account hash and client network
+auth_settings     password / passkeys enabled, mandatory 2FA (one row)
+memberships.managed_by_provider   org memberships maintained by an OIDC group mapping
+```
+
+Ceremony state lives in Postgres, not in process memory, so any instance
+can finish a flow another one started.
 
 ## High availability and leader election
 
@@ -200,7 +311,7 @@ Per D7–D9 and spec §1:
 
 | Area | Phase 0 | Later |
 |---|---|---|
-| Server | config, logging, tracing, metrics, problem+json, health/ready/version, OpenAPI, job queue end to end, leader-elected maintenance, graceful shutdown | auth, RBAC, audit (1); agents, CA, mesh (2); deployments (3+) |
-| Auth | none: job routes are dev-only | sessions, passkeys, TOTP, OIDC, API tokens, auth rate limits (1) |
+| Server | config, logging, tracing, metrics, problem+json, health/ready/version, OpenAPI, job queue end to end, leader-elected maintenance, graceful shutdown; **Phase 1:** tenancy, RBAC, audit log, secrets encryption, mail | agents, CA, mesh (2); deployments (3+) |
+| Auth | **Phase 1:** setup, sessions + CSRF, passwords, TOTP, passkeys, OAuth/OIDC, API tokens, lockout, admin reset; authorization | full security review (10) |
 | Agents | gRPC definitions only | enrollment, mTLS stream, job dispatch (2) |
 | HA | multiple instances, advisory-lock leaders | rolling self-update with rollback (8) |

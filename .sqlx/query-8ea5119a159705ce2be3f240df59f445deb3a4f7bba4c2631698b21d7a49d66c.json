@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO auth_providers (id, kind, slug, name, enabled, client_id, client_secret,\n                                       settings, updated_by)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n           ON CONFLICT (id) DO UPDATE SET slug = EXCLUDED.slug, name = EXCLUDED.name,\n               enabled = EXCLUDED.enabled, client_id = EXCLUDED.client_id,\n               client_secret = EXCLUDED.client_secret, settings = EXCLUDED.settings,\n               updated_at = now(), updated_by = EXCLUDED.updated_by",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Bytea",
+        "Jsonb",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8ea5119a159705ce2be3f240df59f445deb3a4f7bba4c2631698b21d7a49d66c"
+}

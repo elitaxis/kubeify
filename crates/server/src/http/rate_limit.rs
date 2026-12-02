@@ -62,7 +62,30 @@ impl RateLimiter {
         trusted: Vec<IpNet>,
         metrics: Arc<Metrics>,
     ) -> Self {
-        let quota = Quota::per_second(per_second).allow_burst(burst);
+        Self::with_quota(
+            Quota::per_second(per_second).allow_burst(burst),
+            trusted,
+            metrics,
+        )
+    }
+
+    /// `per_minute` sustained, `burst` maximum, per client IP (the
+    /// stricter limit on authentication routes).
+    #[must_use]
+    pub fn per_minute(
+        per_minute: NonZeroU32,
+        burst: NonZeroU32,
+        trusted: Vec<IpNet>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self::with_quota(
+            Quota::per_minute(per_minute).allow_burst(burst),
+            trusted,
+            metrics,
+        )
+    }
+
+    fn with_quota(quota: Quota, trusted: Vec<IpNet>, metrics: Arc<Metrics>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 limiter: DefaultKeyedRateLimiter::keyed(quota),

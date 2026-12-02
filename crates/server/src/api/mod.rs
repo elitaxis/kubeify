@@ -6,7 +6,17 @@
 //! `openapi/openapi.json` (a test fails when that file is stale) and served
 //! at `GET /api/v1/openapi.json`.
 
+pub mod account;
+pub mod audit;
+pub mod auth;
+pub mod auth_admin;
+pub mod common;
+pub mod instance;
 pub mod jobs;
+pub mod me;
+pub mod members;
+pub mod orgs;
+pub mod projects;
 pub mod system;
 
 use std::sync::OnceLock;
@@ -28,13 +38,29 @@ use crate::state::AppState;
             Errors are RFC 9457 `application/problem+json` documents with a stable `code` \
             (see the `ErrorCode` schema), optional per-field `errors`, and the request's \
             `request_id` (also returned in the `x-request-id` header).\n\n\
-            **Phase 0:** there is no authentication yet. Endpoints tagged `jobs` and `dev` are \
-            unauthenticated and are only served when `server.dev_endpoints` is enabled; \
-            Phase 1 puts them behind authentication.",
+            Authentication: a browser session (`__Host-kubeify_session` cookie; unsafe \
+            requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token \
+            (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, \
+            sign-in, sign-up, recovery).\n\n\
+            Endpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit` and \
+            `instance` require an authenticated caller (`401 unauthenticated` otherwise); every \
+            permission check goes through one policy function and fails with \
+            `403 permission_denied` naming the missing permission, or `404` when the caller \
+            may not know the object exists. Every mutation is recorded in the audit log.\n\n\
+            Endpoints tagged `jobs` and `dev` are unauthenticated and only served when \
+            `server.dev_endpoints` is enabled.",
         license(name = "MIT", identifier = "MIT"),
     ),
     tags(
         (name = "system", description = "Health, readiness, version and API metadata."),
+        (name = "auth", description = "First-admin setup, sign-in (password, second factor, passkeys, OAuth/OIDC), sign-up, email verification, password reset, the current session."),
+        (name = "account", description = "The signed-in user's profile, password, two-factor, passkeys, linked identities, sessions and API tokens."),
+        (name = "me", description = "The caller's effective permissions and the permission catalogue."),
+        (name = "orgs", description = "Organizations."),
+        (name = "projects", description = "Projects and environments (soft delete with a recovery window)."),
+        (name = "members", description = "Role assignments, custom roles and invites."),
+        (name = "audit", description = "The append-only audit log: filtered listing and export."),
+        (name = "instance", description = "Instance administration (instance admins): settings, mail, encryption keys."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -54,6 +80,109 @@ fn public_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(system::openapi_json))
 }
 
+/// Sign-in, sign-up, setup and recovery: behind the stricter auth limit.
+fn auth_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(auth::setup_status, auth::complete_setup))
+        .routes(routes!(auth::login))
+        .routes(routes!(auth::login_mfa))
+        .routes(routes!(auth::login_mfa_passkey))
+        .routes(routes!(auth::passkey_options))
+        .routes(routes!(auth::passkey_verify))
+        .routes(routes!(auth::signup))
+        .routes(routes!(auth::verify_email))
+        .routes(routes!(auth::resend_verification))
+        .routes(routes!(auth::forgot_password))
+        .routes(routes!(auth::reset_password))
+        .routes(routes!(auth::oauth_start))
+        .routes(routes!(auth::oauth_callback))
+}
+
+/// Public session routes (not under the stricter limit).
+fn session_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(auth::get_session))
+        .routes(routes!(auth::logout))
+        .routes(routes!(auth::sign_in_options))
+}
+
+fn authenticated_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(account::get_account, account::update_account))
+        .routes(routes!(account::send_my_verification))
+        .routes(routes!(account::change_password))
+        .routes(routes!(account::start_totp, account::disable_totp))
+        .routes(routes!(account::confirm_totp))
+        .routes(routes!(account::regenerate_recovery_codes))
+        .routes(routes!(account::list_passkeys, account::register_passkey))
+        .routes(routes!(account::passkey_registration_options))
+        .routes(routes!(account::rename_passkey, account::delete_passkey))
+        .routes(routes!(account::list_identities))
+        .routes(routes!(account::unlink_identity))
+        .routes(routes!(account::list_sessions))
+        .routes(routes!(account::revoke_session))
+        .routes(routes!(account::revoke_all_sessions))
+        .routes(routes!(account::list_tokens, account::create_token))
+        .routes(routes!(account::revoke_token))
+        .routes(routes!(account::accept_invite))
+        .routes(routes!(
+            auth_admin::get_auth_settings,
+            auth_admin::update_auth_settings
+        ))
+        .routes(routes!(
+            auth_admin::list_providers,
+            auth_admin::create_provider
+        ))
+        .routes(routes!(
+            auth_admin::get_provider,
+            auth_admin::update_provider,
+            auth_admin::delete_provider
+        ))
+        .routes(routes!(me::my_permissions))
+        .routes(routes!(me::permission_catalog))
+        .routes(routes!(orgs::list_orgs, orgs::create_org))
+        .routes(routes!(orgs::get_org, orgs::update_org, orgs::delete_org))
+        .routes(routes!(projects::list_projects, projects::create_project))
+        .routes(routes!(
+            projects::get_project,
+            projects::update_project,
+            projects::delete_project
+        ))
+        .routes(routes!(projects::restore_project))
+        .routes(routes!(
+            projects::list_environments,
+            projects::create_environment
+        ))
+        .routes(routes!(
+            projects::get_environment,
+            projects::update_environment,
+            projects::delete_environment
+        ))
+        .routes(routes!(projects::restore_environment))
+        .routes(routes!(members::list_members, members::add_member))
+        .routes(routes!(members::change_member_role, members::remove_member))
+        .routes(routes!(members::list_roles, members::create_role))
+        .routes(routes!(
+            members::get_role,
+            members::update_role,
+            members::delete_role
+        ))
+        .routes(routes!(members::list_invites, members::create_invite))
+        .routes(routes!(members::revoke_invite))
+        .routes(routes!(audit::list_org_audit))
+        .routes(routes!(audit::export_org_audit))
+        .routes(routes!(audit::list_instance_audit))
+        .routes(routes!(audit::export_instance_audit))
+        .routes(routes!(instance::get_settings, instance::update_settings))
+        .routes(routes!(
+            instance::get_mail,
+            instance::put_mail,
+            instance::delete_mail
+        ))
+        .routes(routes!(instance::test_mail))
+        .routes(routes!(instance::rotate_keys))
+}
+
 fn dev_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
@@ -67,9 +196,21 @@ pub fn system_router() -> Router<AppState> {
     system_routes().split_for_parts().0
 }
 
-/// Always-on API routes.
+/// Always-on API routes (including the public session routes).
 pub fn public_router() -> Router<AppState> {
-    public_routes().split_for_parts().0
+    public_routes().merge(session_routes()).split_for_parts().0
+}
+
+/// Unauthenticated sign-in, sign-up, setup and recovery routes (the
+/// router puts the stricter authentication rate limit on them).
+pub fn auth_router() -> Router<AppState> {
+    auth_routes().split_for_parts().0
+}
+
+/// Routes that need an authenticated [`crate::actor::Caller`] (they extract
+/// it themselves and answer `401` without one).
+pub fn authenticated_router() -> Router<AppState> {
+    authenticated_routes().split_for_parts().0
 }
 
 /// Routes served only with `server.dev_endpoints` (unauthenticated in Phase 0).
@@ -83,6 +224,9 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(system_routes())
         .merge(public_routes())
+        .merge(session_routes())
+        .merge(auth_routes())
+        .merge(authenticated_routes())
         .merge(dev_routes())
         .into_openapi()
 }
@@ -142,6 +286,65 @@ mod tests {
             "/api/v1/jobs/{id}/cancel",
             "/api/v1/jobs/{id}/events",
             "/api/v1/dev/jobs/demo",
+            "/api/v1/me/permissions",
+            "/api/v1/permissions",
+            "/api/v1/orgs",
+            "/api/v1/orgs/{org_id}",
+            "/api/v1/orgs/{org_id}/projects",
+            "/api/v1/projects/{project_id}",
+            "/api/v1/projects/{project_id}/restore",
+            "/api/v1/projects/{project_id}/environments",
+            "/api/v1/environments/{environment_id}",
+            "/api/v1/environments/{environment_id}/restore",
+            "/api/v1/orgs/{org_id}/members",
+            "/api/v1/memberships/{membership_id}",
+            "/api/v1/orgs/{org_id}/roles",
+            "/api/v1/roles/{role_id}",
+            "/api/v1/orgs/{org_id}/invites",
+            "/api/v1/invites/{invite_id}",
+            "/api/v1/orgs/{org_id}/audit",
+            "/api/v1/orgs/{org_id}/audit/export",
+            "/api/v1/instance/audit",
+            "/api/v1/instance/audit/export",
+            "/api/v1/instance/settings",
+            "/api/v1/instance/mail",
+            "/api/v1/instance/mail/test",
+            "/api/v1/instance/keys/rotate",
+            "/api/v1/setup",
+            "/api/v1/auth/session",
+            "/api/v1/auth/providers",
+            "/api/v1/auth/login",
+            "/api/v1/auth/login/mfa",
+            "/api/v1/auth/login/mfa/passkey",
+            "/api/v1/auth/passkey/options",
+            "/api/v1/auth/passkey/verify",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/signup",
+            "/api/v1/auth/email/verify",
+            "/api/v1/auth/email/resend",
+            "/api/v1/auth/password/forgot",
+            "/api/v1/auth/password/reset",
+            "/api/v1/auth/oauth/{slug}/start",
+            "/api/v1/auth/oauth/{slug}/callback",
+            "/api/v1/me",
+            "/api/v1/me/password",
+            "/api/v1/me/totp",
+            "/api/v1/me/totp/confirm",
+            "/api/v1/me/recovery-codes",
+            "/api/v1/me/passkeys",
+            "/api/v1/me/passkeys/options",
+            "/api/v1/me/passkeys/{passkey_id}",
+            "/api/v1/me/identities",
+            "/api/v1/me/identities/{identity_id}",
+            "/api/v1/me/sessions",
+            "/api/v1/me/sessions/{session_id}",
+            "/api/v1/me/sessions/revoke-all",
+            "/api/v1/me/tokens",
+            "/api/v1/me/tokens/{token_id}",
+            "/api/v1/me/invites/accept",
+            "/api/v1/instance/auth",
+            "/api/v1/instance/auth/providers",
+            "/api/v1/instance/auth/providers/{provider_id}",
         ] {
             assert!(spec["paths"].get(p).is_some(), "missing {p}");
         }

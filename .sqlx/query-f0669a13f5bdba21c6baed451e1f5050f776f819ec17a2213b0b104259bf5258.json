@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE auth_settings SET password_enabled = $1, passkeys_enabled = $2,\n               require_two_factor = $3, updated_at = now(), updated_by = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Bool",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0669a13f5bdba21c6baed451e1f5050f776f819ec17a2213b0b104259bf5258"
+}

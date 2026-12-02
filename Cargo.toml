@@ -74,6 +74,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fm
 
 # Types
 uuid = { version = "1.29", features = ["v7", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
 rand = "0.10"
 
 # gRPC / protobuf
@@ -118,6 +119,21 @@ rustix = { version = "1.1.6", features = ["process", "fs"] }
 time = { version = "0.3.55", features = ["std", "serde", "formatting", "parsing"] }
 getrandom = "0.3.4"
 
+# Secrets encryption and mail (crates/server)
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+base64 = "0.22.1"
+# Authentication (crates/server)
+argon2 = { version = "0.5.3", features = ["std"] }
+hmac = "0.13.0"
+sha1 = "0.11.0"
+webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+oauth2 = { version = "5.0.0", default-features = false }
+openidconnect = { version = "4.1.0", default-features = false }
+url = "2.5"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+serde_cbor_2 = "0.13.0"
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "hostname", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+
 [workspace.lints.cargo]
 # Shared versions for crates later phases will add (axum, tonic in server/agent, ...)
 # are declared up front so every crate pins the same versions.
@@ -157,3 +173,10 @@ incremental = false
 [profile.ci]
 inherits = "dev"
 debug = "line-tables-only"
+
+# Password hashing is deliberately expensive; optimize it in debug builds
+# too so tests and local development don't crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

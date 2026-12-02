@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 use crate::host::{self, FileWriter};
+use crate::preflight::{Mesh, Mode};
 use crate::stack::Layout;
 use crate::tls::CertInfo;
 
@@ -29,6 +30,21 @@ pub enum Status {
     Installed,
     /// Last run failed.
     Failed,
+}
+
+/// Which database the install uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DatabaseState {
+    /// The bundled Postgres container.
+    #[default]
+    Bundled,
+    /// An external server; the URL itself lives in the server secrets
+    /// directory, only a redacted form is recorded here.
+    External {
+        /// URL without its password.
+        redacted_url: String,
+    },
 }
 
 /// Contents of `install.json`.
@@ -75,6 +91,39 @@ pub struct InstallState {
     pub tls: Option<CertInfo>,
     /// Major version of the bundled Postgres data directory.
     pub postgres_major: u64,
+    /// Runtime mode (`--mode`).
+    #[serde(default)]
+    pub mode: Mode,
+    /// Mesh provider (`--mesh`).
+    #[serde(default)]
+    pub mesh: Mesh,
+    /// Panel domain for later (`--domain`, D8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_domain: Option<String>,
+    /// Database.
+    #[serde(default)]
+    pub database: DatabaseState,
+    /// Kubeconfig of an imported cluster (`--kubeconfig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<std::path::PathBuf>,
+    /// When the secrets master key was created (absent for installs from
+    /// before it existed).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub master_key_created_at: Option<OffsetDateTime>,
+    /// When the current setup token was issued.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub setup_token_issued_at: Option<OffsetDateTime>,
+    /// Prerequisites the installer installed (never removed by uninstall).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites_installed: Vec<String>,
     /// First install time.
     #[serde(with = "time::serde::rfc3339")]
     pub installed_at: OffsetDateTime,
@@ -139,6 +188,16 @@ mod tests {
             dashboard_url: "https://203.0.113.7:8443".into(),
             tls: None,
             postgres_major: 16,
+            mode: Mode::K8s,
+            mesh: Mesh::Tailscale,
+            panel_domain: Some("panel.example".into()),
+            database: DatabaseState::External {
+                redacted_url: "postgres://k:***@db/k".into(),
+            },
+            kubeconfig: None,
+            master_key_created_at: Some(now),
+            setup_token_issued_at: None,
+            prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,
             updated_at: now,
         };
@@ -149,6 +208,24 @@ mod tests {
         assert_eq!(load(&layout).unwrap(), Some(s));
         std::fs::write(layout.state_file(), b"{").unwrap();
         assert!(load(&layout).is_err());
+    }
+
+    #[test]
+    fn phase0_state_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        std::fs::write(
+            layout.state_file(),
+            r#"{"schema":1,"status":"installed","version":"0.1.0","prefix":"kubeify","port":8443,
+            "bind":"0.0.0.0","host":"h","download_url":"https://x","dashboard_url":"https://h:8443",
+            "tls":null,"postgres_major":16,"installed_at":"2026-12-01T00:00:00Z",
+            "updated_at":"2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let s = load(&layout).unwrap().unwrap();
+        assert_eq!(s.mode, Mode::Docker);
+        assert_eq!(s.database, DatabaseState::Bundled);
+        assert_eq!(s.master_key_created_at, None);
     }
 
     #[test]

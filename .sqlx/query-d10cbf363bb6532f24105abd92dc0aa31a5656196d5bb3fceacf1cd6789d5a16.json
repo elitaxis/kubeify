@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_identities SET last_login_at = now(), email = $2, email_verified = $3\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d10cbf363bb6532f24105abd92dc0aa31a5656196d5bb3fceacf1cd6789d5a16"
+}
