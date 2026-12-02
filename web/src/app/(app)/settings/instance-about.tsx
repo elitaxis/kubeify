@@ -47,7 +47,7 @@ export function InstanceAbout() {
               setAttempt((n) => n + 1)
             }}
           >
-            Try Again
+            Try again
           </Button>
         }
       >

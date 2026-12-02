@@ -1,7 +1,9 @@
 "use client"
 
 import { createVirtualizer } from "@ui-sdk/core"
-import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react"
+import { ArrowDown, ArrowUp, ChevronRight } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Skeleton } from "./skeleton"
 import styles from "./data-table.module.css"
@@ -15,6 +17,8 @@ export interface Column<T> {
   mono?: boolean
   muted?: boolean
   width?: string
+  // Dropped below 900px so the name and status always fit a phone.
+  hideOnNarrow?: boolean
 }
 
 type SortDirection = "ascending" | "descending"
@@ -31,19 +35,45 @@ export interface DataTableProps<T> {
   virtualize?: boolean | "auto"
   height?: string
   footer?: ReactNode
+  dense?: boolean
+  // Makes each row open a page: the first cell becomes a link that covers the row.
+  rowHref?: (row: T) => Route | undefined
 }
 
-const ROW_HEIGHT = 40
+// A name with a quieter line under it, like an image or a repository.
+export function StackedCell({
+  primary,
+  secondary,
+  mono = false,
+  hideSecondaryOnNarrow = false,
+}: {
+  primary: ReactNode
+  secondary?: ReactNode
+  mono?: boolean
+  hideSecondaryOnNarrow?: boolean
+}) {
+  return (
+    <span className={styles.stacked}>
+      <span className={styles.primary}>{primary}</span>
+      {secondary ? (
+        <span className={[styles.secondary, mono ? "mono" : undefined, hideSecondaryOnNarrow ? "hide-narrow" : undefined].filter(Boolean).join(" ")}>{secondary}</span>
+      ) : null}
+    </span>
+  )
+}
+
+const ROW_HEIGHT = 45
+const DENSE_ROW_HEIGHT = 37
 const noopSubscribe = () => () => {}
 const emptyItems: readonly never[] = []
 
 // The virtualizer reads rows lazily; the source is updated after each sort, outside render.
-function tableVirtualizer<T>(rowKey: (row: T) => string) {
+function tableVirtualizer<T>(rowKey: (row: T) => string, rowHeight: number) {
   let rows: readonly T[] = []
   const source = { set: (next: readonly T[]) => void (rows = next) }
   const virtual = createVirtualizer({
     count: () => rows.length,
-    estimate: () => ROW_HEIGHT,
+    estimate: () => rowHeight,
     key: (index) => {
       const row = rows[index]
       return row === undefined ? String(index) : rowKey(row)
@@ -64,6 +94,8 @@ export function DataTable<T>({
   virtualize = "auto",
   height,
   footer,
+  dense = false,
+  rowHref,
 }: DataTableProps<T>) {
   const [sort, setSort] = useState(defaultSort)
   const sorted = useMemo(() => {
@@ -80,7 +112,7 @@ export function DataTable<T>({
 
   const isVirtual = virtualize === true || (virtualize === "auto" && sorted.length > 50)
   const scroller = useRef<HTMLDivElement>(null)
-  const [{ virtual, source }] = useState(() => tableVirtualizer<T>(rowKey))
+  const [{ virtual, source }] = useState(() => tableVirtualizer<T>(rowKey, dense ? DENSE_ROW_HEIGHT : ROW_HEIGHT))
 
   useEffect(() => {
     if (!isVirtual || !scroller.current) return
@@ -118,10 +150,20 @@ export function DataTable<T>({
   const bottomSpace = isVirtual && last ? Math.max(0, virtual.size() - (last.start + last.size)) : 0
   const style = height ? ({ "--table-height": height } as CSSProperties) : undefined
 
+  const columnCount = columns.length + (rowHref ? 1 : 0)
+
   return (
-    <div>
-      <div ref={scroller} className={styles.wrap} data-virtual={isVirtual || undefined} style={style} tabIndex={isVirtual ? 0 : undefined} role={isVirtual ? "region" : undefined} aria-label={isVirtual ? label : undefined}>
-        <table className={styles.table} aria-busy={loading || undefined} aria-rowcount={isVirtual ? sorted.length + 1 : undefined}>
+    <div className={styles.root}>
+      <div
+        ref={scroller}
+        className={styles.wrap}
+        data-virtual={isVirtual || undefined}
+        style={style}
+        tabIndex={isVirtual ? 0 : undefined}
+        role={isVirtual ? "region" : undefined}
+        aria-label={isVirtual ? label : undefined}
+      >
+        <table className={styles.table} data-dense={dense || undefined} aria-busy={loading || undefined} aria-rowcount={isVirtual ? sorted.length + 1 : undefined}>
           <caption className={styles.caption}>{label}</caption>
           <thead>
             <tr aria-rowindex={isVirtual ? 1 : undefined}>
@@ -133,17 +175,14 @@ export function DataTable<T>({
                     scope="col"
                     className={styles.th}
                     data-align={column.align}
+                    data-optional={column.hideOnNarrow || undefined}
                     style={column.width ? { width: column.width } : undefined}
                     aria-sort={active ? sort.direction : undefined}
                   >
                     {column.sortValue ? (
-                      <button type="button" className={styles.sort} onClick={() => toggleSort(column.key)}>
+                      <button type="button" className={styles.sort} data-active={active || undefined} onClick={() => toggleSort(column.key)}>
                         {column.header}
-                        {active ? (
-                          sort.direction === "ascending" ? <ArrowUp aria-hidden="true" /> : <ArrowDown aria-hidden="true" />
-                        ) : (
-                          <ArrowUpDown aria-hidden="true" />
-                        )}
+                        {active && sort.direction === "descending" ? <ArrowDown aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
                       </button>
                     ) : (
                       column.header
@@ -151,6 +190,11 @@ export function DataTable<T>({
                   </th>
                 )
               })}
+              {rowHref ? (
+                <th scope="col" className={`${styles.th} ${styles.chevron}`} data-optional="">
+                  <span className="visually-hidden">Open</span>
+                </th>
+              ) : null}
             </tr>
           </thead>
           <tbody>
@@ -158,15 +202,16 @@ export function DataTable<T>({
               Array.from({ length: 4 }, (_, index) => (
                 <tr key={`loading-${index}`} className={styles.row}>
                   {columns.map((column) => (
-                    <td key={column.key} className={styles.td}>
+                    <td key={column.key} className={styles.td} data-optional={column.hideOnNarrow || undefined}>
                       <Skeleton width={index % 2 ? "60%" : "80%"} />
                     </td>
                   ))}
+                  {rowHref ? <td className={styles.td} data-optional="" /> : null}
                 </tr>
               ))
             ) : sorted.length === 0 ? (
               <tr>
-                <td colSpan={columns.length} className={styles.emptyCell}>
+                <td colSpan={columnCount} className={styles.emptyCell}>
                   {empty ?? "Nothing here yet."}
                 </td>
               </tr>
@@ -174,32 +219,47 @@ export function DataTable<T>({
               <>
                 {topSpace > 0 ? (
                   <tr className={styles.spacer} aria-hidden="true">
-                    <td colSpan={columns.length} style={{ height: topSpace }} />
+                    <td colSpan={columnCount} style={{ height: topSpace }} />
                   </tr>
                 ) : null}
-                {visible.map(({ row, index }) => (
-                  <tr key={rowKey(row)} className={styles.row} aria-rowindex={isVirtual ? index + 2 : undefined}>
-                    {columns.map((column, columnIndex) => {
-                      const Cell = columnIndex === 0 ? "th" : "td"
-                      return (
-                        <Cell
-                          key={column.key}
-                          scope={columnIndex === 0 ? "row" : undefined}
-                          className={styles.td}
-                          data-align={column.align}
-                          data-mono={column.mono || undefined}
-                          data-muted={column.muted || undefined}
-                          style={columnIndex === 0 ? { fontWeight: "inherit", textAlign: "start" } : undefined}
-                        >
-                          <span className={styles.cell}>{column.cell(row)}</span>
-                        </Cell>
-                      )
-                    })}
-                  </tr>
-                ))}
+                {visible.map(({ row, index }) => {
+                  const href = rowHref?.(row)
+                  return (
+                    <tr key={rowKey(row)} className={styles.row} data-linked={href ? "" : undefined} aria-rowindex={isVirtual ? index + 2 : undefined}>
+                      {columns.map((column, columnIndex) => {
+                        const Cell = columnIndex === 0 ? "th" : "td"
+                        const content = column.cell(row)
+                        return (
+                          <Cell
+                            key={column.key}
+                            scope={columnIndex === 0 ? "row" : undefined}
+                            className={columnIndex === 0 ? `${styles.td} ${styles.rowHeader}` : styles.td}
+                            data-align={column.align}
+                            data-mono={column.mono || undefined}
+                            data-muted={column.muted || undefined}
+                            data-optional={column.hideOnNarrow || undefined}
+                          >
+                            {columnIndex === 0 && href ? (
+                              <Link href={href} className={styles.rowLink}>
+                                {content}
+                              </Link>
+                            ) : (
+                              content
+                            )}
+                          </Cell>
+                        )
+                      })}
+                      {rowHref ? (
+                        <td className={`${styles.td} ${styles.chevron}`} data-optional="">
+                          {href ? <ChevronRight aria-hidden="true" /> : null}
+                        </td>
+                      ) : null}
+                    </tr>
+                  )
+                })}
                 {bottomSpace > 0 ? (
                   <tr className={styles.spacer} aria-hidden="true">
-                    <td colSpan={columns.length} style={{ height: bottomSpace }} />
+                    <td colSpan={columnCount} style={{ height: bottomSpace }} />
                   </tr>
                 ) : null}
               </>

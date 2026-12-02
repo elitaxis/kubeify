@@ -1,5 +1,5 @@
 import type { Route } from "next"
-import { DatabaseBackup, FolderKanban, Server, Settings, type LucideIcon } from "lucide-react"
+import { Archive, PanelsTopLeft, Server, SlidersHorizontal, type LucideIcon } from "lucide-react"
 
 export interface NavItem {
   href: Route
@@ -9,18 +9,20 @@ export interface NavItem {
 }
 
 export const navItems: readonly NavItem[] = [
-  { href: "/projects", label: "Projects", icon: FolderKanban, keywords: ["apps", "environments", "deploy"] },
+  { href: "/projects", label: "Projects", icon: PanelsTopLeft, keywords: ["apps", "environments", "deploy"] },
   { href: "/servers", label: "Servers", icon: Server, keywords: ["nodes", "hosts", "machines", "cluster"] },
-  { href: "/backups", label: "Backups", icon: DatabaseBackup, keywords: ["restore", "snapshots", "destinations"] },
-  { href: "/settings", label: "Settings", icon: Settings, keywords: ["preferences", "appearance", "instance"] },
+  { href: "/backups", label: "Backups", icon: Archive, keywords: ["restore", "snapshots", "destinations"] },
+  { href: "/settings", label: "Settings", icon: SlidersHorizontal, keywords: ["preferences", "appearance", "instance"] },
 ]
 
-// Gallery screen mocks stand in for pages inside these sections, so the rail marks them the same way.
+// Gallery screen mocks stand in for pages inside these sections, so the sidebar marks them the same way.
 const galleryAliases: Record<string, string> = {
-  "/_gallery/screens/server": "/servers",
+  "/_gallery/screens/projects": "/projects",
   "/_gallery/screens/project": "/projects",
   "/_gallery/screens/app": "/projects",
   "/_gallery/screens/deploy-log": "/projects",
+  "/_gallery/screens/servers": "/servers",
+  "/_gallery/screens/server": "/servers",
 }
 
 export function isCurrentPath(pathname: string, href: string): boolean {

@@ -40,7 +40,7 @@ for (const theme of ["light", "dark"] as const) {
     test("the type-the-name confirm dialog has no axe violations", async ({ page }) => {
       await page.goto("/_gallery")
       await hydrated(page)
-      await page.getByRole("button", { name: "Delete Database" }).click()
+      await page.getByRole("button", { name: "Delete database" }).click()
       await expect(page.getByRole("alertdialog")).toBeVisible()
       await page.waitForTimeout(300)
       await expectNoViolations(page)

@@ -46,7 +46,7 @@ export interface DiffViewProps {
   after: string
 }
 
-// Config before and after, one column, with what changed tinted and marked by sign.
+// Config before and after, one column; changed lines are marked by sign and a faint tint.
 export function DiffView({ label, before, after }: DiffViewProps) {
   const lines = diffLines(before, after)
   const added = lines.filter((line) => line.kind === "add").length
@@ -85,5 +85,53 @@ export function DiffView({ label, before, after }: DiffViewProps) {
         ))}
       </ol>
     </figure>
+  )
+}
+
+export interface VariableChange {
+  key: string
+  from?: string
+  to?: string
+}
+
+// Variable edits as key, old → new. Added and removed keys say so in words.
+export function ChangeList({ label, changes }: { label: string; changes: readonly VariableChange[] }) {
+  return (
+    <table className={styles.changes} aria-label={label}>
+      <tbody>
+        {changes.map((change) => (
+          <tr key={change.key}>
+            <th scope="row" className={styles.changeKey} translate="no">
+              {change.key}
+            </th>
+            <td className={styles.changeValue} translate="no">
+              {change.from !== undefined ? (
+                <>
+                  <del className={styles.from}>
+                    <span className="visually-hidden">from </span>
+                    {change.from}
+                  </del>
+                  {change.to !== undefined ? (
+                    <span className={styles.arrow} aria-hidden="true">
+                      →
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <span className={styles.added}>added </span>
+              )}
+              {change.to !== undefined ? (
+                <ins className={styles.to}>
+                  <span className="visually-hidden">to </span>
+                  {change.to}
+                </ins>
+              ) : (
+                <span className={styles.added}> removed</span>
+              )}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   )
 }

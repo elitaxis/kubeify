@@ -2,7 +2,7 @@ import { createColorScheme, createLocalStorage, preferencesScript } from "@ui-sd
 
 export const THEME_STORAGE_KEY = "kubeify-color-scheme"
 
-export const themeColors = { light: "#f5f6f1", dark: "#111613" } as const
+export const themeColors = { light: "#fcfcfb", dark: "#0f0f0e" } as const
 
 export const colorScheme = createColorScheme({
   global: true,

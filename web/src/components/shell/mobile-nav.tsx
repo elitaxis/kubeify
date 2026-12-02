@@ -1,44 +1,45 @@
 "use client"
 
-import {
-  Drawer,
-  DrawerBackdrop,
-  DrawerClose,
-  DrawerContent,
-  DrawerTitle,
-  DrawerTrigger,
-} from "@ui-sdk/react/drawer"
+import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerTitle, DrawerTrigger } from "@ui-sdk/react/drawer"
 import { Menu, X } from "lucide-react"
 import { useState } from "react"
 import { buttonClass } from "@/components/ui/button"
 import { ApiStatus } from "./api-status"
-import { Brand } from "./brand"
+import { Brand, BrandMark } from "./brand"
 import { SidebarNav } from "./sidebar-nav"
 import { UserArea } from "./user-area"
+import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
-const iconButton = buttonClass({ variant: "ghost", iconOnly: true })
+const iconButton = buttonClass({ variant: "ghost", size: "lg", iconOnly: true })
 
-export function MobileNav() {
+export function MobileNav({ workspace }: { workspace?: Workspace }) {
   const [open, setOpen] = useState(false)
   return (
     <Drawer side="start" open={open} onOpenChange={setOpen}>
-      <DrawerTrigger className={`${iconButton} ${styles.menuTrigger}`} aria-label="Open navigation">
+      <DrawerTrigger className={iconButton} aria-label="Open navigation">
         <Menu aria-hidden="true" />
       </DrawerTrigger>
       <DrawerBackdrop className={styles.drawerBackdrop} />
       <DrawerContent className={styles.drawer}>
         <div className={styles.drawerHeader}>
           <DrawerTitle className="visually-hidden">Navigation</DrawerTitle>
-          <Brand />
+          {workspace ? (
+            <span className={styles.brand} translate="no">
+              <BrandMark />
+              <span>{workspace.org}</span>
+            </span>
+          ) : (
+            <Brand />
+          )}
           <DrawerClose className={iconButton} aria-label="Close navigation">
             <X aria-hidden="true" />
           </DrawerClose>
         </div>
-        <SidebarNav label="Main" onNavigate={() => setOpen(false)} />
+        <SidebarNav label="Main" workspace={workspace} onNavigate={() => setOpen(false)} />
         <div className={styles.sidebarFooter}>
-          <ApiStatus className={styles.api} />
-          <UserArea />
+          {workspace ? null : <ApiStatus className={styles.api} />}
+          <UserArea account={workspace?.account} />
         </div>
       </DrawerContent>
     </Drawer>

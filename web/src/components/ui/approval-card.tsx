@@ -1,5 +1,6 @@
 "use client"
 
+import { Check, Lock } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import { Button } from "./button"
 import { Status } from "./status"
@@ -12,10 +13,12 @@ export interface ApprovalCardProps {
   title: string
   requester: string
   requestedLabel: string
-  environment: string
+  // Short facts after the requester, like "2 variables changed".
+  summary?: string
+  environment?: string
   reason?: string
   change: ReactNode
-  expiresLabel: string
+  expiresLabel?: string
   policy: string
   // The one action this view exists for gets the primary button; in a list, every card stays secondary.
   emphasis?: boolean
@@ -26,17 +29,18 @@ export interface ApprovalCardProps {
   defaultState?: ApprovalState
 }
 
-const stateLabel: Record<ApprovalState, { tone: "pending" | "success" | "danger"; label: string }> = {
-  pending: { tone: "pending", label: "Waiting for approval" },
+const decided: Record<Exclude<ApprovalState, "pending">, { tone: "success" | "danger"; label: string }> = {
   approved: { tone: "success", label: "Approved" },
   rejected: { tone: "danger", label: "Rejected" },
 }
 
+// A pending change, framed because it's one object: what, who, the diff, and who may approve it.
 export function ApprovalCard({
   id,
   title,
   requester,
   requestedLabel,
+  summary,
   environment,
   reason,
   change,
@@ -51,55 +55,67 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   const [state, setState] = useState<ApprovalState>(defaultState)
   const titleId = `${id}-title`
-  const deniedId = `${id}-denied`
-  const view = stateLabel[state]
+  const policyId = `${id}-policy`
+  const facts = [requestedLabel, summary, state === "pending" ? expiresLabel : undefined].filter(Boolean)
   return (
-    <article className={styles.card} data-state={state} aria-labelledby={titleId}>
+    <article className={styles.card} data-state={state} data-environment={environment} aria-labelledby={titleId}>
       <div className={styles.head}>
-        <h3 id={titleId} className={styles.title}>
-          {title}
-        </h3>
-        <Status tone={view.tone} label={view.label} live />
-      </div>
-      <div className={styles.meta}>
-        <span>
-          Requested by <strong>{requester}</strong>, {requestedLabel}
-        </span>
-        <span translate="no">{environment}</span>
-        {state === "pending" ? <span>{expiresLabel}</span> : null}
-      </div>
-      {reason ? <p className={styles.reason}>{reason}</p> : null}
-      {change}
-      {state === "pending" ? (
-        <div className={styles.footer}>
-          <Button
-            variant={emphasis ? "primary" : "secondary"}
-            disabled={!canApprove}
-            focusableWhenDisabled
-            aria-describedby={!canApprove && deniedReason ? deniedId : undefined}
-            onClick={async () => {
-              await onApprove?.()
-              setState("approved")
-            }}
-          >
-            Approve and Deploy
-          </Button>
-          <Button
-            variant="ghost"
-            disabled={!canApprove}
-            focusableWhenDisabled
-            onClick={async () => {
-              await onReject?.()
-              setState("rejected")
-            }}
-          >
-            Reject
-          </Button>
-          <p id={deniedId} className={styles.policy}>
-            {!canApprove && deniedReason ? deniedReason : policy}
+        <div className={styles.text}>
+          <h3 id={titleId} className={styles.title}>
+            {title}
+          </h3>
+          <p className={styles.by}>
+            Requested by {requester}
+            {facts.map((fact) => (
+              <span key={fact}>
+                <span className={styles.sep} aria-hidden="true">
+                  {" · "}
+                </span>
+                {fact}
+              </span>
+            ))}
           </p>
+          {reason ? <p className={styles.reason}>{reason}</p> : null}
         </div>
-      ) : null}
+        {state === "pending" ? (
+          <div className={styles.actions}>
+            <Button
+              variant="ghost"
+              disabled={!canApprove}
+              focusableWhenDisabled
+              aria-describedby={!canApprove ? policyId : undefined}
+              onClick={async () => {
+                await onReject?.()
+                setState("rejected")
+              }}
+            >
+              Reject
+            </Button>
+            <Button
+              variant={emphasis ? "primary" : "secondary"}
+              disabled={!canApprove}
+              focusableWhenDisabled
+              aria-describedby={!canApprove ? policyId : undefined}
+              onClick={async () => {
+                await onApprove?.()
+                setState("approved")
+              }}
+            >
+              <Check aria-hidden="true" />
+              Approve
+            </Button>
+          </div>
+        ) : (
+          <div className={styles.decided}>
+            <Status tone={decided[state].tone} label={decided[state].label} live />
+          </div>
+        )}
+      </div>
+      <div className={styles.change}>{change}</div>
+      <p id={policyId} className={styles.policy}>
+        <Lock aria-hidden="true" />
+        <span>{!canApprove && deniedReason ? deniedReason : policy}</span>
+      </p>
     </article>
   )
 }

@@ -46,9 +46,11 @@ test.describe("phone", () => {
       "/_gallery",
       "/_gallery/screens/setup",
       "/_gallery/screens/sign-in",
+      "/_gallery/screens/projects",
       "/_gallery/screens/project",
       "/_gallery/screens/app",
       "/_gallery/screens/deploy-log",
+      "/_gallery/screens/servers",
       "/_gallery/screens/server",
     ]) {
       await page.goto(path)
@@ -58,8 +60,8 @@ test.describe("phone", () => {
   })
 })
 
-test.describe("tablet", () => {
-  test.use({ viewport: { width: 820, height: 1180 } })
+test.describe("small laptop", () => {
+  test.use({ viewport: { width: 1024, height: 768 } })
 
   test("keeps the sidebar and hides the menu button", async ({ page }) => {
     await page.goto("/settings")

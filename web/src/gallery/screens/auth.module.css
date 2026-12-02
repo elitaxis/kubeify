@@ -1,147 +1,143 @@
 .page {
   display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  grid-template-rows: auto 1fr auto;
   min-height: 100dvh;
+  padding: var(--space-5) var(--space-6);
 }
 
-.collar {
-  position: relative;
+.top {
   display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: var(--space-8);
-  padding: var(--space-10);
-  padding-left: max(var(--space-10), env(safe-area-inset-left));
-  overflow: hidden;
-  border-right: 1px solid var(--color-border);
-  background: var(--color-rail);
+  align-items: center;
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: var(--text-lg);
-  font-weight: var(--weight-bold);
-  letter-spacing: var(--tracking-tight);
-}
-
-.brandMark {
-  width: 1.75rem;
-  height: 1.75rem;
-}
-
-.field {
-  position: absolute;
-  right: -18%;
-  bottom: -12%;
-  width: 120%;
-  height: auto;
-  pointer-events: none;
-}
-
-.instance {
-  position: relative;
-  display: grid;
-  gap: var(--space-2);
-  max-width: 24rem;
-}
-
-.instanceLabel {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-}
-
-.instanceName {
-  font-family: var(--font-mono);
-  font-size: var(--text-md);
-  overflow-wrap: anywhere;
+  font-weight: var(--weight-semibold);
 }
 
 .body {
   display: grid;
-  align-content: center;
-  justify-items: start;
-  padding: var(--space-10);
-  padding-right: max(var(--space-10), env(safe-area-inset-right));
+  place-items: center;
+  padding: var(--space-8) 0;
+}
+
+.body:focus {
+  outline: none;
 }
 
 .form {
-  display: grid;
-  gap: var(--space-5);
   width: 100%;
-  max-width: 24rem;
+  max-width: 22.5rem;
+}
+
+.step {
+  margin-bottom: var(--space-2);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
 }
 
 .title {
+  margin-bottom: var(--space-1);
   font-size: var(--text-xl);
-  letter-spacing: var(--tracking-tight);
+  line-height: var(--leading-xl);
+  letter-spacing: var(--tracking-display);
 }
 
-.lede {
-  color: var(--color-text-muted);
+.lead {
+  margin-bottom: var(--space-6);
+  color: var(--color-text-2);
+}
+
+.fields {
+  display: grid;
+  gap: var(--space-4);
 }
 
 .submit {
-  width: 100%;
+  margin-top: var(--space-5);
 }
 
-.foot {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-}
-
-.link {
-  color: var(--color-accent);
-  font-weight: var(--weight-medium);
-}
-
-.steps {
+.or {
   display: grid;
-  gap: var(--space-3);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.steps li {
-  display: flex;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: var(--space-3);
+  margin: var(--space-5) 0;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
 }
 
-.steps li[aria-current="step"] {
-  font-weight: var(--weight-semibold);
+.or::before,
+.or::after {
+  content: "";
+  height: 1px;
+  background: var(--color-border);
 }
 
-.steps li:not([aria-current="step"]) {
-  color: var(--color-text-muted);
+.alts {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.alt {
+  justify-content: flex-start;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.hint {
+  margin-left: auto;
+  color: var(--color-text-3);
+  font-weight: var(--weight-regular);
+}
+
+.githubMark {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
 }
 
 .fingerprint {
   display: grid;
-  gap: var(--space-2);
-  width: 100%;
+  gap: 6px;
 }
 
-@media (max-width: 55.99rem) {
+.fingerprintLabel {
+  font-weight: var(--weight-medium);
+}
+
+.fingerprintNote {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.footEnd {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-left: auto;
+}
+
+@media (max-width: 56.25rem) {
   .page {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
-  }
-
-  .collar {
-    padding: var(--space-6) var(--space-4);
-    border-right: 0;
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .field {
-    display: none;
+    padding: var(--space-4);
   }
 
   .body {
-    align-content: start;
-    padding: var(--space-8) var(--space-4) var(--space-12);
+    padding: var(--space-6) 0;
   }
 }

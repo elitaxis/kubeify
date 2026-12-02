@@ -38,18 +38,20 @@ test("the skip link is the first stop and moves focus to the content", async ({ 
   await expect(page.locator("main#main")).toBeFocused()
 })
 
-test("the page has one banner, one main, and a named navigation", async ({ page }) => {
+test("the page has one main and a named navigation; phones add one banner", async ({ page }) => {
   await page.goto("/backups")
-  await expect(page.getByRole("banner")).toHaveCount(1)
   await expect(page.getByRole("main")).toHaveCount(1)
   await expect(page.getByRole("navigation", { name: "Main" })).toHaveCount(1)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByRole("banner")).toHaveCount(1)
+  await expect(page.getByRole("main")).toHaveCount(1)
 })
 
-test("empty states explain the next step with one unavailable primary action", async ({ page }) => {
+test("empty states offer one unavailable primary action and say why", async ({ page }) => {
   for (const [path, action] of [
-    ["/projects", "Create Project"],
-    ["/servers", "Add Server"],
-    ["/backups", "Add Destination"],
+    ["/projects", "New project"],
+    ["/servers", "Add server"],
+    ["/backups", "Add destination"],
   ] as const) {
     await page.goto(path)
     const button = page.getByRole("button", { name: action })

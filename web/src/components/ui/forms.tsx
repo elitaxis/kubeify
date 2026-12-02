@@ -39,12 +39,14 @@ import {
   TriggerMenuList,
   type TriggerMenuDataItem,
 } from "@ui-sdk/react/trigger-menu"
-import { Check, ChevronsUpDown, Minus, Plus } from "lucide-react"
+import { Check, ChevronsUpDown, Minus, Plus, Search } from "lucide-react"
 import type { ComponentProps, ReactNode } from "react"
 import styles from "./forms.module.css"
 
 export interface FormFieldProps {
   label: string
+  // Sits at the end of the label row, like a "Forgot password?" link.
+  labelAside?: ReactNode
   description?: ReactNode
   error?: string
   name?: string
@@ -53,10 +55,17 @@ export interface FormFieldProps {
 }
 
 // Label above, control, help text, then the error in the same place every time.
-export function FormField({ label, description, error, name, disabled, children }: FormFieldProps) {
+export function FormField({ label, labelAside, description, error, name, disabled, children }: FormFieldProps) {
   return (
     <Field name={name} invalid={error ? true : undefined} disabled={disabled} className={styles.field}>
-      <FieldLabel className={styles.label}>{label}</FieldLabel>
+      {labelAside ? (
+        <span className={styles.labelRow}>
+          <FieldLabel className={styles.label}>{label}</FieldLabel>
+          <span className={styles.labelAside}>{labelAside}</span>
+        </span>
+      ) : (
+        <FieldLabel className={styles.label}>{label}</FieldLabel>
+      )}
       {children}
       {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
       <FieldError className={styles.error} match={error ? true : undefined}>
@@ -66,14 +75,27 @@ export function FormField({ label, description, error, name, disabled, children 
   )
 }
 
-export function TextInput({ mono = false, className, ...props }: ComponentProps<typeof Input> & { mono?: boolean }) {
+export type TextInputProps = ComponentProps<typeof Input> & { mono?: boolean; inputSize?: "md" | "lg" }
+
+export function TextInput({ mono = false, inputSize = "md", className, ...props }: TextInputProps) {
   return (
     <Input
       autoComplete="off"
       {...props}
       data-mono={mono || undefined}
+      data-size={inputSize === "lg" ? "lg" : undefined}
       className={className ? `${styles.control} ${className}` : styles.control}
     />
+  )
+}
+
+// A filter or search box with a leading search icon; name it with aria-label.
+export function SearchInput({ className, ...props }: TextInputProps) {
+  return (
+    <span className={className ? `${styles.iconInput} ${className}` : styles.iconInput}>
+      <Search aria-hidden="true" />
+      <TextInput type="search" {...props} />
+    </span>
   )
 }
 

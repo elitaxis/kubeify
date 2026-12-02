@@ -1,77 +1,59 @@
 "use client"
 
-import type { Route } from "next"
-import { useEffect, useState } from "react"
+import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Ref } from "@/components/ui/copyable"
 import { DeployStages } from "@/components/ui/deploy-stages"
-import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
-import { Notice } from "@/components/ui/notice"
+import { LogViewer } from "@/components/ui/log-viewer"
 import { PageHeader } from "@/components/ui/page-header"
 import { Status } from "@/components/ui/status"
-import { SAMPLE_NOTE, sampleLog } from "../fixtures"
-import styles from "./screens.module.css"
-
-const initial = sampleLog(640)
+import { deployLog, mockRoutes } from "../fixtures"
+import { SampleTag } from "../sample-tag"
 
 export function DeployLogMock() {
-  const [lines, setLines] = useState<readonly LogLine[]>(initial)
-  const [streaming, setStreaming] = useState(false)
-
-  useEffect(() => {
-    if (!streaming) return
-    const timer = window.setInterval(() => {
-      setLines((current) => {
-        const next = sampleLog(current.length + 1)
-        return next.length > 4000 ? current : next
-      })
-    }, 450)
-    return () => window.clearInterval(timer)
-  }, [streaming])
-
   return (
-    <div className={styles.logPage}>
+    <>
       <PageHeader
         title="Deploy #1483"
+        crumb="#1483"
         trail={[
-          { label: "Projects", href: "/projects" },
-          { label: "larchwood", href: "/_gallery/screens/project" as Route },
-          { label: "staging" },
-          { label: "api", href: "/_gallery/screens/app" as Route },
+          { label: "larchwood", href: mockRoutes.project },
+          { label: "production", href: mockRoutes.project, locked: true },
+          { label: "api", href: mockRoutes.app },
+          { label: "Deployments", href: mockRoutes.app },
         ]}
-        status={<Status tone="progress" label="Rolling out" detail="replica 2 of 3" size="md" />}
+        topbarEnd={<SampleTag />}
+        status={<Status tone="progress" label="Building" detail="1m 12s elapsed" />}
         meta={
           <>
-            <Ref>dpl_k2m9x1</Ref>
             <span>
-              <span className="mono">9c1e4b2</span> Raise worker concurrency to 8
+              <Ref>e71d0c3</Ref> Retry tenant cache misses once
             </span>
-            <span>Started by tomasz 3 min ago</span>
+            <span className="hide-narrow">by mira, approved by tomasz</span>
           </>
         }
-        actions={<Button>Cancel Deploy</Button>}
-      />
-      <Notice
-        title="Static mock"
-        action={
-          <Button size="sm" onClick={() => setStreaming((value) => !value)}>
-            {streaming ? "Stop Sample Output" : "Stream Sample Output"}
+        actions={
+          <Button>
+            <X aria-hidden="true" />
+            Cancel deploy
           </Button>
         }
-      >
-        {SAMPLE_NOTE}
-      </Notice>
-      <DeployStages
-        label="Deploy #1483 stages"
-        stages={[
-          { name: "Queued", tone: "success", duration: "0:01" },
-          { name: "Build", tone: "success", duration: "1:52" },
-          { name: "Push", tone: "success", duration: "0:19" },
-          { name: "Roll out", tone: "progress", duration: "0:41" },
-          { name: "Healthy", tone: "idle" },
-        ]}
       />
-      <LogViewer label="Output of deploy #1483" lines={lines} height="min(36rem, 70dvh)" />
-    </div>
+      <div>
+        <DeployStages
+          label="Deploy #1483 stages"
+          stages={[
+            { name: "Queued", tone: "success", duration: "0:04" },
+            { name: "Build", tone: "progress", duration: "1:12" },
+            { name: "Push", tone: "idle" },
+            { name: "Roll out", tone: "idle" },
+            { name: "Healthy", tone: "idle" },
+          ]}
+        />
+        <div style={{ marginTop: "var(--space-5)" }}>
+          <LogViewer label="Build log for deploy #1483" lines={deployLog} height="52.25rem" status="Streaming from builder on ams-1" live fileName="deploy-1483" />
+        </div>
+      </div>
+    </>
   )
 }

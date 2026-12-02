@@ -1,25 +1,23 @@
 import type { ReactNode } from "react"
-import { StatusSymbol, type Tone } from "./symbol"
+import { StatusDot, type Tone } from "./status"
 import styles from "./notice.module.css"
 
 export interface NoticeProps {
-  tone?: Extract<Tone, "success" | "warning" | "danger" | "idle" | "pending">
+  tone?: Extract<Tone, "success" | "warning" | "danger" | "idle" | "pending" | "progress">
   title: string
   children?: ReactNode
   action?: ReactNode
   live?: boolean
 }
 
-// An inline, persistent message tied to the page it sits on. Use a toast for passing confirmations.
+// An inline, persistent message about the page it sits on: one framed line, dot, sentence, action.
 export function Notice({ tone = "idle", title, children, action, live = false }: NoticeProps) {
   return (
     <div className={styles.notice} data-tone={tone} role={live ? (tone === "danger" ? "alert" : "status") : undefined}>
-      <span className={styles.mark}>
-        <StatusSymbol tone={tone} size="md" />
-      </span>
       <div className={styles.text}>
-        <p className={styles.title}>{title}</p>
-        {children ? <div className={styles.body}>{children}</div> : null}
+        <StatusDot tone={tone} className={styles.dot} />
+        <span className={styles.title}>{title}</span>
+        {children ? <span className={styles.body}>{children}</span> : null}
       </div>
       {action ? <div className={styles.action}>{action}</div> : null}
     </div>

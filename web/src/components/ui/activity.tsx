@@ -1,12 +1,13 @@
 import type { ReactNode } from "react"
-import { StatusSymbol, type Tone } from "./symbol"
+import { StatusDot, type Tone } from "./status"
 import styles from "./activity.module.css"
 
 export interface ActivityEntry {
   id: string
-  tone: Tone
+  // Only events worth a second look (degraded, failed, in progress) show a dot; routine ones don't.
+  tone?: Tone
   actor: string
-  // The rest of the sentence after the actor: "deployed api to production".
+  // The rest of the sentence after the actor: "deployed <b>api 4.12.1</b> to staging".
   action: ReactNode
   time: string
   timeLabel: string
@@ -18,21 +19,24 @@ export interface ActivityDay {
   entries: readonly ActivityEntry[]
 }
 
+const marked = new Set<Tone>(["warning", "danger", "progress"])
+
 export function ActivityItem({ entry }: { entry: ActivityEntry }) {
+  const dot = entry.tone && marked.has(entry.tone)
   return (
     <li className={styles.item}>
-      <span className={styles.mark}>
-        <StatusSymbol tone={entry.tone} />
-      </span>
-      <div className={styles.body}>
-        <p className={styles.line}>
-          <span className={styles.actor}>{entry.actor}</span> {entry.action}
-        </p>
-        {entry.detail ? <div className={styles.detail}>{entry.detail}</div> : null}
-      </div>
       <time className={styles.time} dateTime={entry.time}>
         {entry.timeLabel}
       </time>
+      <div className={styles.body}>
+        <p className={styles.line} data-marked={dot || undefined}>
+          {dot && entry.tone ? <StatusDot tone={entry.tone} className={styles.dot} /> : null}
+          <span>
+            <b className={styles.actor}>{entry.actor}</b> {entry.action}
+          </span>
+        </p>
+        {entry.detail ? <div className={styles.detail}>{entry.detail}</div> : null}
+      </div>
     </li>
   )
 }

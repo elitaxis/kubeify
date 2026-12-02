@@ -12,6 +12,6 @@ Requires Node 22+ and pnpm 11.
 | `pnpm lint` / `pnpm typecheck` | ESLint and TypeScript (strict, `noUncheckedIndexedAccess`). |
 | `pnpm check:contrast` | Checks every token pair in `src/styles/tokens.css` against WCAG AA. |
 | `pnpm gen:api` | Generates `src/lib/api/schema.ts` from `../openapi/openapi.json`; keeps the placeholder when the file is missing. |
-| `pnpm test:e2e` | Builds, serves and runs the Playwright suite (Chromium), including axe checks and the screenshots in `../docs/screenshots/redesign/`. It builds with `KUBEIFY_GALLERY=1` so the design gallery is covered. Install the browser once with `pnpm exec playwright install chromium`. |
+| `pnpm test:e2e` | Builds, serves and runs the Playwright suite (Chromium), including axe checks and the screenshots in `../docs/screenshots/ui/`. It builds with `KUBEIFY_GALLERY=1` so the design gallery is covered. Install the browser once with `pnpm exec playwright install chromium`. |
 
 Design decisions are in [`../docs/design.md`](../docs/design.md).

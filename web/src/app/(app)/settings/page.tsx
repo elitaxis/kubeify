@@ -9,23 +9,16 @@ export const metadata: Metadata = { title: "Settings" }
 export default function SettingsPage() {
   return (
     <>
-      <PageHeader title="Settings" description="Preferences for you and for this Kubeify instance." />
-      <Section id="appearance" title="Appearance" description="Saved in this browser." layout="aside">
-        <ThemeSwitch />
-      </Section>
-      <Section
-        id="instance"
-        title="Instance"
-        description="The Kubeify server this dashboard talks to."
-        layout="aside"
-      >
-        <InstanceAbout />
-      </Section>
-      <Section
-        id="access"
-        title="Sign-In and Members"
-        description="Sign-in providers, mail delivery, registration and members are managed here once accounts arrive in a later release."
-      />
+      <PageHeader title="Settings" />
+      <div>
+        <Section id="appearance" title="Appearance" description="Saved in this browser." layout="aside">
+          <ThemeSwitch />
+        </Section>
+        <Section id="instance" title="Instance" description="The Kubeify server this dashboard talks to." layout="aside">
+          <InstanceAbout />
+        </Section>
+        <Section id="access" title="Sign-in and members" description="Arrives with accounts in a later release." layout="aside" />
+      </div>
     </>
   )
 }

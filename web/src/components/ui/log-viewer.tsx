@@ -2,10 +2,12 @@
 
 import { createStickToBottom, createVirtualizer } from "@ui-sdk/core"
 import { Input } from "@ui-sdk/react/input"
-import { Toggle } from "@ui-sdk/react/toggle"
-import { ArrowDownToLine, ChevronDown, ChevronUp, Search } from "lucide-react"
+import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
+import { Check, ChevronDown, ChevronUp, Copy, Download, Search } from "lucide-react"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react"
 import { Button } from "./button"
+import { useCopy } from "./copyable"
+import { StatusDot } from "./status"
 import styles from "./log-viewer.module.css"
 
 export type LogLevel = "info" | "warn" | "error" | "debug"
@@ -17,7 +19,7 @@ export interface LogLine {
   text: string
 }
 
-const LINE_HEIGHT = 22
+const LINE_HEIGHT = 20
 const timeFormat = new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit",
   minute: "2-digit",
@@ -26,6 +28,8 @@ const timeFormat = new Intl.DateTimeFormat("en-GB", {
   hour12: false,
   timeZone: "UTC",
 })
+
+const spokenLevel: Record<LogLevel, string> = { info: "", debug: "", warn: "Warning: ", error: "Error: " }
 
 function logSource() {
   let lines: readonly LogLine[] = []
@@ -54,20 +58,29 @@ function highlight(text: string, query: string) {
   return parts.map((part) => (typeof part === "string" ? part : <mark key={part.at}>{part.match}</mark>))
 }
 
+function plainText(lines: readonly LogLine[]) {
+  return lines.map((line) => `${new Date(line.time).toISOString()} ${line.level.toUpperCase()} ${line.text}`).join("\n")
+}
+
 export interface LogViewerProps {
   label: string
   lines: readonly LogLine[]
   height?: string
+  // The footer's left side: where the lines come from. With `live`, a pulsing dot says it's still streaming.
   status?: string
+  live?: boolean
+  // File name for Download, without extension.
+  fileName?: string
 }
 
 // Monospace, virtualized, searchable, and follows new lines until you scroll up to read.
-export function LogViewer({ label, lines, height, status }: LogViewerProps) {
+export function LogViewer({ label, lines, height, status, live = false, fileName = "log" }: LogViewerProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [{ virtual, set }] = useState(logSource)
   const [stick] = useState(() => createStickToBottom({ threshold: 32 }))
   const [query, setQuery] = useState("")
   const [current, setCurrent] = useState(0)
+  const { copied, copy } = useCopy()
   const following = useSyncExternalStore(
     stick.subscribe,
     () => stick.get().following,
@@ -96,6 +109,8 @@ export function LogViewer({ label, lines, height, status }: LogViewerProps) {
     () => (needle ? lines.flatMap((line, index) => (line.text.toLowerCase().includes(needle) ? [index] : [])) : []),
     [lines, needle],
   )
+  const warnings = useMemo(() => lines.filter((line) => line.level === "warn").length, [lines])
+  const errors = useMemo(() => lines.filter((line) => line.level === "error").length, [lines])
   const active = matches.length > 0 ? Math.min(current, matches.length - 1) : -1
   const activeIndex = active >= 0 ? matches[active] : undefined
 
@@ -107,6 +122,23 @@ export function LogViewer({ label, lines, height, status }: LogViewerProps) {
     const target = matches[next]
     if (target !== undefined) virtual.scrollToIndex(target, { align: "center" })
   }
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([plainText(lines)], { type: "text/plain" }))
+    const link = document.createElement("a")
+    link.href = url
+    link.download = `${fileName}.txt`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const counts = [
+    `${lines.length.toLocaleString("en-US")} ${lines.length === 1 ? "line" : "lines"}`,
+    warnings ? `${warnings.toLocaleString("en-US")} ${warnings === 1 ? "warning" : "warnings"}` : null,
+    errors ? `${errors.toLocaleString("en-US")} ${errors === 1 ? "error" : "errors"}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ")
 
   const style = height ? ({ "--log-height": height } as CSSProperties) : undefined
   return (
@@ -129,7 +161,7 @@ export function LogViewer({ label, lines, height, status }: LogViewerProps) {
                 jump(event.shiftKey ? -1 : 1)
               }
             }}
-            placeholder="Search lines…"
+            placeholder="Search log"
             spellCheck={false}
             autoComplete="off"
             name="log-search"
@@ -138,24 +170,37 @@ export function LogViewer({ label, lines, height, status }: LogViewerProps) {
         <span className={styles.matches} aria-live="polite">
           {needle ? (matches.length ? `${active + 1} of ${matches.length}` : "No matches") : ""}
         </span>
-        <Button variant="ghost" size="sm" iconOnly aria-label="Previous match" disabled={!matches.length} onClick={() => jump(-1)}>
-          <ChevronUp aria-hidden="true" />
-        </Button>
-        <Button variant="ghost" size="sm" iconOnly aria-label="Next match" disabled={!matches.length} onClick={() => jump(1)}>
-          <ChevronDown aria-hidden="true" />
-        </Button>
-        <span className={styles.spacer} />
-        <Toggle
-          className={styles.follow}
-          pressed={following}
-          onPressedChange={(pressed: boolean) => {
-            if (pressed) stick.scrollToBottom()
-            else stick.release()
-          }}
-        >
-          <ArrowDownToLine aria-hidden="true" />
-          Follow
-        </Toggle>
+        {needle ? (
+          <span className={styles.stepper}>
+            <Button variant="ghost" size="sm" iconOnly aria-label="Previous match" disabled={!matches.length} onClick={() => jump(-1)}>
+              <ChevronUp aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="sm" iconOnly aria-label="Next match" disabled={!matches.length} onClick={() => jump(1)}>
+              <ChevronDown aria-hidden="true" />
+            </Button>
+          </span>
+        ) : null}
+        <span className={styles.end}>
+          <label className={styles.follow}>
+            <Switch
+              className={styles.switch}
+              checked={following}
+              onCheckedChange={(checked: boolean) => {
+                if (checked) stick.scrollToBottom()
+                else stick.release()
+              }}
+            >
+              <SwitchThumb className={styles.thumb} />
+            </Switch>
+            <span className={styles.followLabel}>Follow</span>
+          </label>
+          <Button variant="ghost" size="sm" iconOnly aria-label={copied ? "Log copied" : "Copy log"} onClick={() => copy(plainText(lines))} className={styles.hideNarrow}>
+            {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+          </Button>
+          <Button variant="ghost" size="sm" iconOnly aria-label="Download log" onClick={download}>
+            <Download aria-hidden="true" />
+          </Button>
+        </span>
       </div>
       <div ref={scroller} className={styles.scroller} tabIndex={0} role="region" aria-label={label}>
         <div className={styles.canvas} style={{ height: virtual.size() }}>
@@ -176,16 +221,19 @@ export function LogViewer({ label, lines, height, status }: LogViewerProps) {
                 <time className={styles.time} dateTime={new Date(line.time).toISOString()}>
                   {timeFormat.format(line.time)}
                 </time>
-                <span className={styles.level}>{line.level.toUpperCase()}</span>
-                <span className={styles.text}>{highlight(line.text, needle)}</span>
+                <span className={styles.text}>
+                  {spokenLevel[line.level] ? <span className="visually-hidden">{spokenLevel[line.level]}</span> : null}
+                  {highlight(line.text, needle)}
+                </span>
               </div>
             )
           })}
         </div>
       </div>
       <div className={styles.status}>
-        <span>{status ?? `${lines.length.toLocaleString("en-US")} lines · times in UTC`}</span>
-        <span>{following ? "Following new lines" : "Paused, scroll to the end or press Follow"}</span>
+        {live ? <StatusDot tone="progress" /> : null}
+        <span>{status ?? "Times in UTC"}</span>
+        <span className={styles.counts}>{counts}</span>
       </div>
     </div>
   )

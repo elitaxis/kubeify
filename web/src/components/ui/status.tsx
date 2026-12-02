@@ -1,30 +1,31 @@
-import { StatusSymbol, type Tone } from "./symbol"
 import styles from "./status.module.css"
 
+export type Tone = "success" | "warning" | "danger" | "idle" | "progress" | "pending"
 export type StatusTone = Tone
 
+// A 6px dot. It only reinforces the words next to it; never use it without a label.
+export function StatusDot({ tone, className }: { tone: Tone; className?: string }) {
+  return <span aria-hidden="true" data-tone={tone} data-status-dot="" className={className ? `${styles.dot} ${className}` : styles.dot} />
+}
+
 export interface StatusProps {
-  tone: StatusTone
+  tone: Tone
   label: string
   detail?: string
   live?: boolean
+  // Kept for API stability; every status uses the same dot.
   size?: "sm" | "md"
   className?: string
 }
 
-// "Running, 3 of 3 healthy": the label carries the meaning; the symbol's shape and color reinforce it.
-export function Status({ tone, label, detail, live = false, size = "sm", className }: StatusProps) {
+// "Running, 3 of 3 healthy": the sentence carries the meaning, the dot is a quiet cue.
+export function Status({ tone, label, detail, live = false, className }: StatusProps) {
   return (
-    <span
-      className={className ? `${styles.status} ${className}` : styles.status}
-      data-tone={tone}
-      data-size={size}
-      role={live ? "status" : undefined}
-    >
-      <StatusSymbol tone={tone} size={size} />
+    <span className={className ? `${styles.status} ${className}` : styles.status} data-tone={tone} role={live ? "status" : undefined}>
+      <StatusDot tone={tone} />
       <span className={styles.text}>
         {label}
-        {detail ? <span className={styles.detail}>, {detail}</span> : null}
+        {detail ? `, ${detail}` : null}
       </span>
     </span>
   )

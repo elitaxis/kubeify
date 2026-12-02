@@ -1,49 +1,54 @@
 .notice {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
-  gap: var(--space-1) var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
   padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
   background: var(--color-surface);
 }
 
-.notice[data-tone="warning"] {
-  border-color: color-mix(in srgb, var(--color-warning) 40%, transparent);
-  background: var(--color-warning-subtle);
+.dot {
+  margin-right: var(--space-3);
+  vertical-align: middle;
+  translate: 0 -1px;
 }
 
-.notice[data-tone="danger"] {
-  border-color: color-mix(in srgb, var(--color-danger) 40%, transparent);
-  background: var(--color-danger-subtle);
-}
-
-.notice[data-tone="success"] {
-  border-color: color-mix(in srgb, var(--color-success) 40%, transparent);
-  background: var(--color-success-subtle);
-}
-
-.mark {
-  display: inline-flex;
-  align-items: center;
-  height: 1.3125rem;
-}
-
+/* The dot hangs in the margin so wrapped lines align with the first word. */
 .text {
-  display: grid;
-  gap: var(--space-1);
+  flex: 1;
   min-width: 0;
+  padding-left: calc(6px + var(--space-3));
+  text-indent: calc((6px + var(--space-3)) * -1);
 }
 
 .title {
-  font-weight: var(--weight-semibold);
+  color: var(--color-text);
 }
 
 .body {
+  margin-left: var(--space-1);
+  color: var(--color-text-2);
+}
+
+.body code {
   color: var(--color-text);
 }
 
 .action {
-  align-self: center;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 56.25rem) {
+  .notice {
+    flex-wrap: wrap;
+  }
+
+  .action {
+    margin-left: calc(6px + var(--space-3));
+  }
 }

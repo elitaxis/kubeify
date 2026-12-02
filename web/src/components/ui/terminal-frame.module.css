@@ -1,11 +1,11 @@
 .frame {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  height: var(--terminal-height, 24rem);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   overflow: hidden;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-sunken);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
 }
 
 .bar {
@@ -13,28 +13,28 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-4);
-  min-height: 2.5rem;
-  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg);
-  font-size: var(--text-sm);
+  background: var(--color-bg-sunken);
 }
 
 .target {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1) var(--space-2);
-  min-width: 0;
   font-family: var(--font-mono);
+  font-size: var(--text-mono);
 }
 
 .sep {
-  color: var(--color-border-strong);
+  color: var(--color-text-3);
 }
 
 .spacer {
   flex: 1;
+}
+
+.audit {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
 }
 
 .actions {
@@ -43,13 +43,12 @@
 }
 
 .host {
-  min-height: 0;
+  height: var(--terminal-height, 20rem);
   padding: var(--space-3) var(--space-4);
   overflow: auto;
   font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  line-height: 1.55;
-  overscroll-behavior: contain;
+  font-size: var(--text-mono);
+  line-height: 1.25rem;
 }
 
 .host:focus-visible {
@@ -57,28 +56,41 @@
 }
 
 .placeholder {
-  margin: 0;
-  color: var(--color-text);
   white-space: pre-wrap;
 }
 
 .prompt {
-  color: var(--color-accent);
+  color: var(--color-text-3);
+  user-select: none;
 }
 
 .dim {
-  color: var(--color-text-muted);
+  color: var(--color-text-2);
 }
 
 .cursor {
   display: inline-block;
-  width: 0.55em;
-  height: 1.1em;
-  vertical-align: text-bottom;
+  width: 7px;
+  height: 14px;
   background: var(--color-text);
+  vertical-align: -2px;
+  animation: blink 1s steps(1) infinite;
 }
 
-.audit {
-  color: var(--color-text-muted);
-  font-size: var(--text-xs);
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor {
+    animation: none;
+  }
+}
+
+@media (max-width: 56.25rem) {
+  .audit {
+    display: none;
+  }
 }

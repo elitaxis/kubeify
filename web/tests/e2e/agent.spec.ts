@@ -42,7 +42,7 @@ test("an agent can find every control by name and switch the theme", async ({ pa
   for (const entry of entries) expect(entry.label, `${entry.component} ${entry.ref} has no name`).toBeTruthy()
   const labels = entries.map((entry) => entry.label)
   expect(labels).toContain("Theme")
-  expect(labels.some((label) => label?.startsWith("Search or jump to"))).toBe(true)
+  expect(labels.some((label) => label?.startsWith("Search"))).toBe(true)
 
   const result = (await callTool(page, "act", {
     steps: [{ ref: "Theme", action: "setValue", args: ["Dark"] }],

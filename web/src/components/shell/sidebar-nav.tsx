@@ -2,30 +2,56 @@
 
 import Link from "next/link"
 import { usePathname } from "next/navigation"
+import { StatusDot } from "@/components/ui/status"
 import { isCurrentPath, navItems } from "./nav-items"
+import type { Workspace } from "./workspace"
 import styles from "./shell.module.css"
 
-export function SidebarNav({ label, onNavigate }: { label: string; onNavigate?: () => void }) {
+export function SidebarNav({
+  label,
+  workspace,
+  onNavigate,
+}: {
+  label: string
+  workspace?: Workspace
+  onNavigate?: () => void
+}) {
   const pathname = usePathname()
   return (
     <nav aria-label={label} className={styles.nav}>
       <ul className={styles.navList}>
         {navItems.map((item) => {
           const current = isCurrentPath(pathname, item.href)
+          const Icon = item.icon
+          const projects = item.href === "/projects" ? workspace?.projects : undefined
+          const count = item.href === "/servers" ? workspace?.serverCount : undefined
           return (
             <li key={item.href}>
-              <Link
-                href={item.href}
-                className={styles.navLink}
-                aria-current={current ? "page" : undefined}
-                onClick={onNavigate}
-              >
-                <svg viewBox="0 0 10 10" aria-hidden="true" focusable="false" className={styles.here}>
-                  <circle cx="5" cy="5" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.2" />
-                  <circle cx="5" cy="5" r="2" fill="currentColor" />
-                </svg>
+              <Link href={item.href} className={styles.navLink} aria-current={current ? "page" : undefined} onClick={onNavigate}>
+                <Icon aria-hidden="true" />
                 {item.label}
+                {count !== undefined ? <span className={styles.navCount}>{count}</span> : null}
               </Link>
+              {projects && projects.length > 0 ? (
+                <ul className={styles.subnav} aria-label="Projects">
+                  {projects.map((project) => {
+                    const inside = project.paths?.includes(pathname) ?? pathname === project.href
+                    return (
+                      <li key={project.name}>
+                        <Link href={project.href} className={styles.subLink} aria-current={inside ? "true" : undefined} onClick={onNavigate} translate="no">
+                          {project.name}
+                          {project.tone ? (
+                            <>
+                              <StatusDot tone={project.tone} className={styles.subDot} />
+                              <span className="visually-hidden">, {project.toneLabel}</span>
+                            </>
+                          ) : null}
+                        </Link>
+                      </li>
+                    )
+                  })}
+                </ul>
+              ) : null}
             </li>
           )
         })}
