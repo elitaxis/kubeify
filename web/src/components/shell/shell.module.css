@@ -412,3 +412,31 @@
   height: var(--topbar-height);
   padding-left: var(--space-2);
 }
+
+.accountButton {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.accountButton:hover,
+.accountButton[data-open] {
+  background: var(--color-fill-hover);
+}
+
+.menuSeparator {
+  height: 1px;
+  margin: var(--space-1) calc(var(--space-1) * -1);
+  background: var(--color-border);
+}
+
+.placeholder {
+  min-height: 100dvh;
+  background: var(--color-bg);
+}

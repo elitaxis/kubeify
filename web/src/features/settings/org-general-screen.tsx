@@ -1,0 +1,101 @@
+"use client"
+
+import type { Route } from "next"
+import { useRouter } from "next/navigation"
+import { useState } from "react"
+import { Button } from "@/components/ui/button"
+import { DestructiveConfirm } from "@/components/ui/dialog"
+import { FormField, TextInput } from "@/components/ui/forms"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { notify } from "@/components/ui/toast"
+import { api } from "@/lib/api"
+import type { Org } from "@/lib/api/types"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import { invalidate } from "@/lib/data"
+import { plural } from "@/lib/format"
+import { useWorkspace } from "@/lib/workspace"
+import styles from "@/features/shared/screens.module.css"
+import { SettingsBody } from "./settings-body"
+
+export function OrgGeneralScreen() {
+  const { org } = useWorkspace()
+  return (
+    <>
+      <PageHeader title="General" trail={[{ label: "Settings", href: "/settings" }]} />
+      <SettingsBody>{!org ? <SkeletonLines lines={4} label="Loading organization…" /> : <OrgSettings key={org.updated_at} org={org} />}</SettingsBody>
+    </>
+  )
+}
+
+function OrgSettings({ org }: { org: Org }) {
+  const router = useRouter()
+  const { orgs, permissions, projects } = useWorkspace()
+  const [name, setName] = useState(org.name)
+  const [slug, setSlug] = useState(org.slug)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+
+  const canManage = permissions.can("org:manage")
+  const canDelete = permissions.can("org:delete")
+  const dirty = name !== org.name || slug !== org.slug
+
+  const deleteBlocked =
+    orgs.length < 2 ? "This is the only organization. An instance needs at least one." : projects.length > 0 ? `Delete its ${plural(projects.length, "project")} first.` : undefined
+
+  return (
+          <div>
+            <Section id="org-details" title="Organization" description={canManage ? "Its name and the slug used in URLs and the API." : "Only org admins can change these."} layout="aside">
+              <form
+                className={styles.form}
+                onSubmit={async (event) => {
+                  event.preventDefault()
+                  setErrors({})
+                  try {
+                    await api.patch(`/orgs/${org.id}`, { name: name.trim(), slug: slug.trim() })
+                    notify.success("Organization saved")
+                    await invalidate("/orgs")
+                  } catch (caught) {
+                    const byField = fieldErrors(caught)
+                    setErrors(byField)
+                    if (Object.keys(byField).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                <FormField label="Name" error={errors.name} disabled={!canManage}>
+                  <TextInput name="org-name" required value={name} onValueChange={(value: string) => setName(value)} disabled={!canManage} />
+                </FormField>
+                <FormField label="Slug" error={errors.slug} disabled={!canManage}>
+                  <TextInput name="org-slug" mono spellCheck={false} autoCapitalize="off" required value={slug} onValueChange={(value: string) => setSlug(value)} disabled={!canManage} />
+                </FormField>
+                {canManage ? (
+                  <div className={styles.formActions}>
+                    <Button type="submit" variant="primary" disabled={!dirty}>
+                      Save
+                    </Button>
+                  </div>
+                ) : null}
+              </form>
+            </Section>
+            {canDelete ? (
+              <Section id="delete-org" title="Delete organization" description="Removes its members, roles, invites and settings for good." layout="aside">
+                <div>
+                  <DestructiveConfirm
+                    resourceName={org.slug}
+                    resourceKind="organization"
+                    actionLabel="Delete organization"
+                    disabledReason={deleteBlocked}
+                    consequences={["Every member loses access to it right away.", "Its roles, invites and settings are deleted.", "This can’t be restored."]}
+                    onConfirm={async () => {
+                      await api.delete(`/orgs/${org.id}`, { confirm: org.slug })
+                      notify.success(`Deleted ${org.name}`)
+                      await invalidate("/orgs")
+                      router.replace("/projects" as Route)
+                    }}
+                  />
+                </div>
+              </Section>
+            ) : null}
+          </div>
+  )
+}

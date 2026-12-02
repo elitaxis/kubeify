@@ -4,6 +4,295 @@
  */
 
 export interface paths {
+    "/api/v1/auth/email/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-sends the verification email. Always `202` (never reveals whether
+         *     the account exists).
+         */
+        post: operations["resendVerification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/email/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirms an email address from the emailed link. */
+        post: operations["verifyEmail"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Password sign-in. Answers with a session (cookies set) or a
+         *     second-factor step. Failures are generic (`401`, `reason:
+         *     invalid_credentials`) and never reveal whether the account exists.
+         */
+        post: operations["login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/login/mfa": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Completes sign-in with a second factor (TOTP, recovery code or
+         *     passkey). 5 wrong attempts end the attempt.
+         */
+        post: operations["loginMfa"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/login/mfa/passkey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts a passkey assertion for the second-factor step. */
+        post: operations["loginMfaPasskeyOptions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ends the current session. */
+        post: operations["logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oauth/{slug}/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The provider redirects the browser here. Answers with a `303` redirect
+         *     into the dashboard: the return path (signed in or linked, with
+         *     `?linked=<slug>`), `/login/mfa#mfa_token=...&methods=...` (second
+         *     factor), or `/login?error=<reason>`.
+         */
+        get: operations["oauthCallback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oauth/{slug}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts sign-in (or linking) with a provider. Sets a short-lived
+         *     browser-binding cookie; the browser must then navigate to
+         *     `authorize_url`.
+         */
+        post: operations["oauthStart"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/passkey/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts passkey-only sign-in (discoverable credentials: no email needed). */
+        post: operations["passkeySignInOptions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/passkey/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Completes passkey-only sign-in (a passkey with user verification is
+         *     multi-factor: no further step).
+         */
+        post: operations["passkeySignIn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/password/forgot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Emails a password reset link. Always `202`. */
+        post: operations["forgotPassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/password/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sets a new password with a reset token. Signs the user out everywhere
+         *     and clears their sign-in lockout; they then sign in normally (second
+         *     factor included).
+         */
+        post: operations["resetPassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Sign-in methods offered by this instance. */
+        get: operations["getSignInOptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Who is signed in (never `401`: `authenticated` is false instead). */
+        get: operations["getSession"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/signup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Self sign-up, subject to the registration policy (public sign-up is
+         *     disabled by default; a valid invite addressed to the email always
+         *     works). Never signs in and never reveals whether the email is already
+         *     registered: the answer is `202` with `status: verification_required`
+         *     (a link was mailed; without an invite, when mail is configured) or
+         *     `status: sign_in` (the account can be used now: sign in with
+         *     `POST /auth/login`), identical for new and existing addresses.
+         */
+        post: operations["signup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dev/jobs/demo": {
         parameters: {
             query?: never;
@@ -26,6 +315,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/environments/{environment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches an environment (`project:read`). */
+        get: operations["getEnvironment"];
+        put?: never;
+        post?: never;
+        /** Soft-deletes an environment (`environment:delete`; type its slug). */
+        delete: operations["deleteEnvironment"];
+        options?: never;
+        head?: never;
+        /**
+         * Updates an environment (`environment:update`; the `protected` flag
+         *     needs `settings:manage`).
+         */
+        patch: operations["updateEnvironment"];
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restores a soft-deleted environment (`environment:delete`). */
+        post: operations["restoreEnvironment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health": {
         parameters: {
             query?: never;
@@ -38,6 +366,207 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists instance-level audit events (`instance:audit`). */
+        get: operations["listInstanceAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Streams instance-level audit events as NDJSON or CSV (`instance:audit`). */
+        get: operations["exportInstanceAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads the sign-in settings. */
+        get: operations["getAuthSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Changes sign-in settings. Turning password sign-in off is refused
+         *     while you yourself could only sign in with a password.
+         */
+        patch: operations["updateAuthSettings"];
+        trace?: never;
+    };
+    "/api/v1/instance/auth/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every configured provider. */
+        get: operations["listAuthProviders"];
+        put?: never;
+        /** Adds a sign-in provider (`instance:auth_providers`). */
+        post: operations["createAuthProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/auth/providers/{provider_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One provider. */
+        get: operations["getAuthProvider"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a sign-in provider and unlinks every identity linked through
+         *     it. Type the provider's slug to confirm.
+         */
+        delete: operations["deleteAuthProvider"];
+        options?: never;
+        head?: never;
+        /** Changes a sign-in provider. */
+        patch: operations["updateAuthProvider"];
+        trace?: never;
+    };
+    "/api/v1/instance/keys/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotates the instance data key and every org data key that exists
+         *     (`instance:keys`). New secrets use the new keys; existing ciphertexts
+         *     keep decrypting with the old versions.
+         */
+        post: operations["rotateDataKeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/mail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads the mail configuration (`instance:mail`). Secrets are never
+         *     returned.
+         */
+        get: operations["getMailSettings"];
+        /**
+         * Configures the mail provider (`instance:mail`). Credentials are stored
+         *     encrypted; omitting them keeps the stored ones.
+         */
+        put: operations["putMailSettings"];
+        post?: never;
+        /** Removes the mail provider (`instance:mail`); mail is then disabled. */
+        delete: operations["deleteMailSettings"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/mail/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sends a test email right away with the saved settings (`instance:mail`).
+         *     Delivery errors are returned (`503 unavailable` with the provider's
+         *     message).
+         */
+        post: operations["sendTestMail"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads instance settings (`instance:settings`). */
+        get: operations["getInstanceSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes instance settings (`instance:settings`). */
+        patch: operations["updateInstanceSettings"];
+        trace?: never;
+    };
+    "/api/v1/invites/{invite_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revokes a pending invite: `member:manage` at its scope and holding every
+         *     permission of the invited role (the same rule as granting or changing
+         *     that role; Owner invites need `owner:manage`).
+         */
+        delete: operations["revokeInvite"];
         options?: never;
         head?: never;
         patch?: never;
@@ -95,7 +624,8 @@ export interface paths {
          * @description Messages are JSON `JobStreamMessage` objects (see that schema). Closes
          *     after the job reaches a terminal state. Browser handshakes must come from
          *     the panel's own origin (`server.public_base_url` or the `Host` the
-         *     request was sent to); other `Origin`s get `403`.
+         *     request was sent to); other `Origin`s get `403`. A handshake carrying a
+         *     session cookie must send `Origin`.
          */
         get: operations["jobEvents"];
         put?: never;
@@ -104,6 +634,364 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's account and security status. */
+        get: operations["getAccount"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes the caller's display name. */
+        patch: operations["updateAccount"];
+        trace?: never;
+    };
+    "/api/v1/me/email/verification": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Re-sends the verification email for the caller's address. */
+        post: operations["sendMyVerification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's linked identities (link more with
+         *     `POST /auth/oauth/{slug}/start` and `mode: link`).
+         */
+        get: operations["listIdentities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/identities/{identity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlinks an identity (refused if it is the last way to sign in). */
+        delete: operations["unlinkIdentity"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/invites/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accepts an invite addressed to the caller's email. */
+        post: operations["acceptInvite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/passkeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's passkeys. */
+        get: operations["listPasskeys"];
+        put?: never;
+        /** Completes passkey registration. */
+        post: operations["registerPasskey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/passkeys/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts registering a passkey. Re-authentication required (current
+         *     password, an authenticator code or, within 10 minutes of signing in,
+         *     nothing).
+         */
+        post: operations["passkeyRegistrationOptions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/passkeys/{passkey_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes a passkey (refused if it is the account's last way to sign in,
+         *     or the last second factor while two-factor is mandatory).
+         */
+        delete: operations["deletePasskey"];
+        options?: never;
+        head?: never;
+        /** Renames a passkey. */
+        patch: operations["renamePasskey"];
+        trace?: never;
+    };
+    "/api/v1/me/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the password: signs out every other session and rotates this
+         *     one.
+         */
+        post: operations["changePassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's effective permissions, globally and at an optional scope. */
+        get: operations["getMyPermissions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/recovery-codes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replaces the recovery codes (re-authentication required). */
+        post: operations["regenerateRecoveryCodes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's active sessions. */
+        get: operations["listSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/sessions/revoke-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Signs out every session (optionally keeping this one). */
+        post: operations["revokeAllSessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Signs out one session (remote revoke). */
+        delete: operations["revokeSession"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's API tokens. */
+        get: operations["listApiTokens"];
+        put?: never;
+        /**
+         * Creates a scoped, expiring API token (shown once). The user is
+         *     notified by email.
+         */
+        post: operations["createApiToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revokes an API token. */
+        delete: operations["revokeApiToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/totp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts TOTP enrollment (confirm with `POST /me/totp/confirm`).
+         *     Re-authentication required (current password or, within 10 minutes of
+         *     signing in, nothing).
+         */
+        post: operations["startTotp"];
+        /** Removes TOTP and the recovery codes (re-authentication required). */
+        delete: operations["disableTotp"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/totp/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirms TOTP enrollment with a code; returns recovery codes. */
+        post: operations["confirmTotp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memberships/{membership_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes a membership. Members may always remove their own (leave) from a
+         *     signed-in browser session (not with an API token); otherwise
+         *     `member:manage` and holding the role's permissions (Owner:
+         *     `owner:manage`). An org always keeps at least one active owner.
+         */
+        delete: operations["removeMember"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes the role of a membership (`member:manage`, holding both the old
+         *     and new role's permissions; Owner changes need `owner:manage`). An org
+         *     always keeps at least one owner.
+         */
+        patch: operations["changeMemberRole"];
         trace?: never;
     };
     "/api/v1/openapi.json": {
@@ -117,6 +1005,252 @@ export interface paths {
         get: operations["openapi"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the caller's organizations (instance admins see all). */
+        get: operations["listOrgs"];
+        put?: never;
+        /**
+         * Creates an organization; the caller becomes its Owner. Instance admins
+         *     only (`instance:orgs`).
+         */
+        post: operations["createOrg"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches an organization (any member of it). */
+        get: operations["getOrg"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes an organization and everything in it (`org:delete`, owners
+         *     only). Requires typing the org's slug. Refused while it still has live
+         *     projects and for the last remaining org.
+         */
+        delete: operations["deleteOrg"];
+        options?: never;
+        head?: never;
+        /** Renames an organization (`org:manage`). */
+        patch: operations["updateOrg"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists an org's audit events, newest first (`audit:read`). */
+        get: operations["listOrgAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Streams an org's audit events matching the filters, newest first, as
+         *     NDJSON or CSV (`audit:read`). The export is itself audited.
+         */
+        get: operations["exportOrgAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists an org's invites (at scopes where the caller has `member:read`). */
+        get: operations["listInvites"];
+        put?: never;
+        /**
+         * Creates a single-use invite (`member:manage` at the scope, holding every
+         *     permission of the role; Owner needs `owner:manage`) and emails it.
+         */
+        post: operations["createInvite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists role assignments in an org (those at scopes where the caller has
+         *     `member:read`).
+         */
+        get: operations["listMembers"];
+        put?: never;
+        /**
+         * Grants a role to an existing user at org, project or environment scope
+         *     (`member:manage` there, holding every permission of the role; Owner
+         *     also needs `owner:manage`). Use invites for people without an account.
+         */
+        post: operations["addMember"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the org's projects the caller can see: those they hold
+         *     `project:read` on, or hold a grant inside (an environment-scoped member
+         *     sees the project containing their environment). Deleted ones need
+         *     `project:delete`.
+         */
+        get: operations["listProjects"];
+        put?: never;
+        /** Creates a project (`project:create` on the org). */
+        post: operations["createProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists built-in and custom roles of an org (any member). */
+        get: operations["listRoles"];
+        put?: never;
+        /** Creates a custom role (`role:manage`; only permissions you hold). */
+        post: operations["createRole"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The fixed list of permissions and the built-in roles. */
+        get: operations["getPermissionCatalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a project with its environments (`project:read`). */
+        get: operations["getProject"];
+        put?: never;
+        post?: never;
+        /**
+         * Soft-deletes a project (`project:delete`; type its slug to confirm). It
+         *     can be restored until `purge_after` (instance setting, default 7 days).
+         */
+        delete: operations["deleteProject"];
+        options?: never;
+        head?: never;
+        /** Updates a project (`project:update`). */
+        patch: operations["updateProject"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/environments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists a project's environments the caller can see (covered by a
+         *     `project:read` grant: an environment-scoped member sees only theirs;
+         *     deleted ones need `environment:delete`).
+         */
+        get: operations["listEnvironments"];
+        put?: never;
+        /** Creates an environment (`environment:create` on the project). */
+        post: operations["createEnvironment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restores a soft-deleted project (`project:delete`). */
+        post: operations["restoreProject"];
         delete?: never;
         options?: never;
         head?: never;
@@ -137,6 +1271,52 @@ export interface paths {
         get: operations["ready"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/roles/{role_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a role (built-in: anyone; custom: members of its org). */
+        get: operations["getRole"];
+        /**
+         * Replaces a custom role (`role:manage`; only permissions you hold). The
+         *     change applies to everyone holding the role.
+         */
+        put: operations["updateRole"];
+        post?: never;
+        /**
+         * Deletes a custom role (`role:manage`). Refused while members or
+         *     pending invites use it.
+         */
+        delete: operations["deleteRole"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether first-admin setup is available. */
+        get: operations["getSetupStatus"];
+        put?: never;
+        /**
+         * Completes first-admin setup and signs the owner in. Permanently
+         *     disabled once an owner exists.
+         */
+        post: operations["completeSetup"];
         delete?: never;
         options?: never;
         head?: never;
@@ -164,6 +1344,220 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Accept an invite. */
+        AcceptInviteRequest: {
+            /**
+             * Format: password
+             * @description The invite token (`kbi_...`, from the link's fragment).
+             */
+            token: string;
+        };
+        /** @description Outcome of a request that never reveals whether an account exists. */
+        Accepted: {
+            /**
+             * @description Sign-up: `verification_required` (check your email for a link) or
+             *     `sign_in` (sign in with the email and password just chosen). The
+             *     value depends only on the instance's settings and the invite, never
+             *     on whether the email is already registered. Other routes:
+             *     `sent_if_applicable`.
+             */
+            status: string;
+        };
+        /** @description The caller's account. */
+        AccountView: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Whether a password is set. */
+            has_password: boolean;
+            /**
+             * Format: int64
+             * @description Linked identities.
+             */
+            identities: number;
+            /** @description Two-factor status. */
+            two_factor: components["schemas"]["TwoFactorView"];
+            /** @description The user. */
+            user: components["schemas"]["SessionUser"];
+        };
+        /** @description Give an existing user a role. */
+        AddMemberRequest: {
+            /** @description ...or by primary email. */
+            email?: string | null;
+            /**
+             * Format: uuid
+             * @description Environment scope (requires `project_id`).
+             */
+            environment_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Project scope (omit for the whole org).
+             */
+            project_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Role to grant.
+             */
+            role_id: string;
+            /**
+             * Format: uuid
+             * @description The user, by ID...
+             */
+            user_id?: string | null;
+        };
+        /** @description An API token (the secret is never returned after creation). */
+        ApiTokenView: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Instance permissions it may use (instance admins only). */
+            instance_permissions: string[];
+            /**
+             * Format: date-time
+             * @description Last used.
+             */
+            last_used_at?: string | null;
+            /** @description IP of the last use. */
+            last_used_ip?: string | null;
+            /** @description Name. */
+            name: string;
+            /** @description Org permissions it may use (never more than you hold). */
+            permissions: string[];
+            /** @description Non-secret prefix (`kbt_` + 8 characters) to recognize it. */
+            prefix: string;
+            /** @description `active`, `expired` or `revoked`. */
+            status: string;
+        };
+        /** @description Who performed an audited action. */
+        AuditActorView: {
+            /** @description Email at the time (`system` for Kubeify itself). */
+            label: string;
+            /**
+             * Format: uuid
+             * @description API token.
+             */
+            token_id?: string | null;
+            /** @description `user`, `api_token` or `system`. */
+            type: string;
+            /**
+             * Format: uuid
+             * @description User.
+             */
+            user_id?: string | null;
+        };
+        /** @description An audit log entry. */
+        AuditEvent: {
+            /** @description Action (`project.delete`). */
+            action: string;
+            /** @description Actor. */
+            actor: components["schemas"]["AuditActorView"];
+            /**
+             * @description Changed fields: `{"field": {"before": ..., "after": ...}}`; secrets
+             *     redacted.
+             */
+            changes?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Client IP. */
+            ip?: string | null;
+            /** @description Extra context (secrets redacted). */
+            metadata: Record<string, never>;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            occurred_at: string;
+            /**
+             * Format: uuid
+             * @description Org (null for instance-level events).
+             */
+            org_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Project.
+             */
+            project_id?: string | null;
+            /** @description Request ID. */
+            request_id?: string | null;
+            /** @description Target. */
+            target: components["schemas"]["AuditTargetView"];
+            /** @description Client user agent. */
+            user_agent?: string | null;
+        };
+        /** @description A page of audit events. */
+        AuditPage: {
+            /** @description Events, newest first. */
+            items: components["schemas"]["AuditEvent"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /** @description What an audited action was performed on. */
+        AuditTargetView: {
+            /** @description ID. */
+            id?: string | null;
+            /** @description Label at the time. */
+            label: string;
+            /** @description Type. */
+            type: string;
+        };
+        /** @description Sign-in settings. */
+        AuthSettingsView: {
+            /** @description Passkeys can work on this URL (a domain name is configured). */
+            passkeys_available: boolean;
+            /** @description Passkeys allowed. */
+            passkeys_enabled: boolean;
+            /** @description Why passkeys cannot work, if they cannot. */
+            passkeys_unavailable_reason?: string | null;
+            /** @description Email + password sign-in and sign-up. */
+            password_enabled: boolean;
+            /** @description Every user must use TOTP or a passkey. */
+            require_two_factor: boolean;
+            /**
+             * Format: date-time
+             * @description Last change.
+             */
+            updated_at: string;
+            /** @description WebAuthn relying party ID in use. */
+            webauthn_rp_id?: string | null;
+        };
+        /** @description A built-in role. */
+        BuiltinRoleInfo: {
+            /** @description Description. */
+            description: string;
+            /**
+             * Format: uuid
+             * @description Fixed role ID.
+             */
+            id: string;
+            /** @description Key. */
+            key: string;
+            /** @description Name. */
+            name: string;
+            /** @description Permissions. */
+            permissions: string[];
+        };
         /** @description Response of `POST /jobs/{id}/cancel`. */
         CancelResponse: {
             /** @description The job after the request. */
@@ -175,12 +1569,174 @@ export interface components {
          * @description Result of a cancellation request.
          * @enum {string}
          */
-        CancelResult: CancelResult;
+        CancelResult: "cancelled" | "requested";
+        /** @description Change (or set) the password. */
+        ChangePasswordRequest: {
+            /**
+             * Format: password
+             * @description The current password (required when one is set; otherwise a TOTP
+             *     code or a recent sign-in).
+             */
+            current_password?: string | null;
+            /**
+             * Format: password
+             * @description The new password.
+             */
+            new_password: string;
+            /** @description A TOTP code (accounts without a password). */
+            totp_code?: string | null;
+        };
+        /** @description Change a member's role. */
+        ChangeRoleRequest: {
+            /**
+             * Format: uuid
+             * @description The new role.
+             */
+            role_id: string;
+        };
         /**
          * @description Outcome of one readiness check.
          * @enum {string}
          */
-        CheckStatus: CheckStatus;
+        CheckStatus: "ok" | "failing" | "skipped";
+        /** @description Which claims carry the user's attributes (OIDC). */
+        ClaimMapping: {
+            /** @description Email claim (default `email`). */
+            email?: string | null;
+            /** @description Email-verified claim (default `email_verified`). */
+            email_verified?: string | null;
+            /** @description Groups claim (default `groups`). */
+            groups?: string | null;
+            /** @description Display-name claim (default `name`, then `preferred_username`). */
+            name?: string | null;
+        };
+        /**
+         * @description Body of destructive requests: the resource's slug, typed by the user
+         *     (spec §10).
+         */
+        ConfirmRequest: {
+            /** @description Must equal the slug of the resource being deleted. */
+            confirm: string;
+        };
+        /** @description Create an environment. */
+        CreateEnvironmentRequest: {
+            /** @description Display name. */
+            name: string;
+            /**
+             * @description Protected (deploys need approval from Phase 4). Requires
+             *     `settings:manage`.
+             */
+            protected?: boolean;
+            /** @description Slug; derived from the name when omitted. */
+            slug?: string | null;
+        };
+        /** @description Invite someone by email. */
+        CreateInviteRequest: {
+            /** @description Email address to invite. */
+            email: string;
+            /**
+             * Format: uuid
+             * @description Environment scope (requires `project_id`).
+             */
+            environment_id?: string | null;
+            /**
+             * Format: int32
+             * @description Validity in hours (1–720, default 168 = 7 days).
+             * @default 168
+             */
+            expires_in_hours: number | null;
+            /**
+             * Format: uuid
+             * @description Project scope (omit for the whole org).
+             */
+            project_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Role to grant on acceptance.
+             */
+            role_id: string;
+            /**
+             * @description Email the invite (default true; needs a mail provider and
+             *     `server.public_base_url`).
+             */
+            send_email?: boolean;
+        };
+        /** @description Create an organization. */
+        CreateOrgRequest: {
+            /** @description Display name (1–100 characters). */
+            name: string;
+            /** @description URL slug; derived from the name when omitted. */
+            slug?: string | null;
+        };
+        /** @description Create a project. */
+        CreateProjectRequest: {
+            /** @description Description. */
+            description?: string;
+            /**
+             * @description Environments to create with the project (slugs). Default:
+             *     `["production"]`. Pass `[]` for none.
+             */
+            environments?: string[] | null;
+            /** @description Display name. */
+            name: string;
+            /** @description Slug; derived from the name when omitted. */
+            slug?: string | null;
+        };
+        /** @description Configure a new provider. */
+        CreateProviderRequest: {
+            /** @description OAuth client ID. */
+            client_id: string;
+            /**
+             * Format: password
+             * @description OAuth client secret (stored encrypted, never returned).
+             */
+            client_secret: string;
+            /** @description Enabled (default true). */
+            enabled?: boolean | null;
+            /** @description Kind. */
+            kind: components["schemas"]["ProviderKind"];
+            /** @description Button label (default: the kind's name). */
+            name?: string | null;
+            /** @description Kind-specific settings. */
+            settings?: components["schemas"]["ProviderSettings"];
+            /** @description URL key (default: derived from the kind, e.g. `github`). */
+            slug?: string | null;
+        };
+        /** @description Create an API token. */
+        CreateTokenRequest: {
+            /**
+             * Format: int32
+             * @description Lifetime in days (1–365).
+             */
+            expires_in_days: number;
+            /** @description Instance permission strings (instance admins only). */
+            instance_permissions?: string[];
+            /** @description Name (what it is for). */
+            name: string;
+            /** @description Org permission strings (see `GET /permissions`). */
+            permissions?: string[];
+        };
+        /** @description A newly created invite. `token` and `accept_url` are shown only once. */
+        CreatedInvite: {
+            /**
+             * @description Acceptance link (`{public_base_url}/invite#token=...`), when
+             *     `server.public_base_url` is set.
+             */
+            accept_url?: string | null;
+            /** @description Whether an invitation email was queued. */
+            email_queued: boolean;
+            /** @description Why no email was queued, if it wasn't. */
+            email_skipped_reason?: string | null;
+            /** @description The invite. */
+            invite: components["schemas"]["Invite"];
+            /** @description The single-use token (`kbi_...`). Never shown again. */
+            token: string;
+        };
+        /** @description A new token: `token` is shown once. */
+        CreatedToken: components["schemas"]["ApiTokenView"] & {
+            /** @description Send as `Authorization: Bearer <token>`. Shown only now. */
+            token: string;
+        };
         /** @description Request to enqueue a demo job. */
         DemoJobRequest: {
             /** @description Fail permanently after the last step. */
@@ -200,6 +1756,11 @@ export interface components {
              */
             steps: number;
         };
+        /** @description An email address. */
+        EmailRequest: {
+            /** @description Email. */
+            email: string;
+        };
         /** @description Response of an enqueue. */
         EnqueueResponse: {
             /** @description Whether the idempotency key matched an existing job. */
@@ -210,11 +1771,60 @@ export interface components {
              */
             id: string;
         };
+        /** @description An environment. */
+        Environment: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it was deleted (soft delete), if it was.
+             */
+            deleted_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: uuid
+             * @description Project.
+             */
+            project_id: string;
+            /** @description Deploys need approval (enforced from Phase 4). */
+            protected: boolean;
+            /**
+             * Format: date-time
+             * @description When a deleted environment is permanently removed.
+             */
+            purge_after?: string | null;
+            /** @description Slug (unique in the project). */
+            slug: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /** @description A list of environments. */
+        EnvironmentList: {
+            /** @description Environments visible to the caller. */
+            items: components["schemas"]["Environment"][];
+        };
         /**
          * @description Stable machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: ErrorCode;
+        ErrorCode: "invalid_input" | "not_found" | "already_exists" | "conflict" | "unauthenticated" | "permission_denied" | "policy_violation" | "precondition_failed" | "rate_limited" | "cancelled" | "timeout" | "unavailable" | "internal";
         /** @description OpenAPI schema of [`FieldError`]. */
         FieldError: {
             /** @description Stable machine code of the failure. */
@@ -224,6 +1834,22 @@ export interface components {
             /** @description Human-readable explanation. */
             message: string;
         };
+        /**
+         * @description Login or link.
+         * @enum {string}
+         */
+        FlowMode: "login" | "link";
+        /** @description One group → role rule. */
+        GroupRoleMapping: {
+            /** @description Group name as it appears in the groups claim. */
+            group: string;
+            /**
+             * @description Built-in role granted at the default org (`admin`, `maintainer`,
+             *     `deployer`, `viewer`). `owner` is refused: ownership is only ever
+             *     granted by an owner inside Kubeify.
+             */
+            role: string;
+        };
         /** @description Liveness response. */
         HealthResponse: {
             /**
@@ -232,6 +1858,108 @@ export interface components {
              */
             status: string;
         };
+        /** @description A linked identity. */
+        IdentityView: {
+            /**
+             * Format: date-time
+             * @description Linked.
+             */
+            created_at: string;
+            /** @description Email at the provider. */
+            email?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Last sign-in through it.
+             */
+            last_login_at?: string | null;
+            /** @description Provider slug. */
+            provider: string;
+            /** @description Provider name. */
+            provider_name: string;
+        };
+        /** @description One instance permission. */
+        InstancePermissionInfo: {
+            /** @description What it allows. */
+            description: string;
+            /** @description Permission string. */
+            name: string;
+        };
+        /** @description Install-wide settings. */
+        InstanceSettings: {
+            /**
+             * Format: int32
+             * @description Days audit entries are kept (0 = forever, else 30–36500).
+             */
+            audit_retention_days: number;
+            /** @description Allowed email domains for `email_domain` mode. */
+            registration_domains: string[];
+            /** @description Who may sign up. */
+            registration_mode: components["schemas"]["RegistrationMode"];
+            /**
+             * Format: int32
+             * @description Days a deleted project/environment can be restored (1–365).
+             */
+            soft_delete_retention_days: number;
+            /**
+             * Format: date-time
+             * @description Last change.
+             */
+            updated_at: string;
+        };
+        /** @description An invite (the token is only returned once, at creation). */
+        Invite: {
+            /**
+             * Format: date-time
+             * @description Accepted.
+             */
+            accepted_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Inviter.
+             */
+            created_by?: string | null;
+            /** @description Invited email. */
+            email: string;
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Role.
+             */
+            role_id: string;
+            /** @description Where the role will be granted. */
+            scope: components["schemas"]["ScopeView"];
+            /** @description Status. */
+            status: components["schemas"]["InviteStatus"];
+        };
+        /** @description A list of invites. */
+        InviteList: {
+            /** @description Invites at scopes where the caller has `member:read`. */
+            items: components["schemas"]["Invite"][];
+        };
+        /**
+         * @description Invite state.
+         * @enum {string}
+         */
+        InviteStatus: "pending" | "accepted" | "revoked" | "expired";
         /** @description A job as returned by the API (payload and worker internals omitted). */
         Job: {
             /**
@@ -302,7 +2030,7 @@ export interface components {
          * @description Lifecycle state of a job.
          * @enum {string}
          */
-        JobState: JobState;
+        JobState: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         /**
          * @description A message on the job event WebSocket (server → client, JSON text frames).
          *
@@ -315,7 +2043,7 @@ export interface components {
             /** @description The job. */
             job: components["schemas"]["Job"];
             /** @enum {string} */
-            type: JobStreamMessageOneOf0Type;
+            type: "snapshot";
         } | {
             /**
              * Format: int32
@@ -334,7 +2062,7 @@ export interface components {
             /** @description New state. */
             state: components["schemas"]["JobState"];
             /** @enum {string} */
-            type: JobStreamMessageOneOf1Type;
+            type: "state";
         } | {
             /**
              * Format: uuid
@@ -351,7 +2079,228 @@ export interface components {
              */
             percent?: number | null;
             /** @enum {string} */
-            type: JobStreamMessageOneOf2Type;
+            type: "progress";
+        };
+        /** @description Sign in with email and password. */
+        LoginRequest: {
+            /** @description Email. */
+            email: string;
+            /**
+             * Format: password
+             * @description Password.
+             */
+            password: string;
+        };
+        /**
+         * @description Mail provider kind.
+         * @enum {string}
+         */
+        MailProviderKind: "smtp" | "resend";
+        /** @description The mail configuration (secrets are never returned). */
+        MailSettingsView: {
+            /** @description Whether a provider is configured. */
+            configured: boolean;
+            /** @description Sender address. */
+            from_address?: string | null;
+            /** @description Sender name. */
+            from_name?: string | null;
+            provider?: components["schemas"]["MailProviderKind"] | null;
+            /** @description Whether a Resend API key is stored (provider `resend`). */
+            resend_api_key_set?: boolean | null;
+            smtp?: components["schemas"]["SmtpSettingsView"] | null;
+        };
+        /** @description The member's user. */
+        MemberUser: {
+            /** @description Display name. */
+            display_name: string;
+            /** @description Primary email. */
+            email: string;
+            /**
+             * Format: uuid
+             * @description User ID.
+             */
+            id: string;
+            /** @description `active` or `disabled`. */
+            status: string;
+        };
+        /** @description A role held by a user at a scope. */
+        Membership: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Membership ID.
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Role ID.
+             */
+            role_id: string;
+            /** @description Role key. */
+            role_key: string;
+            /** @description Role name. */
+            role_name: string;
+            /** @description Where the role is held. */
+            scope: components["schemas"]["ScopeView"];
+            /** @description The user. */
+            user: components["schemas"]["MemberUser"];
+        };
+        /** @description A list of memberships. */
+        MembershipList: {
+            /** @description Memberships at scopes where the caller has `member:read`. */
+            items: components["schemas"]["Membership"][];
+        };
+        /**
+         * @description A second factor the user can use.
+         * @enum {string}
+         */
+        MfaMethod: "totp" | "passkey" | "recovery_code";
+        /** @description Start a passkey second factor. */
+        MfaPasskeyRequest: {
+            /** @description The `mfa_token` from the first step. */
+            mfa_token: string;
+        };
+        /** @description Second factor. */
+        MfaRequest: {
+            /** @description TOTP code or recovery code. */
+            code?: string | null;
+            /**
+             * @description Passkey assertion (`navigator.credentials.get` result, JSON-encoded
+             *     as by `PublicKeyCredential.toJSON()`), for `method: passkey`.
+             */
+            credential?: Record<string, never> | null;
+            /** @description Which factor. */
+            method: components["schemas"]["MfaMethod"];
+            /** @description The `mfa_token` from the first step. */
+            mfa_token: string;
+        };
+        /** @description The caller's effective permissions. */
+        MyPermissions: {
+            /** @description Whether the caller is an instance admin. */
+            instance_admin: boolean;
+            /** @description Effective instance permissions (after API token scopes). */
+            instance_permissions: string[];
+            /**
+             * @description Effective org permissions at that scope (inherited grants included,
+             *     API token scopes applied).
+             */
+            permissions: string[];
+            scope?: components["schemas"]["ScopeView"] | null;
+            secrets?: components["schemas"]["SecretVisibilityDto"] | null;
+            /**
+             * Format: uuid
+             * @description The caller.
+             */
+            user_id: string;
+        };
+        /** @description Start an OAuth/OIDC flow. */
+        OAuthStartRequest: {
+            /** @description Invite token for sign-up through the provider. */
+            invite_token?: string | null;
+            mode?: components["schemas"]["FlowMode"] | null;
+            /** @description In-app path to return to (`/...`); default `/`. */
+            return_to?: string | null;
+        };
+        /** @description Where to send the browser. */
+        OAuthStartResponse: {
+            /** @description Set `window.location` to this URL. */
+            authorize_url: string;
+        };
+        /** @description An organization. */
+        Org: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Whether this is the default org created at setup. */
+            is_default: boolean;
+            /** @description Display name. */
+            name: string;
+            /** @description URL slug. */
+            slug: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /** @description Response of `GET /orgs`. */
+        OrgList: {
+            /** @description Orgs the caller belongs to (instance admins: every org). */
+            items: components["schemas"]["Org"][];
+        };
+        /** @description WebAuthn options for the browser. */
+        PasskeyOptions: {
+            /** @description Handle for the verify step (absent when bound to an `mfa_token`). */
+            challenge_token?: string | null;
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * @description Pass to `navigator.credentials.get()` / `.create()` (as
+             *     `PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)`
+             *     or equivalent).
+             */
+            options: Record<string, never>;
+        };
+        /** @description Finish passkey-only sign-in. */
+        PasskeyVerifyRequest: {
+            /** @description From `POST /auth/passkey/options`. */
+            challenge_token: string;
+            /** @description The assertion (`PublicKeyCredential.toJSON()`). */
+            credential: Record<string, never>;
+        };
+        /** @description A registered passkey. */
+        PasskeyView: {
+            /**
+             * Format: date-time
+             * @description Registered.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Last used to sign in.
+             */
+            last_used_at?: string | null;
+            /** @description Name. */
+            name: string;
+        };
+        /** @description The permission catalogue. */
+        PermissionCatalog: {
+            /** @description Built-in roles. */
+            builtin_roles: components["schemas"]["BuiltinRoleInfo"][];
+            /** @description Instance permissions (instance admins). */
+            instance_permissions: components["schemas"]["InstancePermissionInfo"][];
+            /** @description Org permissions (for custom roles and API token scopes). */
+            permissions: components["schemas"]["PermissionInfo"][];
+        };
+        /** @description One permission of the catalogue. */
+        PermissionInfo: {
+            /** @description What it allows. */
+            description: string;
+            /** @description The narrowest scope it is checked at (a grant must be at or above it). */
+            level: components["schemas"]["ScopeLevelDto"];
+            /** @description Permission string. */
+            name: string;
+            /** @description Only the Owner role can hold it. */
+            owner_only: boolean;
         };
         /** @description RFC 9457 problem details (wire format). */
         Problem: {
@@ -377,6 +2326,149 @@ export interface components {
              */
             type: string;
         };
+        /** @description A project. */
+        Project: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it was deleted (soft delete), if it was.
+             */
+            deleted_at?: string | null;
+            /** @description Description. */
+            description: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: date-time
+             * @description When a deleted project is permanently removed.
+             */
+            purge_after?: string | null;
+            /** @description Slug (unique in the org). */
+            slug: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /** @description A project and its environments. */
+        ProjectDetail: {
+            /** @description Its live environments. */
+            environments: components["schemas"]["Environment"][];
+            /** @description The project. */
+            project: components["schemas"]["Project"];
+        };
+        /** @description A list of projects. */
+        ProjectList: {
+            /** @description Projects visible to the caller. */
+            items: components["schemas"]["Project"][];
+        };
+        /**
+         * @description Provider kind.
+         * @enum {string}
+         */
+        ProviderKind: "github" | "google" | "gitlab" | "microsoft" | "discord" | "oidc";
+        /** @description Kind-specific, non-secret provider settings. */
+        ProviderSettings: {
+            /**
+             * @description Treat the provider's email as verified even without an
+             *     `email_verified` claim (only for identity providers you control).
+             */
+            assume_email_verified?: boolean;
+            /** @description GitHub Enterprise Server URL (`github` only). */
+            base_url?: string | null;
+            /** @description Claim names (OIDC). */
+            claims?: components["schemas"]["ClaimMapping"];
+            /**
+             * @description Group → role rules applied at every sign-in, into the default org
+             *     (OIDC kinds).
+             */
+            group_roles?: components["schemas"]["GroupRoleMapping"][];
+            /**
+             * @description OIDC issuer (or its discovery URL ending in
+             *     `/.well-known/openid-configuration`). Required for `oidc`; the
+             *     GitLab instance for `gitlab` (default `https://gitlab.com`).
+             */
+            issuer_url?: string | null;
+            /**
+             * @description Extra scopes to request (`openid email profile` are always
+             *     requested for OIDC).
+             */
+            scopes?: string[];
+            /** @description Entra tenant ID or domain (`microsoft`, required). */
+            tenant?: string | null;
+        };
+        /** @description A sign-in provider (the client secret is never returned). */
+        ProviderView: {
+            /** @description OAuth client ID. */
+            client_id: string;
+            /** @description Whether a client secret is stored. */
+            client_secret_set: boolean;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Shown on the sign-in page and usable. */
+            enabled: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["ProviderKind"];
+            /** @description Button label. */
+            name: string;
+            /**
+             * @description Register this redirect (callback) URI at the provider. Absent
+             *     until `server.public_base_url` is set.
+             */
+            redirect_uri?: string | null;
+            /** @description Kind-specific settings. */
+            settings: components["schemas"]["ProviderSettings"];
+            /** @description URL key. */
+            slug: string;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
+        /** @description A sign-in provider shown on the sign-in page. */
+        PublicProvider: {
+            /** @description Kind. */
+            kind: components["schemas"]["ProviderKind"];
+            /** @description Button label. */
+            name: string;
+            /** @description URL key (`/auth/oauth/{slug}/start`). */
+            slug: string;
+        };
+        /** @description Configure the mail provider. */
+        PutMailRequest: {
+            /** @description Sender address. */
+            from_address: string;
+            /** @description Sender name (default `Kubeify`). */
+            from_name?: string | null;
+            /** @description Provider. */
+            provider: components["schemas"]["MailProviderKind"];
+            resend?: components["schemas"]["ResendInput"] | null;
+            smtp?: components["schemas"]["SmtpInput"] | null;
+        };
         /** @description Readiness checks. */
         ReadyChecks: {
             /** @description Postgres answers queries. */
@@ -393,6 +2485,512 @@ export interface components {
              * @example ready
              */
             status: string;
+        };
+        /** @description Proof of identity for sensitive account changes. */
+        Reauth: {
+            /**
+             * Format: password
+             * @description The current password.
+             */
+            current_password?: string | null;
+            /** @description A current TOTP code. */
+            totp_code?: string | null;
+        };
+        /** @description Recovery codes (shown once). */
+        RecoveryCodes: {
+            /** @description The new CSRF token (the session was rotated), if rotated. */
+            csrf_token?: string | null;
+            /** @description Single-use codes; store them somewhere safe. */
+            recovery_codes: string[];
+        };
+        /** @description Finish registering a passkey. */
+        RegisterPasskeyRequest: {
+            /** @description From `POST /me/passkeys/options`. */
+            challenge_token: string;
+            /** @description `navigator.credentials.create()` result (`PublicKeyCredential.toJSON()`). */
+            credential: Record<string, never>;
+            /** @description A name ("MacBook Touch ID"). */
+            name: string;
+        };
+        /** @description Registered passkey, plus the rotated session's CSRF token. */
+        RegisteredPasskey: {
+            /** @description New CSRF token (session rotated). */
+            csrf_token?: string | null;
+            /** @description The passkey. */
+            passkey: components["schemas"]["PasskeyView"];
+        };
+        /**
+         * @description Registration mode.
+         * @enum {string}
+         */
+        RegistrationMode: "disabled" | "invite_only" | "email_domain" | "open";
+        /** @description Rename a passkey. */
+        RenameRequest: {
+            /** @description New name. */
+            name: string;
+        };
+        /** @description Resend input. */
+        ResendInput: {
+            /**
+             * Format: password
+             * @description API key. Omit to keep the stored one.
+             */
+            api_key?: string | null;
+        };
+        /** @description Choose a new password with a reset token. */
+        ResetPasswordRequest: {
+            /**
+             * Format: password
+             * @description The new password.
+             */
+            password: string;
+            /**
+             * Format: password
+             * @description The token from the link (`#token=kbr_...`) or from `admin reset`.
+             */
+            token: string;
+        };
+        /** @description Sign out everywhere. */
+        RevokeAllRequest: {
+            /** @description Keep this session (default true). */
+            keep_current?: boolean | null;
+        };
+        /** @description How many sessions were ended. */
+        RevokedCount: {
+            /**
+             * Format: int64
+             * @description Sessions revoked.
+             */
+            revoked: number;
+        };
+        /** @description A role. */
+        Role: {
+            /** @description Built-in? */
+            builtin: boolean;
+            /** @description Description. */
+            description: string;
+            /**
+             * Format: uuid
+             * @description ID (fixed for built-in roles).
+             */
+            id: string;
+            /** @description Key (`owner`, `admin`, ... or the custom role's slug). */
+            key: string;
+            /** @description Display name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org of a custom role; null for built-in roles.
+             */
+            org_id?: string | null;
+            /** @description Permission strings. */
+            permissions: string[];
+        };
+        /** @description A list of roles. */
+        RoleList: {
+            /** @description Built-in roles first, then custom roles. */
+            items: components["schemas"]["Role"][];
+        };
+        /** @description Create or replace a custom role. */
+        RoleRequest: {
+            /** @description Description. */
+            description?: string;
+            /**
+             * @description Key (slug); derived from the name when omitted. Built-in keys are
+             *     reserved.
+             */
+            key?: string | null;
+            /** @description Display name. */
+            name: string;
+            /**
+             * @description Permission strings (any non-empty subset of the catalogue except the
+             *     owner-only ones). You can only grant permissions you hold.
+             */
+            permissions: string[];
+        };
+        /** @description Result of a rotation. */
+        RotateKeysResponse: {
+            /** @description New key versions. */
+            rotated: components["schemas"]["RotatedKey"][];
+        };
+        /** @description A rotated key. */
+        RotatedKey: {
+            /** @description `instance` or the org ID. */
+            owner: string;
+            /**
+             * Format: int32
+             * @description New active version.
+             */
+            version: number;
+        };
+        /** @description Reply carrying the rotated session's CSRF token. */
+        RotatedReply: {
+            /** @description The new CSRF token (the session was rotated; cookies are set). */
+            csrf_token?: string | null;
+            /** @description What happened. */
+            status: string;
+        };
+        /**
+         * @description Scope level.
+         * @enum {string}
+         */
+        ScopeLevelDto: "org" | "project" | "environment" | "resource";
+        /**
+         * @description Scope level of a role assignment.
+         * @enum {string}
+         */
+        ScopeType: "org" | "project" | "environment";
+        /** @description Where a role is held. */
+        ScopeView: {
+            /**
+             * Format: uuid
+             * @description Environment (environment scope).
+             */
+            environment_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: uuid
+             * @description Project (project and environment scopes).
+             */
+            project_id?: string | null;
+            /** @description Level. */
+            type: components["schemas"]["ScopeType"];
+        };
+        /**
+         * @description Whether secret values are shown or masked.
+         * @enum {string}
+         */
+        SecretVisibilityDto: "masked" | "revealed";
+        /** @description A signed-in session. */
+        SessionInfo: {
+            /** @description How the user signed in (`password`, `totp`, `passkey`, `oauth:<slug>`, ...). */
+            auth_methods: string[];
+            /**
+             * Format: date-time
+             * @description Signed in.
+             */
+            created_at: string;
+            /** @description This request's session. */
+            current: boolean;
+            /**
+             * Format: date-time
+             * @description Absolute expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Last known IP. */
+            ip?: string | null;
+            /**
+             * Format: date-time
+             * @description Last activity (minute precision).
+             */
+            last_seen_at: string;
+            /** @description Browser / client. */
+            user_agent?: string | null;
+        };
+        /** @description The signed-in user. */
+        SessionUser: {
+            /** @description Display name. */
+            display_name: string;
+            /** @description Primary email. */
+            email: string;
+            /** @description Whether the email is verified. */
+            email_verified: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Instance admin (D4). */
+            instance_admin: boolean;
+        };
+        /** @description The current session. */
+        SessionView: {
+            /** @description Whether the request is signed in. */
+            authenticated: boolean;
+            /**
+             * @description The CSRF token to send as `X-CSRF-Token` (also readable from the
+             *     CSRF cookie).
+             */
+            csrf_token?: string | null;
+            /**
+             * Format: date-time
+             * @description Absolute expiry.
+             */
+            expires_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Session ID.
+             */
+            session_id?: string | null;
+            /**
+             * @description The instance requires 2FA and the user must enroll TOTP or a
+             *     passkey before anything else works.
+             */
+            two_factor_setup_required: boolean;
+            user?: components["schemas"]["SessionUser"] | null;
+        };
+        /** @description Create the first admin. */
+        SetupRequest: {
+            /** @description Owner's display name. */
+            display_name: string;
+            /** @description Owner's email. */
+            email: string;
+            /** @description Name of the default organization. */
+            org_name: string;
+            /**
+             * Format: password
+             * @description Owner's password (12+ characters).
+             */
+            password: string;
+            /**
+             * Format: password
+             * @description The one-time setup token printed by the installer.
+             */
+            token: string;
+        };
+        /** @description Setup availability. */
+        SetupStatusView: {
+            /** @description Whether the setup screen should be shown. */
+            available: boolean;
+            /**
+             * @description `available`, `completed` (an owner exists; setup is permanently
+             *     disabled) or `no_token` (the installer's setup token is missing).
+             */
+            status: string;
+        };
+        /** @description What the sign-in page can offer. */
+        SignInOptions: {
+            /** @description Passkey sign-in (enabled and available on this URL). */
+            passkeys: boolean;
+            /** @description Email + password sign-in. */
+            password: boolean;
+            /** @description Enabled OAuth/OIDC providers. */
+            providers: components["schemas"]["PublicProvider"][];
+            /** @description Who may sign up. */
+            registration_mode: components["schemas"]["RegistrationMode"];
+            /** @description Whether first-admin setup is pending (show the setup screen). */
+            setup_available: boolean;
+        };
+        /** @description Result of a sign-in step. */
+        SignInResponse: {
+            /**
+             * @description The CSRF token (also in the CSRF cookie): send it as
+             *     `X-CSRF-Token` on every non-GET request.
+             */
+            csrf_token: string;
+            /**
+             * Format: date-time
+             * @description Session expiry (absolute).
+             */
+            expires_at: string;
+            /** @enum {string} */
+            status: "signed_in";
+            /** @description The user. */
+            user: components["schemas"]["SessionUser"];
+        } | {
+            /**
+             * Format: date-time
+             * @description Handle expiry.
+             */
+            expires_at: string;
+            /** @description Usable second factors. */
+            methods: components["schemas"]["MfaMethod"][];
+            /** @description Single-use handle (10 minutes, 5 attempts). */
+            mfa_token: string;
+            /** @enum {string} */
+            status: "mfa_required";
+        };
+        /** @description Create an account (when registration allows it). */
+        SignupRequest: {
+            /** @description Display name. */
+            display_name: string;
+            /** @description Email. */
+            email: string;
+            /** @description An invite token (`kbi_...`) addressed to this email, if any. */
+            invite_token?: string | null;
+            /**
+             * Format: password
+             * @description Password (12+ characters).
+             */
+            password: string;
+        };
+        /** @description SMTP input. */
+        SmtpInput: {
+            /** @description Host name or IP. */
+            host: string;
+            /**
+             * Format: password
+             * @description Password. Omit to keep the stored one.
+             */
+            password?: string | null;
+            /**
+             * Format: int32
+             * @description Port (default: 465 for `tls`, 587 for `starttls`, 25 for `none`).
+             */
+            port?: number | null;
+            /** @description Transport security (`none` only to localhost/private addresses). */
+            security: components["schemas"]["SmtpSecurity"];
+            /** @description Username (omit for no authentication). */
+            username?: string | null;
+        };
+        /**
+         * @description SMTP transport security.
+         * @enum {string}
+         */
+        SmtpSecurity: "tls" | "starttls" | "none";
+        /** @description SMTP settings as returned (the password is never returned). */
+        SmtpSettingsView: {
+            /** @description Host. */
+            host: string;
+            /** @description Whether a password is stored. */
+            password_set: boolean;
+            /**
+             * Format: int32
+             * @description Port.
+             */
+            port: number;
+            /** @description Transport security. */
+            security: components["schemas"]["SmtpSecurity"];
+            /** @description Username. */
+            username?: string | null;
+        };
+        /** @description Status reply. */
+        StatusReply: {
+            /** @description What happened. */
+            status: string;
+        };
+        /** @description Send a test message. */
+        TestMailRequest: {
+            /** @description Recipient. */
+            to: string;
+        };
+        /** @description Result of a test send. */
+        TestMailResponse: {
+            /** @description Always `sent` (failures are problem responses). */
+            status: string;
+        };
+        /** @description A single-use token from an emailed link. */
+        TokenRequest: {
+            /**
+             * Format: password
+             * @description The token from the link's fragment (`#token=...`).
+             */
+            token: string;
+        };
+        /** @description A TOTP code. */
+        TotpConfirmRequest: {
+            /** @description The 6-digit code. */
+            code: string;
+        };
+        /** @description A pending TOTP enrollment. */
+        TotpEnrollment: {
+            /** @description `otpauth://` URI (render as a QR code). */
+            otpauth_uri: string;
+            /** @description Base32 secret (for manual entry). */
+            secret: string;
+        };
+        /** @description Two-factor status. */
+        TwoFactorView: {
+            /** @description TOTP or at least one passkey. */
+            enabled: boolean;
+            /**
+             * Format: int64
+             * @description Registered passkeys.
+             */
+            passkeys: number;
+            /**
+             * Format: int64
+             * @description Unused recovery codes.
+             */
+            recovery_codes_remaining: number;
+            /** @description The instance requires two-factor authentication. */
+            required: boolean;
+            /** @description Authenticator app configured. */
+            totp: boolean;
+        };
+        /** @description Profile changes. */
+        UpdateAccountRequest: {
+            /** @description New display name. */
+            display_name: string;
+        };
+        /** @description Change sign-in settings (omitted fields unchanged). */
+        UpdateAuthSettingsRequest: {
+            /** @description Passkeys. */
+            passkeys_enabled?: boolean | null;
+            /** @description Email + password sign-in. */
+            password_enabled?: boolean | null;
+            /** @description Mandatory two-factor authentication. */
+            require_two_factor?: boolean | null;
+        };
+        /** @description Update an environment (omitted fields unchanged). */
+        UpdateEnvironmentRequest: {
+            /** @description Display name. */
+            name?: string | null;
+            /** @description Protected; changing it requires `settings:manage`. */
+            protected?: boolean | null;
+            /** @description Slug. */
+            slug?: string | null;
+        };
+        /** @description Change instance settings (omitted fields unchanged). */
+        UpdateInstanceSettingsRequest: {
+            /**
+             * Format: int32
+             * @description Audit retention in days (0 = forever, else 30–36500).
+             */
+            audit_retention_days?: number | null;
+            /** @description Allowed email domains (required, non-empty, for `email_domain`). */
+            registration_domains?: string[] | null;
+            registration_mode?: components["schemas"]["RegistrationMode"] | null;
+            /**
+             * Format: int32
+             * @description Recovery window in days (1–365).
+             */
+            soft_delete_retention_days?: number | null;
+        };
+        /** @description Update an organization (omitted fields are unchanged). */
+        UpdateOrgRequest: {
+            /** @description New display name. */
+            name?: string | null;
+            /** @description New slug. */
+            slug?: string | null;
+        };
+        /** @description Update a project (omitted fields unchanged). */
+        UpdateProjectRequest: {
+            /** @description Description. */
+            description?: string | null;
+            /** @description Display name. */
+            name?: string | null;
+            /** @description Slug. */
+            slug?: string | null;
+        };
+        /**
+         * @description Change a provider (omitted fields unchanged; omit `client_secret` to
+         *     keep the stored one).
+         */
+        UpdateProviderRequest: {
+            /** @description OAuth client ID. */
+            client_id?: string | null;
+            /**
+             * Format: password
+             * @description New client secret.
+             */
+            client_secret?: string | null;
+            /** @description Enabled. */
+            enabled?: boolean | null;
+            /** @description Button label. */
+            name?: string | null;
+            settings?: components["schemas"]["ProviderSettings"] | null;
+            /** @description URL key (changes the redirect URI). */
+            slug?: string | null;
         };
         /** @description Build information. */
         VersionResponse: {
@@ -411,6 +3009,8 @@ export interface components {
              */
             version: string;
         };
+        /** @enum {string} */
+        ExportFormat: "ndjson" | "csv";
     };
     responses: never;
     parameters: never;
@@ -418,19 +3018,659 @@ export interface components {
     headers: never;
     pathItems: never;
 }
+export type SchemaAcceptInviteRequest = components['schemas']['AcceptInviteRequest'];
+export type SchemaAccepted = components['schemas']['Accepted'];
+export type SchemaAccountView = components['schemas']['AccountView'];
+export type SchemaAddMemberRequest = components['schemas']['AddMemberRequest'];
+export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
+export type SchemaAuditActorView = components['schemas']['AuditActorView'];
+export type SchemaAuditEvent = components['schemas']['AuditEvent'];
+export type SchemaAuditPage = components['schemas']['AuditPage'];
+export type SchemaAuditTargetView = components['schemas']['AuditTargetView'];
+export type SchemaAuthSettingsView = components['schemas']['AuthSettingsView'];
+export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
 export type SchemaCancelResponse = components['schemas']['CancelResponse'];
+export type SchemaCancelResult = components['schemas']['CancelResult'];
+export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
+export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
+export type SchemaCheckStatus = components['schemas']['CheckStatus'];
+export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaConfirmRequest = components['schemas']['ConfirmRequest'];
+export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
+export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
+export type SchemaCreateOrgRequest = components['schemas']['CreateOrgRequest'];
+export type SchemaCreateProjectRequest = components['schemas']['CreateProjectRequest'];
+export type SchemaCreateProviderRequest = components['schemas']['CreateProviderRequest'];
+export type SchemaCreateTokenRequest = components['schemas']['CreateTokenRequest'];
+export type SchemaCreatedInvite = components['schemas']['CreatedInvite'];
+export type SchemaCreatedToken = components['schemas']['CreatedToken'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
+export type SchemaEmailRequest = components['schemas']['EmailRequest'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
+export type SchemaEnvironment = components['schemas']['Environment'];
+export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
+export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaFieldError = components['schemas']['FieldError'];
+export type SchemaFlowMode = components['schemas']['FlowMode'];
+export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
+export type SchemaIdentityView = components['schemas']['IdentityView'];
+export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
+export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
+export type SchemaInvite = components['schemas']['Invite'];
+export type SchemaInviteList = components['schemas']['InviteList'];
+export type SchemaInviteStatus = components['schemas']['InviteStatus'];
 export type SchemaJob = components['schemas']['Job'];
+export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
+export type SchemaLoginRequest = components['schemas']['LoginRequest'];
+export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
+export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
+export type SchemaMemberUser = components['schemas']['MemberUser'];
+export type SchemaMembership = components['schemas']['Membership'];
+export type SchemaMembershipList = components['schemas']['MembershipList'];
+export type SchemaMfaMethod = components['schemas']['MfaMethod'];
+export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
+export type SchemaMfaRequest = components['schemas']['MfaRequest'];
+export type SchemaMyPermissions = components['schemas']['MyPermissions'];
+export type SchemaOAuthStartRequest = components['schemas']['OAuthStartRequest'];
+export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse'];
+export type SchemaOrg = components['schemas']['Org'];
+export type SchemaOrgList = components['schemas']['OrgList'];
+export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
+export type SchemaPasskeyVerifyRequest = components['schemas']['PasskeyVerifyRequest'];
+export type SchemaPasskeyView = components['schemas']['PasskeyView'];
+export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog'];
+export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
 export type SchemaProblem = components['schemas']['Problem'];
+export type SchemaProject = components['schemas']['Project'];
+export type SchemaProjectDetail = components['schemas']['ProjectDetail'];
+export type SchemaProjectList = components['schemas']['ProjectList'];
+export type SchemaProviderKind = components['schemas']['ProviderKind'];
+export type SchemaProviderSettings = components['schemas']['ProviderSettings'];
+export type SchemaProviderView = components['schemas']['ProviderView'];
+export type SchemaPublicProvider = components['schemas']['PublicProvider'];
+export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
+export type SchemaReauth = components['schemas']['Reauth'];
+export type SchemaRecoveryCodes = components['schemas']['RecoveryCodes'];
+export type SchemaRegisterPasskeyRequest = components['schemas']['RegisterPasskeyRequest'];
+export type SchemaRegisteredPasskey = components['schemas']['RegisteredPasskey'];
+export type SchemaRegistrationMode = components['schemas']['RegistrationMode'];
+export type SchemaRenameRequest = components['schemas']['RenameRequest'];
+export type SchemaResendInput = components['schemas']['ResendInput'];
+export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
+export type SchemaRevokeAllRequest = components['schemas']['RevokeAllRequest'];
+export type SchemaRevokedCount = components['schemas']['RevokedCount'];
+export type SchemaRole = components['schemas']['Role'];
+export type SchemaRoleList = components['schemas']['RoleList'];
+export type SchemaRoleRequest = components['schemas']['RoleRequest'];
+export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
+export type SchemaRotatedKey = components['schemas']['RotatedKey'];
+export type SchemaRotatedReply = components['schemas']['RotatedReply'];
+export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
+export type SchemaScopeType = components['schemas']['ScopeType'];
+export type SchemaScopeView = components['schemas']['ScopeView'];
+export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
+export type SchemaSessionInfo = components['schemas']['SessionInfo'];
+export type SchemaSessionUser = components['schemas']['SessionUser'];
+export type SchemaSessionView = components['schemas']['SessionView'];
+export type SchemaSetupRequest = components['schemas']['SetupRequest'];
+export type SchemaSetupStatusView = components['schemas']['SetupStatusView'];
+export type SchemaSignInOptions = components['schemas']['SignInOptions'];
+export type SchemaSignInResponse = components['schemas']['SignInResponse'];
+export type SchemaSignupRequest = components['schemas']['SignupRequest'];
+export type SchemaSmtpInput = components['schemas']['SmtpInput'];
+export type SchemaSmtpSecurity = components['schemas']['SmtpSecurity'];
+export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
+export type SchemaStatusReply = components['schemas']['StatusReply'];
+export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
+export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
+export type SchemaTokenRequest = components['schemas']['TokenRequest'];
+export type SchemaTotpConfirmRequest = components['schemas']['TotpConfirmRequest'];
+export type SchemaTotpEnrollment = components['schemas']['TotpEnrollment'];
+export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
+export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
+export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
+export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
+export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
+export type SchemaUpdateOrgRequest = components['schemas']['UpdateOrgRequest'];
+export type SchemaUpdateProjectRequest = components['schemas']['UpdateProjectRequest'];
+export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderRequest'];
 export type SchemaVersionResponse = components['schemas']['VersionResponse'];
+export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type $defs = Record<string, never>;
 export interface operations {
+    resendVerification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmailRequest"];
+            };
+        };
+        responses: {
+            /** @description Sent if the account exists and is unverified. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+        };
+    };
+    verifyEmail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Verified (`status: verified`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusReply"];
+                };
+            };
+            /** @description Invalid or expired link (`reason: token_invalid`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginRequest"];
+            };
+        };
+        responses: {
+            /** @description Signed in or second factor required. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description Invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Password sign-in disabled. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Email not verified yet (`reason: email_not_verified`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many attempts (`reason: locked`, `Retry-After`). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    loginMfa: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MfaRequest"];
+            };
+        };
+        responses: {
+            /** @description Signed in. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description Wrong code (`reason: invalid_code`) or expired attempt (`reason: challenge_invalid`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Locked. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    loginMfaPasskeyOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MfaPasskeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Options for navigator.credentials.get(). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyOptions"];
+                };
+            };
+            /** @description Expired attempt. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No passkeys / passkeys unavailable. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed out; cookies cleared. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    oauthCallback: {
+        parameters: {
+            query?: {
+                /** @description Authorization code. */
+                code?: string;
+                /** @description Flow state. */
+                state?: string;
+                /** @description Provider error. */
+                error?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Provider slug. */
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirect into the dashboard. */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    oauthStart: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider slug. */
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Authorization URL. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthStartResponse"];
+                };
+            };
+            /** @description `link` without a session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or disabled provider. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Provider unreachable (`reason: oauth_failed`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    passkeySignInOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Options for navigator.credentials.get(). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyOptions"];
+                };
+            };
+            /** @description Passkeys disabled. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Passkeys unavailable (no domain). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    passkeySignIn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PasskeyVerifyRequest"];
+            };
+        };
+        responses: {
+            /** @description Signed in. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description Assertion rejected (`reason: invalid_passkey`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    forgotPassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmailRequest"];
+            };
+        };
+        responses: {
+            /** @description Sent if the account exists. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+        };
+    };
+    resetPassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetPasswordRequest"];
+            };
+        };
+        responses: {
+            /** @description Password changed (`status: password_reset`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusReply"];
+                };
+            };
+            /** @description Invalid or expired link (`reason: token_invalid`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Password policy. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSignInOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Options. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInOptions"];
+                };
+            };
+        };
+    };
+    getSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The session. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionView"];
+                };
+            };
+        };
+    };
+    signup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SignupRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted (`status: verification_required` or `sign_in`). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Registration closed (`reason: registration_closed`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Email verification needed but mail is not configured. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (password policy codes). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     enqueueDemoJob: {
         parameters: {
             query?: never;
@@ -466,6 +3706,178 @@ export interface operations {
             };
         };
     };
+    getEnvironment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The environment. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Environment"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteEnvironment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted (restorable until purge_after). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Environment"];
+                };
+            };
+            /** @description Missing environment:delete. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateEnvironment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEnvironmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Environment"];
+                };
+            };
+            /** @description Missing permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreEnvironment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Environment"];
+                };
+            };
+            /** @description No such deleted environment. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its slug was reused meanwhile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     health: {
         parameters: {
             query?: never;
@@ -482,6 +3894,744 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+        };
+    };
+    listInstanceAudit: {
+        parameters: {
+            query?: {
+                /** @description Acting user. */
+                actor_id?: string;
+                /**
+                 * @description Action, exact (`project.delete`) or prefix with a trailing `*`
+                 *     (`project.*`).
+                 */
+                action?: string;
+                /** @description Target type (`project`, `membership`, ...). */
+                target_type?: string;
+                /** @description Target ID. */
+                target_id?: string;
+                /** @description Project. */
+                project_id?: string;
+                /** @description At or after (RFC 3339). */
+                since?: string;
+                /** @description Before (RFC 3339). */
+                until?: string;
+                /** @description Page size (1–200, default 50). Listing only. */
+                limit?: number;
+                /** @description `next_cursor` of the previous page. Listing only. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportInstanceAudit: {
+        parameters: {
+            query?: {
+                /** @description `ndjson` (default) or `csv`. */
+                format?: components["schemas"]["ExportFormat"];
+                /** @description See listing. */
+                actor_id?: string;
+                /** @description See listing. */
+                action?: string;
+                /** @description See listing. */
+                target_type?: string;
+                /** @description See listing. */
+                target_id?: string;
+                /** @description See listing. */
+                project_id?: string;
+                /** @description See listing. */
+                since?: string;
+                /** @description See listing. */
+                until?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "text/csv": string;
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAuthSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateAuthSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAuthSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Would lock you out (`reason: would_lock_out`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAuthProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Providers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"][];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createAuthProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProviderRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"];
+                };
+            };
+            /** @description Slug in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Secrets encryption is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAuthProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider. */
+                provider_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provider. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteAuthProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider. */
+                provider_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation mismatch. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateAuthProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider. */
+                provider_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProviderRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderView"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotateDataKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rotated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotateKeysResponse"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Secrets encryption is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMailSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mail settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Secrets encryption is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putMailSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutMailRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Secrets encryption is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteMailSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Mail was not configured. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sendTestMail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestMailRequest"];
+            };
+        };
+        responses: {
+            /** @description Sent. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestMailResponse"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Mail is not configured. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid recipient. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The provider rejected or could not be reached. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getInstanceSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceSettings"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateInstanceSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateInstanceSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceSettings"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeInvite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Invite ID */
+                invite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing member:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such invite. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already accepted or revoked. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -625,6 +4775,888 @@ export interface operations {
             };
         };
     };
+    getAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Account. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccountRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sendMyVerification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sent (or already verified: `status: already_verified`). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Mail is not configured. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listIdentities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Identities. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityView"][];
+                };
+            };
+        };
+    };
+    unlinkIdentity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identity. */
+                identity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Last sign-in method. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    acceptInvite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AcceptInviteRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted (`status: accepted`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusReply"];
+                };
+            };
+            /** @description Unknown invite. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description You already have a role there. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Expired, revoked, used, or for another email. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listPasskeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Passkeys. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyView"][];
+                };
+            };
+        };
+    };
+    registerPasskey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterPasskeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegisteredPasskey"];
+                };
+            };
+            /** @description This passkey is already registered. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The browser's response was rejected. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    passkeyRegistrationOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Options for navigator.credentials.create(). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyOptions"];
+                };
+            };
+            /** @description Re-authentication failed or required. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Passkeys unavailable. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deletePasskey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Passkey. */
+                passkey_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Removed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotatedReply"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Last sign-in method or mandatory 2FA. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    renamePasskey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Passkey. */
+                passkey_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyView"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    changePassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangePasswordRequest"];
+            };
+        };
+        responses: {
+            /** @description Changed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotatedReply"];
+                };
+            };
+            /** @description Wrong current password (`reason: reauthentication_failed`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Password policy. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getMyPermissions: {
+        parameters: {
+            query?: {
+                /** @description Org (omit for instance permissions only). */
+                org_id?: string;
+                /** @description Project in that org. */
+                project_id?: string;
+                /** @description Environment in that project. */
+                environment_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Effective permissions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPermissions"];
+                };
+            };
+            /** @description Not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such scope (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    regenerateRecoveryCodes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description New codes (old ones stop working). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryCodes"];
+                };
+            };
+            /** @description Two-factor is not enabled. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions, most recently active first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionInfo"][];
+                };
+            };
+        };
+    };
+    revokeAllSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeAllRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokedCount"];
+                };
+            };
+        };
+    };
+    revokeSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session. */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked (cookies cleared if it was this session). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listApiTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tokens, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiTokenView"][];
+                };
+            };
+        };
+    };
+    createApiToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedToken"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeApiToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Token. */
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found (or already revoked). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    startTotp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Scan this secret. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TotpEnrollment"];
+                };
+            };
+            /** @description Re-authentication failed or required. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description TOTP is already enabled. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Secrets encryption is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disableTotp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Removed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotatedReply"];
+                };
+            };
+            /** @description Re-authentication failed or required. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description TOTP is not enabled. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Two-factor is mandatory (`reason: two_factor_required`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    confirmTotp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TotpConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Enabled. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryCodes"];
+                };
+            };
+            /** @description Wrong code. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    removeMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Membership ID */
+                membership_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Would remove the last owner. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    changeMemberRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Membership ID */
+                membership_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Changed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Membership"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Would remove the last owner. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     openapi: {
         parameters: {
             query?: never;
@@ -641,6 +5673,977 @@ export interface operations {
                 };
                 content: {
                     "application/json": Record<string, never>;
+                };
+            };
+        };
+    };
+    listOrgs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Organizations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgList"];
+                };
+            };
+            /** @description Not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateOrgRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Org"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The org. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Org"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not an owner. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Projects remain, or it is the only org. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateOrgRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Org"];
+                };
+            };
+            /** @description Missing org:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listOrgAudit: {
+        parameters: {
+            query?: {
+                /** @description Acting user. */
+                actor_id?: string;
+                /**
+                 * @description Action, exact (`project.delete`) or prefix with a trailing `*`
+                 *     (`project.*`).
+                 */
+                action?: string;
+                /** @description Target type (`project`, `membership`, ...). */
+                target_type?: string;
+                /** @description Target ID. */
+                target_id?: string;
+                /** @description Project. */
+                project_id?: string;
+                /** @description At or after (RFC 3339). */
+                since?: string;
+                /** @description Before (RFC 3339). */
+                until?: string;
+                /** @description Page size (1–200, default 50). Listing only. */
+                limit?: number;
+                /** @description `next_cursor` of the previous page. Listing only. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            /** @description Missing audit:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportOrgAudit: {
+        parameters: {
+            query?: {
+                /** @description `ndjson` (default) or `csv`. */
+                format?: components["schemas"]["ExportFormat"];
+                /** @description See listing. */
+                actor_id?: string;
+                /** @description See listing. */
+                action?: string;
+                /** @description See listing. */
+                target_type?: string;
+                /** @description See listing. */
+                target_id?: string;
+                /** @description See listing. */
+                project_id?: string;
+                /** @description See listing. */
+                since?: string;
+                /** @description See listing. */
+                until?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "text/csv": string;
+                };
+            };
+            /** @description Missing audit:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listInvites: {
+        parameters: {
+            query?: {
+                /** @description Include non-pending invites. */
+                all?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Invites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InviteList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createInvite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInviteRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedInvite"];
+                };
+            };
+            /** @description Not allowed to grant this role here. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Memberships. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MembershipList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    addMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddMemberRequest"];
+            };
+        };
+        responses: {
+            /** @description Added. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Membership"];
+                };
+            };
+            /** @description Not allowed to grant this role here. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such user. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The user already has a role at this scope. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listProjects: {
+        parameters: {
+            query?: {
+                /** @description List soft-deleted items instead of live ones. */
+                deleted?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Projects. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectDetail"];
+                };
+            };
+            /** @description Missing project:create. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listRoles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Roles. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Role"];
+                };
+            };
+            /** @description Missing role:manage or a granted permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Key taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getPermissionCatalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The catalogue. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PermissionCatalog"];
+                };
+            };
+            /** @description Not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The project. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectDetail"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted (restorable until purge_after). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            /** @description Missing project:delete. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            /** @description Missing project:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listEnvironments: {
+        parameters: {
+            query?: {
+                /** @description List soft-deleted items instead of live ones. */
+                deleted?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Environments. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentList"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createEnvironment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateEnvironmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Environment"];
+                };
+            };
+            /** @description Missing permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Slug taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            /** @description No such deleted project. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its slug was reused meanwhile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -674,6 +6677,220 @@ export interface operations {
             };
         };
     };
+    getRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Role ID */
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The role. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Role"];
+                };
+            };
+            /** @description No such role (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Role ID */
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Role"];
+                };
+            };
+            /** @description Missing role:manage or a granted permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Built-in role, or key taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Role ID */
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing role:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Built-in or still in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSetupStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Setup status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SetupStatusView"];
+                };
+            };
+        };
+    };
+    completeSetup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetupRequest"];
+            };
+        };
+        responses: {
+            /** @description Owner created and signed in (cookies set). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInResponse"];
+                };
+            };
+            /** @description Wrong setup token (`reason: invalid_setup_token`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Setup already completed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No setup token configured. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Rate limited or locked. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     version: {
         parameters: {
             query?: never;
@@ -694,44 +6911,4 @@ export interface operations {
             };
         };
     };
-}
-export enum CancelResult {
-    cancelled = "cancelled",
-    requested = "requested"
-}
-export enum CheckStatus {
-    ok = "ok",
-    failing = "failing",
-    skipped = "skipped"
-}
-export enum ErrorCode {
-    invalid_input = "invalid_input",
-    not_found = "not_found",
-    already_exists = "already_exists",
-    conflict = "conflict",
-    unauthenticated = "unauthenticated",
-    permission_denied = "permission_denied",
-    policy_violation = "policy_violation",
-    precondition_failed = "precondition_failed",
-    rate_limited = "rate_limited",
-    cancelled = "cancelled",
-    timeout = "timeout",
-    unavailable = "unavailable",
-    internal = "internal"
-}
-export enum JobState {
-    queued = "queued",
-    running = "running",
-    succeeded = "succeeded",
-    failed = "failed",
-    cancelled = "cancelled"
-}
-export enum JobStreamMessageOneOf0Type {
-    snapshot = "snapshot"
-}
-export enum JobStreamMessageOneOf1Type {
-    state = "state"
-}
-export enum JobStreamMessageOneOf2Type {
-    progress = "progress"
 }

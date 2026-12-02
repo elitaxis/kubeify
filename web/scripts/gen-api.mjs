@@ -12,7 +12,7 @@ if (!existsSync(spec)) {
   process.exit(0)
 }
 
-const result = spawnSync("openapi-typescript", [spec, "--output", out, "--root-types", "--enum"], {
+const result = spawnSync("openapi-typescript", [spec, "--output", out, "--root-types"], {
   stdio: "inherit",
   shell: process.platform === "win32",
 })

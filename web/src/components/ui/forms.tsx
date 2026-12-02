@@ -1,5 +1,6 @@
 "use client"
 
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox"
 import { Field, FieldDescription, FieldError, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
 import {
@@ -9,6 +10,8 @@ import {
   NumberInputGroup,
   NumberInputIncrement,
 } from "@ui-sdk/react/number-input"
+import { OTPInput, OTPInputGroup, OTPInputSlot } from "@ui-sdk/react/otp-input"
+import { Radio, RadioGroup, RadioIndicator } from "@ui-sdk/react/radio"
 import {
   SegmentedControl,
   SegmentedControlIndicator,
@@ -130,12 +133,14 @@ export interface SelectInputProps {
   onValueChange?: (value: string | null) => void
   disabled?: boolean
   required?: boolean
+  // Names the trigger when the select stands alone, outside a FormField.
+  "aria-label"?: string
 }
 
-export function SelectInput({ options, placeholder = "Choose…", onValueChange, ...props }: SelectInputProps) {
+export function SelectInput({ options, placeholder = "Choose…", onValueChange, "aria-label": ariaLabel, ...props }: SelectInputProps) {
   return (
     <Select<string, false> placeholder={placeholder} {...props} onValueChange={(value) => onValueChange?.(value)}>
-      <SelectTrigger className={styles.selectTrigger}>
+      <SelectTrigger className={styles.selectTrigger} aria-label={ariaLabel}>
         <SelectValue />
         <ChevronsUpDown aria-hidden="true" />
       </SelectTrigger>
@@ -232,5 +237,110 @@ export function ReferenceInput({ references, defaultValue, placeholder, onValueC
         </TriggerMenuContent>
       </TriggerMenu>
     </TokenInput>
+  )
+}
+
+export interface CodeFieldProps {
+  label: string
+  value: string
+  onValueChange: (value: string) => void
+  // Runs once every digit is in, like to verify the code right away.
+  onComplete?: (value: string) => void
+  description?: ReactNode
+  error?: string
+  length?: number
+  autoFocus?: boolean
+  disabled?: boolean
+}
+
+// A one-time code (TOTP): one native input drawn as separate slots, so paste and autofill work.
+export function CodeField({ label, value, onValueChange, onComplete, description, error, length = 6, autoFocus, disabled }: CodeFieldProps) {
+  return (
+    <Field invalid={error ? true : undefined} disabled={disabled} className={styles.field}>
+      <FieldLabel className={styles.label}>{label}</FieldLabel>
+      <OTPInput
+        value={value}
+        onValueChange={(next) => onValueChange(next)}
+        onValueCommit={(next) => onComplete?.(next)}
+        maxLength={length}
+        pattern="digits"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        autoFocus={autoFocus}
+        disabled={disabled}
+        textAlign="start"
+        className={styles.code}
+      >
+        <OTPInputGroup className={styles.codeGroup}>
+          {Array.from({ length }, (_, index) => (
+            <OTPInputSlot key={`slot-${index}`} index={index} className={styles.codeSlot} />
+          ))}
+        </OTPInputGroup>
+      </OTPInput>
+      {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
+      <FieldError className={styles.error} match={error ? true : undefined}>
+        {error}
+      </FieldError>
+    </Field>
+  )
+}
+
+export interface CheckboxFieldProps {
+  label: ReactNode
+  description?: ReactNode
+  checked: boolean | "indeterminate"
+  onCheckedChange: (checked: boolean) => void
+  disabled?: boolean
+  mono?: boolean
+}
+
+export function CheckboxField({ label, description, checked, onCheckedChange, disabled, mono = false }: CheckboxFieldProps) {
+  return (
+    <Field disabled={disabled} className={styles.checkField}>
+      <Checkbox checked={checked} onCheckedChange={(next) => onCheckedChange(next === true)} disabled={disabled} className={styles.checkbox}>
+        <CheckboxIndicator className={styles.checkIndicator}>
+          {checked === "indeterminate" ? <Minus aria-hidden="true" /> : <Check aria-hidden="true" />}
+        </CheckboxIndicator>
+      </Checkbox>
+      <span className={styles.checkText}>
+        <FieldLabel className={mono ? `${styles.checkLabel} mono` : styles.checkLabel}>{label}</FieldLabel>
+        {description ? <FieldDescription className={styles.description}>{description}</FieldDescription> : null}
+      </span>
+    </Field>
+  )
+}
+
+export interface RadioOption extends Option {
+  description?: ReactNode
+}
+
+export interface RadioFieldProps {
+  label: string
+  options: readonly RadioOption[]
+  value: string | null
+  onValueChange: (value: string) => void
+  disabled?: boolean
+  name?: string
+}
+
+// A few options, all visible, each with a line of explanation.
+export function RadioField({ label, options, value, onValueChange, disabled, name }: RadioFieldProps) {
+  return (
+    <Field disabled={disabled} className={styles.field}>
+      <FieldLabel className={styles.label}>{label}</FieldLabel>
+      <RadioGroup<string> value={value} onValueChange={(next) => (next ? onValueChange(next) : undefined)} disabled={disabled} name={name} className={styles.radioGroup}>
+        {options.map((option) => (
+          <Field key={option.value} className={styles.checkField} disabled={option.disabled}>
+            <Radio value={option.value} disabled={option.disabled} className={styles.radio}>
+              <RadioIndicator className={styles.radioIndicator} />
+            </Radio>
+            <span className={styles.checkText}>
+              <FieldLabel className={styles.checkLabel}>{option.label}</FieldLabel>
+              {option.description ? <FieldDescription className={styles.description}>{option.description}</FieldDescription> : null}
+            </span>
+          </Field>
+        ))}
+      </RadioGroup>
+    </Field>
   )
 }

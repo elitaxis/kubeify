@@ -1,0 +1,437 @@
+"use client"
+
+import { Plus } from "lucide-react"
+import { useEffect, useState } from "react"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { DataTable, type Column } from "@/components/ui/data-table"
+import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
+import { FormField, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { ProviderIcon, startOAuth } from "@/features/auth/provider-button"
+import { AccountBody } from "@/features/settings/settings-body"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import { errorMessage, fieldErrors, reasonMessage } from "@/lib/api/messages"
+import type { AccountView, IdentityView, PasskeyView, RecoveryCodes, SignInOptions, TotpEnrollment } from "@/lib/api/types"
+import { invalidate, useApi } from "@/lib/data"
+import { formatDate, formatRelative } from "@/lib/format"
+import { useLocationParams } from "@/lib/location"
+import { useSession } from "@/lib/session"
+import { PasskeyCancelled, passkeysSupported } from "@/lib/webauthn"
+import styles from "./account.module.css"
+import screen from "@/features/shared/screens.module.css"
+import { ReauthCancelled, useReauth } from "./reauth"
+import { defaultPasskeyName, PasskeyNameField, RecoveryCodesView, registerPasskey, TotpSetup } from "./second-factor"
+
+const refreshAccount = () => invalidate("/me", "/me/passkeys", "/me/identities")
+
+function quiet(caught: unknown): boolean {
+  return caught instanceof ReauthCancelled || caught instanceof PasskeyCancelled
+}
+
+// Re-authentication prompts are dialogs too; open them only after the confirm that started them has closed.
+function afterClose(fn: () => void) {
+  window.setTimeout(fn, 120)
+}
+
+export function SecurityScreen() {
+  const account = useApi<AccountView>("/me")
+  const { query } = useLocationParams()
+  const { state, refresh } = useSession()
+  const reauth = useReauth()
+
+  useEffect(() => {
+    const linked = query.get("linked")
+    const error = query.get("error")
+    if (linked) notify.success("Account linked")
+    if (error) notify.error("Couldn’t link the account", { description: reasonMessage(error) ?? "Try again." })
+    if (linked || error) window.history.replaceState(window.history.state, "", window.location.pathname)
+  }, [query])
+
+  const mustEnroll = (state.status === "signed-in" && state.twoFactorSetupRequired) || query.get("required") === "1"
+
+  const onFactorChange = async () => {
+    await refreshAccount()
+    if (state.status === "signed-in" && state.twoFactorSetupRequired) await refresh()
+  }
+
+  return (
+    <>
+      <PageHeader title="Security" trail={[{ label: "Account", href: "/account" }]} />
+      <AccountBody>
+        {mustEnroll && account.data && !account.data.two_factor.enabled ? (
+          <Notice tone="warning" title="Add a second factor to continue" live>
+            This instance requires two-factor authentication. Set up an authenticator app or add a passkey.
+          </Notice>
+        ) : null}
+        {account.error ? (
+          <LoadError error={account.error} onRetry={() => account.reload()} what="your security settings" />
+        ) : !account.data ? (
+          <SkeletonLines lines={6} label="Loading security settings…" />
+        ) : (
+          <div>
+            <PasswordSection account={account.data} />
+            <TwoFactorSection account={account.data} run={reauth.run} onChange={onFactorChange} />
+            <PasskeysSection run={reauth.run} onChange={onFactorChange} />
+            <IdentitiesSection />
+          </div>
+        )}
+      </AccountBody>
+      {reauth.dialog}
+    </>
+  )
+}
+
+function PasswordSection({ account }: { account: AccountView }) {
+  const [current, setCurrent] = useState("")
+  const [next, setNext] = useState("")
+  const [confirm, setConfirm] = useState("")
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  return (
+    <Section id="password" title="Password" description={account.has_password ? "Changing it signs out your other sessions." : "You sign in without a password. Set one as a fallback."} layout="aside">
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setErrors({})
+          if (next !== confirm) {
+            setErrors({ confirm: "The passwords don’t match." })
+            return
+          }
+          try {
+            await api.post("/me/password", { current_password: account.has_password ? current : null, new_password: next })
+            setCurrent("")
+            setNext("")
+            setConfirm("")
+            notify.success("Password changed", { description: "Your other sessions were signed out." })
+            await refreshAccount()
+          } catch (caught) {
+            const byField = fieldErrors(caught)
+            if (caught instanceof ApiError && (caught.reason === "reauthentication_failed" || caught.reason === "invalid_credentials")) byField.current_password = "That isn’t your current password."
+            if (byField.password && !byField.new_password) byField.new_password = byField.password
+            setErrors(byField)
+            if (Object.keys(byField).length === 0) notify.error("Couldn’t change the password", { description: errorMessage(caught) })
+          }
+        }}
+      >
+        <input type="text" name="username" autoComplete="username" value={account.user.email} readOnly hidden />
+        {account.has_password ? (
+          <FormField label="Current password" error={errors.current_password}>
+            <TextInput type="password" name="current-password" autoComplete="current-password" required value={current} onValueChange={(value: string) => setCurrent(value)} />
+          </FormField>
+        ) : null}
+        <FormField label="New password" description="At least 12 characters." error={errors.new_password}>
+          <TextInput type="password" name="new-password" autoComplete="new-password" required minLength={12} value={next} onValueChange={(value: string) => setNext(value)} />
+        </FormField>
+        <FormField label="Confirm new password" error={errors.confirm}>
+          <TextInput type="password" name="confirm-password" autoComplete="new-password" required value={confirm} onValueChange={(value: string) => setConfirm(value)} />
+        </FormField>
+        <div className={styles.formActions}>
+          <Button type="submit">{account.has_password ? "Change password" : "Set password"}</Button>
+        </div>
+      </form>
+    </Section>
+  )
+}
+
+type Run = <T>(fn: (proof: { current_password?: string; totp_code?: string }) => Promise<T>) => Promise<T>
+
+function TwoFactorSection({ account, run, onChange }: { account: AccountView; run: Run; onChange: () => Promise<void> }) {
+  const [enrolling, setEnrolling] = useState(false)
+  const [codes, setCodes] = useState<string[] | null>(null)
+  const factor = account.two_factor
+
+  return (
+    <Section
+      id="two-factor"
+      title="Two-factor authentication"
+      description={factor.required ? "Required on this instance." : "A second step after your password: a code or a passkey."}
+      layout="aside"
+    >
+      <div className={styles.stack}>
+        <div>
+          <div className={styles.factorRow}>
+            <span className={styles.factorName}>
+              <span className={styles.factorLabel}>Authenticator app</span>
+              {factor.totp ? <Status tone="success" label="On" /> : <Status tone="idle" label="Off" />}
+            </span>
+            {factor.totp ? (
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await run((proof) => api.delete("/me/totp", proof))
+                    notify.success("Authenticator app turned off")
+                    await onChange()
+                  } catch (caught) {
+                    if (!quiet(caught)) notify.error("Couldn’t turn it off", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Turn off
+              </Button>
+            ) : enrolling ? null : (
+              <Button size="sm" variant="primary" onClick={() => setEnrolling(true)}>
+                Set up
+              </Button>
+            )}
+          </div>
+          {factor.totp && factor.recovery_codes_remaining >= 0 ? (
+            <div className={styles.factorRow}>
+              <span className={styles.factorName}>
+                <span className={styles.factorLabel}>Recovery codes</span>
+                <span className={styles.faint}>{factor.recovery_codes_remaining === 1 ? "1 code left" : `${factor.recovery_codes_remaining} codes left`}</span>
+              </span>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    const result = await run((proof) => api.post<RecoveryCodes>("/me/recovery-codes", proof))
+                    setCodes(result.recovery_codes)
+                    await onChange()
+                  } catch (caught) {
+                    if (!quiet(caught)) notify.error("Couldn’t create new codes", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Generate new codes
+              </Button>
+            </div>
+          ) : null}
+        </div>
+        {enrolling && !factor.totp ? (
+          <TotpSetup
+            start={() => run((proof) => api.post<TotpEnrollment>("/me/totp", proof))}
+            onConfirmed={() => void onChange()}
+            onDone={() => setEnrolling(false)}
+          />
+        ) : null}
+        {enrolling && !factor.totp ? (
+          <div>
+            <Button size="sm" variant="ghost" onClick={() => setEnrolling(false)}>
+              Cancel
+            </Button>
+          </div>
+        ) : null}
+        {codes ? (
+          <>
+            <RecoveryCodesView codes={codes} />
+            <div>
+              <Button size="sm" variant="primary" onClick={() => setCodes(null)}>
+                Done
+              </Button>
+            </div>
+          </>
+        ) : null}
+      </div>
+    </Section>
+  )
+}
+
+function PasskeysSection({ run, onChange }: { run: Run; onChange: () => Promise<void> }) {
+  const passkeys = useApi<PasskeyView[]>("/me/passkeys")
+  const [adding, setAdding] = useState(false)
+  const [name, setName] = useState("")
+  const [renaming, setRenaming] = useState<PasskeyView | null>(null)
+  const [removing, setRemoving] = useState<PasskeyView | null>(null)
+  const supported = passkeysSupported()
+
+  const remove = async (passkey: PasskeyView) => {
+    await run((proof) => api.delete(`/me/passkeys/${passkey.id}`, proof))
+    notify.success(`Removed ${passkey.name}`)
+    await Promise.all([passkeys.reload(), onChange()])
+  }
+
+  const columns: Column<PasskeyView>[] = [
+    { key: "name", header: "Name", cell: (row) => row.name, sortValue: (row) => row.name },
+    { key: "added", header: "Added", cell: (row) => formatDate(row.created_at), muted: true, hideOnNarrow: true },
+    { key: "used", header: "Last used", cell: (row) => (row.last_used_at ? formatRelative(row.last_used_at) : "Never"), muted: true },
+    {
+      key: "actions",
+      header: "",
+      align: "end",
+      width: "3rem",
+      cell: (row) => (
+        <ActionMenu
+          label={`Actions for ${row.name}`}
+          items={[
+            { id: "rename", label: "Rename", onSelect: () => setRenaming(row) },
+            { id: "remove", label: "Remove", danger: true, separated: true, onSelect: () => setRemoving(row) },
+          ]}
+        />
+      ),
+    },
+  ]
+
+  return (
+    <Section id="passkeys" title="Passkeys" description="Sign in with Face ID, Touch ID, Windows Hello or a security key, no password needed." layout="aside">
+      <div className={styles.stack}>
+        {passkeys.error ? (
+          <LoadError error={passkeys.error} onRetry={() => passkeys.reload()} what="passkeys" />
+        ) : (passkeys.data ?? []).length > 0 || !passkeys.data ? (
+          <DataTable label="Passkeys" dense columns={columns} rows={passkeys.data ?? []} rowKey={(row) => row.id} loading={!passkeys.data} />
+        ) : null}
+        <div className={screen.row}>
+          <Button
+            size="sm"
+            disabled={!supported}
+            onClick={() => {
+              setName(defaultPasskeyName())
+              setAdding(true)
+            }}
+          >
+            <Plus aria-hidden="true" />
+            Add passkey
+          </Button>
+          {!supported ? <span className={screen.note}>This browser doesn’t support passkeys.</span> : null}
+        </div>
+      </div>
+      <TaskDialog
+        open={adding}
+        onOpenChange={setAdding}
+        title="Add a passkey"
+        description="Your browser will ask you to create it."
+        submitLabel="Continue"
+        onSubmit={async () => {
+          try {
+            await run((proof) => registerPasskey(name, proof))
+          } catch (caught) {
+            if (quiet(caught)) return false
+            throw caught
+          }
+          notify.success("Passkey added")
+          await Promise.all([passkeys.reload(), onChange()])
+        }}
+      >
+        <PasskeyNameField value={name} onValueChange={setName} />
+      </TaskDialog>
+      <RenameDialog key={renaming?.id ?? "closed"} passkey={renaming} onClose={() => setRenaming(null)} onRenamed={() => passkeys.reload()} />
+      {removing ? (
+        <DestructiveConfirm
+          trigger={false}
+          open
+          onOpenChange={(open) => (open ? undefined : setRemoving(null))}
+          resourceName={removing.name}
+          resourceKind="passkey"
+          actionLabel="Remove passkey"
+          consequences={["It stops working for signing in to Kubeify.", "The passkey itself stays on your device until you delete it there."]}
+          onConfirm={async () => {
+            const target = removing
+            try {
+              await api.delete(`/me/passkeys/${target.id}`, {})
+              notify.success(`Removed ${target.name}`)
+              await Promise.all([passkeys.reload(), onChange()])
+            } catch (caught) {
+              if (caught instanceof ApiError && caught.reason === "reauthentication_required") {
+                afterClose(() => void remove(target).catch((error: unknown) => (quiet(error) ? undefined : notify.error("Couldn’t remove the passkey", { description: errorMessage(error) }))))
+                return
+              }
+              throw caught
+            }
+          }}
+        />
+      ) : null}
+    </Section>
+  )
+}
+
+function RenameDialog({ passkey, onClose, onRenamed }: { passkey: PasskeyView | null; onClose: () => void; onRenamed: () => Promise<void> }) {
+  const [name, setName] = useState(passkey?.name ?? "")
+  return (
+    <TaskDialog
+      open={passkey !== null}
+      onOpenChange={(open) => (open ? undefined : onClose())}
+      title="Rename passkey"
+      submitLabel="Save"
+      onSubmit={async () => {
+        if (!passkey) return
+        await api.patch(`/me/passkeys/${passkey.id}`, { name: name.trim() })
+        await onRenamed()
+      }}
+    >
+      <PasskeyNameField value={name} onValueChange={setName} />
+    </TaskDialog>
+  )
+}
+
+function IdentitiesSection() {
+  const identities = useApi<IdentityView[]>("/me/identities")
+  const options = useApi<SignInOptions>("/auth/providers")
+  const [unlinking, setUnlinking] = useState<IdentityView | null>(null)
+  const linked = new Set((identities.data ?? []).map((item) => item.provider))
+  const available = (options.data?.providers ?? []).filter((provider) => !linked.has(provider.slug))
+
+  if (!identities.data?.length && available.length === 0) return null
+
+  return (
+    <Section id="identities" title="Linked accounts" description="Other ways to sign in to this account." layout="aside">
+      <div className={styles.stack}>
+        {identities.error ? <LoadError error={identities.error} onRetry={() => identities.reload()} what="linked accounts" /> : null}
+        {identities.data && identities.data.length > 0 ? (
+          <DataTable
+            label="Linked accounts"
+            dense
+            rows={identities.data}
+            rowKey={(row) => row.id}
+            columns={[
+              { key: "provider", header: "Provider", cell: (row) => row.provider_name },
+              { key: "email", header: "Account", cell: (row) => row.email ?? "—", muted: true },
+              { key: "last", header: "Last sign-in", cell: (row) => (row.last_login_at ? formatRelative(row.last_login_at) : "Never"), muted: true, hideOnNarrow: true },
+              {
+                key: "unlink",
+                header: "",
+                align: "end",
+                cell: (row) => (
+                  <Button size="sm" variant="ghost" onClick={() => setUnlinking(row)} aria-label={`Unlink ${row.provider_name}`}>
+                    Unlink
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        ) : null}
+        {available.length > 0 ? (
+          <div className={screen.row}>
+            {available.map((provider) => (
+              <Button
+                key={provider.slug}
+                size="sm"
+                onClick={() =>
+                  startOAuth(provider.slug, { mode: "link", return_to: "/account/security" }).catch((caught: unknown) =>
+                    notify.error(`Couldn’t start linking ${provider.name}`, { description: errorMessage(caught) }),
+                  )
+                }
+              >
+                <ProviderIcon kind={provider.kind} />
+                Link {provider.name}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+      {unlinking ? (
+        <DestructiveConfirm
+          trigger={false}
+          open
+          onOpenChange={(open) => (open ? undefined : setUnlinking(null))}
+          resourceName={unlinking.provider_name}
+          resourceKind="provider"
+          actionLabel="Unlink account"
+          description="You can link it again later."
+          consequences={[`You can no longer sign in with ${unlinking.provider_name}.`]}
+          onConfirm={async () => {
+            await api.delete(`/me/identities/${unlinking.id}`)
+            notify.success(`Unlinked ${unlinking.provider_name}`)
+            await refreshAccount()
+          }}
+        />
+      ) : null}
+    </Section>
+  )
+}

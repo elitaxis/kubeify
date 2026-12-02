@@ -1,0 +1,50 @@
+import type { Route } from "next"
+
+export interface SubnavItem {
+  href: Route
+  label: string
+  keywords?: string[]
+  // Shown only when the person holds this org permission.
+  permission?: string
+}
+
+export interface SubnavGroup {
+  label: string
+  items: SubnavItem[]
+}
+
+export const orgSettings: SubnavGroup = {
+  label: "Organization",
+  items: [
+    { href: "/settings/org" as Route, label: "General", keywords: ["organization", "name", "slug", "delete"] },
+    { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users"], permission: "member:read" },
+    { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
+    { href: "/settings/audit" as Route, label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
+  ],
+}
+
+export const instanceSettings: SubnavGroup = {
+  label: "Instance",
+  items: [
+    { href: "/settings/instance" as Route, label: "Sign-in and registration", keywords: ["registration", "2fa", "two-factor", "passkeys"] },
+    { href: "/settings/instance/providers" as Route, label: "Sign-in providers", keywords: ["oauth", "oidc", "sso", "github", "google"] },
+    { href: "/settings/instance/mail" as Route, label: "Mail", keywords: ["smtp", "resend", "email"] },
+    { href: "/settings/instance/keys" as Route, label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
+    { href: "/settings/instance/audit" as Route, label: "Instance audit log", keywords: ["history", "events"] },
+  ],
+}
+
+export const personalSettings: SubnavGroup = {
+  label: "This browser",
+  items: [{ href: "/settings" as Route, label: "Preferences", keywords: ["appearance", "version", "about"] }],
+}
+
+export const accountNav: SubnavGroup = {
+  label: "Account",
+  items: [
+    { href: "/account" as Route, label: "Profile", keywords: ["name", "email"] },
+    { href: "/account/security" as Route, label: "Security", keywords: ["password", "two-factor", "totp", "passkeys", "recovery codes"] },
+    { href: "/account/sessions" as Route, label: "Sessions", keywords: ["devices", "sign out everywhere"] },
+    { href: "/account/tokens" as Route, label: "API tokens", keywords: ["token", "cli", "automation"] },
+  ],
+}

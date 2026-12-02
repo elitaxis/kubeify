@@ -2,6 +2,7 @@ import type { Metadata } from "next"
 import { ThemeSwitch } from "@/components/theme/theme-switch"
 import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
+import { SettingsBody } from "@/features/settings/settings-body"
 import { InstanceAbout } from "./instance-about"
 
 export const metadata: Metadata = { title: "Settings" }
@@ -10,15 +11,16 @@ export default function SettingsPage() {
   return (
     <>
       <PageHeader title="Settings" />
-      <div>
-        <Section id="appearance" title="Appearance" description="Saved in this browser." layout="aside">
-          <ThemeSwitch />
-        </Section>
-        <Section id="instance" title="Instance" description="The Kubeify server this dashboard talks to." layout="aside">
-          <InstanceAbout />
-        </Section>
-        <Section id="access" title="Sign-in and members" description="Arrives with accounts in a later release." layout="aside" />
-      </div>
+      <SettingsBody>
+        <div>
+          <Section id="appearance" title="Appearance" description="Saved in this browser." layout="aside">
+            <ThemeSwitch />
+          </Section>
+          <Section id="instance" title="About" description="The Kubeify server this dashboard talks to." layout="aside">
+            <InstanceAbout />
+          </Section>
+        </div>
+      </SettingsBody>
     </>
   )
 }

@@ -36,8 +36,9 @@ export async function useSavedTheme(page: Page, theme: "light" | "dark" | "syste
   await page.reload()
 }
 
+// Hydrated, and past the session check (the app shows a busy placeholder until it knows who you are).
 export async function hydrated(page: Page) {
-  await page.waitForFunction(() => document.documentElement.hasAttribute("data-hydrated"))
+  await page.waitForFunction(() => document.documentElement.hasAttribute("data-hydrated") && !document.querySelector('main[aria-busy="true"]'))
 }
 
 export function palette(page: Page) {

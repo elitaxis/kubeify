@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
-import { AppShell } from "@/components/shell/app-shell"
+import { AppFrame } from "@/components/shell/app-frame"
 
 export default function AppLayout({ children }: { children: ReactNode }) {
-  return <AppShell>{children}</AppShell>
+  return <AppFrame>{children}</AppFrame>
 }

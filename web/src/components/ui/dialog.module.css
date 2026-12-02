@@ -19,6 +19,8 @@
   display: grid;
   gap: var(--space-4);
   width: min(30rem, calc(100vw - 2rem));
+  /* The UA caps modal dialogs at 100% - 2em; the phone sheet is full width. */
+  max-width: none;
   max-height: 76dvh;
   margin: 0;
   padding: var(--space-5);
@@ -127,4 +129,31 @@
   .content[data-ending-style] {
     translate: -50% 1.5rem;
   }
+}
+
+@media (min-width: 48rem) {
+  .content[data-size="lg"] {
+    width: min(40rem, calc(100vw - 2rem));
+  }
+}
+
+.error {
+  color: var(--color-bad-text);
+}
+
+.disabledTrigger {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.reason {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+}
+
+.footer button[data-pending] {
+  cursor: progress;
 }

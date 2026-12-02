@@ -10,14 +10,15 @@ import { Brand, BrandMark } from "./brand"
 import { MobileNav } from "./mobile-nav"
 import { SidebarNav } from "./sidebar-nav"
 import { UserArea } from "./user-area"
-import type { Workspace } from "./workspace"
+import { orgOptions, type Workspace } from "./workspace"
 import { WorkspaceSwitcher } from "./workspace-switcher"
 import styles from "./shell.module.css"
 
-export function AppShell({ children, workspace }: { children: ReactNode; workspace?: Workspace }) {
+export function AppShell({ children, workspace, commands }: { children: ReactNode; workspace?: Workspace; commands?: ReactNode }) {
   return (
     <CommandRegistryProvider>
       <BaseCommands />
+      {commands}
       <AgentBridge />
       <CommandPalette>
         <a href="#main" className={styles.skipLink}>
@@ -26,12 +27,16 @@ export function AppShell({ children, workspace }: { children: ReactNode; workspa
         <div className={styles.shell}>
           <aside className={styles.sidebar} aria-label="Sidebar">
             <div className={styles.sidebarInner}>
-              {workspace ? <WorkspaceSwitcher org={workspace.org} orgs={workspace.orgs ?? [workspace.org]} /> : <Brand className={styles.org} />}
+              {workspace ? (
+                <WorkspaceSwitcher org={workspace.org} orgs={orgOptions(workspace)} currentId={workspace.currentOrgId} onSelect={workspace.onSelectOrg} />
+              ) : (
+                <Brand className={styles.org} />
+              )}
               <CommandPaletteTrigger variant="sidebar" />
               <SidebarNav label="Main" workspace={workspace} />
               <div className={styles.sidebarFooter}>
                 {workspace ? null : <ApiStatus className={styles.api} />}
-                <UserArea account={workspace?.account} />
+                <UserArea account={workspace?.account} onSignOut={workspace?.onSignOut} />
               </div>
             </div>
           </aside>

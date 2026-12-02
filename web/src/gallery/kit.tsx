@@ -11,12 +11,13 @@ import { buttonClass } from "@/components/ui/button-class"
 import { Copyable, Ref } from "@/components/ui/copyable"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { DeployStages } from "@/components/ui/deploy-stages"
-import { DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { ConfirmDialog, DestructiveConfirm, TaskDialog } from "@/components/ui/dialog"
 import { DetailList } from "@/components/ui/detail-list"
 import { ChangeList, DiffView } from "@/components/ui/diff-view"
 import { EmptyState } from "@/components/ui/empty-state"
 import { EnvironmentBand, Tag } from "@/components/ui/environment-band"
-import { FormField, NumberField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { CheckboxField, CodeField, FormField, NumberField, RadioField, ReferenceInput, SearchInput, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
 import { LogViewer } from "@/components/ui/log-viewer"
 import { UsageMeter } from "@/components/ui/meter"
 import { Notice } from "@/components/ui/notice"
@@ -24,6 +25,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { RESOURCE_TABS, ResourceTabs, SERVER_TABS, tabsFrom } from "@/components/ui/resource-tabs"
 import { Section } from "@/components/ui/section"
 import { SecretValue } from "@/components/ui/secret-value"
+import { SidePanel } from "@/components/ui/side-panel"
 import { Skeleton, SkeletonLines } from "@/components/ui/skeleton"
 import { Status, type Tone } from "@/components/ui/status"
 import { TerminalFrame, TerminalPlaceholder } from "@/components/ui/terminal-frame"
@@ -136,6 +138,11 @@ const mocks: { href: string; title: string; note: string }[] = [
 const stableLog = sampleLog(2400)
 
 export function KitGallery() {
+  const [code, setCode] = useState("")
+  const [registration, setRegistration] = useState("disabled")
+  const [deployCreate, setDeployCreate] = useState(true)
+  const [confirming, setConfirming] = useState(false)
+  const [panel, setPanel] = useState(false)
   const [tab, setTab] = useState("overview")
   const [replicas, setReplicas] = useState<number | null>(3)
   return (
@@ -292,6 +299,23 @@ export function KitGallery() {
                 placeholder="Value or $reference"
               />
             </FormField>
+          </div>
+          <div className={styles.stack}>
+            <CodeField label="Authentication code" value={code} onValueChange={setCode} description="From your authenticator app." />
+            <RadioField
+              label="Sign-up"
+              name="kit-registration"
+              value={registration}
+              onValueChange={setRegistration}
+              options={[
+                { value: "disabled", label: "Closed", description: "Only admins add people, by invite." },
+                { value: "open", label: "Open", description: "Anyone who can reach this instance can sign up." },
+              ]}
+            />
+          </div>
+          <div className={styles.stack}>
+            <CheckboxField label="deploy:create" mono description="Trigger deploys." checked={deployCreate} onCheckedChange={setDeployCreate} />
+            <CheckboxField label="deploy:approve" mono description="Approve deploys to protected environments." checked={false} onCheckedChange={() => notify("Sample only")} disabled />
           </div>
         </div>
       </Section>
@@ -474,7 +498,29 @@ export function KitGallery() {
               notify("postgres deleted", { description: "Sample only: nothing was deleted." })
             }}
           />
+          <Button onClick={() => setConfirming(true)}>Rotate keys</Button>
+          <Button onClick={() => setPanel(true)}>Open details</Button>
+          <ActionMenu
+            label="Actions for staging"
+            items={[
+              { id: "rename", label: "Rename", onSelect: () => notify("Rename opens here") },
+              { id: "delete", label: "Delete", danger: true, separated: true, onSelect: () => notify("Delete asks for the name") },
+            ]}
+          />
         </div>
+        <ConfirmDialog
+          open={confirming}
+          onOpenChange={setConfirming}
+          title="Rotate data keys?"
+          description="New secrets use the new keys. Existing secrets keep working."
+          confirmLabel="Rotate keys"
+          onConfirm={() => {
+            notify("Sample only: nothing was rotated.")
+          }}
+        />
+        <SidePanel open={panel} onOpenChange={setPanel} title={<span className="mono">environment.update</span>} description="2026-12-02 14:21:07 UTC">
+          <DetailList items={[{ term: "Actor", value: "mira@larchwood.example" }, { term: "Target", value: "environment production" }]} />
+        </SidePanel>
       </Section>
 
       <Section id="operations" title="Operations" description="Diffs, logs, terminals, Activity, approvals, IDs and secrets">
