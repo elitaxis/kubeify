@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM acme_accounts WHERE directory_url = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ec7e238a4f8432c6a03973bb3d58a60f63a1553941cc9b54b0311c6f69fc59c6"
+}

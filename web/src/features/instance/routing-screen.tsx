@@ -1,0 +1,216 @@
+"use client"
+
+import type { Route } from "next"
+import { useState } from "react"
+import { Button } from "@/components/ui/button"
+import { DestructiveConfirm } from "@/components/ui/dialog"
+import { FormField, SwitchField, TextInput } from "@/components/ui/forms"
+import { DetailList } from "@/components/ui/detail-list"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status, type Tone } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { RequireInstanceAdmin } from "@/features/settings/instance-gate"
+import { SettingsBody } from "@/features/settings/settings-body"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import { errorMessage, fieldErrors } from "@/lib/api/messages"
+import type { PanelCheck, RoutingSettings } from "@/lib/api/types"
+import { setCached, useApi } from "@/lib/data"
+import styles from "@/features/shared/screens.module.css"
+
+const trail = [{ label: "Settings", href: "/settings" as Route }]
+const KEY = "/instance/routing"
+
+const certTone: Record<string, Tone> = { valid: "success", expiring: "warning", issuing: "progress", pending: "pending", failed: "danger", none: "idle" }
+const dnsTone: Record<string, Tone> = { ok: "success", mismatch: "warning", unresolved: "warning", unknown: "idle" }
+
+export function RoutingScreen() {
+  return (
+    <>
+      <PageHeader title="Domains" trail={trail} />
+      <SettingsBody>
+        <RequireInstanceAdmin>
+          <RoutingSettingsPanel />
+        </RequireInstanceAdmin>
+      </SettingsBody>
+    </>
+  )
+}
+
+function RoutingSettingsPanel() {
+  const settings = useApi<RoutingSettings>(KEY)
+  if (settings.error) return <LoadError error={settings.error} onRetry={() => settings.reload()} what="domain settings" />
+  if (!settings.data) return <SkeletonLines lines={8} label="Loading domain settings…" />
+  return (
+    <div>
+      <PanelDomain key={`panel-${settings.data.panel_domain ?? ""}-${settings.data.bootstrap_disabled}`} data={settings.data} />
+      <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
+    </div>
+  )
+}
+
+async function save(body: Record<string, unknown>): Promise<RoutingSettings> {
+  const next = await api.put<RoutingSettings>(KEY, body)
+  setCached(KEY, next)
+  return next
+}
+
+function PanelDomain({ data }: { data: RoutingSettings }) {
+  const [panel, setPanel] = useState(data.panel_domain ?? "")
+  const [error, setError] = useState<string | undefined>()
+  const [check, setCheck] = useState<PanelCheck | "checking" | null>(null)
+  const [saving, setSaving] = useState(false)
+  const changed = panel.trim().toLowerCase() !== (data.panel_domain ?? "")
+
+  const runCheck = async () => {
+    setCheck("checking")
+    try {
+      setCheck(await api.post<PanelCheck>(`${KEY}/panel-check`))
+    } catch (caught) {
+      setCheck(null)
+      notify.error("Check failed", { description: errorMessage(caught) })
+    }
+  }
+
+  const ready = check !== "checking" && check?.ready === true
+  return (
+    <Section id="panel-domain" title="Panel domain" layout="aside" description="The dashboard and API on port 443 under your own name, with a trusted certificate.">
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setError(undefined)
+          setSaving(true)
+          try {
+            await save({ panel_domain: panel.trim() })
+            setCheck(null)
+            notify.success(panel.trim() ? `Panel domain set to ${panel.trim().toLowerCase()}` : "Panel domain removed", {
+              description: panel.trim() ? "Control-plane hosts route it within seconds; the certificate follows once DNS points at them." : "The bootstrap port serves the dashboard again.",
+            })
+          } catch (caught) {
+            const byField = fieldErrors(caught)
+            setError(byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined))
+            if (!byField.panel_domain && !(caught instanceof ApiError && caught.status === 409)) notify.error("Couldn’t save", { description: errorMessage(caught) })
+          } finally {
+            setSaving(false)
+          }
+        }}
+      >
+        <FormField label="Domain" error={error} description="Point an A or AAAA record at the control-plane host first. Leave empty to use only the bootstrap port.">
+          <TextInput mono value={panel} onValueChange={(next: string) => setPanel(next)} spellCheck={false} autoCapitalize="off" placeholder="kubeify.example.com" name="panel-domain" />
+        </FormField>
+        <div className={styles.actions}>
+          <Button type="submit" variant="primary" disabled={!changed || saving}>
+            Save panel domain
+          </Button>
+          {data.panel_domain ? (
+            <Button onClick={() => void runCheck()} disabled={check === "checking" || changed}>
+              Check panel domain
+            </Button>
+          ) : null}
+        </div>
+      </form>
+      {check === "checking" ? <Status tone="progress" label="Checking DNS, certificate and HTTPS…" live /> : null}
+      {check && check !== "checking" ? (
+        <DetailList
+          items={[
+            { term: "DNS", value: <Status tone={dnsTone[check.dns.status] ?? "idle"} label={check.dns.status === "ok" ? "Points at the control plane" : "Not pointing at the control plane"} detail={check.dns.message} /> },
+            { term: "Certificate", value: <Status tone={certTone[check.certificate] ?? "idle"} label={check.certificate === "valid" ? "Valid" : check.certificate} /> },
+            { term: "HTTPS", value: <Status tone={check.https_ok ? "success" : "warning"} label={check.https_ok ? `https://${check.panel_domain} answers` : "Not answering yet"} /> },
+          ]}
+        />
+      ) : null}
+      {data.panel_domain ? (
+        <div>
+          <p className={styles.muted}>
+            {data.bootstrap_disabled
+              ? "The bootstrap port no longer serves the dashboard. It still carries the agents’ join endpoint."
+              : "The bootstrap port still serves the dashboard with the installer’s self-signed certificate."}
+          </p>
+          {data.bootstrap_disabled ? (
+            <Button
+              size="sm"
+              onClick={async () => {
+                try {
+                  await save({ bootstrap_disabled: false })
+                  notify.success("The bootstrap port serves the dashboard again")
+                } catch (caught) {
+                  notify.error("Couldn’t enable the bootstrap port", { description: errorMessage(caught) })
+                }
+              }}
+            >
+              Enable bootstrap port
+            </Button>
+          ) : (
+            <DestructiveConfirm
+              resourceName={data.panel_domain}
+              resourceKind="panel domain"
+              actionLabel="Disable bootstrap port"
+              triggerSize="sm"
+              disabledReason={ready ? undefined : "Run the panel domain check first; it must pass."}
+              description="Only the panel domain will serve the dashboard. Kubeify checks the domain once more before closing the port:"
+              consequences={[
+                `The dashboard and API answer only at https://${data.panel_domain}.`,
+                "The bootstrap port answers 403 for the dashboard; agents still join through it.",
+                "If the domain stops working, run kubeify-server admin open-bootstrap in the server container on the control-plane host.",
+              ]}
+              onConfirm={async () => {
+                try {
+                  await save({ bootstrap_disabled: true, confirm: data.panel_domain })
+                  notify.success("Bootstrap port disabled for the dashboard")
+                } catch (caught) {
+                  notify.error("The bootstrap port stays open", { description: errorMessage(caught) })
+                }
+              }}
+            />
+          )}
+        </div>
+      ) : null}
+    </Section>
+  )
+}
+
+function GeneratedNames({ data }: { data: RoutingSettings }) {
+  const [base, setBase] = useState(data.preview_base_domain ?? "")
+  const [sslip, setSslip] = useState(data.sslip_enabled)
+  const [error, setError] = useState<string | undefined>()
+  const changed = base.trim().toLowerCase() !== (data.preview_base_domain ?? "") || sslip !== data.sslip_enabled
+  return (
+    <Section id="generated-names" title="Generated names" layout="aside" description="Names Kubeify gives apps of environments with generated domains turned on, and pull request previews.">
+      <form
+        className={styles.form}
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setError(undefined)
+          try {
+            await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
+            notify.success("Saved generated names", { description: "Names already given out keep their host." })
+          } catch (caught) {
+            const byField = fieldErrors(caught)
+            setError(byField.preview_base_domain)
+            if (!byField.preview_base_domain) notify.error("Couldn’t save", { description: errorMessage(caught) })
+          }
+        }}
+      >
+        <FormField label="Wildcard base" error={error} description="Needs a *.base DNS record pointing at your servers, e.g. apps.example.com gives web-production-shop.apps.example.com.">
+          <TextInput mono value={base} onValueChange={(next: string) => setBase(next)} spellCheck={false} autoCapitalize="off" placeholder="apps.example.com" name="preview-base" />
+        </FormField>
+        <SwitchField
+          label="sslip.io-style names without a base"
+          description="Names like web.203-0-113-7.sslip.io resolve to the server with no DNS setup. A third-party DNS service sees every lookup and the names are guessable from the server’s address; served over plain HTTP too."
+          checked={sslip}
+          onCheckedChange={(checked: boolean) => setSslip(checked)}
+        />
+        {sslip && !base.trim() ? <Notice title="Fine for trying things out">For anything public, set a wildcard base you control.</Notice> : null}
+        <div className={styles.actions}>
+          <Button type="submit" variant="primary" disabled={!changed}>
+            Save generated names
+          </Button>
+        </div>
+      </form>
+    </Section>
+  )
+}

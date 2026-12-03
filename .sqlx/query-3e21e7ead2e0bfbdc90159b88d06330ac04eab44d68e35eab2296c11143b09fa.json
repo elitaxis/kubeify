@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, directory_url, contact_email, account_url, credentials, created_at\n           FROM acme_accounts WHERE directory_url = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "directory_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "directory_url"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "contact_email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "contact_email"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "account_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "account_url"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "credentials",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "credentials"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "acme_accounts",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3e21e7ead2e0bfbdc90159b88d06330ac04eab44d68e35eab2296c11143b09fa"
+}

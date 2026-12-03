@@ -673,6 +673,227 @@
         }
       }
     },
+    "/api/v1/certificates/{id}": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "A certificate with its chain (never the key).",
+        "operationId": "getCertificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Certificate ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The certificate.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such certificate (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Deletes a certificate (type its name to confirm). Traefik stops serving\nit; routed names it covered get a new one when automatic issuance is on.",
+        "operationId": "deleteCertificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Certificate ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "description": "No such certificate (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Renames a certificate or changes the names a custom certificate serves.",
+        "operationId": "updateCertificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Certificate ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCertificate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such certificate (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/certificates/{id}/renew": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Renews an ACME certificate now (or retries a failed order), ignoring\nthe backoff. At most once a minute per certificate.",
+        "operationId": "renewCertificate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Certificate ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such certificate (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not an ACME certificate, or an order is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Renewed less than a minute ago.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cron-jobs/{cron_job_id}": {
       "get": {
         "tags": [
@@ -1544,6 +1765,49 @@
         }
       }
     },
+    "/api/v1/deployments/{deployment_id}/commit-statuses": {
+      "get": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "The commit statuses Kubeify reports to GitHub for a deployment and\nwhat GitHub last accepted (`resource:read`).",
+        "operationId": "listDeploymentCommitStatuses",
+        "parameters": [
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Statuses (empty for deployments not from GitHub).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitStatusList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such deployment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/deployments/{deployment_id}/diff": {
       "get": {
         "tags": [
@@ -1755,6 +2019,435 @@
           },
           "422": {
             "description": "Invalid input; see `errors`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dns-providers/kinds": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "DNS provider kinds and their fields (any signed-in user).",
+        "operationId": "listDnsProviderKinds",
+        "responses": {
+          "200": {
+            "description": "Kinds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderKindList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dns-providers/{id}": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "A DNS provider (no credentials).",
+        "operationId": "getDnsProvider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "DNS provider ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The provider.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such provider (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Deletes a DNS provider (type its name to confirm). Certificates that\nnamed it fall back to the choice by zone.",
+        "operationId": "deleteDnsProvider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "DNS provider ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "description": "No such provider (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Changes a DNS provider (credentials replaced only when given).",
+        "operationId": "updateDnsProvider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "DNS provider ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDnsProvider"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such provider (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dns-providers/{id}/test": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Tests a DNS provider's credentials (lists the zones it sees; RFC 2136\nadds and removes a `_kubeify-test` TXT record).",
+        "operationId": "testDnsProvider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "DNS provider ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Result (also stored on the provider).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderTestResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such provider (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getDomain",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The domain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateDomain",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated; the edge is updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name (and path) is already in use.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "deleteDomain",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted; the edge stops routing it in the background."
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/domains/{domain_id}/dns": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "checkDomainDns",
+        "parameters": [
+          {
+            "name": "domain_id",
+            "in": "path",
+            "description": "Domain ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the name resolves to the resource's server (a hint, never a blocker).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsCheck"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such domain (or no access).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2436,7 +3129,7 @@
         "tags": [
           "github"
         ],
-        "summary": "Sets an environment's pull request preview settings\n(`environment:update`; `env:read_secret` to include secrets).",
+        "summary": "Sets an environment's pull request preview settings\n(`settings:manage`; `env:read_secret` to include secrets).",
         "operationId": "setPreviewSettings",
         "parameters": [
           {
@@ -2472,7 +3165,7 @@
             }
           },
           "403": {
-            "description": "Missing environment:update (or env:read_secret).",
+            "description": "Missing settings:manage (or env:read_secret).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2920,6 +3613,108 @@
           },
           "409": {
             "description": "Its slug was reused meanwhile.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/routing": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getEnvironmentRouting",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The environment's routing settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentRouting"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateEnvironmentRouting",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnvironmentRouting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; generated names appear within seconds (turning it off keeps existing ones).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentRouting"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage on the environment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3452,7 +4247,7 @@
         "tags": [
           "github"
         ],
-        "summary": "Removes an app registration (`provider:manage`; type the app's slug,\nor its name while pending). Its installations, deliveries, previews\nand statuses go with it; resources built from its repositories stop\ndeploying. Uninstall or delete the app on GitHub separately.",
+        "summary": "Removes an app registration (`provider:manage`; type the app's slug,\nor its name while pending). Its active pull request previews are torn\ndown first; its installations, deliveries, previews and statuses go\nwith it; resources built from its repositories stop deploying.\nUninstall or delete the app on GitHub separately.",
         "operationId": "deleteGithubApp",
         "parameters": [
           {
@@ -3868,7 +4663,7 @@
         "tags": [
           "github"
         ],
-        "summary": "Receives a GitHub webhook delivery. **Public** (called by GitHub):\nauthenticated by the `X-Hub-Signature-256` HMAC of the body with the\napp's webhook secret. Deliveries are deduplicated by\n`X-GitHub-Delivery` and processed asynchronously.",
+        "summary": "Receives a GitHub webhook delivery. **Public** (called by GitHub):\nauthenticated by the `X-Hub-Signature-256` HMAC of the body with the\napp's webhook secret. Deliveries are deduplicated by\n`X-GitHub-Delivery` and by the signed body, and processed\nasynchronously. Bodies up to 25 MB.",
         "operationId": "receiveGithubWebhook",
         "parameters": [
           {
@@ -3910,7 +4705,7 @@
           }
         ],
         "requestBody": {
-          "description": "The event payload (raw body).",
+          "description": "The event payload (raw body, at most 25 MB).",
           "content": {
             "application/json": {
               "schema": {
@@ -3972,7 +4767,7 @@
             }
           },
           "422": {
-            "description": "Malformed headers or payload.",
+            "description": "Malformed headers or payload, or an event older than 90 days.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3982,7 +4777,17 @@
             }
           },
           "429": {
-            "description": "Too many deliveries for this app.",
+            "description": "Too many deliveries from this address or for this app.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many deliveries being read; retry.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4008,6 +4813,86 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/acme": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "The ACME settings (instance admins).",
+        "operationId": "getAcmeSettings",
+        "responses": {
+          "200": {
+            "description": "Settings in force.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcmeSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Saves the ACME settings (instance admins). A new directory registers a\nnew account on first use.",
+        "operationId": "putAcmeSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutAcmeSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcmeSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -4605,6 +5490,179 @@
         }
       }
     },
+    "/api/v1/instance/certificates": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Instance-owned certificates (instance admins).",
+        "operationId": "listInstanceCertificates",
+        "responses": {
+          "200": {
+            "description": "Certificates.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Orders an instance-owned ACME certificate (instance admins).",
+        "operationId": "createInstanceCertificate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAcmeCertificate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ordered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/certificates/status": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Certificate status of instance-owned names such as the panel domain\n(instance admins).",
+        "operationId": "instanceCertificateStatus",
+        "parameters": [
+          {
+            "name": "hostnames",
+            "in": "query",
+            "description": "Comma-separated host names (at most 100).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status per name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostStatusList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/certificates/upload": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Uploads an instance-owned certificate (instance admins), e.g. for the\npanel domain.",
+        "operationId": "uploadInstanceCertificate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadCertificate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid chain, key or names.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instance/default-org": {
       "put": {
         "tags": [
@@ -4655,6 +5713,96 @@
           },
           "422": {
             "description": "No such org.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/dns-providers": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Instance-owned DNS providers (instance admins).",
+        "operationId": "listInstanceDnsProviders",
+        "responses": {
+          "200": {
+            "description": "Providers (no credentials).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Adds an instance-owned DNS provider (instance admins).",
+        "operationId": "createInstanceDnsProvider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDnsProvider"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5171,6 +6319,144 @@
           },
           "403": {
             "description": "Not an instance admin.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/routing": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getRoutingSettings",
+        "responses": {
+          "200": {
+            "description": "Instance routing settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance admins only.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateRoutingSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; control-plane hosts are updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance admins only.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The panel domain is used by an app's domain.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "`panel_not_ready`: the panel domain does not work yet over HTTPS with a valid certificate; the bootstrap port stays.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input or missing confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instance/routing/panel-check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "checkPanelDomain",
+        "responses": {
+          "200": {
+            "description": "DNS, certificate and HTTPS checks of the panel domain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelCheck"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance admins only.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No panel domain set.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7485,6 +8771,225 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/certificates": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "An org's certificates (members).",
+        "operationId": "listOrgCertificates",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Certificates.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Orders an ACME certificate for an org (`domain:manage`).",
+        "operationId": "createOrgCertificate",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAcmeCertificate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ordered (issuance runs in the background).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/certificates/status": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Certificate status of host names in an org (members): state, the\ncertificate serving each, the failure reason and delivery per server.",
+        "operationId": "orgCertificateStatus",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "hostnames",
+            "in": "query",
+            "description": "Comma-separated host names (at most 100).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status per name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostStatusList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/certificates/upload": {
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Uploads a certificate for an org (`domain:manage`): the chain is put in\norder, the key must match, the names must be covered, it must be valid\nnow.",
+        "operationId": "uploadOrgCertificate",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadCertificate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Stored (key encrypted).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid chain, key or names.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/deployment-requests": {
       "get": {
         "tags": [
@@ -7585,6 +9090,120 @@
           },
           "422": {
             "description": "Invalid filter.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/dns-providers": {
+      "get": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "An org's DNS providers (`provider:manage`).",
+        "operationId": "listOrgDnsProviders",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Providers (no credentials).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "certificates"
+        ],
+        "summary": "Adds a DNS provider to an org (`provider:manage`). Credentials are\nencrypted and never returned.",
+        "operationId": "createOrgDnsProvider",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDnsProvider"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name in use.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8489,6 +10108,108 @@
           },
           "409": {
             "description": "Key taken.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/routing": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getOrgRouting",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The org's routing settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or not a member).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateOrgRouting",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgRoutingSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved (existing generated names keep their host).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRoutingSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage on the org.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10121,6 +11842,190 @@
           },
           "404": {
             "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/domains": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "listDomains",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resource's domains.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "createDomain",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; the edge is updated in the background.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing domain:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name (and path) is already in use, or it is the panel domain.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/{resource_id}/domains/dns-check": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "checkHostnameDns",
+        "parameters": [
+          {
+            "name": "resource_id",
+            "in": "path",
+            "description": "Resource ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DnsCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Whether the name resolves to the resource's server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DnsCheck"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such resource (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a valid host name.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13637,6 +15542,128 @@
         }
       }
     },
+    "/api/v1/servers/{server_id}/routing": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "getServerRouting",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the server's edge routes and whether it is in sync.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerRoutingView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "updateServerRouting",
+        "parameters": [
+          {
+            "name": "server_id",
+            "in": "path",
+            "description": "Server ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerRoutingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerRoutingView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing instance:servers.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such server.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not an IP address.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup": {
       "get": {
         "tags": [
@@ -14482,6 +16509,97 @@
           }
         }
       },
+      "AcmePreset": {
+        "type": "object",
+        "description": "A well-known ACME directory.",
+        "required": [
+          "name",
+          "url",
+          "eab"
+        ],
+        "properties": {
+          "eab": {
+            "type": "boolean",
+            "description": "Needs external account binding."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "url": {
+            "type": "string",
+            "description": "Directory URL."
+          }
+        }
+      },
+      "AcmeSettingsView": {
+        "type": "object",
+        "description": "ACME settings.",
+        "required": [
+          "directory_url",
+          "eab_hmac_key_set",
+          "key_type",
+          "renew_before_days",
+          "auto_issue",
+          "saved",
+          "presets"
+        ],
+        "properties": {
+          "account_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ACME account at this directory, once registered."
+          },
+          "auto_issue": {
+            "type": "boolean",
+            "description": "Issue for routed names automatically."
+          },
+          "contact_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Account contact."
+          },
+          "directory_url": {
+            "type": "string",
+            "description": "Directory URL in force."
+          },
+          "eab_hmac_key_set": {
+            "type": "boolean",
+            "description": "Whether an EAB HMAC key is stored (never returned)."
+          },
+          "eab_kid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External account binding key ID."
+          },
+          "key_type": {
+            "type": "string",
+            "description": "Key type of new certificates."
+          },
+          "presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcmePreset"
+            },
+            "description": "Well-known directories."
+          },
+          "renew_before_days": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Renew this many days before expiry."
+          },
+          "saved": {
+            "type": "boolean",
+            "description": "Whether these are saved settings (false: configuration defaults)."
+          }
+        }
+      },
       "ActivityActor": {
         "type": "object",
         "description": "Who did it.",
@@ -15090,6 +17208,26 @@
           }
         }
       },
+      "BasicAuthUser": {
+        "type": "object",
+        "description": "A basic-auth user in a request.",
+        "required": [
+          "username"
+        ],
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New password (8–128 characters). Omit to keep the user's current\npassword."
+          },
+          "username": {
+            "type": "string",
+            "description": "User name (letters, digits, `._@-`)."
+          }
+        }
+      },
       "BuildSettings": {
         "type": "object",
         "description": "Where and how a resource builds (spec §5 \"Builds\").",
@@ -15279,6 +17417,250 @@
           }
         }
       },
+      "CertSummary": {
+        "type": "object",
+        "description": "The certificate covering a name.",
+        "required": [
+          "id",
+          "name",
+          "source",
+          "instance"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Certificate ID."
+          },
+          "instance": {
+            "type": "boolean",
+            "description": "Instance-owned."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Issuer."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "not_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Expiry (RFC 3339)."
+          },
+          "source": {
+            "type": "string",
+            "description": "`acme` or `custom`."
+          }
+        }
+      },
+      "CertificateList": {
+        "type": "object",
+        "description": "Certificates.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CertificateView"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "CertificateResult": {
+        "type": "object",
+        "description": "A certificate written, with non-fatal findings.",
+        "required": [
+          "certificate",
+          "warnings"
+        ],
+        "properties": {
+          "certificate": {
+            "$ref": "#/components/schemas/CertificateView",
+            "description": "The certificate."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Warnings (e.g. expiring soon)."
+          }
+        }
+      },
+      "CertificateView": {
+        "type": "object",
+        "description": "A certificate (never its private key).",
+        "required": [
+          "id",
+          "source",
+          "name",
+          "domains",
+          "auto",
+          "key_type",
+          "sans",
+          "state",
+          "failures",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "auto": {
+            "type": "boolean",
+            "description": "Ordered automatically for a routed name."
+          },
+          "chain_pem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The chain (detail only; leaf first)."
+          },
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`http-01` or `dns-01` (ACME)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "dns_provider_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "DNS provider (DNS-01)."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names it serves (ACME: ordered names; custom: assigned names)."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Consecutive failures."
+          },
+          "fingerprint_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 fingerprint of the leaf (hex)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Issuer."
+          },
+          "key_type": {
+            "type": "string",
+            "description": "Key type."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last issuance error."
+          },
+          "last_error_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "next_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next attempt (after a failure)."
+          },
+          "not_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Valid until."
+          },
+          "not_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Valid from."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Owning org (null: instance-owned, serves every org)."
+          },
+          "renew_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Renewal due (ACME)."
+          },
+          "sans": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Subject alternative names of the current certificate."
+          },
+          "serial": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Serial (hex)."
+          },
+          "source": {
+            "type": "string",
+            "description": "`acme` or `custom`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`valid`, `expiring` (under 14 days), `expired`, `issuing`, `failed`\nor `pending`."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Updated."
+          }
+        }
+      },
       "ChangePasswordRequest": {
         "type": "object",
         "description": "Change (or set) the password.",
@@ -15379,6 +17761,84 @@
         },
         "additionalProperties": false
       },
+      "CommitStatusList": {
+        "type": "object",
+        "description": "Commit statuses of a deployment.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommitStatusView"
+            },
+            "description": "Statuses (one per repository and context)."
+          }
+        }
+      },
+      "CommitStatusView": {
+        "type": "object",
+        "description": "A commit status Kubeify reports to GitHub for a deployment.",
+        "required": [
+          "repository",
+          "sha",
+          "context",
+          "state",
+          "description"
+        ],
+        "properties": {
+          "commit_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit on GitHub (the app's web URL)."
+          },
+          "context": {
+            "type": "string",
+            "description": "Status context (`kubeify/<project>/<environment>/<resource>`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Its description."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last report failed."
+          },
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When."
+          },
+          "reported_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What GitHub last accepted (`null`: not reported yet)."
+          },
+          "repository": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "sha": {
+            "type": "string",
+            "description": "Commit."
+          },
+          "state": {
+            "type": "string",
+            "description": "What Kubeify reports (`pending`, `success`, `failure`, `error`)."
+          }
+        }
+      },
       "CompleteManifestRequest": {
         "type": "object",
         "description": "Completes the manifest flow.",
@@ -15443,7 +17903,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Domains routed to this service (stored now; routing arrives with\nPhase 5)."
+            "description": "Legacy (Phase 3): accepted and validated but not routed. Domains of\ncompose services live in the Domains model (`kubeify_core::routing`),\nwhich names the service and its container port."
           }
         },
         "additionalProperties": false
@@ -15874,6 +18334,52 @@
           }
         }
       },
+      "CreateAcmeCertificate": {
+        "type": "object",
+        "description": "Order an ACME certificate.",
+        "required": [
+          "domains"
+        ],
+        "properties": {
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`http-01` (default; wildcards always use `dns-01`) or `dns-01`."
+          },
+          "dns_provider_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "DNS provider for DNS-01 (default: chosen by zone)."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names (1–100; `*.example.com` needs DNS-01)."
+          },
+          "key_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key type (default: the ACME settings')."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display name (default: the first name)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateDatabaseRequest": {
         "type": "object",
         "description": "Create a database.",
@@ -15915,6 +18421,40 @@
               "null"
             ],
             "description": "Version from the catalogue (default: the engine's default)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateDnsProvider": {
+        "type": "object",
+        "description": "Create a DNS provider.",
+        "required": [
+          "name",
+          "kind",
+          "credentials"
+        ],
+        "properties": {
+          "config": {
+            "description": "Non-secret settings (see `GET /dns-providers/kinds`)."
+          },
+          "credentials": {
+            "type": "object",
+            "description": "Secrets (write-only)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind",
+            "description": "Kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Zones it serves (e.g. `example.com`)."
           }
         },
         "additionalProperties": false
@@ -16954,6 +19494,37 @@
         },
         "additionalProperties": false
       },
+      "Delivery": {
+        "type": "object",
+        "description": "Delivery to one Traefik that routes the name.",
+        "required": [
+          "server_id",
+          "target",
+          "applied"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "Whether that Traefik confirmed the current set (including this\nname's certificate)."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last delivery error."
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "target": {
+            "type": "string",
+            "description": "`edge` or `control_plane`."
+          }
+        }
+      },
       "DemoJobRequest": {
         "type": "object",
         "description": "Request to enqueue a demo job.",
@@ -17076,6 +19647,13 @@
             ],
             "format": "int64",
             "description": "The provider's numeric repository ID (stable across renames)."
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's web URL (`https://github.com` or a GitHub Enterprise\nServer URL): allowed sources match `<host>/<owner>/<name>`, and links\npoint there. `None` (older events): `https://github.com`."
           }
         }
       },
@@ -17243,6 +19821,17 @@
             "type": "integer",
             "format": "int32",
             "description": "Number (per resource)."
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeployOrigin",
+                "description": "The event that triggered it (GitHub push or pull request; with the\nGitHub web URL, `github.com` or a GitHub Enterprise Server); absent\nfor manual deploys."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "release_id": {
             "type": "string",
@@ -17801,6 +20390,157 @@
         ],
         "description": "A message on a deployment's event stream."
       },
+      "DnsCheck": {
+        "type": "object",
+        "description": "Result of a DNS check.",
+        "required": [
+          "hostname",
+          "resolved",
+          "expected",
+          "status",
+          "message"
+        ],
+        "properties": {
+          "expected": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses of the server it is routed on (empty: unknown)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The name looked up (for `*.base`: a probe name under the base)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to do, in plain words."
+          },
+          "resolved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses it resolves to."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok` (points at the server), `mismatch` (resolves elsewhere: behind\na proxy or wrong record), `unresolved` (no record yet) or `unknown`\n(the server's address is not known)."
+          }
+        }
+      },
+      "DnsCheckRequest": {
+        "type": "object",
+        "description": "A host name to check before saving.",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "description": "Host name (`app.example.com` or `*.example.com`)."
+          }
+        }
+      },
+      "DnsProviderList": {
+        "type": "object",
+        "description": "DNS providers.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnsProviderView"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "DnsProviderView": {
+        "type": "object",
+        "description": "A DNS provider (credentials are never returned).",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "zones",
+          "config",
+          "credentials_set",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "config": {
+            "description": "Non-secret settings."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "credentials_set": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Credential fields that are set (names only)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`cloudflare`, `route53` or `rfc2136`."
+          },
+          "last_test_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last connection test."
+          },
+          "last_test_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its message."
+          },
+          "last_test_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Its result."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Owning org (null: instance-owned)."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Updated."
+          },
+          "zones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Zones it serves (suffix match; empty: any)."
+          }
+        }
+      },
       "DockerFactsView": {
         "type": "object",
         "description": "Docker Engine facts.",
@@ -17913,6 +20653,288 @@
           }
         },
         "additionalProperties": false
+      },
+      "DomainConfig": {
+        "type": "object",
+        "description": "The user-editable part of a domain (API input; stored as columns).",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose service (compose resources only)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name (`app.example.com`, or `*.example.com` for every\nsubdomain)."
+          },
+          "https_redirect": {
+            "type": "boolean",
+            "description": "Redirect plain HTTP to HTTPS (default on)."
+          },
+          "ip_allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Client addresses allowed (IPs or CIDRs; empty = everyone)."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Path prefix (`/` = every path)."
+          },
+          "rate_limit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RateLimit",
+                "description": "Per-client rate limit."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_headers": {
+            "type": "object",
+            "description": "Headers added to (or, with an empty value, removed from) requests.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "response_headers": {
+            "type": "object",
+            "description": "Headers added to (or removed from) responses.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "strip_prefix": {
+            "type": "boolean",
+            "description": "Remove the prefix before the request reaches the app."
+          },
+          "target_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Container port receiving the traffic (default: the resource's\nfirst port).",
+            "minimum": 0
+          },
+          "www_redirect": {
+            "$ref": "#/components/schemas/WwwRedirect",
+            "description": "www ↔ apex redirect."
+          }
+        }
+      },
+      "DomainList": {
+        "type": "object",
+        "description": "A resource's domains.",
+        "required": [
+          "domains",
+          "ports",
+          "compose"
+        ],
+        "properties": {
+          "compose": {
+            "type": "boolean",
+            "description": "The resource is a compose stack (domains name a service)."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DomainView"
+            },
+            "description": "Domains (host name, path order)."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Container ports a domain can target (empty for compose stacks:\nany port of the chosen service)."
+          },
+          "routing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerRoutingView",
+                "description": "Routing state of the resource's server (null until placed)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "DomainRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DomainConfig",
+            "description": "Routing options."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "basic_auth": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/BasicAuthUser"
+                },
+                "description": "Basic-auth users (replaces the list; empty = no basic auth)."
+              }
+            }
+          }
+        ],
+        "description": "Create or replace a domain."
+      },
+      "DomainView": {
+        "type": "object",
+        "description": "A domain as the API shows it (no password hashes).",
+        "required": [
+          "id",
+          "resource_id",
+          "hostname",
+          "path_prefix",
+          "strip_prefix",
+          "target_port",
+          "https_redirect",
+          "www_redirect",
+          "request_headers",
+          "response_headers",
+          "ip_allowlist",
+          "basic_auth_users",
+          "kind",
+          "url",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "basic_auth_users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Basic-auth user names."
+          },
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compose service (null for single-workload resources)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name."
+          },
+          "https_redirect": {
+            "type": "boolean",
+            "description": "Plain HTTP redirects to HTTPS."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "ip_allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed client CIDRs (empty = everyone)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`custom`, `generated` or `preview`."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Path prefix."
+          },
+          "rate_limit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RateLimitView",
+                "description": "Per-client rate limit."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_headers": {
+            "type": "object",
+            "description": "Request headers.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          },
+          "response_headers": {
+            "type": "object",
+            "description": "Response headers.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "strip_prefix": {
+            "type": "boolean",
+            "description": "The prefix is removed before the request reaches the app."
+          },
+          "target_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Container port."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL (`https://host/prefix`, `http://` without the redirect when\nonly plain HTTP is guaranteed)."
+          },
+          "www_alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name that redirects to this one (www ↔ apex), if any."
+          },
+          "www_redirect": {
+            "type": "string",
+            "description": "`none`, `www_to_apex`, `apex_to_www`."
+          }
+        }
       },
       "EmailRequest": {
         "type": "object",
@@ -18055,6 +21077,19 @@
               "$ref": "#/components/schemas/Environment"
             },
             "description": "Environments visible to the caller."
+          }
+        }
+      },
+      "EnvironmentRouting": {
+        "type": "object",
+        "description": "Generated domains of an environment.",
+        "required": [
+          "auto_domains"
+        ],
+        "properties": {
+          "auto_domains": {
+            "type": "boolean",
+            "description": "Every app and service with a port gets a generated name (under the\nwildcard base, or an sslip.io-style name when enabled)."
           }
         }
       },
@@ -19107,7 +22142,8 @@
           "account_login",
           "account_type",
           "repository_selection",
-          "suspended"
+          "suspended",
+          "repository_count"
         ],
         "properties": {
           "account_login": {
@@ -19117,6 +22153,13 @@
           "account_type": {
             "type": "string",
             "description": "`User` or `Organization`."
+          },
+          "account_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account on GitHub (the app's web URL)."
           },
           "app_id": {
             "type": "string",
@@ -19139,6 +22182,11 @@
               "null"
             ],
             "description": "Last repository listing."
+          },
+          "repository_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Repositories it can access (from the last listing and webhooks)."
           },
           "repository_selection": {
             "type": "string",
@@ -19355,6 +22403,69 @@
         },
         "additionalProperties": false
       },
+      "HostCertState": {
+        "type": "string",
+        "description": "State of a host name's certificate.",
+        "enum": [
+          "valid",
+          "expiring",
+          "issuing",
+          "failed",
+          "pending",
+          "none"
+        ]
+      },
+      "HostCertStatus": {
+        "type": "object",
+        "description": "Status of one name.",
+        "required": [
+          "hostname",
+          "state",
+          "deliveries"
+        ],
+        "properties": {
+          "certificate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CertSummary",
+                "description": "The certificate serving it (valid/expiring)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Delivery"
+            },
+            "description": "Where the name is routed and whether its certificate arrived there."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host name (normalized)."
+          },
+          "next_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next issuance attempt (failed)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why issuance failed or what it waits for."
+          },
+          "state": {
+            "$ref": "#/components/schemas/HostCertState",
+            "description": "State."
+          }
+        }
+      },
       "HostFactsView": {
         "type": "object",
         "description": "Host facts collected by the agent (`host_facts` command).",
@@ -19551,6 +22662,22 @@
           "ticket": {
             "type": "string",
             "description": "Pass as `ticket` to the WebSocket within a minute."
+          }
+        }
+      },
+      "HostStatusList": {
+        "type": "object",
+        "description": "Certificate status per host name.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostCertStatus"
+            },
+            "description": "Items, in the order asked."
           }
         }
       },
@@ -20162,6 +23289,15 @@
           "revoked"
         ]
       },
+      "Kind": {
+        "type": "string",
+        "description": "Provider kinds.",
+        "enum": [
+          "cloudflare",
+          "route53",
+          "rfc2136"
+        ]
+      },
       "LatestDeploymentView": {
         "type": "object",
         "description": "The latest deployment of a resource (any trigger).",
@@ -20399,6 +23535,33 @@
           }
         },
         "additionalProperties": false
+      },
+      "LooseningApproval": {
+        "type": "object",
+        "description": "An org-level approval of a project's loosening override.",
+        "required": [
+          "rule"
+        ],
+        "properties": {
+          "approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When."
+          },
+          "approved_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who approved it (holding `settings:manage` at the org)."
+          },
+          "rule": {
+            "type": "string",
+            "description": "The rule turned off for the project."
+          }
+        }
       },
       "MailProviderKind": {
         "type": "string",
@@ -20863,6 +24026,7 @@
           "revision",
           "control_endpoints",
           "control_endpoint_public",
+          "control_route_healthy",
           "updated_at"
         ],
         "properties": {
@@ -20887,6 +24051,17 @@
               "null"
             ],
             "description": "The route `kubeify install` last reported (`public` or `mesh`;\n`null`: never reported)."
+          },
+          "control_route_healthy": {
+            "type": "boolean",
+            "description": "`false` when the route is mesh-only but no control-plane host's\nagent recently reported its mesh working (its latest report has an\nerror, or is older than five metrics intervals, at least five\nminutes): agents may not reach the control endpoint. The route is\nstill reported as it is (`control_endpoint_public` stays `false`);\n`control_route_problem` says why. `true` otherwise."
+          },
+          "control_route_problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `control_route_healthy` is `false`."
           },
           "control_route_reported_at": {
             "type": [
@@ -21373,6 +24548,19 @@
           }
         }
       },
+      "OrgRoutingSettings": {
+        "type": "object",
+        "description": "An org's preview-domain settings.",
+        "properties": {
+          "preview_base_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wildcard base for this org's generated names (null: the instance's)."
+          }
+        }
+      },
       "OriginKind": {
         "type": "string",
         "description": "What triggered a deployment request.",
@@ -21419,6 +24607,44 @@
           "version": {
             "type": "string",
             "description": "os-release `VERSION_ID` (e.g. `13`)."
+          }
+        }
+      },
+      "PanelCheck": {
+        "type": "object",
+        "description": "Whether the panel domain works.",
+        "required": [
+          "panel_domain",
+          "dns",
+          "certificate",
+          "https_ok",
+          "ready",
+          "message"
+        ],
+        "properties": {
+          "certificate": {
+            "type": "string",
+            "description": "Certificate state (`valid`, `expiring`, `issuing`, `failed`,\n`pending`, `none`)."
+          },
+          "dns": {
+            "$ref": "#/components/schemas/DnsCheck",
+            "description": "DNS hint (expected: the control-plane hosts' addresses)."
+          },
+          "https_ok": {
+            "type": "boolean",
+            "description": "`GET https://<panel>/api/v1/ready` succeeded with a trusted\ncertificate."
+          },
+          "message": {
+            "type": "string",
+            "description": "What is missing, in plain words."
+          },
+          "panel_domain": {
+            "type": "string",
+            "description": "The panel domain."
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "Ready to disable the bootstrap port."
           }
         }
       },
@@ -21920,6 +25146,13 @@
             "format": "int32",
             "description": "Pull request number."
           },
+          "pull_request_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The pull request on GitHub (`github.com` or the GitHub Enterprise\nServer the app belongs to)."
+          },
           "repository": {
             "type": "string",
             "description": "`owner/name`."
@@ -22188,9 +25421,18 @@
           "overrides",
           "org",
           "effective",
-          "loosened"
+          "loosened",
+          "approvals",
+          "unapproved"
         ],
         "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LooseningApproval"
+            },
+            "description": "Org-level approvals of the loosening overrides."
+          },
           "effective": {
             "$ref": "#/components/schemas/RuntimePolicy",
             "description": "What applies to the project's workloads (databases are exempt from\n`block_root_user` and `require_pinned_digest`)."
@@ -22200,7 +25442,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Rules the overrides loosen relative to the org."
+            "description": "Rules the overrides loosen relative to the org (and that apply)."
           },
           "org": {
             "$ref": "#/components/schemas/RuntimePolicy",
@@ -22208,7 +25450,14 @@
           },
           "overrides": {
             "$ref": "#/components/schemas/PolicyOverrides",
-            "description": "Overrides (`null` = inherit the org's toggle)."
+            "description": "Overrides (`null` = inherit the org's toggle). Overrides that turn a\nrule off where the org has it off too are not stored."
+          },
+          "unapproved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Loosening overrides without an org-level approval: they do not\napply (the org's toggle wins), e.g. after the org turned the rule on.\nSaving them again needs `settings:manage` at the org."
           }
         }
       },
@@ -22309,6 +25558,39 @@
           }
         }
       },
+      "ProviderField": {
+        "type": "object",
+        "description": "One field of a provider kind (for forms).",
+        "required": [
+          "key",
+          "label",
+          "section",
+          "required",
+          "help"
+        ],
+        "properties": {
+          "help": {
+            "type": "string",
+            "description": "Help text."
+          },
+          "key": {
+            "type": "string",
+            "description": "Key in `config` or `credentials`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Label."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Required."
+          },
+          "section": {
+            "type": "string",
+            "description": "`config` (shown again) or `credentials` (write-only)."
+          }
+        }
+      },
       "ProviderKind": {
         "type": "string",
         "description": "Provider kind.",
@@ -22320,6 +25602,48 @@
           "discord",
           "oidc"
         ]
+      },
+      "ProviderKindList": {
+        "type": "object",
+        "description": "Provider kinds.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderKindView"
+            },
+            "description": "Items."
+          }
+        }
+      },
+      "ProviderKindView": {
+        "type": "object",
+        "description": "A provider kind.",
+        "required": [
+          "kind",
+          "label",
+          "fields"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderField"
+            },
+            "description": "Fields."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind",
+            "description": "Kind."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display name."
+          }
+        }
       },
       "ProviderSettings": {
         "type": "object",
@@ -22370,6 +25694,24 @@
           }
         },
         "additionalProperties": false
+      },
+      "ProviderTestResult": {
+        "type": "object",
+        "description": "Result of a connection test.",
+        "required": [
+          "ok",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What it reported."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the provider accepted the credentials."
+          }
+        }
       },
       "ProviderView": {
         "type": "object",
@@ -22486,6 +25828,63 @@
             "format": "int32",
             "description": "Host port. Omit to have one assigned from the server's port range.",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PutAcmeSettings": {
+        "type": "object",
+        "description": "ACME settings change.",
+        "required": [
+          "directory_url"
+        ],
+        "properties": {
+          "auto_issue": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Issue certificates for routed names automatically (default true)."
+          },
+          "contact_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Account contact email."
+          },
+          "directory_url": {
+            "type": "string",
+            "description": "Directory URL (https)."
+          },
+          "eab_hmac_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "EAB HMAC key (base64url). Write-only: omitted keeps the stored one,\nempty clears it."
+          },
+          "eab_kid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "EAB key ID (with `eab_hmac_key`)."
+          },
+          "key_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key type: `ecdsa_p256` (default), `ecdsa_p384`, `rsa2048`,\n`rsa3072`, `rsa4096`."
+          },
+          "renew_before_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Renew this many days before expiry (1–60, default 30)."
           }
         },
         "additionalProperties": false
@@ -22619,6 +26018,48 @@
           "usage": {
             "$ref": "#/components/schemas/Usage",
             "description": "Current usage."
+          }
+        }
+      },
+      "RateLimit": {
+        "type": "object",
+        "description": "Traefik `rateLimit` (per client IP).",
+        "required": [
+          "average",
+          "burst"
+        ],
+        "properties": {
+          "average": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Average requests per second.",
+            "minimum": 0
+          },
+          "burst": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Burst size.",
+            "minimum": 0
+          }
+        }
+      },
+      "RateLimitView": {
+        "type": "object",
+        "description": "Rate limit in a view.",
+        "required": [
+          "average",
+          "burst"
+        ],
+        "properties": {
+          "average": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requests per second."
+          },
+          "burst": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Burst."
           }
         }
       },
@@ -24006,6 +27447,84 @@
           }
         }
       },
+      "RoutingSettingsRequest": {
+        "type": "object",
+        "description": "Changes instance routing settings (omitted fields unchanged; an empty\nstring clears a name).",
+        "properties": {
+          "bootstrap_disabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Disable the bootstrap port for the dashboard. Needs `confirm` (the\npanel domain) and a passing panel check (valid certificate, HTTPS\nanswering) — otherwise `412 panel_not_ready`."
+          },
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Typed panel domain, required to disable the bootstrap port."
+          },
+          "panel_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Panel domain (\"\" to remove; removing it re-enables the bootstrap\nport)."
+          },
+          "preview_base_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wildcard base (\"\" to remove)."
+          },
+          "sslip_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "sslip.io-style fallback."
+          }
+        }
+      },
+      "RoutingSettingsView": {
+        "type": "object",
+        "description": "Instance routing settings.",
+        "required": [
+          "bootstrap_disabled",
+          "sslip_enabled",
+          "sslip_suffix"
+        ],
+        "properties": {
+          "bootstrap_disabled": {
+            "type": "boolean",
+            "description": "The bootstrap port no longer serves the dashboard (it still carries\nthe agents' join endpoint)."
+          },
+          "panel_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Panel domain: the dashboard and API on 443 (D8). Null: only the\nbootstrap port."
+          },
+          "preview_base_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wildcard base for generated names (`apps.example.com` → names like\n`web-production-shop.apps.example.com`; needs a `*.apps.example.com`\nDNS record)."
+          },
+          "sslip_enabled": {
+            "type": "boolean",
+            "description": "Fall back to sslip.io-style names (`<name>.<ip-dashed>.sslip.io`)\nwithout a wildcard base. Off by default: a third-party DNS service\nsees every lookup, and names are guessable from the server's IP."
+          },
+          "sslip_suffix": {
+            "type": "string",
+            "description": "DNS suffix of sslip.io-style names."
+          }
+        }
+      },
       "RuntimePolicy": {
         "type": "object",
         "description": "The effective runtime policy for one workload.",
@@ -24500,6 +28019,7 @@
           "in_sync",
           "relay_in_use",
           "control_endpoint_public",
+          "control_route_healthy",
           "peers"
         ],
         "properties": {
@@ -24511,6 +28031,17 @@
           "control_endpoint_public": {
             "type": "boolean",
             "description": "Agents still reach the control plane over the public route (see\n`MeshSettings.control_endpoint_public`). Also `true` when this\ncontrol plane runs without the agent subsystem (no master key):\nthere is then no mesh control endpoint at all, so \"public\" is the\nconservative answer rather than a statement that agents connect."
+          },
+          "control_route_healthy": {
+            "type": "boolean",
+            "description": "See `MeshSettings.control_route_healthy`."
+          },
+          "control_route_problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "See `MeshSettings.control_route_problem`."
           },
           "endpoints": {
             "type": "array",
@@ -24698,6 +28229,98 @@
               "minimum": 0
             },
             "description": "Ports Kubeify never assigns."
+          }
+        }
+      },
+      "ServerRoutingRequest": {
+        "type": "object",
+        "description": "Server routing settings.",
+        "properties": {
+          "public_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public IP address for DNS hints and sslip.io-style names (null:\nwhat Kubeify observes)."
+          }
+        }
+      },
+      "ServerRoutingView": {
+        "type": "object",
+        "description": "The routing state of the server a resource is placed on.",
+        "required": [
+          "server_id",
+          "public_address_override",
+          "revision",
+          "applied_revision",
+          "in_sync",
+          "front_door",
+          "warnings",
+          "published"
+        ],
+        "properties": {
+          "applied_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the edge confirmed it."
+          },
+          "applied_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision the edge confirmed."
+          },
+          "front_door": {
+            "type": "boolean",
+            "description": "HTTPS reaches the edge through the installer's Traefik (control-plane\nhost)."
+          },
+          "in_sync": {
+            "type": "boolean",
+            "description": "The edge serves the latest routing."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last push failure."
+          },
+          "public_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public address (override, else observed) used for DNS hints."
+          },
+          "public_address_override": {
+            "type": "boolean",
+            "description": "Whether the address is an override."
+          },
+          "published": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host ports the edge publishes."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last revision pushed."
+          },
+          "server_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Warnings from the agent."
           }
         }
       },
@@ -25837,6 +29460,64 @@
         },
         "additionalProperties": false
       },
+      "UpdateCertificate": {
+        "type": "object",
+        "description": "Change a certificate.",
+        "properties": {
+          "domains": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "New assigned names (custom certificates; each must be covered)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New name."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateDnsProvider": {
+        "type": "object",
+        "description": "Change a DNS provider. Omitted `credentials` keep the stored ones.",
+        "properties": {
+          "config": {
+            "description": "Settings (replaces)."
+          },
+          "credentials": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Secrets (replace all; write-only)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name."
+          },
+          "zones": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Zones."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateEnvironmentRequest": {
         "type": "object",
         "description": "Update an environment (omitted fields unchanged).",
@@ -26255,6 +29936,37 @@
               "null"
             ],
             "description": "New value (required when turning a secret into a non-secret)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UploadCertificate": {
+        "type": "object",
+        "description": "Upload a certificate.",
+        "required": [
+          "name",
+          "chain_pem",
+          "key_pem"
+        ],
+        "properties": {
+          "chain_pem": {
+            "type": "string",
+            "description": "PEM chain (leaf and intermediates; any order)."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names to serve with it (default: every name it covers). Each must\nbe covered by the certificate."
+          },
+          "key_pem": {
+            "type": "string",
+            "description": "PEM private key (PKCS#8, SEC1 or PKCS#1; not encrypted). Write-only."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
           }
         },
         "additionalProperties": false
@@ -26771,6 +30483,15 @@
           "sat",
           "sun"
         ]
+      },
+      "WwwRedirect": {
+        "type": "string",
+        "description": "www ↔ apex redirect of a domain.",
+        "enum": [
+          "none",
+          "www_to_apex",
+          "apex_to_www"
+        ]
       }
     }
   },
@@ -26846,6 +30567,14 @@
     {
       "name": "github",
       "description": "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."
+    },
+    {
+      "name": "routing",
+      "description": "Routing (Phase 5): domains of resources (several per resource, path prefixes, target port, HTTP→HTTPS and www↔apex redirects, request/response headers, basic auth, IP allowlists, rate limits), DNS hints, the panel domain and bootstrap port (D8), preview domains (wildcard base or sslip.io-style names) and each server's routing state. Requires an authenticated caller; writes need `domain:manage` (domains), instance admin (instance settings) or `settings:manage` (org settings). Guide: `docs/api.md` (Domains screens)."
+    },
+    {
+      "name": "certificates",
+      "description": "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."
     },
     {
       "name": "jobs",

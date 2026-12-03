@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM github_commit_statuses\n           WHERE (reported_state IS DISTINCT FROM desired_state\n                  OR reported_description IS DISTINCT FROM desired_description)\n             AND next_attempt_at <= now() AND attempts < 10\n           ORDER BY next_attempt_at LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "29e4488fefa1a38e60468299f15168c9e0c49ae58b23c513a002afdf1cc7a933"
+}

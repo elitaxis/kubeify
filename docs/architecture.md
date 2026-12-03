@@ -80,6 +80,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
+| `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Cloudflare/Route 53/RFC 2136 with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
@@ -563,14 +564,12 @@ Limits (documented, for later phases to lift):
   HTTP clients — are unaffected; long-lived connections are closed by the
   old replica's graceful shutdown). Kubernetes mode (Phase 6) uses Services.
 - The edge router's **entrypoints are static**: publishing a *new* host
-  port (or removing the last one) recreates `kubeify-edge`, interrupting the
-  server's other published ports for about a second. Rollouts, scaling and
-  stop/start never recreate it.
-- Published ports are raw TCP/UDP. **Phase 5** adds `web`/`websecure`
-  entrypoints (80/443), HTTP routers for domains, middlewares and the
-  certificates the control plane issues (D12) to the same container and
-  configuration directory; on the control-plane host it must coordinate
-  with the installer's Traefik, which already owns 443/8443.
+  port (or removing the last one) replaces `kubeify-edge` (prepared first,
+  then swapped: about a second without listeners on that server). Rollouts,
+  scaling, stop/start and every routing change (Phase 5) never do.
+- Published ports are raw TCP/UDP. Phase 5 added the `web`/`websecure`
+  entrypoints, HTTP routers for domains, middlewares and certificates to the
+  same container — see [Routing](#routing-phase-5).
 - A host-network workload (policy-gated) is replaced stop-then-start.
 
 ### Status and housekeeping
@@ -584,10 +583,13 @@ for resources past their recovery window (containers, volumes by label,
 network when unused), and closes deployments whose job ended without
 finishing them. After a successful release, images of releases outside the
 resource's rollback window (`keep_images`, default 5) are removed if no
-container uses them. Deployments report `rollback_available`: within the
-window, or every image still kept or pullable again by digest (only the
-managed registry's images are collected); a rollback to a release whose
-images were retired is refused (409) — deploy that version again.
+container uses them, and those releases are recorded as retired
+(`deployments.images_retired_at`, also set by the registry collector).
+Deployments report `rollback_available`: not retired and within the window,
+or every image still kept or pullable again by digest (only the managed
+registry's images are collected); raising `keep_images` never brings a
+retired release back. A rollback to a release whose images were retired
+is refused (409) — deploy that version again.
 
 ### Builds (Phase 3)
 
@@ -1078,6 +1080,437 @@ commit). Reports retry with exponential backoff (10 attempts).
 kept for local redelivery); statuses: 30 days; abandoned manifest flows: a
 day after expiry.
 
+## Routing (Phase 5)
+
+```text
+ API: domains (per resource / compose service), instance settings (panel domain,
+      bootstrap port, generated names), org base, environment auto-domains
+   └─ validated, conflict-checked under a per-name advisory lock, audited ─▶ kick(server)
+ `routing` leader (every 15 s): generated + preview domains, preview URLs,
+                                sync_server(every server that routes)
+ sync_server: lock server_routing row ─ build ServerRouting (kubeify_core::routing)
+              ─ revision += 1 when its hash changed ─ certs::hosts::set_routed_hosts
+              ─ commit ─ EdgeApplyRouting (sealed agent command, tag 70) ─ record result
+ agent: routing.json ─ render routers/middlewares (kubeify-routing.yml) + per-key
+        services (<key>.yml, current replicas) ─ staged + renamed into kubeify-edge
+        ─ confirmed through Traefik's API; on a control-plane host also the
+        installer Traefik's dynamic/kubeify-routing.yml
+```
+
+**Model** (`20261221120000_routing.sql`, `kubeify_core::routing::model`). A
+domain routes `hostname` (exact, or `*.base` for every subdomain) under a
+path prefix to one container port of a resource or of one compose service.
+Several per resource. Options: strip the prefix, HTTP→HTTPS (default on),
+www↔apex (`www_to_apex` on the apex, `apex_to_www` on the www name: the other
+name gets a permanent redirect), request/response headers (an empty value
+removes one), basic auth (user names in clear, `user:bcrypt` lines sealed
+with the org key, never returned), IP allowlist (CIDRs), rate limit
+(average/burst per client). `kind` is `custom`, `generated` (environment
+auto-domains) or `preview` (pull request previews). `(hostname,
+path_prefix)` is unique across the instance and a host name belongs to one
+org; www aliases and the panel domain are checked too. Reserved names
+(`*.kubeify.internal`, `localhost`, `local`, `internal`, `test`, `example`,
+`invalid`, `arpa`, `onion`) are refused. Everything that ends up in a
+Traefik rule is restricted to a safe character set (LDH host names, `[A-Za-z0-9._~-]`
+path segments), so no input can break out of a rule.
+
+**Generation** (`kubeify_core::routing::traefik`, pure and snapshot-tested).
+Syncs of one server are serialized per instance (API kicks and the leader
+loop); the document is built before the server's routing row is locked, so
+no transaction waits on the connection pool. The control plane builds one
+document per server (`ServerRouting`: the
+routes of every live resource placed there, the HTTP-01 target, and on
+control-plane servers the panel section) and pushes it whole, with a
+revision that only grows; the agent ignores older revisions. The agent owns
+what only it knows — the replicas currently serving each route key — so it
+renders the services itself from the Phase 3 route state: a deploy never
+needs a routing push and a domain change never needs a deploy. Rollouts now
+record backends for every workload (not only those with published ports),
+so domains added later find the replicas; for resources deployed before the
+upgrade the agent finds them by label once.
+
+Per domain `d`: routers `d-<id>-tls` (`websecure`, `tls: {}`) and
+`d-<id>-web` (`web`: the shared `kubeify-https-redirect`, or the same chain
+as HTTPS when the redirect is off), alias routers for the www name, and the
+middleware chain **IP allowlist → rate limit → basic auth → strip prefix →
+headers** (denied clients spend no rate budget and cannot guess passwords).
+Services `h-<key>-<port>` list the current replicas; without replicas the
+list is empty and Traefik answers 503.
+
+**Router priorities** (explicit on every router):
+
+| Router | Priority |
+|---|---|
+| `kubeify-acme-http01` (`/.well-known/acme-challenge/`, `web`) | 1 000 000 |
+| panel domain on `web` (redirect to HTTPS) | 900 000 |
+| exact host + path prefix length | 200 000 + len |
+| wildcard host `*.base` + path prefix length | 100 000 + len |
+
+So the challenge path always wins (no redirect, auth or allowlist in front
+of it), an exact name beats a wildcard, and the longest prefix of a host
+wins. On the installer's Traefik (443): the agents' TCP routers
+(`HostSNI(join|control|relay.kubeify.internal)`, TLS passthrough) and the
+HTTPS routers with a host (panel domain) come first — Traefik checks
+non-catch-all TCP routes, then HTTPS routes by SNI, then catch-alls — and
+the passthrough to the edge is a TCP router of priority 1 with the rule
+`HostSNIRegexp(^.+$) && !HostSNIRegexp(^.+\.kubeify\.internal$) &&
+!HostSNI(<panel>) && !HostSNI(<public base URL host>)`. Connections without
+SNI (an IP address: the GitHub webhook route, the bootstrap-time public
+URL) never match it and stay with the installer's HTTP routers.
+
+**One edge per server, no restarts for routing.** `kubeify-edge` serves
+`web` (80) and `websecure` (443) next to the raw published ports. Every
+routing change — domains, redirects, middlewares, certificates, backends —
+is a dynamic configuration file staged and renamed into the watched
+directory and confirmed through Traefik's API; Traefik is never restarted
+for it (measured: adding domains under a probe loop, zero failed requests,
+same container; `tests/routing.rs` and on a real host). Only the static
+layout (the set of raw published ports, or `web`/`websecure` appearing the
+first time) needs a new container: the replacement is created, loaded
+(routes, certificates via `tls_store::install_into_container`) and attached
+to its networks under `kubeify-edge-next` first (certificate installation
+is best effort there: without it Traefik serves its default certificate and
+the certificate side re-delivers), then the old one stops
+(finishing in-flight requests, at most 3 s) and the new one starts and is
+renamed — about a second without listeners on that server. Raw port
+changes are batched per push (the edge recreates once for any number of
+port changes in one rollout). Traefik cannot add entrypoints at runtime and
+two containers cannot bind one host port, so this interruption stays for
+raw-port changes (documented in `docs/decisions.md`). A label in the old
+Phase 3 format keeps an upgraded agent from recreating an existing edge.
+
+**Control-plane hosts** (D8, D9). The installer's Traefik keeps 443
+(join/relay/control SNI, the webhook route, the panel domain) and the
+bootstrap port; `kubeify-edge` takes 80 and its `websecure` is not
+published: the installer's Traefik passes every other SNI through to
+`kubeify-edge:443` on the stack's `<prefix>-edge` network with PROXY v2,
+which the edge trusts from that network's subnet only (so IP allowlists and
+rate limits see the real client). The agent finds the installer's Traefik
+by its labels and writes `dynamic/kubeify-routing.yml` itself: the panel
+routers, the bootstrap gate, the HTTP-01 route on the `mesh` entrypoint and
+the passthrough. When the installer's Traefik does not publish 443
+(`--join-port`), the edge publishes 443 itself.
+
+**Panel domain** (D8). An instance setting; when set, every control-plane
+host routes it on 443 (`/api` → `kubeify-server`, the rest → `kubeify-web`,
+the bootstrap certificate until the certificate side delivers one) and
+redirects it from 80. Disabling the bootstrap port needs the typed panel
+domain and a passing check (DNS hint, a valid certificate delivered to every
+control-plane Traefik, and `GET https://<panel>/api/v1/ready` from the
+control plane with normal certificate verification); it adds a router that
+answers 403 for everything on the bootstrap entrypoint except
+`/api/v1/ready` (the installer's health check). The port itself stays open
+for the agents' join endpoint. Recovery: `kubeify-server admin
+open-bootstrap` inside the server container.
+
+**Generated and preview names** (`kubeify_core::routing::names`). Under the
+org's or instance's wildcard base (`<resource>-<environment>-<project>.<base>`,
+cut to 63 characters with a hash), or, when an instance admin enables it,
+sslip.io-style names of the server's public address
+(`<label>.<ip-dashed>.sslip.io`, served over plain HTTP too). The leader
+creates them for apps and services with a TCP port in environments with
+auto-domains and in active pull request previews, and fills
+`github_previews.url`; preview comments list domains before raw ports.
+
+**TCP/UDP passthrough** is the Phase 3 published-port mechanism unchanged:
+a raw port is a Traefik TCP/UDP entrypoint of the same `kubeify-edge`, with
+the allocator and the host firewall as before. Existing published ports keep
+working through the upgrade.
+
+**HTTP-01.** `kubeify-acme-http01` on every edge: on a control-plane host to
+`http://<prefix>-server:8080` over the stack network; elsewhere to every
+control-plane host's `http://<overlay>:8445` (the installer Traefik's `mesh`
+entrypoint, plain HTTP router to `kubeify-server`). The edge's default
+network is Docker's `bridge`, not a workload network, so the host firewall's
+workload→mesh drop does not apply to it.
+
+**Firewall.** The agent adds the edge's published host ports (raw ports and
+`web`/`websecure` once routed) to the public TCP/UDP set, like Phase 3
+published ports; installs already list 80/443.
+
+**Extension points.** `kubeify_core::routing::traefik` for new middlewares
+(one function, snapshot tests), `ServerRouting` for new per-server sections,
+`routing::sync_server` for new triggers. Kubernetes mode (Phase 6) renders
+IngressRoutes from the same model.
+
+## TLS certificates (Phase 5)
+
+Per D12 the **control plane** runs ACME (HTTP-01, DNS-01), stores
+certificates encrypted in Postgres and distributes them to every Traefik
+that routes their names. Traefik's own ACME (`certResolver`) is never used.
+Module: `crates/server/src/certs` (server), `crates/agent/src/tls_store.rs`
+(agent). The full description of issuance, renewal and storage is below
+the contract.
+
+### Contract with routing (Phase 5, shared)
+
+Routing (domains, Traefik dynamic configuration per server, panel domain,
+preview domains) and certificates are built side by side. This is the
+interface between them; both sides implement exactly this.
+
+1. **Routers reference TLS by name only.** Every HTTPS router has
+   `tls: {}` (optionally `tls: {options: ...}`), never a `certResolver`.
+   Traefik picks the certificate by SNI from the `tls.certificates` list the
+   certificate side writes (wildcards match as usual). Routing never writes
+   `tls.certificates` itself; it may write `tls.options` and, on the
+   control-plane Traefik, keeps `tls.stores.default.defaultCertificate`
+   (the bootstrap certificate) as today.
+2. **Routing tells certificates which names each Traefik serves over
+   TLS** — one call, in the same transaction that changes routing:
+
+   ```rust
+   // crates/server/src/certs/hosts.rs
+   pub enum EdgeTarget { Edge, ControlPlane }
+   pub struct RoutedHost {
+       pub hostname: String,      // lowercase, ASCII (IDNA), may be "*.base"
+       pub org_id: Option<OrgId>, // None: instance-owned (the panel domain)
+       pub domain_id: Option<Uuid>, // routing's row, for status lookups
+   }
+   /// Replaces the full set of TLS names `target` on `server_id` routes.
+   pub async fn set_routed_hosts(conn: &mut PgConnection, server_id: ServerId,
+       target: EdgeTarget, hosts: &[RoutedHost]) -> Result<(), DbError>;
+   ```
+
+   `EdgeTarget::Edge` is the per-server `kubeify-edge`;
+   `EdgeTarget::ControlPlane` is the installer's Traefik on a control-plane
+   host (panel domain, and app domains if routing serves them there). The
+   call NOTIFYs `kubeify_certs`; the `certs` leader then issues what is
+   missing (HTTP-01 for exact names, DNS-01 for `*.` names) and
+   redistributes. Names not routed anywhere any more lose their
+   distribution (files removed from that Traefik); their certificates are
+   kept until they expire or are deleted.
+3. **Delivery to Traefik** is an agent command,
+   `ApplyCertificates { target, revision, certificates[] }` (proto tags
+   **80–89** in `Command` and `CommandResult` are reserved for
+   certificates; routing uses 70–79). The payload is sealed (keys inside),
+   carries the **full** desired set for that target and a revision that
+   only grows; the agent ignores older revisions, writes every file, removes
+   files no longer listed, then swaps the TLS dynamic file atomically.
+   - `Edge` target — host state `/var/lib/kubeify-agent/edge/certs/`
+     (0700 root; `<name>.crt`, `<name>.key` 0400), installed into the edge
+     container at **`/etc/kubeify-edge/certs/`** (files 0400) plus
+     **`/etc/kubeify-edge/dynamic/kubeify-tls.yml`** (staged and renamed,
+     like route files). Routing's side: whenever it (re)creates
+     `kubeify-edge`, call
+     `kubeify_agent::tls_store::install_into_edge(&docker, edge_dir)` after
+     creating the container and before (or right after) starting it; never
+     write or delete `kubeify-tls.yml` or `/etc/kubeify-edge/certs`. If
+     routing moves the edge to a host bind mount instead, mount
+     `<edge_dir>/certs` read-only at `/etc/kubeify-edge/certs` and keep
+     calling `install_into_edge` (it then only writes the dynamic file).
+   - `ControlPlane` target — `<cpt>/certs/managed/` (0700, files 0400,
+     owned by uid 65532 like the rest of the Traefik config;
+     `/etc/traefik/certs/managed/` in the container) and
+     `<cpt>/dynamic/kubeify-certs.yml`, where `<cpt>` is the host directory
+     mounted at `/etc/traefik` in the installer's Traefik (found by its
+     labels, `tls_store::control_plane_config_dir`; default
+     `/etc/kubeify/traefik`). The installer's repair must leave both alone.
+4. **HTTP-01 responder: the control plane, reached through each Traefik.**
+   `kubeify-server` answers `GET /.well-known/acme-challenge/{token}` (plain
+   text key authorization, 404 for unknown tokens; unauthenticated, outside
+   `/api`, rate limited). Tokens live in Postgres, so **any** control-plane
+   instance answers (multi-instance safe) and no agent listens on a port.
+   Routing adds, on every Traefik that serves port 80, a router
+   `kubeify-acme-http01`: `PathPrefix(`/.well-known/acme-challenge/`)` on
+   the `web` entrypoint, highest priority, **no** HTTP→HTTPS redirect or
+   other middlewares except a rate limit, to
+   - the control-plane Traefik: the `kubeify-server` service (internal
+     network);
+   - `kubeify-edge` on other servers: the control plane **over the mesh**
+     — a plain-HTTP router for the same path on the control-plane Traefik's
+     `mesh` entrypoint (to `kubeify-server`), and an edge service whose
+     servers are every control-plane host's `http://<overlay address>:8445`
+     (routing keeps that list current and lets the edge reach it through
+     the host firewall). Let's Encrypt follows the 80→mesh hop
+     transparently; the responder itself does not care which path the
+     request took.
+5. **Status for the Domains tab**: `GET
+   /api/v1/orgs/{org}/certificates/status?hostnames=a,b` (comma-separated,
+   at most 100; `/api/v1/instance/certificates/status` for instance-owned
+   names such as the panel domain) returns,
+   per name, `state` (`valid`, `expiring`, `issuing`, `failed`, `pending`,
+   `none`), the covering certificate (id, issuer, `not_after`, source
+   `acme`/`custom`), the failure reason, and per server whether the current
+   revision is applied. Rust: `certs::status::for_hostnames(&PgPool,
+   Option<OrgId>, &[String]) -> Vec<HostCertStatus>`. The dashboard
+   component `web/src/components/certs/cert-status.tsx`
+   (`<CertStatus hostname=… orgId=… />`, `orgId` omitted for instance
+   names) renders one name; the Domains tab uses it.
+6. **Panel domain**: routing stores the panel domain (instance setting) and
+   calls `set_routed_hosts(cp_server, ControlPlane, [{hostname, org_id:
+   None}])` for every control-plane host. Certificates issue it via HTTP-01
+   through the control-plane Traefik and deliver it to every control-plane
+   host; the panel is "ready for 443" once `for_hostnames(None, panel)`
+   reports `valid` (or `expiring`) and every `control_plane` delivery is
+   `applied`.
+
+### Contract with certificates: routing side (Phase 5, shared)
+
+What routing implements against the contract above, and where it differs
+from what the certificate side assumed:
+
+- **Port ownership.** On every server `kubeify-edge` owns host port **80**
+  (`web`). It owns **443** (`websecure`) too, except on a control-plane
+  host whose installer Traefik ("CPT") already publishes 443 (join, relay,
+  control SNI passthrough, the GitHub webhook, the panel domain). There the
+  edge's `websecure` is not published. Instead the CPT forwards every other
+  SNI to it with a lowest-priority TCP router (TLS passthrough + PROXY v2 to
+  `kubeify-edge:443` over the stack's `<prefix>-edge` Docker network, which
+  the edge joins). App domains therefore terminate TLS in `kubeify-edge` on
+  every server (`EdgeTarget::Edge`); only the panel domain is
+  `EdgeTarget::ControlPlane`. The CPT gets no `web` entrypoint: the panel
+  domain's port-80 routers (ACME + redirect) live in the control-plane
+  host's edge.
+- **Agent ⇄ CPT.** The agent on a control-plane host writes the CPT's
+  routing file itself (`<cpt>/dynamic/kubeify-routing.yml`, staged and
+  renamed, owned by uid 65532). It finds the CPT with
+  `kubeify_agent::docker::edge::control_plane_traefik()`, which looks up the
+  container labelled `dev.kubeify.managed=true`,
+  `dev.kubeify.component=traefik` and reads the host directory mounted at
+  `/etc/traefik`, its non-internal network and whether it publishes 443. The
+  server needs no bind mount. `kubeify-certs.yml` (certificates) and
+  `kubeify-routing.yml` (routing) sit side by side.
+- **HTTP-01 router** `kubeify-acme-http01`, written by routing on every
+  edge that serves port 80: `PathPrefix(`/.well-known/acme-challenge/`)`, `web`
+  entrypoint, priority `100000`, only a rate-limit middleware, no redirect.
+  Its service:
+  - on a control-plane host: `http://<prefix>-server:8080` over the
+    `<prefix>-edge` network (no mesh hop);
+  - on other servers: `http://<overlay>:8445` of every control-plane host.
+    That port is the CPT's `mesh` entrypoint; routing adds a plain-HTTP
+    router for the same path there (in `kubeify-routing.yml`) to
+    `kubeify-server`. The edge reaches the mesh through its default network
+    (Docker's `bridge`, not a workload bridge), so the host firewall's
+    workload→mesh drop does not apply to it.
+- **Agent command** `EdgeApplyRouting` (Command tag 70, result
+  `edge_routing` tag 70): the full routing of one server (sealed: carries
+  basic-auth hashes) plus a growing revision. The agent ignores older
+  revisions. Whenever it recreates `kubeify-edge`, it calls
+  `tls_store::install_into_edge` after creating the container and before
+  starting it.
+- **`set_routed_hosts`** is called by `routing::sync_server` in the same
+  transaction that bumps a server's routing revision, with every TLS name
+  routed there (custom, generated and preview domains; wildcard bases as
+  `*.base`), and, on control-plane servers, `ControlPlane` with the panel
+  domain.
+- **Status**: the Domains tab renders `<CertStatus hostname orgId />` per
+  domain. Disabling the bootstrap port requires
+  `certs::status::for_hostnames(panel)` to report `valid` plus a live HTTPS
+  request to `https://<panel>/api/v1/ready` from the control plane.
+
+### How certificates are issued, stored and delivered
+
+**Data** (`20261220093100_certificates.sql`): `acme_settings` (one row:
+directory, contact, EAB, key type, renew-before days, automatic issuance),
+`acme_accounts` (one per directory URL; account key and URL encrypted with
+the instance data key), `dns_providers` (org or instance; credentials
+encrypted with the owner's data key), `certificates` (org or instance;
+current chain, encrypted PKCS#8 key, SANs, issuer, serial, fingerprint,
+validity, issuance state, failures and next attempt, renewal due),
+`acme_http_challenges` (token → key authorization, 1 h),
+`tls_routed_hosts` (routing's view, above), `cert_distributions` (per
+server and Traefik: desired set digest and certificate IDs, desired and
+applied revision, last error) and `cert_expiry_alerts`.
+
+**Ownership.** Org certificates and DNS providers belong to one org and
+serve only its names; instance-owned ones (panel domain, instance-wide
+preview wildcards) serve every org. **One ACME account per instance and
+directory URL**: rate limits and terms are per account, an instance admin
+chooses the CA (Let's Encrypt production by default, staging, ZeroSSL with
+external account binding, or any RFC 8555 directory, e.g. a private
+step-ca with `certs.acme_ca_file`); orgs that need another CA upload their
+certificates. The account is created on first use under an advisory lock,
+so two instances never register two.
+
+**Which certificate serves a name** (`certs::select`): usable material
+(not expired), same org or instance-owned, and covering the name — ACME
+certificates by their SANs, uploaded ones by the names they are assigned
+to. Uploaded wins, then a certificate naming the host exactly over a
+wildcard, then the longest validity.
+
+**Issuance** (`cert.issue` job, any instance). The `certs` leader creates
+an automatic ACME certificate for every routed name that has neither a
+usable certificate nor an order (exact names → HTTP-01, `*.` names →
+DNS-01) and queues the job; users order certificates (any names, HTTP-01 or
+DNS-01, optional DNS provider, key type) through the API. The job claims
+the row (`issuing`; a claim older than 30 minutes is taken over), then:
+new order → per pending authorization: HTTP-01 stores the token in
+Postgres and marks the challenge ready; DNS-01 picks the DNS provider (the
+certificate's, else the owner's — then the instance's — provider whose
+zones hold `_acme-challenge.<name>`, longest match), adds the TXT record,
+waits until every authoritative name server of the zone answers it
+(`certs.propagation_timeout`, default 3 min; name servers found through
+`certs.dns_resolvers` or `/etc/resolv.conf`), then marks it ready → polls
+until ready → **fresh key** (ECDSA P-256 by default; P-384, RSA
+2048/3072/4096) and CSR → finalize → chain. Tokens and TXT records are
+removed whatever happened. The chain is parsed (leaf first), checked
+against the key, the key encrypted, and the row updated in place (stable
+ID). Failures are recorded on the row with the CA's message and a next
+attempt: 10 min, doubling to a day; at least an hour after `rateLimited`.
+"Renew now" / "Retry now" bypass the backoff (at most once a minute).
+
+**Renewal.** `renew_after` = `renew_before_days` (default 30) before
+expiry, but never before half the lifetime (short-lived certificates),
+minus a per-certificate jitter of up to 12 hours. The leader queues due
+renewals; an automatic certificate no longer needed by any routed name is
+not renewed and is deleted once it is past its renewal time (or never got
+material). OCSP stapling is Traefik's.
+
+**Distribution and convergence.** Each pass computes, per (server,
+Traefik), the set of best certificates for the names it routes. Its digest
+(certificate IDs and fingerprints) changes on issuance, renewal, upload,
+deletion and routing changes, and a change bumps `desired_revision`. While
+`applied_revision` lags and the server is online, a `cert.distribute` job
+sends the **whole set** (`ApplyCertificates`, sealed) and records the
+confirmed revision; offline servers catch up on the pass after they
+reconnect, failed deliveries retry after 30 s, and confirmed sets are
+re-sent every 12 hours (restores files an agent lost). File names carry the
+fingerprint, so a renewal writes new files, swaps the dynamic file Traefik
+watches, then removes the old ones.
+
+**Alerts.** `certificate.expiring` audit events at 21, 7, 3 and 1 days
+before expiry (once each per certificate and expiry): always for uploaded
+certificates, for ACME certificates in use only once their renewal is
+overdue by an hour, plus once when a renewal fails within 21 days of expiry.
+Issuance writes `certificate.issue`, `certificate.renew` and
+`certificate.issue_failed` (with the error and next attempt). The Activity
+feed and Phase 9 notifications read them.
+
+**Status per name** (`certs::status`): `valid`, `expiring` (uploaded:
+under 14 days; ACME: renewal overdue or under 3 days), `issuing`, `failed`
+(with the CA's reason and next attempt), `pending`, `none`, plus delivery
+per server.
+
+**Panel domain (D8).** Routing reports the panel domain as an
+instance-owned `ControlPlane` name on every control-plane host; it gets an
+automatic HTTP-01 certificate (the CA reaches the responder through the
+control-plane host's `kubeify-edge` on port 80), delivered into the
+installer's Traefik next to the bootstrap certificate, which stays the
+default certificate for the bootstrap port.
+
+**Configuration**: `certs.acme_directory_url` (until an admin saves the
+ACME settings), `certs.acme_ca_file`, `certs.dns_resolvers`,
+`certs.propagation_timeout`, `certs.reconcile_interval`,
+`certs.cloudflare_api_url` and `certs.route53_endpoint` (tests and other
+partitions).
+
+**Tests.** Unit: CSR and key generation, PEM validation (mismatched key,
+expired, not yet valid, uncovered names, broken and reordered chains,
+SEC1/PKCS#1 keys), selection, renewal schedule, backoff, alerts,
+Route 53 SigV4 (AWS test-suite vectors), Cloudflare request building,
+RFC 2136 messages (wire round trip, TSIG verified with the key and refused
+with another), the agent's file store. Integration (`tests/certs.rs`, real
+Postgres): uploads, write-only secrets, permissions, ACME settings, routed
+names → orders → failure reasons → backoff, desired sets, the responder.
+End to end (`tests/certs_e2e.rs`): Pebble and `pebble-challtestsrv`, a real
+Traefik, the in-process agent: HTTP-01 through Traefik to the responder,
+DNS-01 wildcard through a Cloudflare provider pointed at a mock API that
+writes into challtestsrv, distribution, TLS handshakes verified against
+Pebble's root, renewal with redistribution, removal on unroute; and RFC
+2136 against a real BIND (TSIG-signed add and remove of one value among
+several, the propagation check, a wrong key refused, the provider's Test
+action).
+
 ## High availability and leader election
 
 - Any number of `kubeify-server` instances can run against one Postgres;
@@ -1123,7 +1556,10 @@ Per D7–D9 and spec §1:
   and — only until the control-plane host's mesh is up — the mTLS control
   endpoint (a documented bootstrap fallback, D7 note); plus the WireGuard
   UDP port (51820 by default, `--mesh-port`; firewall-restricted to known
-  peers, D7).
+  peers, D7). Since Phase 5 every server's `kubeify-edge` also serves 80 and
+  443 for routed domains (on a control-plane host 80 only: 443 stays with the
+  installer's Traefik, which passes app names through), and the raw ports
+  users publish.
 - Traefik serves `/api` and the web app on the same origin, so session
   cookies can be `Secure` and no CORS is needed. WebSocket handshakes (not
   covered by CORS) must carry a same-origin `Origin` (`docs/api.md`). `/metrics`, `/healthz` and

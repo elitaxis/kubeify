@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cert_distributions (server_id, target, desired_revision, desired_set,\n                                           certificate_ids)\n           VALUES ($1, $2, 1, $3, $4)\n           ON CONFLICT (server_id, target) DO UPDATE\n               SET desired_revision = cert_distributions.desired_revision + 1,\n                   desired_set = EXCLUDED.desired_set,\n                   certificate_ids = EXCLUDED.certificate_ids,\n                   updated_at = now()\n               WHERE cert_distributions.desired_set <> EXCLUDED.desired_set",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d790cdd09a4e7abf4b426a32d68f8c54e0b28f856d93a869b7661f3339bc320a"
+}

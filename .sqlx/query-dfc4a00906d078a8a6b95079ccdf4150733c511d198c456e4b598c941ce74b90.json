@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_pending_deploys SET state = 'done', updated_at = now()\n           WHERE resource_id = $1 AND key = $2 AND version = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dfc4a00906d078a8a6b95079ccdf4150733c511d198c456e4b598c941ce74b90"
+}

@@ -12,6 +12,8 @@
 //!   environment variable references, `.env`, the deployment state machine,
 //!   runtime policies, port allocation, placement).
 //! - [`registration`]: who may create an account.
+//! - [`routing`]: domains, redirects, middlewares and the Traefik dynamic
+//!   configuration generated per server (Phase 5).
 //! - [`secret`]: secret value types that never print or serialize.
 //! - [`join_token`]: the server join token format (CA fingerprint pin,
 //!   join address, single-use secret) shared by the control plane, the CLI
@@ -32,6 +34,7 @@ pub mod mesh;
 pub mod node;
 pub mod ops;
 pub mod registration;
+pub mod routing;
 pub mod secret;
 pub mod validate;
 

@@ -562,53 +562,93 @@ pub struct ExposureResult {
     pub warning: Option<String>,
 }
 
-/// The exposure state before a change.
-struct Before {
-    spec: serde_json::Value,
-    ports: Vec<ddb::PortAllocation>,
-    public: bool,
-    public_url: Option<zeroize::Zeroizing<String>>,
+/// The spec of a database with its engine port published (or not).
+fn exposed_spec(
+    spec: &serde_json::Value,
+    engine: Engine,
+    e: deploy_ops::Exposure,
+) -> Result<ResourceSpec, ApiError> {
+    let mut spec: ResourceSpec =
+        serde_json::from_value(spec.clone()).map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    for p in &mut spec.ports {
+        if p.container_port == engine.port() {
+            p.publish = e.public.then_some(kubeify_core::deploy::spec::Publish {
+                host_port: e.host_port,
+            });
+        }
+    }
+    Ok(spec)
 }
 
-/// Puts a database's exposure back as it was (the deploy applying a change
-/// was refused).
-async fn restore_exposure(
+/// Applies an exposure change to a database in `conn`'s transaction (the
+/// resource row locked by the caller): the spec, the host port, the
+/// `public` flag and the public connection string. Called with the
+/// deployment that rolls it out — directly, or when an approved deployment
+/// request is dispatched — so a refused deploy changes nothing.
+pub(crate) async fn apply_exposure(
     state: &AppState,
+    conn: &mut sqlx::PgConnection,
     r: &Resource,
-    version: &str,
-    before: Before,
+    e: deploy_ops::Exposure,
 ) -> Result<(), ApiError> {
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    ddb::set_spec(&mut *tx, r.id, &before.spec).await?;
-    if let Some(server) = r.server_id {
-        ddb::lock_server_ports(&mut tx, server).await?;
-    }
-    ddb::release_ports(&mut tx, r.id).await?;
-    for p in &before.ports {
-        ddb::allocate_port(
-            &mut tx,
-            p.server_id,
-            &p.protocol,
-            p.host_port,
-            r.id,
-            p.container_port,
-        )
-        .await?;
-    }
-    db::update_database(&mut *tx, r.id.as_uuid(), version, before.public).await?;
-    dbs::set_public_url(
-        state,
-        &mut tx,
-        r,
-        before.public_url.as_ref().map(|u| u.as_str()),
-    )
-    .await?;
-    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    let (s, engine) = dbs::settings(state, r).await?.ok_or_else(|| {
+        ApiError::from(CoreError::NotFound {
+            kind: "database",
+            id: r.id.to_string(),
+        })
+    })?;
+    let spec = exposed_spec(&r.spec, engine, e)?;
+    let spec_json =
+        serde_json::to_value(&spec).map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    ddb::set_spec(&mut *conn, r.id, &spec_json).await?;
+    placement::sync_ports(&mut *conn, r.id, r.server_id, &spec).await?;
+    db::update_database(&mut *conn, r.id.as_uuid(), &s.version, e.public).await?;
+    // The public connection string follows the allocation.
+    let public_url = if e.public {
+        let ports = ddb::resource_ports(&mut *conn, r.id).await?;
+        match (
+            ports
+                .iter()
+                .find(|p| p.container_port == i32::from(engine.port())),
+            r.server_id,
+        ) {
+            (Some(p), Some(server)) => {
+                let creds = dbs::current_credentials(state, engine, r.id).await?;
+                let addr = dbs::server_address(state, server).await;
+                Some(catalogue::connection_url(
+                    engine,
+                    &addr,
+                    u16::try_from(p.host_port).unwrap_or(0),
+                    &creds,
+                ))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    dbs::set_public_url(state, conn, r, public_url.as_deref()).await?;
     Ok(())
+}
+
+/// The audit entry of an applied exposure change.
+pub(crate) fn exposure_audit(
+    r: &Resource,
+    was_public: bool,
+    e: deploy_ops::Exposure,
+) -> AuditEntry {
+    AuditEntry::new(
+        if e.public {
+            "database.expose"
+        } else {
+            "database.unexpose"
+        },
+        resource_audit(r),
+    )
+    .diff(
+        Some(&json!({"public": was_public})),
+        Some(&json!({"public": e.public, "host_port": e.host_port})),
+    )
 }
 
 /// Publishes the database on its server's public address (or takes it off
@@ -648,69 +688,19 @@ pub async fn set_exposure(
             id: r.id.to_string(),
         })
     })?;
-    let mut spec: ResourceSpec = serde_json::from_value(r.spec.clone())
+    let exposure = deploy_ops::Exposure {
+        public: req.public,
+        host_port: req.host_port,
+    };
+    // The deploy is built from the spec the change gives; the change itself
+    // is stored in the deploy's transaction (resource row locked, no
+    // deployment in flight) or, in a protected environment, with the
+    // deployment request and applied when it is dispatched. A refused
+    // deploy (one in flight, a freeze window, policy, quota) changes
+    // nothing.
+    let mut prospective = r.clone();
+    prospective.spec = serde_json::to_value(exposed_spec(&r.spec, engine, exposure)?)
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    for p in &mut spec.ports {
-        if p.container_port == engine.port() {
-            p.publish = req.public.then_some(kubeify_core::deploy::spec::Publish {
-                host_port: req.host_port,
-            });
-        }
-    }
-    let spec_json =
-        serde_json::to_value(&spec).map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    // Refuse before changing anything while a deployment is in flight (the
-    // deploy below would be refused, leaving the change unapplied).
-    if let Some(active) = ddb::active_deployment(&state.pool, r.id).await? {
-        return Err(CoreError::Conflict(format!(
-            "deployment #{} is still {}; wait for it or cancel it",
-            active.number, active.state
-        ))
-        .into());
-    }
-    // What to restore if the deploy is refused after the change is stored.
-    let before = Before {
-        spec: r.spec.clone(),
-        ports: ddb::resource_ports(&state.pool, r.id).await?,
-        public: s.public,
-        public_url: dbs::public_url(&state, &r).await?,
-    };
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
-    ddb::set_spec(&mut *tx, r.id, &spec_json).await?;
-    placement::sync_ports(&mut tx, r.id, r.server_id, &spec).await?;
-    db::update_database(&mut *tx, r.id.as_uuid(), &s.version, req.public).await?;
-    // The public connection string follows the allocation.
-    let public_url = if req.public {
-        let ports = ddb::resource_ports(&mut *tx, r.id).await?;
-        match (
-            ports
-                .iter()
-                .find(|p| p.container_port == i32::from(engine.port())),
-            r.server_id,
-        ) {
-            (Some(p), Some(server)) => {
-                let creds = dbs::current_credentials(&state, engine, r.id).await?;
-                let addr = dbs::server_address(&state, server).await;
-                Some(catalogue::connection_url(
-                    engine,
-                    &addr,
-                    u16::try_from(p.host_port).unwrap_or(0),
-                    &creds,
-                ))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    dbs::set_public_url(&state, &mut tx, &r, public_url.as_deref()).await?;
-    tx.commit().await.map_err(kubeify_db::DbError::from)?;
-    let original = r;
-    let r = load_resource(&state, &caller, original.id, false).await?;
     let project = tenancy::get_project(&state.pool, r.project_id)
         .await?
         .ok_or_else(|| {
@@ -727,43 +717,28 @@ pub async fn set_exposure(
                 id: r.environment_id.to_string(),
             })
         })?;
-    let outcome = match deploy_ops::start(
+    let outcome = deploy_ops::start(
         &state,
         &caller,
-        &r,
+        &prospective,
         &project,
         &env,
-        deploy_ops::Request::new(Trigger::Deploy),
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            // Refused (deploy in flight, freeze, policy, quota, …): undo
-            // the change so the stored exposure matches what runs.
-            restore_exposure(&state, &original, &s.version, before).await?;
-            return Err(e);
-        }
-    };
-    let mut audit = AuditEntry::new(
-        if req.public {
-            "database.expose"
-        } else {
-            "database.unexpose"
+        deploy_ops::Request {
+            exposure: Some(exposure),
+            ..deploy_ops::Request::new(Trigger::Deploy)
         },
-        resource_audit(&r),
     )
-    .diff(
-        Some(&json!({"public": s.public})),
-        Some(&json!({"public": req.public, "host_port": req.host_port})),
-    );
-    if let deploy_ops::Outcome::AwaitingApproval { request, .. } = &outcome {
-        audit = audit.metadata(json!({"deployment_request_id": request.id}));
+    .await?;
+    // Applied with the deployment: audited now. Waiting for approval:
+    // audited when the request is dispatched (`deployment_request.create`
+    // records the pending change).
+    if let deploy_ops::Outcome::Queued { .. } = &outcome {
+        Mutation::begin(&state.pool, &caller)
+            .await?
+            .commit(exposure_audit(&r, s.public, exposure))
+            .await?;
     }
-    Mutation::begin(&state.pool, &caller)
-        .await?
-        .commit(audit)
-        .await?;
+    let r = load_resource(&state, &caller, r.id, false).await?;
     let (deployment_id, deployment_request_id) = match &outcome {
         deploy_ops::Outcome::Queued { deployment, .. } => (Some(deployment.id.as_uuid()), None),
         deploy_ops::Outcome::AwaitingApproval { request, .. } => (None, Some(request.id)),

@@ -47,31 +47,64 @@ pub struct RepositoryRule {
     pub branches: Vec<String>,
 }
 
-/// Glob match (`*` within a segment, `**` across segments).
+/// Most `*` in one pattern.
+pub const MAX_STARS: usize = 16;
+
+/// Glob match (`*` within a segment, `**` across segments). Linear in the
+/// pattern times the text (no backtracking): a row of "pattern prefix
+/// matches text prefix" flags per pattern token.
 #[must_use]
 pub fn glob(pattern: &str, text: &str) -> bool {
-    fn go(p: &[u8], t: &[u8]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some((b'*', rest)) => {
-                let (deep, rest) = match rest.split_first() {
-                    Some((b'*', r)) => (true, r),
-                    _ => (false, rest),
-                };
-                for i in 0..=t.len() {
-                    if go(rest, &t[i..]) {
-                        return true;
-                    }
-                    if i < t.len() && !deep && t[i] == b'/' {
-                        return false;
-                    }
-                }
-                false
+    enum Tok {
+        Lit(u8),
+        Star,
+        Deep,
+    }
+    let p = pattern.as_bytes();
+    let mut toks = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == b'*' {
+            if p.get(i + 1) == Some(&b'*') {
+                toks.push(Tok::Deep);
+                i += 2;
+            } else {
+                toks.push(Tok::Star);
+                i += 1;
             }
-            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        } else {
+            toks.push(Tok::Lit(p[i]));
+            i += 1;
         }
     }
-    go(pattern.as_bytes(), text.as_bytes())
+    let t = text.as_bytes();
+    let n = t.len();
+    let mut cur = vec![false; n + 1];
+    cur[0] = true;
+    let mut next = vec![false; n + 1];
+    for tok in &toks {
+        next.iter_mut().for_each(|x| *x = false);
+        match tok {
+            Tok::Lit(c) => {
+                for j in 0..n {
+                    if cur[j] && t[j] == *c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Star | Tok::Deep => {
+                let deep = matches!(tok, Tok::Deep);
+                for j in 0..=n {
+                    next[j] = cur[j] || (j > 0 && next[j - 1] && (deep || t[j - 1] != b'/'));
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if !cur.iter().any(|x| *x) {
+            return false;
+        }
+    }
+    cur[n]
 }
 
 /// Normalizes a repository pattern (`acme/*` → `github.com/acme/*`).
@@ -137,6 +170,7 @@ pub fn validate(repositories: &[RepositoryRule], images: &[String]) -> Vec<Field
         s.trim().is_empty()
             || s.len() > 255
             || s.chars().any(|c| c.is_control() || c.is_whitespace())
+            || s.matches('*').count() > MAX_STARS
     };
     let mut push = |field: String, message: &str| {
         out.push(FieldError {
@@ -277,15 +311,27 @@ pub fn evaluate(
 }
 
 /// Repository and ref of a GitHub repository source (read from its JSON so
-/// this module does not depend on the integration's field layout).
+/// this module does not depend on the integration's field layout). The
+/// host comes from the clone URL Kubeify stored when the resource was saved
+/// (GitHub Enterprise Server repositories are not `github.com`).
 fn github_repository(repo: &Repository) -> (Option<String>, Option<String>) {
     let v = serde_json::to_value(repo).unwrap_or_default();
     let pick = |keys: &[&str]| {
         keys.iter()
             .find_map(|k| v.get(*k).and_then(serde_json::Value::as_str))
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let name = pick(&["repository", "full_name", "repo"]).map(|r| normalize_repository_pattern(&r));
+    let host = pick(&["url", "clone_url"])
+        .and_then(|u| repository_of_url(&u))
+        .and_then(|r| r.split_once('/').map(|(h, _)| h.to_owned()));
+    let name = pick(&["repository", "full_name", "repo"]).map(|r| match &host {
+        Some(h) => format!(
+            "{h}/{}",
+            r.trim().trim_end_matches('/').to_ascii_lowercase()
+        ),
+        None => normalize_repository_pattern(&r),
+    });
     let branch = pick(&["branch", "git_ref", "ref"]);
     (name, branch)
 }
@@ -329,9 +375,9 @@ pub fn candidate(
         && o.kind != OriginKind::Manual
     {
         let host = if o.provider.is_empty() || o.provider == "github" {
-            "github.com"
+            o.host()
         } else {
-            o.provider.as_str()
+            o.provider.clone()
         };
         c.repository = Some(format!("{host}/{}", o.repository.to_ascii_lowercase()));
         c.branch = Some(o.branch.clone());
@@ -427,10 +473,93 @@ mod tests {
             ("", "", true),
             ("a*b*c", "aXbYc", true),
             ("a*b*c", "aXbY", false),
+            ("**/x", "a/b/x", true),
+            ("a/**/b", "a/b", false),
+            ("a/**", "a/", true),
+            ("*/*", "a/b", true),
+            ("*/*", "a/b/c", false),
+            ("**b", "a/b", true),
         ];
         for (p, t, want) in cases {
             assert_eq!(glob(p, t), want, "{p} vs {t}");
         }
+    }
+
+    #[test]
+    fn glob_never_backtracks_exponentially() {
+        // a*a*a*...a*b against aaaa...a: exponential with backtracking.
+        let pattern = format!("{}b", "a*".repeat(MAX_STARS));
+        let text = "a".repeat(255);
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(!glob(&pattern, &text));
+            assert!(!glob(&format!("{}b", "a**".repeat(MAX_STARS)), &text));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        // Longer patterns are refused when saved.
+        let too_many = "a*".repeat(MAX_STARS + 1);
+        assert_eq!(
+            validate(&[], std::slice::from_ref(&too_many))[0].field,
+            "images/0"
+        );
+        let rules = vec![RepositoryRule {
+            repository: "acme/*".into(),
+            branches: vec![too_many],
+        }];
+        assert_eq!(validate(&rules, &[])[0].field, "repositories/0/branches/0");
+    }
+
+    #[test]
+    fn github_enterprise_repositories_are_not_github_com() {
+        let c = controls(json!([{"repository": "ghe.example.com/acme/*"}]), json!([]));
+        let ghes: ResourceSpec = serde_json::from_value(json!({
+            "source": {"type": "dockerfile", "repository": {"type": "github",
+                "installation_id": "00000000-0000-0000-0000-000000000001",
+                "repository": "Acme/API", "ref": "main",
+                "url": "https://ghe.example.com/acme/api.git"}}
+        }))
+        .unwrap();
+        let cand = candidate(&ghes, None, None);
+        assert_eq!(cand.repository.as_deref(), Some("ghe.example.com/acme/api"));
+        assert!(evaluate(&c, &cand, None).is_ok());
+        // A github.com rule does not admit the GHES repository, and vice versa.
+        let gh = controls(json!([{"repository": "acme/*"}]), json!([]));
+        assert_eq!(evaluate(&gh, &cand, None).unwrap_err().kind, "repository");
+        // Events carry the app's web URL.
+        let push = DeployOrigin {
+            kind: OriginKind::Push,
+            provider: "github".into(),
+            repository: "acme/api".into(),
+            branch: "main".into(),
+            commit: "a".repeat(40),
+            web_url: Some("https://ghe.example.com".into()),
+            ..DeployOrigin::default()
+        };
+        let cand = candidate(&ghes, None, Some(&push));
+        assert_eq!(cand.repository.as_deref(), Some("ghe.example.com/acme/api"));
+        assert!(evaluate(&c, &cand, None).is_ok());
+        assert_eq!(evaluate(&gh, &cand, None).unwrap_err().kind, "repository");
+        let dotcom = DeployOrigin {
+            web_url: None,
+            ..push
+        };
+        let cand = candidate(&ghes, None, Some(&dotcom));
+        assert_eq!(cand.repository.as_deref(), Some("github.com/acme/api"));
+        // A github.com source without a stored clone URL stays github.com.
+        let plain: ResourceSpec = serde_json::from_value(json!({
+            "source": {"type": "dockerfile", "repository": {"type": "github",
+                "installation_id": "00000000-0000-0000-0000-000000000001",
+                "repository": "acme/api"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            candidate(&plain, None, None).repository.as_deref(),
+            Some("github.com/acme/api")
+        );
     }
 
     #[test]

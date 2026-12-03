@@ -614,6 +614,16 @@ pub async fn delete_environment(
         .await?
         .soft_delete_retention_days;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Pull request previews of this environment (as their template) are
+    // removed with it (the leader's sweep catches any left over).
+    let previews = kubeify_db::github::active_previews_of_template(m.conn(), e.id).await?;
+    crate::github::preview::close_previews(
+        &state,
+        m.conn(),
+        &previews,
+        "the template environment was deleted",
+    )
+    .await?;
     let deleted = tenancy::soft_delete_environment(m.conn(), e.id, caller.user_id(), days)
         .await?
         .ok_or_else(|| {

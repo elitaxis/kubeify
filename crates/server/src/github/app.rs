@@ -304,7 +304,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A 2048-bit RSA test key (PKCS#1, as GitHub issues them). Test only.
-    pub(crate) const TEST_PEM: &str = include_str!("testdata/app-key.pem");
+    pub(crate) const TEST_PEM: &str = include_str!("testdata/app-key-pkcs1.txt");
 
     #[test]
     fn endpoints_normalize() {

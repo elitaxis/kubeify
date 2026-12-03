@@ -829,18 +829,69 @@ impl From<ProjectRuntimePolicy> for PolicyOverrides {
     }
 }
 
+/// An org-level approval of a project's loosening override.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LooseningApproval {
+    /// The rule turned off for the project.
+    pub rule: String,
+    /// Who approved it (holding `settings:manage` at the org).
+    pub approved_by: Option<String>,
+    /// When.
+    pub approved_at: Option<String>,
+}
+
 /// A project's runtime policy: overrides, the org policy and the result.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ProjectPolicyView {
-    /// Overrides (`null` = inherit the org's toggle).
+    /// Overrides (`null` = inherit the org's toggle). Overrides that turn a
+    /// rule off where the org has it off too are not stored.
     pub overrides: PolicyOverrides,
     /// The org policy.
     pub org: RuntimePolicy,
     /// What applies to the project's workloads (databases are exempt from
     /// `block_root_user` and `require_pinned_digest`).
     pub effective: RuntimePolicy,
-    /// Rules the overrides loosen relative to the org.
+    /// Rules the overrides loosen relative to the org (and that apply).
     pub loosened: Vec<String>,
+    /// Org-level approvals of the loosening overrides.
+    pub approvals: Vec<LooseningApproval>,
+    /// Loosening overrides without an org-level approval: they do not
+    /// apply (the org's toggle wins), e.g. after the org turned the rule on.
+    /// Saving them again needs `settings:manage` at the org.
+    pub unapproved: Vec<String>,
+}
+
+fn policy_view(
+    org: RuntimePolicy,
+    over: ProjectRuntimePolicy,
+    approvals: &serde_json::Value,
+) -> ProjectPolicyView {
+    let in_force = policy::in_force(org, over, approvals);
+    ProjectPolicyView {
+        overrides: over.into(),
+        org,
+        effective: policy::resolve(org, Some(in_force)),
+        loosened: policy::loosened(org, in_force)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        approvals: approvals
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(rule, a)| LooseningApproval {
+                        rule: rule.clone(),
+                        approved_by: a["label"].as_str().map(str::to_owned),
+                        approved_at: a["at"].as_str().map(str::to_owned),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        unapproved: policy::unapproved(org, over, approvals)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    }
 }
 
 async fn project_policy_view(state: &AppState, p: &Project) -> Result<ProjectPolicyView, ApiError> {
@@ -848,15 +899,8 @@ async fn project_policy_view(state: &AppState, p: &Project) -> Result<ProjectPol
     let over = dc::project_runtime_policy(&state.pool, p.id)
         .await?
         .unwrap_or_default();
-    Ok(ProjectPolicyView {
-        overrides: over.into(),
-        org,
-        effective: policy::resolve(org, Some(over)),
-        loosened: policy::loosened(org, over)
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    })
+    let approvals = dc::project_loosening_approvals(&state.pool, p.id).await?;
+    Ok(policy_view(org, over, &approvals))
 }
 
 /// A project's runtime policy (`project:read`).
@@ -899,28 +943,42 @@ pub async fn set_project_policy(
     let p = load_project(&state, &caller, ProjectId::from_uuid(project_id), false).await?;
     caller.authorize(Permission::SettingsManage, &project_target(&p))?;
     let org = policy::org_policy(dc::org_runtime_policy(&state.pool, p.org_id).await?);
-    let over: ProjectRuntimePolicy = req.into();
-    if !policy::loosened(org, over).is_empty() {
+    // Only overrides that say something are stored (see `normalize`).
+    let over = policy::normalize(org, req.into());
+    let loosening = policy::loosened(org, over);
+    if !loosening.is_empty() {
         caller.authorize(
             Permission::SettingsManage,
             &Target::Org { org_id: p.org_id },
         )?;
     }
     let before = project_policy_view(&state, &p).await?;
+    // Each loosening is approved by whoever saved it at the org level
+    // (kept when it was approved before); approvals of rules no longer
+    // loosened are dropped.
+    let previous = dc::project_loosening_approvals(&state.pool, p.id).await?;
+    let now = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let mut approvals = serde_json::Map::new();
+    for rule in &loosening {
+        let a = previous
+            .get(*rule)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(
+                || serde_json::json!({"by": caller.user_id(), "label": caller.label, "at": now}),
+            );
+        approvals.insert((*rule).to_owned(), a);
+    }
+    let approvals = serde_json::Value::Object(approvals);
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    dc::put_project_runtime_policy(m.conn(), p.org_id, p.id, &over).await?;
-    let after = ProjectPolicyView {
-        overrides: req,
-        org,
-        effective: policy::resolve(org, Some(over)),
-        loosened: policy::loosened(org, over)
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    };
+    dc::put_project_runtime_policy(m.conn(), p.org_id, p.id, &over, &approvals).await?;
+    let after = policy_view(org, over, &approvals);
     m.commit(
         AuditEntry::new("runtime_policy.update", project_audit(&p))
-            .diff(Some(&before.overrides), Some(&after.overrides)),
+            .diff(Some(&before.overrides), Some(&after.overrides))
+            .metadata(serde_json::json!({"loosening_approved": loosening})),
     )
     .await?;
     Ok(Json(after))

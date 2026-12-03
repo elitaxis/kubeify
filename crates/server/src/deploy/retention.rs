@@ -3,10 +3,13 @@
 //! After every successful release the deploy job removes, from the app
 //! server, the images of releases outside the resource's rollback window
 //! (`keep_images`, newest first), and the registry collector deletes the
-//! managed registry's images of the same releases. A release outside the
-//! window is therefore available for rollback only when every image it
-//! runs is still kept (a newer release in the window runs it too) or can
-//! be pulled again by digest from a registry Kubeify does not collect.
+//! managed registry's images of the same releases. Both record it on the
+//! release (`images_retired_at`): a retired release stays unavailable even
+//! when `keep_images` is raised later (its images are gone). A release is
+//! available for rollback when it is not retired and inside the window, or
+//! when every image it runs is still kept (a release that is not retired
+//! runs it too) or can be pulled again by digest from a registry Kubeify
+//! does not collect.
 
 use std::collections::BTreeSet;
 
@@ -38,14 +41,22 @@ fn images(d: &Deployment) -> Vec<String> {
 }
 
 /// The available releases of `releases` (successful releases, newest
-/// first) with `keep` kept, given the managed registry's address.
+/// first) with `keep` kept, given which were retired and the managed
+/// registry's address.
 #[must_use]
 pub fn available(
     releases: &[Deployment],
     keep: usize,
+    retired: &BTreeSet<DeploymentId>,
     managed: Option<&str>,
 ) -> BTreeSet<DeploymentId> {
-    let kept: BTreeSet<String> = releases.iter().take(keep).flat_map(images).collect();
+    let in_window = |i: usize, d: &Deployment| i < keep && !retired.contains(&d.id);
+    let kept: BTreeSet<String> = releases
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| in_window(*i, d))
+        .flat_map(|(_, d)| images(d))
+        .collect();
     let collected = |image: &str| {
         managed.is_some_and(|m| ImageRef::parse(image).is_ok_and(|r| r.registry() == m))
     };
@@ -53,7 +64,7 @@ pub fn available(
         .iter()
         .enumerate()
         .filter(|(i, d)| {
-            *i < keep
+            in_window(*i, d)
                 || images(d)
                     .iter()
                     .all(|img| kept.contains(img) || !collected(img))
@@ -70,12 +81,110 @@ pub async fn rollback_available(
     let keep = serde_json::from_value::<ResourceSpec>(resource.spec.clone())
         .map_or(DEFAULT_KEEP_IMAGES, |s| s.keep_images);
     let releases = db::successful_releases(&state.pool, resource.id, SCAN).await?;
+    let retired: BTreeSet<DeploymentId> = db::retired_releases(&state.pool, resource.id)
+        .await?
+        .into_iter()
+        .collect();
     let managed = kubeify_db::builds::managed_registry(&state.pool)
         .await?
         .address;
     Ok(available(
         &releases,
         usize::try_from(keep).unwrap_or(usize::MAX),
+        &retired,
         managed.as_deref(),
     ))
+}
+
+/// The releases (newest first) whose images retiring with `keep` removes:
+/// outside the window and running an image no release in it runs.
+#[must_use]
+pub fn to_retire(releases: &[Deployment], keep: usize) -> (Vec<DeploymentId>, Vec<String>) {
+    let kept: BTreeSet<String> = releases.iter().take(keep).flat_map(images).collect();
+    let mut ids = Vec::new();
+    let mut old = BTreeSet::new();
+    for d in releases.iter().skip(keep) {
+        let gone: Vec<String> = images(d)
+            .into_iter()
+            .filter(|i| !kept.contains(i))
+            .collect();
+        if !gone.is_empty() {
+            ids.push(d.id);
+            old.extend(gone);
+        }
+    }
+    (ids, old.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeify_core::{EnvironmentId, OrgId, ProjectId, ResourceId, ServerId};
+
+    fn release(n: i32, image: &str) -> Deployment {
+        Deployment {
+            id: DeploymentId::generate(),
+            org_id: OrgId::generate(),
+            project_id: ProjectId::generate(),
+            environment_id: EnvironmentId::generate(),
+            resource_id: ResourceId::generate(),
+            server_id: ServerId::generate(),
+            number: n,
+            trigger: "deploy".into(),
+            state: "succeeded".into(),
+            stages: serde_json::json!([]),
+            release_id: None,
+            source_deployment_id: None,
+            image: Some(image.into()),
+            image_digest: Some(image.into()),
+            config: serde_json::json!({}),
+            config_hash: String::new(),
+            secrets_ciphertext: None,
+            replicas: 1,
+            job_id: None,
+            agent_command_id: None,
+            idempotency_key: None,
+            error_code: None,
+            error_message: None,
+            kept_previous: false,
+            result: None,
+            requested_by: None,
+            requested_label: String::new(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn retired_releases_stay_unavailable_when_keep_grows() {
+        let m = "10.0.0.1:5000";
+        let img = |n: i32| {
+            format!(
+                "{m}/kubeify/o/r@sha256:{}",
+                format!("{n:x}").repeat(64)[..64].to_owned()
+            )
+        };
+        // Newest first: #5 .. #1, keep 2.
+        let releases: Vec<Deployment> = (1..=5).rev().map(|n| release(n, &img(n))).collect();
+        let (ids, old) = to_retire(&releases, 2);
+        assert_eq!(ids, vec![releases[2].id, releases[3].id, releases[4].id]);
+        assert_eq!(old.len(), 3);
+        let retired: BTreeSet<DeploymentId> = ids.into_iter().collect();
+        let a = available(&releases, 2, &retired, Some(m));
+        assert_eq!(a, [releases[0].id, releases[1].id].into_iter().collect());
+        // keep_images raised to 10 later: the retired ones' images are gone.
+        let a = available(&releases, 10, &retired, Some(m));
+        assert_eq!(a, [releases[0].id, releases[1].id].into_iter().collect());
+        // Before any retirement (nothing recorded), the window decides.
+        let a = available(&releases, 10, &BTreeSet::new(), Some(m));
+        assert_eq!(a.len(), 5);
+        // Images from a registry Kubeify does not collect stay pullable.
+        let ext: Vec<Deployment> = (1..=3)
+            .rev()
+            .map(|n| release(n, &format!("ghcr.io/a/b:{n}")))
+            .collect();
+        let all: BTreeSet<DeploymentId> = ext.iter().map(|d| d.id).collect();
+        assert_eq!(available(&ext, 1, &all, Some(m)), all);
+    }
 }

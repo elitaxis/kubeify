@@ -616,6 +616,18 @@ pub const KEYS: &[Key] = &[
         "Image of the per-server edge router (Traefik) that owns published host ports. Pin it by digest.",
     ),
     key(
+        "deploy.edge_web_port",
+        Kind::Int,
+        "80",
+        "Host port of the edge router's HTTP entrypoint (domains, Phase 5). Change only for tests.",
+    ),
+    key(
+        "deploy.edge_websecure_port",
+        Kind::Int,
+        "443",
+        "Host port of the edge router's HTTPS entrypoint (domains, Phase 5). Change only for tests.",
+    ),
+    key(
         "deploy.probe_image",
         Kind::Str,
         DEFAULT_PROBE_IMAGE,
@@ -674,6 +686,48 @@ pub const KEYS: &[Key] = &[
         Kind::Duration,
         "24h",
         "How often the managed registry deletes images no longer used by any resource's kept releases.",
+    ),
+    key(
+        "certs.acme_directory_url",
+        Kind::Str,
+        DEFAULT_ACME_DIRECTORY,
+        "ACME directory used until an instance admin saves the ACME settings (Settings, Certificates). Let's Encrypt staging: https://acme-staging-v02.api.letsencrypt.org/directory.",
+    ),
+    key(
+        "certs.acme_ca_file",
+        Kind::Path,
+        "",
+        "PEM file with extra CA certificates trusted for the ACME directory's HTTPS (a private ACME CA; tests with Pebble). Public CAs need nothing here.",
+    ),
+    key(
+        "certs.dns_resolvers",
+        Kind::List,
+        "",
+        "Recursive resolvers (`ip` or `ip:port`) used to find a zone's authoritative name servers for DNS-01 propagation checks. Default: the nameservers in /etc/resolv.conf, else 1.1.1.1 and 8.8.8.8.",
+    ),
+    key(
+        "certs.propagation_timeout",
+        Kind::Duration,
+        "3m",
+        "How long DNS-01 waits for the TXT record to appear on every authoritative name server before giving up on an attempt.",
+    ),
+    key(
+        "certs.reconcile_interval",
+        Kind::Duration,
+        "60s",
+        "How often the certificate leader issues missing certificates, renews, raises expiry alerts and redistributes (it also wakes on every routing change).",
+    ),
+    key(
+        "certs.cloudflare_api_url",
+        Kind::Str,
+        "https://api.cloudflare.com/client/v4",
+        "Cloudflare API base URL (tests only).",
+    ),
+    key(
+        "certs.route53_endpoint",
+        Kind::Str,
+        "",
+        "Route 53 API endpoint override (tests and partitions such as China/GovCloud). Default: https://route53.amazonaws.com.",
     ),
 ];
 
@@ -877,6 +931,10 @@ pub struct DeployConfig {
     pub edge_image: String,
     /// Probe helper image.
     pub probe_image: String,
+    /// Host port of the edge's `web` entrypoint (80).
+    pub edge_web_port: u16,
+    /// Host port of the edge's `websecure` entrypoint (443).
+    pub edge_websecure_port: u16,
     /// Longest rollout.
     pub rollout_timeout: Duration,
     /// Status collection period.
@@ -896,6 +954,28 @@ pub struct DeployConfig {
     /// Git servers/registries allowed although they resolve to the mesh or
     /// the internal network (`host` or `host:port`).
     pub allowed_internal_hosts: Vec<String>,
+}
+
+/// Default ACME directory (Let's Encrypt production).
+pub const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+/// Public TLS certificates (Phase 5).
+#[derive(Debug, Clone)]
+pub struct CertsConfig {
+    /// ACME directory until the instance settings name one.
+    pub acme_directory_url: String,
+    /// Extra trusted roots for the ACME directory (PEM file).
+    pub acme_ca_file: Option<PathBuf>,
+    /// Resolvers for propagation checks (empty: system).
+    pub dns_resolvers: Vec<SocketAddr>,
+    /// DNS-01 propagation timeout.
+    pub propagation_timeout: Duration,
+    /// Reconciler period.
+    pub reconcile_interval: Duration,
+    /// Cloudflare API base URL.
+    pub cloudflare_api_url: String,
+    /// Route 53 endpoint override.
+    pub route53_endpoint: Option<String>,
 }
 
 /// Agent endpoints, the internal CA and server health settings.
@@ -1191,6 +1271,8 @@ pub struct Config {
     pub agent: AgentConfig,
     /// Docker deployments.
     pub deploy: DeployConfig,
+    /// Public TLS certificates.
+    pub certs: CertsConfig,
 }
 
 /// Result of loading: the config plus non-fatal warnings (to log once
@@ -1555,6 +1637,7 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let auth = build_auth(r);
     let agent = build_agent(r, &server, warnings);
     let deploy = build_deploy(r);
+    let certs = build_certs(r);
     Some(Config {
         server,
         database: database?,
@@ -1566,7 +1649,74 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         auth,
         agent,
         deploy,
+        certs,
     })
+}
+
+fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
+    let url = |r: &mut Reader<'_>, key: &str, default: &str| {
+        let v = r
+            .string(key)
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
+        match v {
+            Some(v) if v.starts_with("https://") || v.starts_with("http://") => Some(v),
+            Some(v) => {
+                r.err(key, format_args!("expected an http(s) URL, got '{v}'"));
+                None
+            }
+            None => (!default.is_empty()).then(|| default.to_owned()),
+        }
+    };
+    let acme_directory_url = url(r, "certs.acme_directory_url", DEFAULT_ACME_DIRECTORY)
+        .unwrap_or_else(|| DEFAULT_ACME_DIRECTORY.to_owned());
+    let cloudflare_api_url = url(
+        r,
+        "certs.cloudflare_api_url",
+        "https://api.cloudflare.com/client/v4",
+    )
+    .unwrap_or_else(|| "https://api.cloudflare.com/client/v4".to_owned());
+    let route53_endpoint = url(r, "certs.route53_endpoint", "");
+    let mut dns_resolvers = Vec::new();
+    for item in r.list("certs.dns_resolvers").unwrap_or_default() {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let parsed = item.parse::<SocketAddr>().ok().or_else(|| {
+            item.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, 53))
+        });
+        match parsed {
+            Some(a) => dns_resolvers.push(a),
+            None => r.err(
+                "certs.dns_resolvers",
+                format_args!("expected ip or ip:port, got '{item}'"),
+            ),
+        }
+    }
+    CertsConfig {
+        acme_directory_url,
+        acme_ca_file: r
+            .text("certs.acme_ca_file", Kind::Path)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        dns_resolvers,
+        propagation_timeout: r.duration(
+            "certs.propagation_timeout",
+            Duration::from_secs(180),
+            Duration::from_secs(5),
+        ),
+        reconcile_interval: r.duration(
+            "certs.reconcile_interval",
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        ),
+        cloudflare_api_url,
+        route53_endpoint,
+    }
 }
 
 fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
@@ -1588,6 +1738,8 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
     DeployConfig {
         edge_image,
         probe_image,
+        edge_web_port: r.int("deploy.edge_web_port", 80, 1, 65_535),
+        edge_websecure_port: r.int("deploy.edge_websecure_port", 443, 1, 65_535),
         buildkit_image,
         registry_image,
         builder_cache_bytes: builder_cache_gb * 1024 * 1024 * 1024,

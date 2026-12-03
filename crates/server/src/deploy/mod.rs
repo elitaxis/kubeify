@@ -96,6 +96,8 @@ pub fn edge_settings(cfg: &DeployConfig) -> pb::EdgeSettings {
     pb::EdgeSettings {
         image: cfg.edge_image.clone(),
         probe_image: cfg.probe_image.clone(),
+        web_port: u32::from(cfg.edge_web_port),
+        websecure_port: u32::from(cfg.edge_websecure_port),
     }
 }
 
@@ -456,6 +458,10 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
     // to end or another deployment to finish.
     if let Err(e) = controls::housekeeping(state).await {
         tracing::warn!(error = %e, "deployment request housekeeping failed");
+    }
+    // Pull request previews (TTL, orphans) and GitHub retention.
+    if let Err(e) = crate::github::report::housekeeping(state).await {
+        tracing::warn!(error = %e, "GitHub housekeeping failed");
     }
     job::reconcile_interrupted(state).await
 }

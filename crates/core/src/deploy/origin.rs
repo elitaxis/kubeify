@@ -62,6 +62,40 @@ pub struct DeployOrigin {
     /// (untrusted code; never receives secrets).
     #[serde(default)]
     pub fork: bool,
+    /// The provider's web URL (`https://github.com` or a GitHub Enterprise
+    /// Server URL): allowed sources match `<host>/<owner>/<name>`, and links
+    /// point there. `None` (older events): `https://github.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+}
+
+impl DeployOrigin {
+    /// The host repositories of this origin live on (`github.com` unless
+    /// the event came from a GitHub Enterprise Server).
+    #[must_use]
+    pub fn host(&self) -> String {
+        self.web_url
+            .as_deref()
+            .and_then(|u| u.split_once("://").map(|(_, r)| r).or(Some(u)))
+            .map(|r| r.split(['/', '?', '#']).next().unwrap_or_default())
+            .map(|h| h.split(':').next().unwrap_or_default().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "github.com".to_owned())
+    }
+
+    /// The web page of the repository (`None` without a repository).
+    #[must_use]
+    pub fn repository_url(&self) -> Option<String> {
+        if self.repository.is_empty() {
+            return None;
+        }
+        let base = self
+            .web_url
+            .as_deref()
+            .unwrap_or("https://github.com")
+            .trim_end_matches('/');
+        Some(format!("{base}/{}", self.repository))
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +115,7 @@ mod tests {
             pull_request: Some(12),
             actor: Some("octocat".into()),
             fork: true,
+            web_url: None,
         };
         let v = serde_json::to_value(&o).unwrap_or_default();
         assert_eq!(v["kind"], "pull_request");
@@ -89,5 +124,24 @@ mod tests {
         assert_eq!(back, o);
         assert_eq!(OriginKind::default(), OriginKind::Manual);
         assert_eq!(OriginKind::Push.as_str(), "push");
+        assert_eq!(o.host(), "github.com");
+        assert_eq!(
+            o.repository_url().as_deref(),
+            Some("https://github.com/acme/api")
+        );
+        let ghes = DeployOrigin {
+            web_url: Some("https://GHE.example.com:8443/".into()),
+            ..o
+        };
+        assert_eq!(ghes.host(), "ghe.example.com");
+        assert_eq!(
+            ghes.repository_url().as_deref(),
+            Some("https://GHE.example.com:8443/acme/api")
+        );
+        // Older events (no web URL) still parse.
+        let v = serde_json::json!({"kind": "push", "provider": "github", "repository": "a/b",
+                                   "branch": "main", "commit": "x"});
+        let old: DeployOrigin = serde_json::from_value(v).unwrap_or_default();
+        assert_eq!(old.host(), "github.com");
     }
 }

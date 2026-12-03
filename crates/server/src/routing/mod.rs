@@ -1,0 +1,630 @@
+//! Routing (Phase 5): from domains and settings to each server's edge.
+//!
+//! ```text
+//!  API (domains, settings) ──commit──▶ kick(server)
+//!  `routing` leader (every 15 s)   ──▶ generated / preview domains, preview URLs
+//!                                  ──▶ sync_server(every server that routes)
+//!  sync_server: lock server_routing row, build the document
+//!               (kubeify_core::routing::ServerRouting), bump the revision when its
+//!               hash changed, certs::hosts::set_routed_hosts (same transaction),
+//!               commit, then EdgeApplyRouting (sealed) to the agent and record
+//!               the applied revision / error
+//! ```
+//!
+//! The document holds everything the agent needs except the replicas: it
+//! renders routers and middlewares from it and keeps the services pointing
+//! at whatever replicas currently serve (the Phase 3 atomic switch), so a
+//! domain change never needs a deploy and a deploy never needs a routing
+//! push. Pushes are idempotent and revisioned; the agent ignores older
+//! revisions, so concurrent pushes from the loop and the API are harmless.
+
+pub mod dns;
+pub mod domains;
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use kubeify_core::deploy::naming;
+use kubeify_core::deploy::spec::ResourceSpec;
+use kubeify_core::routing::model::{AcmeTarget, WwwRedirect, www_alias};
+use kubeify_core::routing::names::{self, Base};
+use kubeify_core::routing::{ControlPlaneRouting, HttpRoute, RateLimit, ServerRouting};
+use kubeify_core::{Error as CoreError, ServerId};
+use kubeify_db::routing as db;
+use kubeify_db::{LeaderConfig, LeaderElection, Leadership};
+use kubeify_proto::agent::v1 as pb;
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::audit::{AuditEntry, AuditTarget};
+use crate::certs::hosts::{EdgeTarget, RoutedHost};
+use crate::secrets::SecretContext;
+use crate::state::AppState;
+use kubeify_db::servers::CommandState;
+
+/// Leader role of the routing reconciler.
+pub const ROLE: &str = "routing";
+/// How often the reconciler runs.
+pub const INTERVAL: Duration = Duration::from_secs(15);
+/// Secret purpose of sealed basic-auth lines.
+pub const BASIC_AUTH_PURPOSE: &str = "routing.basic_auth";
+
+fn internal(e: impl std::error::Error + Send + Sync + 'static) -> CoreError {
+    CoreError::internal(e)
+}
+
+/// The sealing context of a domain's basic-auth lines.
+#[must_use]
+pub fn basic_auth_context(org: kubeify_core::OrgId, domain: Uuid) -> SecretContext {
+    SecretContext::org(org, BASIC_AUTH_PURPOSE).for_object(domain)
+}
+
+/// Decrypts a domain's `user:hash` lines.
+pub async fn basic_auth_lines(state: &AppState, d: &db::Domain) -> Result<Vec<String>, CoreError> {
+    let Some(sealed) = &d.basic_auth_sealed else {
+        return Ok(Vec::new());
+    };
+    let plain = state
+        .keyring
+        .decrypt(&basic_auth_context(d.org_id, d.id), sealed)
+        .await
+        .map_err(internal)?;
+    let text = String::from_utf8_lossy(plain.expose()).into_owned();
+    Ok(text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A stored domain as the agent renders it.
+pub async fn http_route(state: &AppState, d: &db::Domain) -> Result<HttpRoute, CoreError> {
+    let headers = |v: &serde_json::Value| {
+        serde_json::from_value::<std::collections::BTreeMap<String, String>>(v.clone())
+            .unwrap_or_default()
+    };
+    Ok(HttpRoute {
+        id: d.id.to_string(),
+        key: naming::route_key(&d.resource_id.to_string(), &d.component),
+        network: naming::environment_network(d.environment_id.as_uuid()),
+        hostname: d.hostname.clone(),
+        path_prefix: d.path_prefix.clone(),
+        strip_prefix: d.strip_prefix,
+        target_port: u16::try_from(d.target_port).unwrap_or(80),
+        https_redirect: d.https_redirect,
+        www_redirect: WwwRedirect::parse(&d.www_redirect),
+        request_headers: headers(&d.request_headers),
+        response_headers: headers(&d.response_headers),
+        basic_auth: basic_auth_lines(state, d).await?,
+        ip_allowlist: d.ip_allowlist.clone(),
+        rate_limit: match (d.rate_limit_average, d.rate_limit_burst) {
+            (Some(a), Some(b)) => Some(RateLimit {
+                average: u32::try_from(a).unwrap_or(1),
+                burst: u32::try_from(b).unwrap_or(1),
+            }),
+            _ => None,
+        },
+    })
+}
+
+/// The host of `server.public_base_url` when it is a name (webhooks sent
+/// there must stay on the installer's Traefik).
+#[must_use]
+pub fn public_base_host(state: &AppState) -> Option<String> {
+    let url = state.config.server.public_base_url.as_deref()?;
+    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    host.parse::<IpAddr>().is_err().then_some(host)
+}
+
+/// HTTP-01 upstreams of non-control-plane edges: every control-plane host's
+/// working mesh address on the control-plane Traefik's `mesh` entrypoint.
+async fn acme_mesh_urls(conn: &mut PgConnection) -> Result<Vec<String>, CoreError> {
+    let mut urls = Vec::new();
+    for cp in db::control_plane_servers(&mut *conn).await? {
+        let Some(status) = kubeify_db::mesh::network_status(&mut *conn, cp)
+            .await?
+            .and_then(|s| s.mesh_status)
+        else {
+            continue;
+        };
+        let field = |k: &str| status[k].as_str().unwrap_or_default().to_owned();
+        if let Some(ip) =
+            crate::agents::mesh::working_address(&field("overlay_address"), &field("error"))
+        {
+            urls.push(format!(
+                "http://{ip}:{}",
+                kubeify_core::mesh::MESH_CONTROL_PORT
+            ));
+        }
+    }
+    Ok(urls)
+}
+
+/// A server's routing document and the TLS names of each Traefik.
+#[derive(Debug)]
+pub struct Document {
+    /// What the agent receives (revision 0).
+    pub spec: ServerRouting,
+    /// Names `kubeify-edge` serves over TLS.
+    pub edge_hosts: Vec<RoutedHost>,
+    /// Names the installer's Traefik serves (panel domain).
+    pub control_plane_hosts: Vec<RoutedHost>,
+}
+
+/// Builds the routing document of `server` from the database.
+pub async fn document(
+    state: &AppState,
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<Document, CoreError> {
+    let srv = kubeify_db::servers::get_server(&mut *conn, server)
+        .await?
+        .ok_or_else(|| CoreError::NotFound {
+            kind: "server",
+            id: server.to_string(),
+        })?;
+    let settings = db::settings(&mut *conn).await?;
+    let mut routes = Vec::new();
+    let mut edge_hosts = Vec::new();
+    for d in db::routed_on_server(&mut *conn, server).await? {
+        let r = http_route(state, &d).await?;
+        for host in
+            std::iter::once(r.hostname.clone()).chain(www_alias(&r.hostname, r.www_redirect))
+        {
+            edge_hosts.push(RoutedHost {
+                hostname: host,
+                org_id: Some(d.org_id),
+                domain_id: Some(d.id),
+            });
+        }
+        routes.push(r);
+    }
+    let (acme, control_plane, control_plane_hosts) = if srv.is_control_plane {
+        let mut keep: Vec<String> = public_base_host(state).into_iter().collect();
+        keep.retain(|h| Some(h) != settings.panel_domain.as_ref());
+        (
+            AcmeTarget::Local,
+            Some(ControlPlaneRouting {
+                panel_domain: settings.panel_domain.clone(),
+                bootstrap_disabled: settings.bootstrap_disabled,
+                keep_sni: keep,
+            }),
+            settings
+                .panel_domain
+                .iter()
+                .map(|p| RoutedHost {
+                    hostname: p.clone(),
+                    org_id: None,
+                    domain_id: None,
+                })
+                .collect(),
+        )
+    } else {
+        let urls = acme_mesh_urls(conn).await?;
+        (
+            if urls.is_empty() {
+                AcmeTarget::None
+            } else {
+                AcmeTarget::Mesh { urls }
+            },
+            None,
+            Vec::new(),
+        )
+    };
+    Ok(Document {
+        spec: ServerRouting {
+            revision: 0,
+            routes,
+            acme,
+            control_plane,
+        },
+        edge_hosts,
+        control_plane_hosts,
+    })
+}
+
+/// SHA-256 of a document (revision excluded).
+#[must_use]
+pub fn hash(spec: &ServerRouting) -> String {
+    let mut s = spec.clone();
+    s.revision = 0;
+    let bytes = serde_json::to_vec(&s).unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Brings a server's routing up to date: bumps the revision when the
+/// document changed and pushes it unless the agent already has it.
+pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreError> {
+    // One sync per server at a time on this instance (API kicks and the
+    // leader loop); waiting holds no database connection. The document is
+    // built before the row lock is taken, so a transaction never waits on
+    // the pool (decrypting basic-auth lines needs connections of its own).
+    let gate = sync_gate(server);
+    let guard = gate.lock().await;
+    let doc = {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        document(state, &mut conn, server).await?
+    };
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let row = db::lock_server_routing(&mut tx, server).await?;
+    let h = hash(&doc.spec);
+    let changed = h != row.spec_hash;
+    let revision = if changed {
+        row.revision + 1
+    } else {
+        row.revision
+    };
+    if changed {
+        db::set_revision(&mut tx, server, revision, &h).await?;
+        crate::certs::hosts::set_routed_hosts(&mut tx, server, EdgeTarget::Edge, &doc.edge_hosts)
+            .await?;
+        crate::certs::hosts::set_routed_hosts(
+            &mut tx,
+            server,
+            EdgeTarget::ControlPlane,
+            &doc.control_plane_hosts,
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    drop(guard);
+    if !changed && row.applied_revision >= revision && row.last_error.is_none() {
+        return Ok(());
+    }
+    // Pushes may overlap: the agent applies only growing revisions.
+    push(state, server, revision, &doc.spec).await
+}
+
+/// The per-server sync lock of this instance.
+fn sync_gate(server: ServerId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<ServerId, std::sync::Arc<tokio::sync::Mutex<()>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = GATES.get_or_init(Default::default);
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.entry(server).or_default().clone()
+}
+
+async fn push(
+    state: &AppState,
+    server: ServerId,
+    revision: i64,
+    spec: &ServerRouting,
+) -> Result<(), CoreError> {
+    let Some(hub) = state.agents.as_ref() else {
+        return Ok(());
+    };
+    let mut spec = spec.clone();
+    spec.revision = u64::try_from(revision).unwrap_or(0);
+    let cmd = AgentCommand::EdgeApplyRouting(Box::new(pb::EdgeApplyRouting {
+        revision: spec.revision,
+        spec: serde_json::to_vec(&spec).map_err(internal)?,
+        edge: Some(crate::deploy::edge_settings(&state.config.deploy)),
+    }));
+    // A new command every two minutes at most per revision: pushes in the
+    // same window share one command; later retries get a fresh one.
+    let bucket = time::OffsetDateTime::now_utc().unix_timestamp() / 120;
+    let opts = DispatchOptions {
+        deliver_within: Duration::from_secs(60),
+        timeout: Some(Duration::from_secs(180)),
+        idempotency_key: Some(format!("routing:{server}:{revision}:{bucket}")),
+        requested_by: "routing".to_owned(),
+    };
+    match hub.run(server, &cmd, &opts).await {
+        Ok(o) if o.state == CommandState::Succeeded => {
+            if let Some(CommandOutput::EdgeRouting(s)) = &o.output {
+                db::record_applied(
+                    &state.pool,
+                    server,
+                    i64::try_from(s.applied_revision).unwrap_or(revision),
+                    s.front_door,
+                    &s.warnings,
+                    &s.published,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        Ok(o) => {
+            let msg = o
+                .error_message
+                .unwrap_or_else(|| format!("the agent command ended {}", o.state.as_str()));
+            db::record_error(&state.pool, server, &msg).await?;
+            Ok(())
+        }
+        Err(e) => {
+            db::record_error(&state.pool, server, &e.to_string()).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Syncs a server in the background (after an API change).
+pub fn kick(state: &AppState, server: ServerId) {
+    let s = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync_server(&s, server).await {
+            tracing::warn!(server = %server, error = %e, "routing sync failed");
+        }
+    });
+}
+
+/// Syncs every control-plane server in the background (panel settings).
+pub fn kick_control_plane(state: &AppState) {
+    let s = state.clone();
+    tokio::spawn(async move {
+        match db::control_plane_servers(&s.pool).await {
+            Ok(list) => {
+                for server in list {
+                    if let Err(e) = sync_server(&s, server).await {
+                        tracing::warn!(server = %server, error = %e, "routing sync failed");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "routing sync failed"),
+        }
+    });
+}
+
+/// The public address of a server for DNS hints and sslip.io-style names:
+/// the override, else what Kubeify observed.
+pub async fn public_address(state: &AppState, server: ServerId) -> Option<IpAddr> {
+    if let Ok(Some(r)) = db::server_routing(&state.pool, server).await
+        && let Some(a) = r.public_address.and_then(|a| a.parse().ok())
+    {
+        return Some(a);
+    }
+    crate::ops::databases::server_address(state, server)
+        .await
+        .parse()
+        .ok()
+}
+
+/// Where generated names of `org` go, if anywhere.
+pub async fn generated_base(
+    state: &AppState,
+    org: kubeify_core::OrgId,
+    server: ServerId,
+) -> Result<Option<Base>, CoreError> {
+    let settings = db::settings(&state.pool).await?;
+    if let Some(b) = db::org_base(&state.pool, org)
+        .await?
+        .or(settings.preview_base_domain)
+    {
+        return Ok(Some(Base::Wildcard(b)));
+    }
+    if settings.sslip_enabled
+        && let Some(ip) = public_address(state, server)
+            .await
+            .filter(|ip| names::sslip_usable(*ip))
+    {
+        return Ok(Some(Base::Sslip {
+            ip,
+            suffix: settings.sslip_suffix,
+        }));
+    }
+    Ok(None)
+}
+
+/// Creates generated domains for resources of environments with generated
+/// domains (and of active pull request previews) that have none yet, and
+/// fills the previews' URLs. Returns the servers whose routing changed.
+pub async fn ensure_generated(state: &AppState) -> Result<Vec<ServerId>, CoreError> {
+    let mut touched = Vec::new();
+    for c in db::generated_candidates(&state.pool).await? {
+        let Ok(spec) = serde_json::from_value::<ResourceSpec>(c.spec.clone()) else {
+            continue;
+        };
+        let Some(port) = spec
+            .ports
+            .iter()
+            .find(|p| p.protocol == "tcp")
+            .map(|p| p.container_port)
+        else {
+            continue;
+        };
+        let Some(base) = generated_base(state, c.org_id, c.server_id).await? else {
+            continue;
+        };
+        let sslip = matches!(base, Base::Sslip { .. });
+        let mut tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        let mut label = names::label(&[&c.resource_slug, &c.environment_slug, &c.project_slug]);
+        let mut host = names::hostname(&label, &base);
+        db::lock_hostname(&mut tx, &host).await?;
+        if !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+            let id = c.resource_id.to_string();
+            label = names::label(&[
+                &c.resource_slug,
+                &c.environment_slug,
+                &c.project_slug,
+                &id[id.len() - 8..],
+            ]);
+            host = names::hostname(&label, &base);
+            db::lock_hostname(&mut tx, &host).await?;
+            if !db::by_hostname(&mut *tx, &host).await?.is_empty() {
+                continue;
+            }
+        }
+        let id = Uuid::now_v7();
+        let kind = if c.preview { "preview" } else { "generated" };
+        db::insert(
+            &mut tx,
+            id,
+            c.org_id,
+            c.project_id,
+            c.environment_id,
+            c.resource_id,
+            kind,
+            &db::DomainWrite {
+                component: String::new(),
+                hostname: host.clone(),
+                path_prefix: "/".into(),
+                strip_prefix: false,
+                target_port: i32::from(port),
+                // sslip.io-style names often cannot get a certificate (shared
+                // rate limits): serve them over plain HTTP too.
+                https_redirect: !sslip,
+                www_redirect: "none".into(),
+                request_headers: serde_json::json!({}),
+                response_headers: serde_json::json!({}),
+                ip_allowlist: Vec::new(),
+                rate_limit_average: None,
+                rate_limit_burst: None,
+                basic_auth_users: Vec::new(),
+                basic_auth_sealed: None,
+            },
+            None,
+        )
+        .await?;
+        crate::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "domain.generate",
+                AuditTarget::org(c.org_id, "domain", id, &host)
+                    .in_project(c.project_id)
+                    .in_environment(c.environment_id),
+            )
+            .metadata(serde_json::json!({
+                "resource_id": c.resource_id, "hostname": host, "kind": kind,
+            })),
+        )
+        .await?;
+        if c.preview {
+            let scheme = if sslip { "http" } else { "https" };
+            db::set_preview_url(&mut tx, c.environment_id, &format!("{scheme}://{host}")).await?;
+        }
+        tx.commit().await.map_err(kubeify_db::DbError::from)?;
+        if !touched.contains(&c.server_id) {
+            touched.push(c.server_id);
+        }
+    }
+    Ok(touched)
+}
+
+/// Serves the dashboard on the bootstrap port again (recovery when the
+/// panel domain broke: `kubeify-server admin open-bootstrap`). The routing
+/// leader pushes the change to every control-plane host within seconds.
+/// Returns whether anything changed.
+pub async fn open_bootstrap(pool: &kubeify_db::PgPool) -> Result<bool, CoreError> {
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
+    let mut s = db::settings(&mut *tx).await?;
+    if !s.bootstrap_disabled {
+        return Ok(false);
+    }
+    s.bootstrap_disabled = false;
+    db::put_settings(&mut tx, &s, None).await?;
+    crate::audit::record_system(
+        &mut tx,
+        AuditEntry::new(
+            "instance.routing.open_bootstrap",
+            AuditTarget::instance("routing_settings", None, "routing"),
+        ),
+    )
+    .await?;
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+    Ok(true)
+}
+
+/// The leader loop.
+async fn run(state: AppState, leadership: Leadership) {
+    loop {
+        if leadership.is_lost() {
+            return;
+        }
+        if let Err(e) = ensure_generated(&state).await {
+            tracing::warn!(error = %e, "generated domains");
+        }
+        match db::servers_to_sync(&state.pool).await {
+            Ok(list) => {
+                let mut set = tokio::task::JoinSet::new();
+                for server in list {
+                    let online = kubeify_db::servers::get_server(&state.pool, server)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.status == kubeify_db::servers::ServerStatus::Online);
+                    if !online {
+                        continue;
+                    }
+                    let s = state.clone();
+                    set.spawn(async move {
+                        if let Err(e) = sync_server(&s, server).await {
+                            tracing::warn!(server = %server, error = %e, "routing sync failed");
+                        }
+                    });
+                }
+                while set.join_next().await.is_some() {}
+            }
+            Err(e) => tracing::warn!(error = %e, "routing: listing servers"),
+        }
+        tokio::select! {
+            () = leadership.lost() => return,
+            () = tokio::time::sleep(INTERVAL) => {}
+        }
+    }
+}
+
+/// Starts the leader-elected reconciler.
+#[must_use]
+pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> {
+    let (leader, election) = LeaderElection::new(&state.pool, ROLE, state.instance_id.to_string())
+        .with_config(LeaderConfig {
+            retry_interval: state.config.leader.retry_interval,
+            check_interval: state.config.leader.check_interval,
+            op_timeout: Duration::from_secs(5),
+        })
+        .spawn(stop.clone());
+    let s = state.clone();
+    vec![
+        election,
+        tokio::spawn(kubeify_db::leader::run_singleton(
+            leader,
+            stop.clone(),
+            move |leadership| run(s.clone(), leadership),
+        )),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_ignores_the_revision() {
+        let a = ServerRouting::default();
+        let b = ServerRouting {
+            revision: 9,
+            ..ServerRouting::default()
+        };
+        assert_eq!(hash(&a), hash(&b));
+        let c = ServerRouting {
+            acme: AcmeTarget::Local,
+            ..ServerRouting::default()
+        };
+        assert_ne!(hash(&a), hash(&c));
+        assert_eq!(hash(&a).len(), 64);
+    }
+}

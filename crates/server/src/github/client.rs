@@ -200,13 +200,7 @@ async fn send(
         .await
         .map_err(|e| GithubError::Network(e.without_url().to_string()))?;
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| GithubError::Network(e.without_url().to_string()))?;
-    if bytes.len() > MAX_BODY {
-        return Err(GithubError::Other("GitHub's answer is too large".into()));
-    }
+    let bytes = read_capped(resp, MAX_BODY).await?;
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -226,6 +220,26 @@ async fn send(
         });
     }
     Ok(v)
+}
+
+/// Reads an answer chunk by chunk, refusing it as soon as it grows past
+/// `cap` (a misbehaving server cannot make Kubeify buffer without bound).
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, GithubError> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(GithubError::Other("GitHub's answer is too large".into()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| GithubError::Network(e.without_url().to_string()))?
+    {
+        if out.len() + chunk.len() > cap {
+            return Err(GithubError::Other("GitHub's answer is too large".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn api(app: &GithubApp, path: &str) -> String {
@@ -351,7 +365,7 @@ struct Cached {
     until: Instant,
 }
 
-type TokenKey = (Uuid, i64, Option<i64>);
+type TokenKey = (Uuid, i64, String);
 
 fn cache() -> &'static Mutex<HashMap<TokenKey, Cached>> {
     static C: OnceLock<Mutex<HashMap<TokenKey, Cached>>> = OnceLock::new();
@@ -363,6 +377,7 @@ pub fn forget_app(app: Uuid) {
     if let Ok(mut c) = cache().lock() {
         c.retain(|k, _| k.0 != app);
     }
+    super::webhook::forget_secret(app);
 }
 
 /// An installation access token (cached until five minutes before it
@@ -374,7 +389,68 @@ pub async fn installation_token(
     installation_id: i64,
     repository: Option<i64>,
 ) -> Result<Zeroizing<String>, GithubError> {
-    let key = (app.id, installation_id, repository);
+    match repository {
+        Some(r) => {
+            scoped_token(
+                state,
+                app,
+                installation_id,
+                Some(serde_json::json!({"repository_ids": [r],
+                    "permissions": {"contents": "read", "metadata": "read"}})),
+                format!("clone:{r}"),
+            )
+            .await
+        }
+        None => scoped_token(state, app, installation_id, None, "installation".into()).await,
+    }
+}
+
+/// A token for one repository (`owner/name`) with exactly `permissions`
+/// (e.g. `statuses: write`): reporting to one repository never holds a
+/// token that could write to the installation's others.
+pub async fn repository_token(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    repository: &str,
+    permissions: &[(&str, &str)],
+) -> Result<Zeroizing<String>, GithubError> {
+    let name = repository
+        .split_once('/')
+        .map(|(_, n)| n)
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .ok_or_else(|| GithubError::Other(format!("not a repository: {repository}")))?;
+    let perms: serde_json::Map<String, Value> = permissions
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), Value::String((*v).to_owned())))
+        .collect();
+    let scope = format!(
+        "repo:{}:{}",
+        repository.to_ascii_lowercase(),
+        permissions
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    scoped_token(
+        state,
+        app,
+        installation_id,
+        Some(serde_json::json!({"repositories": [name], "permissions": perms})),
+        scope,
+    )
+    .await
+}
+
+async fn scoped_token(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    body: Option<Value>,
+    scope: String,
+) -> Result<Zeroizing<String>, GithubError> {
+    let key = (app.id, installation_id, scope);
     if let Ok(mut c) = cache().lock() {
         let now = Instant::now();
         c.retain(|_, v| v.until > now);
@@ -386,9 +462,6 @@ pub async fn installation_token(
         .await
         .map_err(|e| GithubError::Other(e.to_string()))?;
     let jwt = app_jwt(app, &creds)?;
-    let body = repository.map(|r| {
-        serde_json::json!({"repository_ids": [r], "permissions": {"contents": "read", "metadata": "read"}})
-    });
     let v = send(
         state,
         Method::POST,
@@ -428,6 +501,21 @@ pub async fn installation_token(
         );
     }
     Ok(token)
+}
+
+/// A request as the installation, with a token for one repository.
+async fn as_repository(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    (repository, permissions): (&str, &[(&str, &str)]),
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, GithubError> {
+    let token = repository_token(state, app, installation_id, repository, permissions).await?;
+    let auth = Zeroizing::new(format!("token {}", token.as_str()));
+    send(state, method, &api(app, path), Some(&auth), body).await
 }
 
 async fn as_installation(
@@ -480,10 +568,11 @@ pub async fn create_status(
     sha: &str,
     body: &Value,
 ) -> Result<(), GithubError> {
-    as_installation(
+    as_repository(
         state,
         app,
         installation_id,
+        (repository, &[("statuses", "write")]),
         Method::POST,
         &format!("/repos/{repository}/statuses/{sha}"),
         Some(body),
@@ -501,10 +590,11 @@ pub async fn create_comment(
     number: i64,
     body: &str,
 ) -> Result<i64, GithubError> {
-    let v = as_installation(
+    let v = as_repository(
         state,
         app,
         installation_id,
+        (repository, &[("pull_requests", "write")]),
         Method::POST,
         &format!("/repos/{repository}/issues/{number}/comments"),
         Some(&serde_json::json!({"body": body})),
@@ -524,10 +614,11 @@ pub async fn update_comment(
     comment_id: i64,
     body: &str,
 ) -> Result<(), GithubError> {
-    as_installation(
+    as_repository(
         state,
         app,
         installation_id,
+        (repository, &[("pull_requests", "write")]),
         Method::PATCH,
         &format!("/repos/{repository}/issues/comments/{comment_id}"),
         Some(&serde_json::json!({"body": body})),
@@ -590,5 +681,26 @@ mod tests {
             }
             .is_not_found()
         );
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    fn response(body: Vec<u8>) -> reqwest::Response {
+        reqwest::Response::from(http::Response::new(body))
+    }
+
+    #[tokio::test]
+    async fn answers_are_read_up_to_a_cap() {
+        assert_eq!(
+            read_capped(response(vec![1; 10]), 10).await.unwrap().len(),
+            10
+        );
+        assert!(matches!(
+            read_capped(response(vec![1; 11]), 10).await,
+            Err(GithubError::Other(_))
+        ));
     }
 }

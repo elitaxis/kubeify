@@ -1,6 +1,7 @@
 "use client"
 
 import { DeploymentScreen, DeploymentsTab } from "./deployments-tab"
+import { DomainsTab } from "./domains-tab"
 import { EnvironmentTab } from "./environment-tab"
 import { LogsTab } from "./logs-tab"
 import { OverviewTab } from "./overview-tab"
@@ -12,11 +13,6 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { LoadError } from "@/features/shared/load-error"
 import type { Route } from "next"
 import type { ReactElement } from "react"
-import styles from "./resources.module.css"
-
-function DomainsTab() {
-  return <p className={styles.later}>Domains and TLS arrive in Phase 5.</p>
-}
 
 const panels: Record<ResourceTab, () => ReactElement> = {
   overview: OverviewTab,

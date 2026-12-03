@@ -77,7 +77,7 @@ test("GitHub settings: the app, its installation, repositories and deliveries", 
   await expect(page.getByRole("heading", { level: 1, name: "Kubeify (larchwood)" })).toBeVisible()
   await settledPage(page)
   const installations = page.getByRole("table", { name: "Installations" })
-  await expect(installations.getByRole("row", { name: /acme/ })).toContainText("Selected")
+  await expect(installations.getByRole("row", { name: /acme/ })).toContainText("Selected · 2")
   await expect(page.getByRole("button", { name: /Copy Webhook URL/i }).or(page.getByText(`/api/v1/github/webhooks/${appRef}`)).first()).toBeVisible()
   const deliveries = page.getByRole("table", { name: "Recent deliveries" })
   await expect(deliveries.getByRole("row")).toHaveCount(4)

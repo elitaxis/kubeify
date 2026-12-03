@@ -31,6 +31,7 @@ pub mod mesh;
 pub mod selfcheck;
 pub mod status;
 pub mod tls;
+pub mod tls_store;
 
 /// Agent version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

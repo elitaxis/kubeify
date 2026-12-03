@@ -1304,6 +1304,7 @@ async fn install(
         tailscale_login_server: settings.mesh.tailscale_login_server.clone(),
         mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
+        firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
@@ -1583,16 +1584,36 @@ async fn change_host(
 }
 
 /// Whether the mesh switch or the firewall question is still open, or
-/// the recorded mesh route is not live any more (this host's agent no
-/// longer reports that mesh address without an error): then a re-run
-/// repairs it (public route until the mesh works again).
+/// the recorded network state is not live any more: then a re-run repairs
+/// it (public route until the mesh works again; the firewall question is
+/// asked again).
 fn network_pending(previous: Option<&InstallState>, root: bool, no_firewall: bool) -> bool {
     root && agent::systemd_available()
         && previous.is_some_and(|p| {
-            p.mesh_address.is_none()
-                || (p.firewall.is_none() && !no_firewall)
-                || agent::mesh_address(&AgentLayout::default()) != p.mesh_address
+            needs_network_repair(
+                p,
+                no_firewall,
+                &super::status::LiveChecks::probe(&AgentLayout::default()),
+            )
         })
+}
+
+/// [`network_pending`] for a given live state: the mesh switch or the
+/// firewall question is open, the live mesh address differs from the
+/// recorded one, or the checks `kubeify status` degrades on fail (the
+/// agent is not connected through the recorded mesh endpoint, the mesh
+/// cannot be verified, the firewall Kubeify was let manage is reverted or
+/// unconfirmed — [`super::status::live_problems`]).
+fn needs_network_repair(
+    p: &InstallState,
+    no_firewall: bool,
+    live: &super::status::LiveChecks,
+) -> bool {
+    let live_address = live.mesh.as_ref().and_then(|m| m.address.clone());
+    p.mesh_address.is_none()
+        || (p.firewall.is_none() && !no_firewall)
+        || live_address != p.mesh_address
+        || !super::status::live_problems(p, live).is_empty()
 }
 
 /// Public TCP ports of the control-plane host: Traefik's 80/443 (apps and
@@ -1640,25 +1661,19 @@ async fn mesh_and_firewall(
                 layout,
                 c,
                 al: al.clone(),
-                ip: ip.clone(),
                 endpoint: endpoint.clone(),
             };
             let switched = switch_to_mesh(&mut sw, &ip, relay).await;
-            report_control_route(
-                docker,
-                c.prefix,
-                if switched.is_ok() {
-                    ControlRoute::Mesh
-                } else {
-                    ControlRoute::Public
-                },
-            )
-            .await;
             match switched {
                 Ok(()) => {
+                    // Recorded here first: only a route install.json knows
+                    // is reported to the control plane (a failed save keeps
+                    // the `public` report of step 8 and fails this step;
+                    // the re-run repairs it).
                     st.mesh_address = Some(ip.clone());
                     st.mesh_joined = true;
                     state::save(writer, layout, st)?;
+                    report_control_route(docker, c.prefix, ControlRoute::Mesh).await;
                     ui::detail(&format!(
                         "agents now reach the control plane over the mesh ({endpoint}); the \
                          public control route is gone (only the join endpoint stays public)"
@@ -1666,6 +1681,7 @@ async fn mesh_and_firewall(
                 }
                 Err(e) => {
                     // The public route is back (switch_to_mesh restored it).
+                    report_control_route(docker, c.prefix, ControlRoute::Public).await;
                     st.mesh_address = None;
                     state::save(writer, layout, st)?;
                     return Err(e);
@@ -1695,8 +1711,11 @@ async fn mesh_and_firewall(
         return Ok(());
     }
     let ports = public_tcp_ports(c.settings);
-    let applied = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
-    st.firewall = Some(applied);
+    // What the agent reports afterwards (N3): a reverted or unconfirmed
+    // firewall is re-offered by the next run.
+    let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
+    st.firewall = Some(fw.managed);
+    st.firewall_pending = fw.pending;
     state::save(writer, layout, st)?;
     Ok(())
 }
@@ -1761,7 +1780,6 @@ struct HostRouteSwitch<'a> {
     layout: &'a Layout,
     c: &'a HostChange<'a>,
     al: AgentLayout,
-    ip: String,
     endpoint: String,
 }
 
@@ -1812,14 +1830,27 @@ impl RouteSwitch for HostRouteSwitch<'_> {
     async fn verify(&mut self) -> Result<()> {
         // An established passthrough connection survives a route change:
         // reconnect the agent so it uses the mesh endpoint now (it also
-        // moves there by itself once the control plane advertises it).
-        if agent::status(&self.al).is_some_and(|s| !s.endpoint.starts_with(&self.ip)) {
-            agent::systemctl(&["restart", "kubeify-agent.service"])?;
-        }
+        // moves there by itself, but only at its next preference check,
+        // minutes later). Restart unless it is *connected* through the mesh
+        // endpoint: an agent that was retrying it while Traefik was being
+        // recreated falls back to the public route and stays there. Up to
+        // three attempts within the same 150 s.
         let al = self.al.clone();
         let endpoint = self.endpoint.clone();
         tokio::task::spawn_blocking(move || {
-            agent::wait_connected_via(&al, &endpoint, Duration::from_secs(150))
+            let mut last = None;
+            for _ in 0..3 {
+                if agent::status(&al)
+                    .is_none_or(|s| !(s.state == "connected" && s.endpoint == endpoint))
+                {
+                    agent::systemctl(&["restart", "kubeify-agent.service"])?;
+                }
+                match agent::wait_connected_via(&al, &endpoint, Duration::from_secs(50)) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last = Some(e),
+                }
+            }
+            Err(last.unwrap_or_else(|| Error::Invalid("no attempt made".into())))
         })
         .await
         .map_err(|e| Error::Invalid(format!("wait task failed: {e}")))??;
@@ -2273,6 +2304,57 @@ mod tests {
         assert!(resolve(&a, Some(&public_again), None, None).is_err());
     }
 
+    /// N2/N3: a re-run repairs what `kubeify status` degrades on — the
+    /// agent not connected through the recorded mesh endpoint, a mesh that
+    /// cannot be verified, a firewall that was reverted or is unconfirmed.
+    #[test]
+    fn a_rerun_repairs_what_the_live_checks_find() {
+        use super::super::status::{AgentCheck, LiveChecks, MeshCheck};
+        use crate::firewall::LiveFirewall;
+        let mut p = installed("1.0.0");
+        p.local_agent = Some("srv".into());
+        p.mesh_address = Some("10.213.128.1".into());
+        p.firewall = Some(true);
+        let healthy = || LiveChecks {
+            mesh: Some(MeshCheck::from_agent(Ok(
+                r#"{"overlay_address":"10.213.128.1/17","error":""}"#,
+            ))),
+            agent: Some(AgentCheck {
+                state: "connected".into(),
+                endpoint: format!("10.213.128.1:{}", kubeify_core::mesh::MESH_CONTROL_PORT),
+                last_error: None,
+            }),
+            firewall: Some(LiveFirewall {
+                managed: true,
+                ..LiveFirewall::default()
+            }),
+        };
+        assert!(!needs_network_repair(&p, false, &healthy()));
+        let mut l = healthy();
+        if let Some(a) = l.agent.as_mut() {
+            a.endpoint = "203.0.113.7:443".into();
+        }
+        assert!(needs_network_repair(&p, false, &l));
+        let mut l = healthy();
+        l.mesh = None;
+        assert!(needs_network_repair(&p, false, &l));
+        // The unconfirmed `--yes` install's firewall was reverted.
+        let mut l = healthy();
+        l.firewall = Some(LiveFirewall::default());
+        assert!(needs_network_repair(&p, false, &l));
+        let mut q = p.clone();
+        q.firewall_pending = true;
+        assert!(needs_network_repair(&q, false, &healthy()));
+        // Declined: not asked again.
+        let mut q = p.clone();
+        q.firewall = Some(false);
+        assert!(!needs_network_repair(&q, false, &l));
+        // Never asked (and not skipped).
+        q.firewall = None;
+        assert!(needs_network_repair(&q, false, &healthy()));
+        assert!(!needs_network_repair(&q, true, &healthy()));
+    }
+
     fn args() -> InstallArgs {
         InstallArgs {
             yes: false,
@@ -2376,6 +2458,7 @@ mod tests {
             tailscale_login_server: None,
             mesh_port: None,
             firewall: None,
+            firewall_pending: false,
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),

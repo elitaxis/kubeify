@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT auto_domains FROM environment_routing WHERE environment_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "auto_domains",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "environment_routing",
+            "name": "auto_domains"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36eb0fdfc175dedb558b0b40b33c27d90ef2dac935cf795ac231f25d7cc94487"
+}

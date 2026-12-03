@@ -254,8 +254,9 @@ pub struct GitSource {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ComposeServiceSettings {
-    /// Domains routed to this service (stored now; routing arrives with
-    /// Phase 5).
+    /// Legacy (Phase 3): accepted and validated but not routed. Domains of
+    /// compose services live in the Domains model (`kubeify_core::routing`),
+    /// which names the service and its container port.
     #[serde(default)]
     pub domains: Vec<String>,
 }

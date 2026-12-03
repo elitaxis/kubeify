@@ -30,6 +30,7 @@ pub mod activity;
 pub mod audit;
 pub mod auth;
 pub mod builds;
+pub mod certs;
 pub mod deploy;
 pub mod deploy_controls;
 pub mod error;
@@ -43,6 +44,7 @@ pub mod migrate;
 pub mod ops;
 pub mod pool;
 pub mod queue;
+pub mod routing;
 pub mod servers;
 pub mod tenancy;
 #[cfg(feature = "testing")]

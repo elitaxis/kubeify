@@ -51,7 +51,25 @@ Breaking changes are split across releases:
 
 **Add a table / index**: always safe. Create indexes on large tables with
 `CREATE INDEX CONCURRENTLY` in a migration file that runs outside a
-transaction (first line `-- no-transaction`).
+transaction (first line `-- no-transaction`, one statement per file;
+sqlx then runs it without a transaction, still under the migration lock).
+Use `IF NOT EXISTS`, and drop a leftover invalid index from an
+interrupted build first (`DROP INDEX CONCURRENTLY IF EXISTS`), so a retry
+succeeds. A test (`kubeify_db::migrate::tests`) enforces this for the hot
+tables (`audit_log`, `jobs`, `sessions`, `server_events`, `server_metrics`,
+`deployments`, `deployment_logs`) in migrations
+after `20261219153000`.
+
+`20261219153000_activity_and_control_route.sql` predates that test and
+builds `audit_log_project_time_idx` without `CONCURRENTLY`. That holds a
+`SHARE` lock on `audit_log` (reads continue; audited writes wait) for the
+length of the build. No release ships with a large audit log in front of
+this migration (it came before the first public release), so it runs on
+small tables and is left as is; committed migrations are never edited.
+An install that does carry a large audit log into it should upgrade
+during a quiet period: the lock lasts only as long as the build.
+(Creating the index by hand beforehand does not help: the file has no
+`IF NOT EXISTS`, so the migration would then fail.)
 
 **Add a CHECK / FOREIGN KEY / NOT NULL constraint** to existing data: add it
 `NOT VALID` first, then `VALIDATE CONSTRAINT` in a later migration, so the

@@ -189,6 +189,7 @@ impl Server {
             crate::ops::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
             crate::github::register(&mut registry, &state, &metrics)
                 .map_err(ServerError::Worker)?;
+            crate::certs::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.shutdown_grace = config.jobs.shutdown_grace;
@@ -232,6 +233,8 @@ impl Server {
             background.clone(),
         )));
         tasks.extend(crate::ops::start(&state, &background));
+        tasks.extend(crate::routing::start(&state, &background));
+        tasks.extend(crate::certs::start(&state, &background));
 
         let app = crate::http::router(state.clone());
         let http = tokio::spawn(

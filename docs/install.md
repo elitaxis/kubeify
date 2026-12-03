@@ -371,7 +371,9 @@ mesh. A re-run is also triggered when the recorded mesh route is no
 longer live. `kubeify status` asks this host's agent live (the same check
 as `kubeify-agent self-check`: an assignment, an address and no error) and
 reports the install as degraded — with the reason — when the mesh is down,
-also after a successful switch. The installer records each route change in
+also after a successful switch, when the agent cannot be asked, or when it
+is not connected through the recorded mesh endpoint; a re-run repairs the
+same conditions. The installer records each route change in
 the control plane (`kubeify-server agent control-route`), which the API
 reports as `control_endpoint_public` / `control_route`.
 
@@ -450,6 +452,138 @@ now (see the D8 notes in `decisions.md`: Traefik serves this port before the
 server that holds the internal CA runs); agent traffic already uses the
 internal CA end to end. Once you set a panel domain, Traefik
 serves it on 443 with Let's Encrypt.
+
+## Domains and the panel domain (Phase 5)
+
+Every server's edge router (`kubeify-edge`) serves the domains of the apps
+placed on it on ports **80 and 443**; the installer's host firewall already
+lists both. On the control-plane host the edge takes 80 and the installer's
+Traefik keeps 443, passing app names through to the edge.
+
+**DNS.** For each domain create an `A` (and `AAAA`) record pointing at the
+public address of the server the app runs on (or a `CNAME` to a name that
+does). A wildcard base for generated names needs `*.apps.example.com` →
+your servers. The Domains tab checks DNS and shows a hint ("points here",
+"points elsewhere", "not resolving"); it never blocks saving. Behind NAT,
+set the server's public address in *Server → Settings → Domains and edge
+router* so the hints (and sslip.io-style names) use it. Certificates are
+issued automatically once the name resolves (HTTP-01 on port 80; wildcards
+need a DNS provider) — see "TLS certificates".
+
+**Panel domain** (D8). After install the dashboard is on the bootstrap port
+(`https://<host>:8443`, self-signed certificate). To serve it under your own
+name with a trusted certificate:
+
+1. Create `A`/`AAAA` records for the name (e.g. `kubeify.example.com`)
+   pointing at the control-plane host(s).
+2. *Settings → Domains → Panel domain*: enter the name and save. Within
+   seconds the control-plane Traefik routes it on 443 (redirecting 80); the
+   certificate follows once DNS resolves.
+3. *Check panel domain*: DNS, certificate and HTTPS must all pass.
+4. Optionally *Disable bootstrap port* (type the panel domain to confirm).
+   The port then answers 403 for the dashboard; it keeps carrying the
+   agents' join endpoint, and `/api/v1/ready` for `kubeify status`.
+
+Set `server.public_base_url` (re-run `kubeify install --host
+kubeify.example.com`) so emails, OAuth callbacks and GitHub webhooks use the
+panel domain.
+
+**If the panel domain stops working** after the bootstrap port was
+disabled, re-open the port from the control-plane host:
+
+```sh
+docker exec kubeify-server /usr/local/bin/kubeify-server admin open-bootstrap
+```
+
+The control plane applies it within seconds (audited as
+`instance.routing.open_bootstrap`).
+
+**Generated names.** *Settings → Domains → Generated names*: a wildcard base
+(`apps.example.com`) gives apps of environments with *Generated domains* on
+(environment settings) and pull request previews names like
+`web-production-shop.apps.example.com`. Without a base you may turn on
+sslip.io-style names (`web.203-0-113-7.sslip.io`): no DNS setup, but a
+third-party DNS service sees every lookup and the names are guessable, so
+keep them for trying things out.
+
+## TLS certificates (Phase 5)
+
+Kubeify's control plane obtains and renews certificates itself (D12) and
+delivers them to the Traefik of every server that routes the name. Nothing
+to install; the defaults issue certificates from **Let's Encrypt** for
+every routed name.
+
+**Certificate authority** (*Settings → Instance → Certificates → ACME*,
+instance admins): Let's Encrypt (default), Let's Encrypt staging (untrusted
+certificates; use it to try things without touching production rate
+limits), ZeroSSL (needs the EAB key ID and HMAC key from its dashboard), or
+any ACME directory URL. A private ACME CA (step-ca, Pebble) whose HTTPS
+certificate is not publicly trusted needs its root in a PEM file named by
+`certs.acme_ca_file` in `server.toml`. Set a contact email so the CA can
+warn you. Turning off *Issue certificates for routed names* stops automatic
+orders (ordered and uploaded certificates still work).
+
+**HTTP-01 (default).** For a name to be issued, its DNS must point at the
+server that routes it and port **80** must be reachable from the internet
+(the CA fetches `/.well-known/acme-challenge/...`, which Traefik forwards to
+the control plane). A `CAA` record, if you have one, must allow the CA
+(`0 issue "letsencrypt.org"`). The Domains tab shows each name's state;
+a failed order shows the CA's message (for example "DNS problem: NXDOMAIN"
+or "Timeout during connect") and is retried automatically (10 minutes,
+doubling up to a day), or now with *Retry now*.
+
+**Wildcards and DNS-01.** `*.example.com` (and any name you choose to
+validate through DNS) needs a **DNS provider** for the zone: *Settings →
+Certificates → DNS providers* (org, `provider:manage`) or *Settings →
+Instance → Certificates* (instance-wide, e.g. for a generated-names base).
+Give it the zones it holds; Kubeify picks the provider by zone, adds the
+`_acme-challenge` TXT record, waits until every authoritative name server
+answers it, and removes it afterwards. *Test connection* checks the
+credentials.
+
+- **Cloudflare**: an API token with *Zone → DNS → Edit* (and *Zone → Zone →
+  Read*) on the zones.
+- **Amazon Route 53**: an access key with
+  `route53:ChangeResourceRecordSets`, `route53:ListResourceRecordSets` and
+  `route53:GetChange` on the hosted zone (plus
+  `route53:ListHostedZonesByName` unless you enter the hosted zone ID).
+  Optionally a role ARN that Kubeify assumes for each change.
+- **RFC 2136** (BIND, Knot, PowerDNS): the primary's IP and port, a TSIG
+  key name and secret (base64, `hmac-sha256` default). In BIND, for example:
+
+  ```text
+  key "kubeify-acme." { algorithm hmac-sha256; secret "<base64>"; };
+  zone "example.com" {
+      type primary; file "example.com.zone";
+      update-policy { grant kubeify-acme. name _acme-challenge.example.com. TXT; };
+  };
+  ```
+
+  (`tsig-keygen kubeify-acme.` prints such a key.) Organizations cannot
+  point a provider at the control-plane host or its private networks.
+
+If the control plane resolves names differently from the internet
+(split-horizon DNS), set `certs.dns_resolvers` to public resolvers so the
+propagation check finds the zone's real name servers.
+
+**Your own certificates.** *Upload* takes the PEM chain (leaf and
+intermediates, any order) and the private key (PKCS#8, `EC PRIVATE KEY`
+or `RSA PRIVATE KEY`, not encrypted). Kubeify checks the key matches, the
+chain links, the certificate is valid now and covers the names you assign
+it to, and warns when it expires within 30 days. An uploaded certificate is
+used in preference to an issued one for the names it is assigned to; renew
+it by uploading the new one and deleting the old.
+
+**Renewal and alerts.** Issued certificates renew 30 days before expiry
+(configurable; short-lived ones at half their lifetime). An expiring
+certificate that has not been renewed, and every uploaded certificate
+nearing expiry, raises a `certificate.expiring` event at 21, 7, 3 and 1
+days (Activity; notifications arrive in Phase 9).
+
+**Panel domain.** The panel domain gets its certificate the same way
+(HTTP-01 through the control-plane host's port 80) and is delivered to the
+installer's Traefik; *Check panel domain* waits for it. The bootstrap port
+keeps its self-signed certificate.
 
 ## Connecting GitHub (Phase 4)
 

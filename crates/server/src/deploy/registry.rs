@@ -715,6 +715,45 @@ pub async fn gc_plan(state: &AppState) -> Result<Vec<(String, String)>, CoreErro
     Ok(gc_select(&releases, &images))
 }
 
+/// The releases whose images a collection deleting `plan` removes (their
+/// managed-registry images are gone: recorded as retired).
+pub async fn gc_retired(
+    state: &AppState,
+    plan: &[(String, String)],
+) -> Result<Vec<kubeify_core::DeploymentId>, CoreError> {
+    let deleted: std::collections::BTreeSet<(&str, &str)> =
+        plan.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+    let mut digests: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let rows = db::gc_deployments(&state.pool).await?;
+    for d in &rows {
+        for i in d
+            .built_images
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(repo), Some(tag), Some(digest)) = (
+                i["repository"].as_str(),
+                i["tag"].as_str(),
+                i["digest"].as_str(),
+            ) && deleted.contains(&(repo, tag))
+            {
+                digests.insert(digest.to_owned());
+            }
+        }
+    }
+    Ok(rows
+        .iter()
+        .filter(|d| {
+            d.state == "succeeded"
+                && matches!(d.trigger.as_str(), "deploy" | "redeploy" | "rollback")
+                && digests_of(d).iter().any(|g| digests.contains(g))
+        })
+        .map(|d| d.id)
+        .collect())
+}
+
 impl JobHandler for RegistryGcHandler {
     type Job = RegistryGcJob;
 
@@ -767,11 +806,24 @@ impl JobHandler for RegistryGcHandler {
                 .await
                 .map_err(|e| JobError::retryable(e.to_string()))?;
             match (&out.state, &out.output) {
-                (CommandState::Succeeded, Some(CommandOutput::RegistryGc(r))) => Ok(json!({
-                    "deleted_tags": r.deleted_tags,
-                    "selected": plan.len(),
-                    "output": r.output,
-                })),
+                (CommandState::Succeeded, Some(CommandOutput::RegistryGc(r))) => {
+                    // Their releases leave the rollback window for good.
+                    match gc_retired(state, &plan).await {
+                        Ok(ids) => {
+                            if let Err(e) =
+                                kubeify_db::deploy::mark_images_retired(&state.pool, &ids).await
+                            {
+                                tracing::warn!(error = %e, "cannot record retired releases");
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "cannot record retired releases"),
+                    }
+                    Ok(json!({
+                        "deleted_tags": r.deleted_tags,
+                        "selected": plan.len(),
+                        "output": r.output,
+                    }))
+                }
                 _ => Err(JobError::retryable(
                     out.error_message
                         .unwrap_or_else(|| "registry garbage collection failed".into()),

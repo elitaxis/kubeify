@@ -22,9 +22,10 @@
 //! Not copied: one-click databases and cron jobs (point previews at a
 //! shared staging database through variables instead).
 //!
-//! URLs: until wildcard preview domains (Phase 5), the comment lists each
-//! published port as `http://<server address>:<host port>`; the
-//! `github_previews.url` slot is reserved for the preview domain.
+//! URLs: the comment lists each resource's domains (Phase 5 preview
+//! domains: generated under the wildcard base or as sslip.io-style names by
+//! `crate::routing`, which also fills `github_previews.url`) and then each
+//! published port as `http://<server address>:<host port>`.
 
 use std::collections::BTreeMap;
 
@@ -42,16 +43,21 @@ use kubeify_db::tenancy::{self, Environment};
 use zeroize::Zeroizing;
 
 use super::events::{PrAction, PullRequest};
-use super::trigger::{self, Started};
+use super::trigger::{self, Event, Started};
 use crate::audit::{AuditEntry, AuditTarget};
 use crate::deploy::snapshot;
 use crate::secrets::SecretContext;
 use crate::state::AppState;
 
-/// The preview environment slug of a pull request.
+/// The preview environment slug of a pull request:
+/// `pr-<number>-<repository hash>-<template>`. The short hash of the
+/// repository ID keeps pull requests of different repositories (same
+/// number, same template) apart.
 #[must_use]
-pub fn preview_slug(number: i64, template_slug: &str) -> String {
-    let mut s = format!("pr-{number}-{template_slug}");
+pub fn preview_slug(number: i64, template_slug: &str, repository_id: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(repository_id.to_string().as_bytes()));
+    let mut s = format!("pr-{number}-{}-{template_slug}", &hash[..4]);
     s.truncate(kubeify_core::validate::name::MAX_SLUG_LEN);
     while s.ends_with('-') {
         s.pop();
@@ -108,20 +114,21 @@ async fn templates(
 /// Handles a `pull_request` event; returns a summary for the delivery log.
 pub async fn on_pull_request(
     state: &AppState,
-    _app: &GithubApp,
+    app: &GithubApp,
     inst: &Installation,
     pr: &PullRequest,
+    event: &Event,
 ) -> Result<String, CoreError> {
+    if pr.action == PrAction::Close {
+        return close(state, inst, pr).await;
+    }
     let templates = templates(state, inst, pr.repository_id).await?;
     if templates.is_empty() {
         return Ok("no environment previews this repository".into());
     }
     let mut notes = Vec::new();
     for (template, settings) in templates {
-        let note = match pr.action {
-            PrAction::Close => close(state, inst, &template, pr).await?,
-            PrAction::Update => update(state, inst, &template, &settings, pr).await?,
-        };
+        let note = update(state, app, inst, &template, &settings, pr, event).await?;
         notes.push(format!("{}: {note}", template.slug));
     }
     Ok(notes.join("; "))
@@ -142,38 +149,90 @@ fn write<'a>(inst: &Installation, template: &Environment, pr: &'a PullRequest) -
     }
 }
 
+/// Tears down every preview of a closed pull request, straight from the
+/// preview rows (whether or not previews are still enabled, or the
+/// template still builds from the repository).
 async fn close(
     state: &AppState,
     inst: &Installation,
-    template: &Environment,
     pr: &PullRequest,
 ) -> Result<String, CoreError> {
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let p = gdb::lock_preview(&mut tx, &write(inst, template, pr)).await?;
+    let number = i32::try_from(pr.number).unwrap_or(i32::MAX);
+    let ids = gdb::previews_of_pull_request(&state.pool, inst.id, pr.repository_id, number).await?;
+    if ids.is_empty() {
+        return Ok("no preview of this pull request".into());
+    }
     let how = if pr.merged { "merged" } else { "closed" };
-    if let Some(env) = p.environment_id {
-        teardown_environment(
-            state,
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    for id in &ids {
+        let Some(p) = gdb::lock_preview_by_id(&mut tx, *id).await? else {
+            continue;
+        };
+        if let Some(env) = p.environment_id {
+            teardown_environment(
+                state,
+                &mut tx,
+                env,
+                &format!("pull request #{} {how}", pr.number),
+            )
+            .await?;
+        }
+        gdb::update_preview(
             &mut tx,
-            env,
-            &format!("pull request #{} {how}", pr.number),
+            p.id,
+            None,
+            &pr.head_sha,
+            &pr.head_ref,
+            pr.fork,
+            p.secrets_included,
+            "closed",
+            &format!("pull request {how}"),
         )
         .await?;
     }
-    gdb::update_preview(
-        &mut tx,
-        p.id,
-        None,
-        &pr.head_sha,
-        &pr.head_ref,
-        pr.fork,
-        p.secrets_included,
-        "closed",
-        &format!("pull request {how}"),
-    )
-    .await?;
     tx.commit().await.map_err(DbError::from)?;
-    Ok(format!("preview of #{} removed ({how})", pr.number))
+    Ok(format!(
+        "{} preview(s) of #{} removed ({how})",
+        ids.len(),
+        pr.number
+    ))
+}
+
+/// Closes active previews (their environments torn down) in `conn`'s
+/// transaction, e.g. before their app, installation or template goes.
+/// Returns how many were closed.
+pub async fn close_previews(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    ids: &[uuid::Uuid],
+    why: &str,
+) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for id in ids {
+        let Some(p) = gdb::lock_preview_by_id(&mut *conn, *id).await? else {
+            continue;
+        };
+        if p.state != "active" {
+            continue;
+        }
+        if let Some(env) = p.environment_id {
+            teardown_environment(state, &mut *conn, env, why).await?;
+        }
+        gdb::update_preview(
+            &mut *conn,
+            p.id,
+            None,
+            &p.head_sha,
+            &p.head_ref,
+            p.fork,
+            p.secrets_included,
+            "closed",
+            why,
+        )
+        .await?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Deletes a preview environment now: its resources' containers, volumes
@@ -216,12 +275,17 @@ pub async fn teardown_environment(
 
 async fn update(
     state: &AppState,
+    app: &GithubApp,
     inst: &Installation,
     template: &Environment,
     settings: &PreviewSettings,
     pr: &PullRequest,
+    event: &Event,
 ) -> Result<String, CoreError> {
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    // One pull request at a time per template: two cannot both take the
+    // last of `max_previews`.
+    gdb::lock_preview_template(&mut tx, template.id).await?;
     let p = gdb::lock_preview(&mut tx, &write(inst, template, pr)).await?;
     let skip = |note: String| (note, "skipped");
     let decision = if pr.fork && !settings.fork_previews {
@@ -266,8 +330,35 @@ async fn update(
         Some(e) => (e, false, p.secrets_included && !pr.fork),
         None => {
             let secrets = secrets_allowed(settings, pr.fork);
-            let env = create_environment(state, &mut tx, template, pr, secrets).await?;
-            (env, true, secrets)
+            // In a savepoint: a preview that does not fit the quotas is
+            // skipped (the comment says why), nothing of it is kept.
+            let mut sp = sqlx::Acquire::begin(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+            match create_environment(state, &mut sp, template, pr, secrets).await? {
+                Ok(env) => {
+                    sp.commit().await.map_err(DbError::from)?;
+                    (env, true, secrets)
+                }
+                Err(refusal) => {
+                    sp.rollback().await.map_err(DbError::from)?;
+                    let note = format!("it does not fit the quotas: {refusal}");
+                    gdb::update_preview(
+                        &mut tx,
+                        p.id,
+                        None,
+                        &pr.head_sha,
+                        &pr.head_ref,
+                        pr.fork,
+                        p.secrets_included,
+                        "skipped",
+                        &note,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(DbError::from)?;
+                    return Ok(note);
+                }
+            }
         }
     };
     gdb::update_preview(
@@ -297,6 +388,7 @@ async fn update(
         pull_request: u64::try_from(pr.number).ok(),
         actor: pr.sender.clone(),
         fork: pr.fork,
+        web_url: Some(app.web_url.clone()),
     };
     let mut queued = 0;
     let mut refused = Vec::new();
@@ -314,14 +406,17 @@ async fn update(
                 g.installation_id == inst.id && g.repository_id == Some(pr.repository_id)
             });
         let started = if ours {
-            trigger::deploy(state, r.id, inst.id, origin.clone()).await?
+            trigger::deploy(state, r.id, inst.id, origin.clone(), event).await?
         } else if created {
             deploy_plain(state, &r).await?
         } else {
             continue;
         };
         match started {
-            Started::Queued(_) | Started::AwaitingApproval(_) | Started::Waiting => queued += 1,
+            Started::Queued(_)
+            | Started::AwaitingApproval(_)
+            | Started::Waiting
+            | Started::Superseded => queued += 1,
             Started::Refused(c, m) => refused.push(format!("{}: {c} ({m})", r.slug)),
         }
     }
@@ -404,15 +499,16 @@ async fn reseal(
 }
 
 /// Creates the preview environment: copies of the template's apps,
-/// services and volumes with their variables.
+/// services and volumes with their variables. `Ok(Err(why))`: a copy would
+/// exceed a project or environment quota (nothing should be kept).
 async fn create_environment(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
     template: &Environment,
     pr: &PullRequest,
     secrets: bool,
-) -> Result<Environment, CoreError> {
-    let slug = preview_slug(pr.number, &template.slug);
+) -> Result<Result<Environment, String>, CoreError> {
+    let slug = preview_slug(pr.number, &template.slug, pr.repository_id);
     let name: String = format!("PR #{} ({})", pr.number, template.name)
         .chars()
         .take(100)
@@ -437,6 +533,7 @@ async fn create_environment(
         }
     })?;
     let org = template.org_id;
+    gdb::mark_preview_environment(&mut *conn, env.id, org).await?;
     // ... and its deploy controls (allowed sources: a fork's preview also
     // needs the template's `allow_fork_pull_requests`).
     if let Some(mut c) =
@@ -457,7 +554,9 @@ async fn create_environment(
         ) {
             continue;
         }
-        copy_resource(state, conn, &r, &env, pr, secrets).await?;
+        if let Err(why) = copy_resource(state, conn, &r, &env, pr, secrets).await? {
+            return Ok(Err(why));
+        }
     }
     crate::audit::record_system(
         &mut *conn,
@@ -472,7 +571,7 @@ async fn create_environment(
         })),
     )
     .await?;
-    Ok(env)
+    Ok(Ok(env))
 }
 
 async fn copy_variable(
@@ -525,6 +624,8 @@ async fn copy_variable(
     Ok(())
 }
 
+/// Copies a template resource into the preview environment. `Ok(Err(why))`:
+/// the copy would exceed a quota.
 async fn copy_resource(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
@@ -532,7 +633,7 @@ async fn copy_resource(
     env: &Environment,
     pr: &PullRequest,
     secrets: bool,
-) -> Result<ResourceId, CoreError> {
+) -> Result<Result<ResourceId, String>, CoreError> {
     let org = r.org_id;
     let mut spec: ResourceSpec =
         serde_json::from_value(r.spec.clone()).map_err(CoreError::internal)?;
@@ -549,6 +650,28 @@ async fn copy_resource(
         }
     }
     let id = ResourceId::generate();
+    // Quotas apply to previews like to any resource (count and storage
+    // now; replicas, CPU and memory when each deploy starts).
+    if let Err(e) = crate::deploy::controls::quota::enforce_subject(
+        &mut *conn,
+        &crate::deploy::controls::quota::Subject {
+            id,
+            project_id: env.project_id,
+            environment_id: env.id,
+            kind: r.kind().ok(),
+            spec: &spec,
+            running: false,
+        },
+    )
+    .await
+    {
+        if e.reason() == Some("quota_exceeded") {
+            return Ok(Err(e.to_problem().detail.unwrap_or_default()));
+        }
+        return Err(CoreError::internal(std::io::Error::other(
+            e.to_problem().detail.unwrap_or_default(),
+        )));
+    }
     let spec_json = serde_json::to_value(&spec).map_err(CoreError::internal)?;
     let new = ddb::insert_resource(
         conn,
@@ -651,15 +774,23 @@ async fn copy_resource(
             .metadata(serde_json::json!({"preview": true, "copied_from": r.id})),
     )
     .await?;
-    Ok(id)
+    Ok(Ok(id))
 }
 
-/// Tears down previews idle past their TTL (housekeeping).
+/// Tears down previews idle past their TTL (leader housekeeping). Each
+/// row is locked and checked again: a pull request event that just
+/// refreshed it wins.
 pub async fn expire(state: &AppState) -> Result<usize, CoreError> {
     let due = gdb::expired_previews(&state.pool).await?;
     let mut n = 0;
-    for p in due {
+    for candidate in due {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let Some(p) = gdb::try_lock_preview(&mut tx, candidate.id).await? else {
+            continue;
+        };
+        if p.state != "active" || p.last_event_at != candidate.last_event_at {
+            continue;
+        }
         if let Some(env) = p.environment_id {
             teardown_environment(state, &mut tx, env, "preview expired").await?;
         }
@@ -681,6 +812,45 @@ pub async fn expire(state: &AppState) -> Result<usize, CoreError> {
     Ok(n)
 }
 
+/// Removes previews nothing tracks any more (leader housekeeping): active
+/// previews whose template environment was deleted, and live preview
+/// environments without an active preview (their app or installation was
+/// removed). Returns how many were removed.
+pub async fn sweep(state: &AppState) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for id in gdb::previews_of_deleted_templates(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        n += close_previews(
+            state,
+            &mut tx,
+            &[id],
+            "the template environment was deleted",
+        )
+        .await?;
+        tx.commit().await.map_err(DbError::from)?;
+    }
+    for env in gdb::orphaned_preview_environments(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        // Re-checked under the preview's lock: an event may be creating it.
+        if gdb::preview_of_environment(&mut *tx, env)
+            .await?
+            .is_some_and(|p| p.state == "active")
+        {
+            continue;
+        }
+        teardown_environment(
+            state,
+            &mut tx,
+            env,
+            "its pull request preview no longer exists",
+        )
+        .await?;
+        tx.commit().await.map_err(DbError::from)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// One line of the preview comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentLine {
@@ -690,6 +860,34 @@ pub struct CommentLine {
     pub status: String,
     /// URLs (published ports).
     pub urls: Vec<String>,
+}
+
+/// Whether a comment URL is a raw `http://<address>:<port>` (no domain).
+fn is_port_url(u: &str) -> bool {
+    u.strip_prefix("http://")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+}
+
+/// Text safe to put in a Markdown table cell of a pull request comment:
+/// no control characters, Markdown and HTML punctuation escaped, and no
+/// `@mentions` or autolinks (a word joiner after `@`, `:` escaped), at most
+/// `max` characters.
+#[must_use]
+pub fn md_escape(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().filter(|c| !c.is_control()).take(max) {
+        match c {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '!' | '|' | '~'
+            | ':' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '@' => out.push_str("@\u{2060}"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The overall state of a preview from its resources' deployments.
@@ -740,9 +938,11 @@ pub fn comment_body(
             } else {
                 "Secret values were not copied (the template does not include secrets).\n"
             });
-            s.push_str(
-                "URLs are the server's address and published port until preview domains are set up.\n",
-            );
+            if !lines.iter().any(|l| l.urls.iter().any(|u| !is_port_url(u))) {
+                s.push_str(
+                    "URLs are the server's address and published port until preview domains are set up.\n",
+                );
+            }
         }
         "skipped" => s.push_str(&format!(
             "**Kubeify preview** of `{template}`: not created — {}.\n",
@@ -785,18 +985,21 @@ pub async fn comment_lines(
                     .map(|c| format!(" ({})", &c[..c.len().min(7)]))
                     .unwrap_or_default()
             ),
+            // Build output is attacker-influenced (fork pull requests):
+            // never Markdown, links or mentions in our comment.
             Some("failed") => format!(
                 "failed: {}",
-                r.error_message
-                    .unwrap_or_default()
-                    .chars()
-                    .filter(|c| !c.is_control() && *c != '|')
-                    .take(120)
-                    .collect::<String>()
+                md_escape(&r.error_message.unwrap_or_default(), 120)
             ),
             Some(s) => s.to_owned(),
         };
-        let mut urls = Vec::new();
+        // Domains first (Phase 5 preview domains), then raw published ports.
+        let mut urls: Vec<String> =
+            kubeify_db::routing::list_for_resource(&state.pool, r.resource_id)
+                .await?
+                .iter()
+                .map(|d| crate::routing::domains::DomainView::from(d).url)
+                .collect();
         for p in ddb::resource_ports(&state.pool, r.resource_id).await? {
             if p.protocol != "tcp" {
                 continue;
@@ -850,13 +1053,42 @@ mod tests {
 
     #[test]
     fn slugs_and_refs() {
-        assert_eq!(preview_slug(12, "staging"), "pr-12-staging");
-        let long = preview_slug(123_456, &"a".repeat(40));
+        let s = preview_slug(12, "staging", 501);
+        assert!(s.starts_with("pr-12-") && s.ends_with("-staging"), "{s}");
+        assert_eq!(s.len(), "pr-12-xxxx-staging".len());
+        // Same number and template, another repository: another slug.
+        assert_ne!(
+            preview_slug(12, "staging", 501),
+            preview_slug(12, "staging", 502)
+        );
+        assert_eq!(
+            preview_slug(12, "staging", 501),
+            preview_slug(12, "staging", 501)
+        );
+        let long = preview_slug(123_456, &"a".repeat(40), 1);
         assert!(long.len() <= 40 && long.starts_with("pr-123456-"));
         assert!(kubeify_core::validate::Slug::parse(&long).is_ok());
-        assert!(kubeify_core::validate::Slug::parse(&preview_slug(7, "x-")).is_ok());
+        assert!(kubeify_core::validate::Slug::parse(&preview_slug(7, "x-", 9)).is_ok());
         assert_eq!(pull_ref(7), "refs/pull/7/head");
         assert!(kubeify_core::deploy::build::check_git_ref(&pull_ref(7)).is_ok());
+    }
+
+    #[test]
+    fn build_errors_are_not_markdown() {
+        let e = md_escape(
+            "boom @octocat see [x](https://evil.example) | <img src=x> **bold** #12\n\x1b[31m",
+            500,
+        );
+        assert!(!e.contains("@octocat"), "{e}");
+        assert!(e.contains("@\u{2060}octocat"));
+        assert!(!e.contains("](") && !e.contains("https://"), "{e}");
+        assert!(
+            !e.contains(" | ") && !e.contains(" <img") && !e.contains("**"),
+            "{e}"
+        );
+        assert!(e.contains("\\<img") && e.contains("\\#12"), "{e}");
+        assert!(!e.contains('\n') && !e.contains('\x1b'));
+        assert_eq!(md_escape("plain words 42", 5), "plain");
     }
 
     fn preview(state: &str, fork: bool, secrets: bool) -> Preview {

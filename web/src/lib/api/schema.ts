@@ -300,6 +300,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/certificates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A certificate with its chain (never the key). */
+        get: operations["getCertificate"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a certificate (type its name to confirm). Traefik stops serving
+         *     it; routed names it covered get a new one when automatic issuance is on.
+         */
+        delete: operations["deleteCertificate"];
+        options?: never;
+        head?: never;
+        /** Renames a certificate or changes the names a custom certificate serves. */
+        patch: operations["updateCertificate"];
+        trace?: never;
+    };
+    "/api/v1/certificates/{id}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renews an ACME certificate now (or retries a failed order), ignoring
+         *     the backoff. At most once a minute per certificate.
+         */
+        post: operations["renewCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cron-jobs/{cron_job_id}": {
         parameters: {
             query?: never;
@@ -612,6 +654,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/deployments/{deployment_id}/commit-statuses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The commit statuses Kubeify reports to GitHub for a deployment and
+         *     what GitHub last accepted (`resource:read`).
+         */
+        get: operations["listDeploymentCommitStatuses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/deployments/{deployment_id}/diff": {
         parameters: {
             query?: never;
@@ -688,6 +750,97 @@ export interface paths {
          *     `Location` header pointing at the job.
          */
         post: operations["enqueueDemoJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns-providers/kinds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** DNS provider kinds and their fields (any signed-in user). */
+        get: operations["listDnsProviderKinds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns-providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A DNS provider (no credentials). */
+        get: operations["getDnsProvider"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a DNS provider (type its name to confirm). Certificates that
+         *     named it fall back to the choice by zone.
+         */
+        delete: operations["deleteDnsProvider"];
+        options?: never;
+        head?: never;
+        /** Changes a DNS provider (credentials replaced only when given). */
+        patch: operations["updateDnsProvider"];
+        trace?: never;
+    };
+    "/api/v1/dns-providers/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests a DNS provider's credentials (lists the zones it sees; RFC 2136
+         *     adds and removes a `_kubeify-test` TXT record).
+         */
+        post: operations["testDnsProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domains/{domain_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getDomain"];
+        put: operations["updateDomain"];
+        post?: never;
+        delete: operations["deleteDomain"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domains/{domain_id}/dns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["checkDomainDns"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -834,7 +987,7 @@ export interface paths {
         get: operations["getPreviewSettings"];
         /**
          * Sets an environment's pull request preview settings
-         *     (`environment:update`; `env:read_secret` to include secrets).
+         *     (`settings:manage`; `env:read_secret` to include secrets).
          */
         put: operations["setPreviewSettings"];
         post?: never;
@@ -937,6 +1090,22 @@ export interface paths {
         put?: never;
         /** Restores a soft-deleted environment (`environment:delete`). */
         post: operations["restoreEnvironment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getEnvironmentRouting"];
+        put: operations["updateEnvironmentRouting"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1059,9 +1228,10 @@ export interface paths {
         post?: never;
         /**
          * Removes an app registration (`provider:manage`; type the app's slug,
-         *     or its name while pending). Its installations, deliveries, previews
-         *     and statuses go with it; resources built from its repositories stop
-         *     deploying. Uninstall or delete the app on GitHub separately.
+         *     or its name while pending). Its active pull request previews are torn
+         *     down first; its installations, deliveries, previews and statuses go
+         *     with it; resources built from its repositories stop deploying.
+         *     Uninstall or delete the app on GitHub separately.
          */
         delete: operations["deleteGithubApp"];
         options?: never;
@@ -1219,7 +1389,8 @@ export interface paths {
          * Receives a GitHub webhook delivery. **Public** (called by GitHub):
          *     authenticated by the `X-Hub-Signature-256` HMAC of the body with the
          *     app's webhook secret. Deliveries are deduplicated by
-         *     `X-GitHub-Delivery` and processed asynchronously.
+         *     `X-GitHub-Delivery` and by the signed body, and processed
+         *     asynchronously. Bodies up to 25 MB.
          */
         post: operations["receiveGithubWebhook"];
         delete?: never;
@@ -1238,6 +1409,27 @@ export interface paths {
         /** Liveness: the process is up and serving HTTP. Cheap; no dependencies. */
         get: operations["health"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/acme": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The ACME settings (instance admins). */
+        get: operations["getAcmeSettings"];
+        /**
+         * Saves the ACME settings (instance admins). A new directory registers a
+         *     new account on first use.
+         */
+        put: operations["putAcmeSettings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1341,6 +1533,64 @@ export interface paths {
         patch: operations["updateAuthProvider"];
         trace?: never;
     };
+    "/api/v1/instance/certificates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Instance-owned certificates (instance admins). */
+        get: operations["listInstanceCertificates"];
+        put?: never;
+        /** Orders an instance-owned ACME certificate (instance admins). */
+        post: operations["createInstanceCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/certificates/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Certificate status of instance-owned names such as the panel domain
+         *     (instance admins).
+         */
+        get: operations["instanceCertificateStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/certificates/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uploads an instance-owned certificate (instance admins), e.g. for the
+         *     panel domain.
+         */
+        post: operations["uploadInstanceCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/default-org": {
         parameters: {
             query?: never;
@@ -1356,6 +1606,24 @@ export interface paths {
          */
         put: operations["setDefaultOrg"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/dns-providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Instance-owned DNS providers (instance admins). */
+        get: operations["listInstanceDnsProviders"];
+        put?: never;
+        /** Adds an instance-owned DNS provider (instance admins). */
+        post: operations["createInstanceDnsProvider"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1520,6 +1788,38 @@ export interface paths {
          *     images no current, in-flight or kept release uses.
          */
         post: operations["runRegistryGc"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getRoutingSettings"];
+        put: operations["updateRoutingSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/routing/panel-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["checkPanelDomain"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2196,6 +2496,65 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/certificates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An org's certificates (members). */
+        get: operations["listOrgCertificates"];
+        put?: never;
+        /** Orders an ACME certificate for an org (`domain:manage`). */
+        post: operations["createOrgCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/certificates/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Certificate status of host names in an org (members): state, the
+         *     certificate serving each, the failure reason and delivery per server.
+         */
+        get: operations["orgCertificateStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/certificates/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uploads a certificate for an org (`domain:manage`): the chain is put in
+         *     order, the key must match, the names must be covered, it must be valid
+         *     now.
+         */
+        post: operations["uploadOrgCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/deployment-requests": {
         parameters: {
             query?: never;
@@ -2211,6 +2570,27 @@ export interface paths {
         get: operations["listDeploymentRequests"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/dns-providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An org's DNS providers (`provider:manage`). */
+        get: operations["listOrgDnsProviders"];
+        put?: never;
+        /**
+         * Adds a DNS provider to an org (`provider:manage`). Credentials are
+         *     encrypted and never returned.
+         */
+        post: operations["createOrgDnsProvider"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2422,6 +2802,22 @@ export interface paths {
         put?: never;
         /** Creates a custom role (`role:manage`; only permissions you hold). */
         post: operations["createRole"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getOrgRouting"];
+        put: operations["updateOrgRouting"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2810,6 +3206,38 @@ export interface paths {
         get: operations["listDeployments"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/domains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listDomains"];
+        put?: never;
+        post: operations["createDomain"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/domains/dns-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["checkHostnameDns"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3664,6 +4092,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getServerRouting"];
+        put: operations["updateServerRouting"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/setup": {
         parameters: {
             query?: never;
@@ -3887,6 +4331,41 @@ export interface components {
             two_factor: components["schemas"]["TwoFactorView"];
             /** @description The user. */
             user: components["schemas"]["SessionUser"];
+        };
+        /** @description A well-known ACME directory. */
+        AcmePreset: {
+            /** @description Needs external account binding. */
+            eab: boolean;
+            /** @description Name. */
+            name: string;
+            /** @description Directory URL. */
+            url: string;
+        };
+        /** @description ACME settings. */
+        AcmeSettingsView: {
+            /** @description The ACME account at this directory, once registered. */
+            account_url?: string | null;
+            /** @description Issue for routed names automatically. */
+            auto_issue: boolean;
+            /** @description Account contact. */
+            contact_email?: string | null;
+            /** @description Directory URL in force. */
+            directory_url: string;
+            /** @description Whether an EAB HMAC key is stored (never returned). */
+            eab_hmac_key_set: boolean;
+            /** @description External account binding key ID. */
+            eab_kid?: string | null;
+            /** @description Key type of new certificates. */
+            key_type: string;
+            /** @description Well-known directories. */
+            presets: components["schemas"]["AcmePreset"][];
+            /**
+             * Format: int64
+             * @description Renew this many days before expiry.
+             */
+            renew_before_days: number;
+            /** @description Whether these are saved settings (false: configuration defaults). */
+            saved: boolean;
         };
         /** @description Who did it. */
         ActivityActor: {
@@ -4176,6 +4655,16 @@ export interface components {
             /** @description What a backup will run. */
             hook: components["schemas"]["BackupHook"];
         };
+        /** @description A basic-auth user in a request. */
+        BasicAuthUser: {
+            /**
+             * @description New password (8–128 characters). Omit to keep the user's current
+             *     password.
+             */
+            password?: string | null;
+            /** @description User name (letters, digits, `._@-`). */
+            username: string;
+        };
         /** @description Where and how a resource builds (spec §5 "Builds"). */
         BuildSettings: {
             /**
@@ -4271,6 +4760,102 @@ export interface components {
             /** @description Version key. */
             version: string;
         };
+        /** @description The certificate covering a name. */
+        CertSummary: {
+            /**
+             * Format: uuid
+             * @description Certificate ID.
+             */
+            id: string;
+            /** @description Instance-owned. */
+            instance: boolean;
+            /** @description Issuer. */
+            issuer?: string | null;
+            /** @description Name. */
+            name: string;
+            /** @description Expiry (RFC 3339). */
+            not_after?: string | null;
+            /** @description `acme` or `custom`. */
+            source: string;
+        };
+        /** @description Certificates. */
+        CertificateList: {
+            /** @description Items. */
+            items: components["schemas"]["CertificateView"][];
+        };
+        /** @description A certificate written, with non-fatal findings. */
+        CertificateResult: {
+            /** @description The certificate. */
+            certificate: components["schemas"]["CertificateView"];
+            /** @description Warnings (e.g. expiring soon). */
+            warnings: string[];
+        };
+        /** @description A certificate (never its private key). */
+        CertificateView: {
+            /** @description Ordered automatically for a routed name. */
+            auto: boolean;
+            /** @description The chain (detail only; leaf first). */
+            chain_pem?: string | null;
+            /** @description `http-01` or `dns-01` (ACME). */
+            challenge?: string | null;
+            /** @description Created. */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description DNS provider (DNS-01).
+             */
+            dns_provider_id?: string | null;
+            /** @description Names it serves (ACME: ordered names; custom: assigned names). */
+            domains: string[];
+            /**
+             * Format: int32
+             * @description Consecutive failures.
+             */
+            failures: number;
+            /** @description SHA-256 fingerprint of the leaf (hex). */
+            fingerprint_sha256?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Issuer. */
+            issuer?: string | null;
+            /** @description Key type. */
+            key_type: string;
+            /** @description Last issuance error. */
+            last_error?: string | null;
+            /** @description When. */
+            last_error_at?: string | null;
+            /** @description Name. */
+            name: string;
+            /** @description Next attempt (after a failure). */
+            next_attempt_at?: string | null;
+            /** @description Valid until. */
+            not_after?: string | null;
+            /** @description Valid from. */
+            not_before?: string | null;
+            /**
+             * Format: uuid
+             * @description Owning org (null: instance-owned, serves every org).
+             */
+            org_id?: string | null;
+            /** @description Renewal due (ACME). */
+            renew_after?: string | null;
+            /** @description Subject alternative names of the current certificate. */
+            sans: string[];
+            /** @description Serial (hex). */
+            serial?: string | null;
+            /** @description `acme` or `custom`. */
+            source: string;
+            /**
+             * @description `valid`, `expiring` (under 14 days), `expired`, `issuing`, `failed`
+             *     or `pending`.
+             */
+            state: string;
+            /** @description Updated. */
+            updated_at: string;
+        };
         /** @description Change (or set) the password. */
         ChangePasswordRequest: {
             /**
@@ -4312,6 +4897,35 @@ export interface components {
             /** @description Display-name claim (default `name`, then `preferred_username`). */
             name?: string | null;
         };
+        /** @description Commit statuses of a deployment. */
+        CommitStatusList: {
+            /** @description Statuses (one per repository and context). */
+            items: components["schemas"]["CommitStatusView"][];
+        };
+        /** @description A commit status Kubeify reports to GitHub for a deployment. */
+        CommitStatusView: {
+            /** @description The commit on GitHub (the app's web URL). */
+            commit_url?: string | null;
+            /** @description Status context (`kubeify/<project>/<environment>/<resource>`). */
+            context: string;
+            /** @description Its description. */
+            description: string;
+            /** @description Why the last report failed. */
+            last_error?: string | null;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            reported_at?: string | null;
+            /** @description What GitHub last accepted (`null`: not reported yet). */
+            reported_state?: string | null;
+            /** @description `owner/name`. */
+            repository: string;
+            /** @description Commit. */
+            sha: string;
+            /** @description What Kubeify reports (`pending`, `success`, `failure`, `error`). */
+            state: string;
+        };
         /** @description Completes the manifest flow. */
         CompleteManifestRequest: {
             /** @description `code` from the redirect (valid one hour, once). */
@@ -4338,8 +4952,9 @@ export interface components {
          */
         ComposeServiceSettings: {
             /**
-             * @description Domains routed to this service (stored now; routing arrives with
-             *     Phase 5).
+             * @description Legacy (Phase 3): accepted and validated but not routed. Domains of
+             *     compose services live in the Domains model (`kubeify_core::routing`),
+             *     which names the service and its container port.
              */
             domains?: string[];
         };
@@ -4520,6 +5135,22 @@ export interface components {
             /** @description `running`, `exited`, `restarting`, ... */
             state: string;
         };
+        /** @description Order an ACME certificate. */
+        CreateAcmeCertificate: {
+            /** @description `http-01` (default; wildcards always use `dns-01`) or `dns-01`. */
+            challenge?: string | null;
+            /**
+             * Format: uuid
+             * @description DNS provider for DNS-01 (default: chosen by zone).
+             */
+            dns_provider_id?: string | null;
+            /** @description Names (1–100; `*.example.com` needs DNS-01). */
+            domains: string[];
+            /** @description Key type (default: the ACME settings'). */
+            key_type?: string | null;
+            /** @description Display name (default: the first name). */
+            name?: string | null;
+        };
         /** @description Create a database. */
         CreateDatabaseRequest: {
             /** @description Deploy right away (default true). */
@@ -4536,6 +5167,19 @@ export interface components {
             slug?: string | null;
             /** @description Version from the catalogue (default: the engine's default). */
             version?: string | null;
+        };
+        /** @description Create a DNS provider. */
+        CreateDnsProvider: {
+            /** @description Non-secret settings (see `GET /dns-providers/kinds`). */
+            config?: unknown;
+            /** @description Secrets (write-only). */
+            credentials: Record<string, never>;
+            /** @description Kind. */
+            kind: components["schemas"]["Kind"];
+            /** @description Name. */
+            name: string;
+            /** @description Zones it serves (e.g. `example.com`). */
+            zones?: string[];
         };
         /** @description Create an environment. */
         CreateEnvironmentRequest: {
@@ -5017,6 +5661,23 @@ export interface components {
              */
             new_default_org_id?: string | null;
         };
+        /** @description Delivery to one Traefik that routes the name. */
+        Delivery: {
+            /**
+             * @description Whether that Traefik confirmed the current set (including this
+             *     name's certificate).
+             */
+            applied: boolean;
+            /** @description Last delivery error. */
+            error?: string | null;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /** @description `edge` or `control_plane`. */
+            target: string;
+        };
         /** @description Request to enqueue a demo job. */
         DemoJobRequest: {
             /** @description Fail permanently after the last step. */
@@ -5085,6 +5746,12 @@ export interface components {
              * @description The provider's numeric repository ID (stable across renames).
              */
             repository_id?: number | null;
+            /**
+             * @description The provider's web URL (`https://github.com` or a GitHub Enterprise
+             *     Server URL): allowed sources match `<host>/<owner>/<name>`, and links
+             *     point there. `None` (older events): `https://github.com`.
+             */
+            web_url?: string | null;
         };
         /** @description What a deploy would change. */
         DeployPreview: {
@@ -5169,6 +5836,7 @@ export interface components {
              * @description Number (per resource).
              */
             number: number;
+            origin?: components["schemas"]["DeployOrigin"] | null;
             /**
              * Format: uuid
              * @description The release it runs (itself for deploy/redeploy/rollback).
@@ -5459,6 +6127,66 @@ export interface components {
             /** @enum {string} */
             type: "progress";
         };
+        /** @description Result of a DNS check. */
+        DnsCheck: {
+            /** @description Addresses of the server it is routed on (empty: unknown). */
+            expected: string[];
+            /** @description The name looked up (for `*.base`: a probe name under the base). */
+            hostname: string;
+            /** @description What to do, in plain words. */
+            message: string;
+            /** @description Addresses it resolves to. */
+            resolved: string[];
+            /**
+             * @description `ok` (points at the server), `mismatch` (resolves elsewhere: behind
+             *     a proxy or wrong record), `unresolved` (no record yet) or `unknown`
+             *     (the server's address is not known).
+             */
+            status: string;
+        };
+        /** @description A host name to check before saving. */
+        DnsCheckRequest: {
+            /** @description Host name (`app.example.com` or `*.example.com`). */
+            hostname: string;
+        };
+        /** @description DNS providers. */
+        DnsProviderList: {
+            /** @description Items. */
+            items: components["schemas"]["DnsProviderView"][];
+        };
+        /** @description A DNS provider (credentials are never returned). */
+        DnsProviderView: {
+            /** @description Non-secret settings. */
+            config: unknown;
+            /** @description Created. */
+            created_at: string;
+            /** @description Credential fields that are set (names only). */
+            credentials_set: string[];
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description `cloudflare`, `route53` or `rfc2136`. */
+            kind: string;
+            /** @description Last connection test. */
+            last_test_at?: string | null;
+            /** @description Its message. */
+            last_test_error?: string | null;
+            /** @description Its result. */
+            last_test_ok?: boolean | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Owning org (null: instance-owned).
+             */
+            org_id?: string | null;
+            /** @description Updated. */
+            updated_at: string;
+            /** @description Zones it serves (suffix match; empty: any). */
+            zones: string[];
+        };
         /** @description Docker Engine facts. */
         DockerFactsView: {
             /** @description API version. */
@@ -5513,6 +6241,121 @@ export interface components {
             repository: components["schemas"]["Repository"];
             /** @description Target stage. */
             target?: string | null;
+        };
+        /** @description The user-editable part of a domain (API input; stored as columns). */
+        DomainConfig: {
+            /** @description Compose service (compose resources only). */
+            component?: string | null;
+            /**
+             * @description Host name (`app.example.com`, or `*.example.com` for every
+             *     subdomain).
+             */
+            hostname: string;
+            /** @description Redirect plain HTTP to HTTPS (default on). */
+            https_redirect?: boolean;
+            /** @description Client addresses allowed (IPs or CIDRs; empty = everyone). */
+            ip_allowlist?: string[];
+            /** @description Path prefix (`/` = every path). */
+            path_prefix?: string;
+            rate_limit?: components["schemas"]["RateLimit"] | null;
+            /** @description Headers added to (or, with an empty value, removed from) requests. */
+            request_headers?: {
+                [key: string]: string;
+            };
+            /** @description Headers added to (or removed from) responses. */
+            response_headers?: {
+                [key: string]: string;
+            };
+            /** @description Remove the prefix before the request reaches the app. */
+            strip_prefix?: boolean;
+            /**
+             * Format: int32
+             * @description Container port receiving the traffic (default: the resource's
+             *     first port).
+             */
+            target_port?: number | null;
+            /** @description www ↔ apex redirect. */
+            www_redirect?: components["schemas"]["WwwRedirect"];
+        };
+        /** @description A resource's domains. */
+        DomainList: {
+            /** @description The resource is a compose stack (domains name a service). */
+            compose: boolean;
+            /** @description Domains (host name, path order). */
+            domains: components["schemas"]["DomainView"][];
+            /**
+             * @description Container ports a domain can target (empty for compose stacks:
+             *     any port of the chosen service).
+             */
+            ports: number[];
+            routing?: components["schemas"]["ServerRoutingView"] | null;
+        };
+        /** @description Create or replace a domain. */
+        DomainRequest: components["schemas"]["DomainConfig"] & {
+            /** @description Basic-auth users (replaces the list; empty = no basic auth). */
+            basic_auth?: components["schemas"]["BasicAuthUser"][];
+        };
+        /** @description A domain as the API shows it (no password hashes). */
+        DomainView: {
+            /** @description Basic-auth user names. */
+            basic_auth_users: string[];
+            /** @description Compose service (null for single-workload resources). */
+            component?: string | null;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Host name. */
+            hostname: string;
+            /** @description Plain HTTP redirects to HTTPS. */
+            https_redirect: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Allowed client CIDRs (empty = everyone). */
+            ip_allowlist: string[];
+            /** @description `custom`, `generated` or `preview`. */
+            kind: string;
+            /** @description Path prefix. */
+            path_prefix: string;
+            rate_limit?: components["schemas"]["RateLimitView"] | null;
+            /** @description Request headers. */
+            request_headers: {
+                [key: string]: string;
+            };
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+            /** @description Response headers. */
+            response_headers: {
+                [key: string]: string;
+            };
+            /** @description The prefix is removed before the request reaches the app. */
+            strip_prefix: boolean;
+            /**
+             * Format: int32
+             * @description Container port.
+             */
+            target_port: number;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+            /**
+             * @description The URL (`https://host/prefix`, `http://` without the redirect when
+             *     only plain HTTP is guaranteed).
+             */
+            url: string;
+            /** @description The name that redirects to this one (www ↔ apex), if any. */
+            www_alias?: string | null;
+            /** @description `none`, `www_to_apex`, `apex_to_www`. */
+            www_redirect: string;
         };
         /** @description An email address. */
         EmailRequest: {
@@ -5590,6 +6433,14 @@ export interface components {
         EnvironmentList: {
             /** @description Environments visible to the caller. */
             items: components["schemas"]["Environment"][];
+        };
+        /** @description Generated domains of an environment. */
+        EnvironmentRouting: {
+            /**
+             * @description Every app and service with a port gets a generated name (under the
+             *     wildcard base, or an sslip.io-style name when enabled).
+             */
+            auto_domains: boolean;
         };
         /**
          * @description Stable machine-readable error code.
@@ -6056,6 +6907,8 @@ export interface components {
             account_login: string;
             /** @description `User` or `Organization`. */
             account_type: string;
+            /** @description The account on GitHub (the app's web URL). */
+            account_url?: string | null;
             /**
              * Format: uuid
              * @description App (Kubeify ID).
@@ -6073,6 +6926,11 @@ export interface components {
             installation_id: number;
             /** @description Last repository listing. */
             repositories_synced_at?: string | null;
+            /**
+             * Format: int64
+             * @description Repositories it can access (from the last listing and webhooks).
+             */
+            repository_count: number;
             /** @description `all` or `selected`. */
             repository_selection: string;
             /** @description Suspended on GitHub. */
@@ -6196,6 +7054,25 @@ export interface components {
              */
             timeout_seconds?: number;
         };
+        /**
+         * @description State of a host name's certificate.
+         * @enum {string}
+         */
+        HostCertState: "valid" | "expiring" | "issuing" | "failed" | "pending" | "none";
+        /** @description Status of one name. */
+        HostCertStatus: {
+            certificate?: components["schemas"]["CertSummary"] | null;
+            /** @description Where the name is routed and whether its certificate arrived there. */
+            deliveries: components["schemas"]["Delivery"][];
+            /** @description Host name (normalized). */
+            hostname: string;
+            /** @description Next issuance attempt (failed). */
+            next_attempt_at?: string | null;
+            /** @description Why issuance failed or what it waits for. */
+            reason?: string | null;
+            /** @description State. */
+            state: components["schemas"]["HostCertState"];
+        };
         /** @description Host facts collected by the agent (`host_facts` command). */
         HostFactsView: {
             /** @description Agent version. */
@@ -6303,6 +7180,11 @@ export interface components {
             session_id: string;
             /** @description Pass as `ticket` to the WebSocket within a minute. */
             ticket: string;
+        };
+        /** @description Certificate status per host name. */
+        HostStatusList: {
+            /** @description Items, in the order asked. */
+            items: components["schemas"]["HostCertStatus"][];
         };
         /** @description An HTTPS token for a repository. */
         HttpsTokenRequest: {
@@ -6624,6 +7506,11 @@ export interface components {
          * @enum {string}
          */
         JoinTokenState: "active" | "used" | "expired" | "revoked";
+        /**
+         * @description Provider kinds.
+         * @enum {string}
+         */
+        Kind: "cloudflare" | "route53" | "rfc2136";
         /** @description The latest deployment of a resource (any trigger). */
         LatestDeploymentView: {
             /**
@@ -6750,6 +7637,15 @@ export interface components {
              * @description Password.
              */
             password: string;
+        };
+        /** @description An org-level approval of a project's loosening override. */
+        LooseningApproval: {
+            /** @description When. */
+            approved_at?: string | null;
+            /** @description Who approved it (holding `settings:manage` at the org). */
+            approved_by?: string | null;
+            /** @description The rule turned off for the project. */
+            rule: string;
         };
         /**
          * @description Mail provider kind.
@@ -6992,6 +7888,17 @@ export interface components {
              */
             control_route?: string | null;
             /**
+             * @description `false` when the route is mesh-only but no control-plane host's
+             *     agent recently reported its mesh working (its latest report has an
+             *     error, or is older than five metrics intervals, at least five
+             *     minutes): agents may not reach the control endpoint. The route is
+             *     still reported as it is (`control_endpoint_public` stays `false`);
+             *     `control_route_problem` says why. `true` otherwise.
+             */
+            control_route_healthy: boolean;
+            /** @description Why `control_route_healthy` is `false`. */
+            control_route_problem?: string | null;
+            /**
              * Format: date-time
              * @description When it was reported.
              */
@@ -7221,6 +8128,11 @@ export interface components {
             /** @description `managed` (Kubeify's registry on the mesh) or `external`. */
             mode: string;
         };
+        /** @description An org's preview-domain settings. */
+        OrgRoutingSettings: {
+            /** @description Wildcard base for this org's generated names (null: the instance's). */
+            preview_base_domain?: string | null;
+        };
         /**
          * @description What triggered a deployment request.
          * @enum {string}
@@ -7243,6 +8155,27 @@ export interface components {
             pretty_name: string;
             /** @description os-release `VERSION_ID` (e.g. `13`). */
             version: string;
+        };
+        /** @description Whether the panel domain works. */
+        PanelCheck: {
+            /**
+             * @description Certificate state (`valid`, `expiring`, `issuing`, `failed`,
+             *     `pending`, `none`).
+             */
+            certificate: string;
+            /** @description DNS hint (expected: the control-plane hosts' addresses). */
+            dns: components["schemas"]["DnsCheck"];
+            /**
+             * @description `GET https://<panel>/api/v1/ready` succeeded with a trusted
+             *     certificate.
+             */
+            https_ok: boolean;
+            /** @description What is missing, in plain words. */
+            message: string;
+            /** @description The panel domain. */
+            panel_domain: string;
+            /** @description Ready to disable the bootstrap port. */
+            ready: boolean;
         };
         /** @description WebAuthn options for the browser. */
         PasskeyOptions: {
@@ -7486,6 +8419,11 @@ export interface components {
              * @description Pull request number.
              */
             pull_request: number;
+            /**
+             * @description The pull request on GitHub (`github.com` or the GitHub Enterprise
+             *     Server the app belongs to).
+             */
+            pull_request_url?: string | null;
             /** @description `owner/name`. */
             repository: string;
             /** @description Secret values were copied. */
@@ -7597,17 +8535,28 @@ export interface components {
         };
         /** @description A project's runtime policy: overrides, the org policy and the result. */
         ProjectPolicyView: {
+            /** @description Org-level approvals of the loosening overrides. */
+            approvals: components["schemas"]["LooseningApproval"][];
             /**
              * @description What applies to the project's workloads (databases are exempt from
              *     `block_root_user` and `require_pinned_digest`).
              */
             effective: components["schemas"]["RuntimePolicy"];
-            /** @description Rules the overrides loosen relative to the org. */
+            /** @description Rules the overrides loosen relative to the org (and that apply). */
             loosened: string[];
             /** @description The org policy. */
             org: components["schemas"]["RuntimePolicy"];
-            /** @description Overrides (`null` = inherit the org's toggle). */
+            /**
+             * @description Overrides (`null` = inherit the org's toggle). Overrides that turn a
+             *     rule off where the org has it off too are not stored.
+             */
             overrides: components["schemas"]["PolicyOverrides"];
+            /**
+             * @description Loosening overrides without an org-level approval: they do not
+             *     apply (the org's toggle wins), e.g. after the org turned the rule on.
+             *     Saving them again needs `settings:manage` at the org.
+             */
+            unapproved: string[];
         };
         /** @description Change protection settings (omitted fields unchanged). */
         ProtectionRequest: {
@@ -7660,11 +8609,38 @@ export interface components {
             /** @description A new request supersedes older open ones of the same resource. */
             supersede_pending: boolean;
         };
+        /** @description One field of a provider kind (for forms). */
+        ProviderField: {
+            /** @description Help text. */
+            help: string;
+            /** @description Key in `config` or `credentials`. */
+            key: string;
+            /** @description Label. */
+            label: string;
+            /** @description Required. */
+            required: boolean;
+            /** @description `config` (shown again) or `credentials` (write-only). */
+            section: string;
+        };
         /**
          * @description Provider kind.
          * @enum {string}
          */
         ProviderKind: "github" | "google" | "gitlab" | "microsoft" | "discord" | "oidc";
+        /** @description Provider kinds. */
+        ProviderKindList: {
+            /** @description Items. */
+            items: components["schemas"]["ProviderKindView"][];
+        };
+        /** @description A provider kind. */
+        ProviderKindView: {
+            /** @description Fields. */
+            fields: components["schemas"]["ProviderField"][];
+            /** @description Kind. */
+            kind: components["schemas"]["Kind"];
+            /** @description Display name. */
+            label: string;
+        };
         /** @description Kind-specific, non-secret provider settings. */
         ProviderSettings: {
             /**
@@ -7694,6 +8670,13 @@ export interface components {
             scopes?: string[];
             /** @description Entra tenant ID or domain (`microsoft`, required). */
             tenant?: string | null;
+        };
+        /** @description Result of a connection test. */
+        ProviderTestResult: {
+            /** @description What it reported. */
+            message: string;
+            /** @description Whether the provider accepted the credentials. */
+            ok: boolean;
         };
         /** @description A sign-in provider (the client secret is never returned). */
         ProviderView: {
@@ -7756,6 +8739,32 @@ export interface components {
              */
             host_port?: number | null;
         };
+        /** @description ACME settings change. */
+        PutAcmeSettings: {
+            /** @description Issue certificates for routed names automatically (default true). */
+            auto_issue?: boolean | null;
+            /** @description Account contact email. */
+            contact_email?: string | null;
+            /** @description Directory URL (https). */
+            directory_url: string;
+            /**
+             * @description EAB HMAC key (base64url). Write-only: omitted keeps the stored one,
+             *     empty clears it.
+             */
+            eab_hmac_key?: string | null;
+            /** @description EAB key ID (with `eab_hmac_key`). */
+            eab_kid?: string | null;
+            /**
+             * @description Key type: `ecdsa_p256` (default), `ecdsa_p384`, `rsa2048`,
+             *     `rsa3072`, `rsa4096`.
+             */
+            key_type?: string | null;
+            /**
+             * Format: int32
+             * @description Renew this many days before expiry (1–60, default 30).
+             */
+            renew_before_days?: number | null;
+        };
         /** @description Configure the mail provider. */
         PutMailRequest: {
             /** @description Sender address. */
@@ -7812,6 +8821,32 @@ export interface components {
             scope: string;
             /** @description Current usage. */
             usage: components["schemas"]["Usage"];
+        };
+        /** @description Traefik `rateLimit` (per client IP). */
+        RateLimit: {
+            /**
+             * Format: int32
+             * @description Average requests per second.
+             */
+            average: number;
+            /**
+             * Format: int32
+             * @description Burst size.
+             */
+            burst: number;
+        };
+        /** @description Rate limit in a view. */
+        RateLimitView: {
+            /**
+             * Format: int32
+             * @description Requests per second.
+             */
+            average: number;
+            /**
+             * Format: int32
+             * @description Burst.
+             */
+            burst: number;
         };
         /** @description Readiness checks. */
         ReadyChecks: {
@@ -8407,6 +9442,56 @@ export interface components {
             /** @description The rotation starts at the next leader tick (within ~15 s). */
             requested: boolean;
         };
+        /**
+         * @description Changes instance routing settings (omitted fields unchanged; an empty
+         *     string clears a name).
+         */
+        RoutingSettingsRequest: {
+            /**
+             * @description Disable the bootstrap port for the dashboard. Needs `confirm` (the
+             *     panel domain) and a passing panel check (valid certificate, HTTPS
+             *     answering) — otherwise `412 panel_not_ready`.
+             */
+            bootstrap_disabled?: boolean | null;
+            /** @description Typed panel domain, required to disable the bootstrap port. */
+            confirm?: string | null;
+            /**
+             * @description Panel domain ("" to remove; removing it re-enables the bootstrap
+             *     port).
+             */
+            panel_domain?: string | null;
+            /** @description Wildcard base ("" to remove). */
+            preview_base_domain?: string | null;
+            /** @description sslip.io-style fallback. */
+            sslip_enabled?: boolean | null;
+        };
+        /** @description Instance routing settings. */
+        RoutingSettingsView: {
+            /**
+             * @description The bootstrap port no longer serves the dashboard (it still carries
+             *     the agents' join endpoint).
+             */
+            bootstrap_disabled: boolean;
+            /**
+             * @description Panel domain: the dashboard and API on 443 (D8). Null: only the
+             *     bootstrap port.
+             */
+            panel_domain?: string | null;
+            /**
+             * @description Wildcard base for generated names (`apps.example.com` → names like
+             *     `web-production-shop.apps.example.com`; needs a `*.apps.example.com`
+             *     DNS record).
+             */
+            preview_base_domain?: string | null;
+            /**
+             * @description Fall back to sslip.io-style names (`<name>.<ip-dashed>.sslip.io`)
+             *     without a wildcard base. Off by default: a third-party DNS service
+             *     sees every lookup, and names are guessable from the server's IP.
+             */
+            sslip_enabled: boolean;
+            /** @description DNS suffix of sslip.io-style names. */
+            sslip_suffix: string;
+        };
         /** @description The effective runtime policy for one workload. */
         RuntimePolicy: {
             /**
@@ -8679,6 +9764,10 @@ export interface components {
              *     conservative answer rather than a statement that agents connect.
              */
             control_endpoint_public: boolean;
+            /** @description See `MeshSettings.control_route_healthy`. */
+            control_route_healthy: boolean;
+            /** @description See `MeshSettings.control_route_problem`. */
+            control_route_problem?: string | null;
             /** @description Candidate endpoints reported by the node. */
             endpoints: string[];
             /** @description The node has the current configuration. */
@@ -8766,6 +9855,54 @@ export interface components {
             range_start: number;
             /** @description Ports Kubeify never assigns. */
             reserved: number[];
+        };
+        /** @description Server routing settings. */
+        ServerRoutingRequest: {
+            /**
+             * @description Public IP address for DNS hints and sslip.io-style names (null:
+             *     what Kubeify observes).
+             */
+            public_address?: string | null;
+        };
+        /** @description The routing state of the server a resource is placed on. */
+        ServerRoutingView: {
+            /**
+             * Format: date-time
+             * @description When the edge confirmed it.
+             */
+            applied_at?: string | null;
+            /**
+             * Format: int64
+             * @description Revision the edge confirmed.
+             */
+            applied_revision: number;
+            /**
+             * @description HTTPS reaches the edge through the installer's Traefik (control-plane
+             *     host).
+             */
+            front_door: boolean;
+            /** @description The edge serves the latest routing. */
+            in_sync: boolean;
+            /** @description Last push failure. */
+            last_error?: string | null;
+            /** @description Public address (override, else observed) used for DNS hints. */
+            public_address?: string | null;
+            /** @description Whether the address is an override. */
+            public_address_override: boolean;
+            /** @description Host ports the edge publishes. */
+            published: string[];
+            /**
+             * Format: int64
+             * @description Last revision pushed.
+             */
+            revision: number;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /** @description Warnings from the agent. */
+            warnings: string[];
         };
         /**
          * @description Server state.
@@ -9259,6 +10396,24 @@ export interface components {
             /** @description Mandatory two-factor authentication. */
             require_two_factor?: boolean | null;
         };
+        /** @description Change a certificate. */
+        UpdateCertificate: {
+            /** @description New assigned names (custom certificates; each must be covered). */
+            domains?: string[] | null;
+            /** @description New name. */
+            name?: string | null;
+        };
+        /** @description Change a DNS provider. Omitted `credentials` keep the stored ones. */
+        UpdateDnsProvider: {
+            /** @description Settings (replaces). */
+            config?: unknown;
+            /** @description Secrets (replace all; write-only). */
+            credentials?: Record<string, never> | null;
+            /** @description Name. */
+            name?: string | null;
+            /** @description Zones. */
+            zones?: string[] | null;
+        };
         /** @description Update an environment (omitted fields unchanged). */
         UpdateEnvironmentRequest: {
             /** @description Display name. */
@@ -9400,6 +10555,20 @@ export interface components {
             secret?: boolean | null;
             /** @description New value (required when turning a secret into a non-secret). */
             value?: string | null;
+        };
+        /** @description Upload a certificate. */
+        UploadCertificate: {
+            /** @description PEM chain (leaf and intermediates; any order). */
+            chain_pem: string;
+            /**
+             * @description Names to serve with it (default: every name it covers). Each must
+             *     be covered by the certificate.
+             */
+            domains?: string[];
+            /** @description PEM private key (PKCS#8, SEC1 or PKCS#1; not encrypted). Write-only. */
+            key_pem: string;
+            /** @description Display name. */
+            name: string;
         };
         /** @description Usage in every dimension. */
         Usage: {
@@ -9660,6 +10829,11 @@ export interface components {
          * @enum {string}
          */
         Weekday: "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+        /**
+         * @description www ↔ apex redirect of a domain.
+         * @enum {string}
+         */
+        WwwRedirect: "none" | "www_to_apex" | "apex_to_www";
     };
     responses: never;
     parameters: never;
@@ -9670,6 +10844,8 @@ export interface components {
 export type SchemaAcceptInviteRequest = components['schemas']['AcceptInviteRequest'];
 export type SchemaAccepted = components['schemas']['Accepted'];
 export type SchemaAccountView = components['schemas']['AccountView'];
+export type SchemaAcmePreset = components['schemas']['AcmePreset'];
+export type SchemaAcmeSettingsView = components['schemas']['AcmeSettingsView'];
 export type SchemaActivityActor = components['schemas']['ActivityActor'];
 export type SchemaActivityItem = components['schemas']['ActivityItem'];
 export type SchemaActivityPage = components['schemas']['ActivityPage'];
@@ -9687,6 +10863,7 @@ export type SchemaAuditTargetView = components['schemas']['AuditTargetView'];
 export type SchemaAuthSettingsView = components['schemas']['AuthSettingsView'];
 export type SchemaBackupHook = components['schemas']['BackupHook'];
 export type SchemaBackupInfo = components['schemas']['BackupInfo'];
+export type SchemaBasicAuthUser = components['schemas']['BasicAuthUser'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
 export type SchemaCancelRequest = components['schemas']['CancelRequest'];
@@ -9695,10 +10872,16 @@ export type SchemaCancelResult = components['schemas']['CancelResult'];
 export type SchemaCatalogue = components['schemas']['Catalogue'];
 export type SchemaCatalogueEngine = components['schemas']['CatalogueEngine'];
 export type SchemaCatalogueVersion = components['schemas']['CatalogueVersion'];
+export type SchemaCertSummary = components['schemas']['CertSummary'];
+export type SchemaCertificateList = components['schemas']['CertificateList'];
+export type SchemaCertificateResult = components['schemas']['CertificateResult'];
+export type SchemaCertificateView = components['schemas']['CertificateView'];
 export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaCommitStatusList = components['schemas']['CommitStatusList'];
+export type SchemaCommitStatusView = components['schemas']['CommitStatusView'];
 export type SchemaCompleteManifestRequest = components['schemas']['CompleteManifestRequest'];
 export type SchemaComposeBuild = components['schemas']['ComposeBuild'];
 export type SchemaComposeServiceSettings = components['schemas']['ComposeServiceSettings'];
@@ -9713,7 +10896,9 @@ export type SchemaContainerActionRequest = components['schemas']['ContainerActio
 export type SchemaContainerActionResult = components['schemas']['ContainerActionResult'];
 export type SchemaContainerList = components['schemas']['ContainerList'];
 export type SchemaContainerView = components['schemas']['ContainerView'];
+export type SchemaCreateAcmeCertificate = components['schemas']['CreateAcmeCertificate'];
 export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
+export type SchemaCreateDnsProvider = components['schemas']['CreateDnsProvider'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
 export type SchemaCreateFreezeWindow = components['schemas']['CreateFreezeWindow'];
 export type SchemaCreateGroupRequest = components['schemas']['CreateGroupRequest'];
@@ -9741,6 +10926,7 @@ export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
+export type SchemaDelivery = components['schemas']['Delivery'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
 export type SchemaDeployKeyView = components['schemas']['DeployKeyView'];
 export type SchemaDeployOrigin = components['schemas']['DeployOrigin'];
@@ -9755,15 +10941,24 @@ export type SchemaDeploymentRequestList = components['schemas']['DeploymentReque
 export type SchemaDeploymentRequestView = components['schemas']['DeploymentRequestView'];
 export type SchemaDeploymentState = components['schemas']['DeploymentState'];
 export type SchemaDeploymentStreamMessage = components['schemas']['DeploymentStreamMessage'];
+export type SchemaDnsCheck = components['schemas']['DnsCheck'];
+export type SchemaDnsCheckRequest = components['schemas']['DnsCheckRequest'];
+export type SchemaDnsProviderList = components['schemas']['DnsProviderList'];
+export type SchemaDnsProviderView = components['schemas']['DnsProviderView'];
 export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
 export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
+export type SchemaDomainConfig = components['schemas']['DomainConfig'];
+export type SchemaDomainList = components['schemas']['DomainList'];
+export type SchemaDomainRequest = components['schemas']['DomainRequest'];
+export type SchemaDomainView = components['schemas']['DomainView'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
 export type SchemaEngine = components['schemas']['Engine'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
 export type SchemaEnvironment = components['schemas']['Environment'];
 export type SchemaEnvironmentBuildSettings = components['schemas']['EnvironmentBuildSettings'];
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
+export type SchemaEnvironmentRouting = components['schemas']['EnvironmentRouting'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
@@ -9803,11 +10998,14 @@ export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthCheck = components['schemas']['HealthCheck'];
 export type SchemaHealthResponse = components['schemas']['HealthResponse'];
 export type SchemaHook = components['schemas']['Hook'];
+export type SchemaHostCertState = components['schemas']['HostCertState'];
+export type SchemaHostCertStatus = components['schemas']['HostCertStatus'];
 export type SchemaHostFactsView = components['schemas']['HostFactsView'];
 export type SchemaHostKeyList = components['schemas']['HostKeyList'];
 export type SchemaHostKeyView = components['schemas']['HostKeyView'];
 export type SchemaHostMount = components['schemas']['HostMount'];
 export type SchemaHostShellTicket = components['schemas']['HostShellTicket'];
+export type SchemaHostStatusList = components['schemas']['HostStatusList'];
 export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
@@ -9822,6 +11020,7 @@ export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
+export type SchemaKind = components['schemas']['Kind'];
 export type SchemaLatestDeploymentView = components['schemas']['LatestDeploymentView'];
 export type SchemaLevel = components['schemas']['Level'];
 export type SchemaLimits = components['schemas']['Limits'];
@@ -9830,6 +11029,7 @@ export type SchemaLogSettings = components['schemas']['LogSettings'];
 export type SchemaLogStreamMessage = components['schemas']['LogStreamMessage'];
 export type SchemaLogUsage = components['schemas']['LogUsage'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
+export type SchemaLooseningApproval = components['schemas']['LooseningApproval'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
 export type SchemaManagedRegistryRequest = components['schemas']['ManagedRegistryRequest'];
@@ -9853,8 +11053,10 @@ export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
+export type SchemaOrgRoutingSettings = components['schemas']['OrgRoutingSettings'];
 export type SchemaOriginKind = components['schemas']['OriginKind'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
+export type SchemaPanelCheck = components['schemas']['PanelCheck'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
 export type SchemaPasskeyProof = components['schemas']['PasskeyProof'];
 export type SchemaPasskeyVerifyRequest = components['schemas']['PasskeyVerifyRequest'];
@@ -9879,15 +11081,22 @@ export type SchemaProjectList = components['schemas']['ProjectList'];
 export type SchemaProjectPolicyView = components['schemas']['ProjectPolicyView'];
 export type SchemaProtectionRequest = components['schemas']['ProtectionRequest'];
 export type SchemaProtectionView = components['schemas']['ProtectionView'];
+export type SchemaProviderField = components['schemas']['ProviderField'];
 export type SchemaProviderKind = components['schemas']['ProviderKind'];
+export type SchemaProviderKindList = components['schemas']['ProviderKindList'];
+export type SchemaProviderKindView = components['schemas']['ProviderKindView'];
 export type SchemaProviderSettings = components['schemas']['ProviderSettings'];
+export type SchemaProviderTestResult = components['schemas']['ProviderTestResult'];
 export type SchemaProviderView = components['schemas']['ProviderView'];
 export type SchemaPublicProvider = components['schemas']['PublicProvider'];
 export type SchemaPublish = components['schemas']['Publish'];
+export type SchemaPutAcmeSettings = components['schemas']['PutAcmeSettings'];
 export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
 export type SchemaQueuedJob = components['schemas']['QueuedJob'];
 export type SchemaQuotaLimitsView = components['schemas']['QuotaLimitsView'];
 export type SchemaQuotaView = components['schemas']['QuotaView'];
+export type SchemaRateLimit = components['schemas']['RateLimit'];
+export type SchemaRateLimitView = components['schemas']['RateLimitView'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
 export type SchemaReauth = components['schemas']['Reauth'];
@@ -9932,6 +11141,8 @@ export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse
 export type SchemaRotatedKey = components['schemas']['RotatedKey'];
 export type SchemaRotatedReply = components['schemas']['RotatedReply'];
 export type SchemaRotationRequested = components['schemas']['RotationRequested'];
+export type SchemaRoutingSettingsRequest = components['schemas']['RoutingSettingsRequest'];
+export type SchemaRoutingSettingsView = components['schemas']['RoutingSettingsView'];
 export type SchemaRuntimePolicy = components['schemas']['RuntimePolicy'];
 export type SchemaScaleRequest = components['schemas']['ScaleRequest'];
 export type SchemaScaleResponse = components['schemas']['ScaleResponse'];
@@ -9948,6 +11159,8 @@ export type SchemaServerFirewallView = components['schemas']['ServerFirewallView
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
 export type SchemaServerPortView = components['schemas']['ServerPortView'];
 export type SchemaServerPorts = components['schemas']['ServerPorts'];
+export type SchemaServerRoutingRequest = components['schemas']['ServerRoutingRequest'];
+export type SchemaServerRoutingView = components['schemas']['ServerRoutingView'];
 export type SchemaServerState = components['schemas']['ServerState'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
@@ -9980,6 +11193,8 @@ export type SchemaTriggerRequest = components['schemas']['TriggerRequest'];
 export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
 export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
+export type SchemaUpdateCertificate = components['schemas']['UpdateCertificate'];
+export type SchemaUpdateDnsProvider = components['schemas']['UpdateDnsProvider'];
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
 export type SchemaUpdateFreezeWindow = components['schemas']['UpdateFreezeWindow'];
 export type SchemaUpdateGroupRequest = components['schemas']['UpdateGroupRequest'];
@@ -9991,6 +11206,7 @@ export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderR
 export type SchemaUpdateResourceRequest = components['schemas']['UpdateResourceRequest'];
 export type SchemaUpdateServerRequest = components['schemas']['UpdateServerRequest'];
 export type SchemaUpdateVariableRequest = components['schemas']['UpdateVariableRequest'];
+export type SchemaUploadCertificate = components['schemas']['UploadCertificate'];
 export type SchemaUsage = components['schemas']['Usage'];
 export type SchemaVarSource = components['schemas']['VarSource'];
 export type SchemaVariable = components['schemas']['Variable'];
@@ -10006,6 +11222,7 @@ export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
 export type SchemaWebhookAck = components['schemas']['WebhookAck'];
 export type SchemaWeekday = components['schemas']['Weekday'];
+export type SchemaWwwRedirect = components['schemas']['WwwRedirect'];
 export type $defs = Record<string, never>;
 export interface operations {
     resendVerification: {
@@ -10537,6 +11754,176 @@ export interface operations {
             };
             /** @description Invalid input (password policy codes). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Certificate ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The certificate. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateView"];
+                };
+            };
+            /** @description No such certificate (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Certificate ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such certificate (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Certificate ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCertificate"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateView"];
+                };
+            };
+            /** @description No such certificate (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    renewCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Certificate ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateView"];
+                };
+            };
+            /** @description No such certificate (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an ACME certificate, or an order is running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Renewed less than a minute ago. */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11194,6 +12581,38 @@ export interface operations {
             };
         };
     };
+    listDeploymentCommitStatuses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment ID */
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Statuses (empty for deployments not from GitHub). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitStatusList"];
+                };
+            };
+            /** @description No such deployment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     diffDeployment: {
         parameters: {
             query?: {
@@ -11340,6 +12759,344 @@ export interface operations {
             };
             /** @description Invalid input; see `errors`. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDnsProviderKinds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Kinds. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderKindList"];
+                };
+            };
+        };
+    };
+    getDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The provider. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderView"];
+                };
+            };
+            /** @description No such provider (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such provider (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDnsProvider"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderView"];
+                };
+            };
+            /** @description No such provider (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    testDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result (also stored on the provider). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTestResult"];
+                };
+            };
+            /** @description No such provider (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The domain. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated; the edge is updated in the background. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name (and path) is already in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted; the edge stops routing it in the background. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkDomainDns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Domain ID */
+                domain_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether the name resolves to the resource's server (a hint, never a blocker). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsCheck"];
+                };
+            };
+            /** @description No such domain (or no access). */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11863,7 +13620,7 @@ export interface operations {
                     "application/json": components["schemas"]["PreviewSettingsView"];
                 };
             };
-            /** @description Missing environment:update (or env:read_secret). */
+            /** @description Missing settings:manage (or env:read_secret). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -12199,6 +13956,83 @@ export interface operations {
             };
             /** @description Its slug was reused meanwhile. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEnvironmentRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The environment's routing settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentRouting"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateEnvironmentRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnvironmentRouting"];
+            };
+        };
+        responses: {
+            /** @description Saved; generated names appear within seconds (turning it off keeps existing ones). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentRouting"];
+                };
+            };
+            /** @description Missing domain:manage on the environment. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12919,7 +14753,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description The event payload (raw body). */
+        /** @description The event payload (raw body, at most 25 MB). */
         requestBody: {
             content: {
                 "application/json": Record<string, never>;
@@ -12971,7 +14805,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Malformed headers or payload. */
+            /** @description Malformed headers or payload, or an event older than 90 days. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -12980,8 +14814,17 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Too many deliveries for this app. */
+            /** @description Too many deliveries from this address or for this app. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many deliveries being read; retry. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13007,6 +14850,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+        };
+    };
+    getAcmeSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings in force. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcmeSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putAcmeSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutAcmeSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcmeSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -13407,6 +15321,151 @@ export interface operations {
             };
         };
     };
+    listInstanceCertificates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Certificates. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createInstanceCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAcmeCertificate"];
+            };
+        };
+        responses: {
+            /** @description Ordered. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateResult"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    instanceCertificateStatus: {
+        parameters: {
+            query: {
+                /** @description Comma-separated host names (at most 100). */
+                hostnames: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Status per name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostStatusList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    uploadInstanceCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadCertificate"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateResult"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid chain, key or names. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     setDefaultOrg: {
         parameters: {
             query?: never;
@@ -13448,6 +15507,86 @@ export interface operations {
                 };
             };
             /** @description No such org. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listInstanceDnsProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Providers (no credentials). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createInstanceDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDnsProvider"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -13921,6 +16060,133 @@ export interface operations {
             };
             /** @description Not an instance admin. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getRoutingSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Instance routing settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingSettingsView"];
+                };
+            };
+            /** @description Instance admins only. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateRoutingSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoutingSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved; control-plane hosts are updated in the background. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingSettingsView"];
+                };
+            };
+            /** @description Instance admins only. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The panel domain is used by an app's domain. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `panel_not_ready`: the panel domain does not work yet over HTTPS with a valid certificate; the bootstrap port stays. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input or missing confirmation. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkPanelDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS, certificate and HTTPS checks of the panel domain. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PanelCheck"];
+                };
+            };
+            /** @description Instance admins only. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No panel domain set. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15712,6 +17978,163 @@ export interface operations {
             };
         };
     };
+    listOrgCertificates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Certificates. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createOrgCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAcmeCertificate"];
+            };
+        };
+        responses: {
+            /** @description Ordered (issuance runs in the background). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateResult"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    orgCertificateStatus: {
+        parameters: {
+            query: {
+                /** @description Comma-separated host names (at most 100). */
+                hostnames: string;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Status per name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostStatusList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    uploadOrgCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadCertificate"];
+            };
+        };
+        responses: {
+            /** @description Stored (key encrypted). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateResult"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid chain, key or names. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listDeploymentRequests: {
         parameters: {
             query?: {
@@ -15756,6 +18179,92 @@ export interface operations {
                 };
             };
             /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listOrgDnsProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Providers (no credentials). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createOrgDnsProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDnsProvider"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsProviderView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -16424,6 +18933,83 @@ export interface operations {
             };
             /** @description Key taken. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getOrgRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The org's routing settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                };
+            };
+            /** @description No such org (or not a member). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateOrgRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgRoutingSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved (existing generated names keep their host). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgRoutingSettings"];
+                };
+            };
+            /** @description Missing settings:manage on the org. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17614,6 +20200,146 @@ export interface operations {
             };
             /** @description No such resource (or no access). */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDomains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resource's domains. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainList"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createDomain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainRequest"];
+            };
+        };
+        responses: {
+            /** @description Created; the edge is updated in the background. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainView"];
+                };
+            };
+            /** @description Missing domain:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name (and path) is already in use, or it is the panel domain. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkHostnameDns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Whether the name resolves to the resource's server. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsCheck"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a valid host name. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -20083,6 +22809,101 @@ export interface operations {
             };
             /** @description No such server. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the server's edge routes and whether it is in sync. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerRoutingView"];
+                };
+            };
+            /** @description Missing instance:servers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateServerRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerRoutingRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerRoutingView"];
+                };
+            };
+            /** @description Missing instance:servers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an IP address. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

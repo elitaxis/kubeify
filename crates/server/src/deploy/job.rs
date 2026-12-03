@@ -5,7 +5,6 @@
 //! `deploy:<id>:rollout`), so a retried or resumed job re-attaches to the
 //! command already running instead of starting a second rollout.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use kubeify_core::deploy::build::Scrubber;
@@ -257,29 +256,7 @@ async fn retire_images(state: &AppState, d: &Deployment) {
     let Ok(releases) = db::successful_releases(&state.pool, d.resource_id, 200).await else {
         return;
     };
-    // Every image a release runs (compose releases run several).
-    let images = |r: &Deployment| -> Vec<String> {
-        let mut v: Vec<String> = r.image_digest.iter().cloned().collect();
-        for s in r.config["compose"]["services"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(i) = s["image"].as_str() {
-                v.push(i.to_owned());
-            }
-        }
-        v
-    };
-    let kept: BTreeSet<String> = releases.iter().take(keep).flat_map(images).collect();
-    let old: Vec<String> = releases
-        .iter()
-        .skip(keep)
-        .flat_map(images)
-        .filter(|i| !kept.contains(i))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let (retired, old) = super::retention::to_retire(&releases, keep);
     if old.is_empty() {
         return;
     }
@@ -295,6 +272,12 @@ async fn retire_images(state: &AppState, d: &Deployment) {
     };
     if let Err(e) = hub.dispatch(d.server_id, &cmd, &opts).await {
         tracing::warn!(deployment = %d.id, error = %e, "cannot queue image cleanup");
+        return;
+    }
+    // Recorded: these releases stay out of the rollback window even if
+    // `keep_images` is raised later.
+    if let Err(e) = db::mark_images_retired(&state.pool, &retired).await {
+        tracing::warn!(deployment = %d.id, error = %e, "cannot record retired releases");
     }
 }
 
@@ -452,28 +435,6 @@ fn command_failure(o: &CommandOutcome) -> (String, String) {
     )
 }
 
-async fn registry_auth(
-    state: &AppState,
-    r: &db::Resource,
-) -> Result<Option<pb::RegistryAuth>, JobError> {
-    let Some(ct) = &r.registry_auth else {
-        return Ok(None);
-    };
-    let plain = state
-        .keyring
-        .decrypt(&snapshot::registry_context(r.org_id, r.id), ct)
-        .await
-        .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
-    let auth: snapshot::RegistryAuth = serde_json::from_slice(plain.expose())
-        .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
-    Ok(Some(pb::RegistryAuth {
-        server: auth.server.clone(),
-        username: auth.username.clone(),
-        password: auth.password.clone(),
-        ..Default::default()
-    }))
-}
-
 impl DeployHandler {
     async fn run(&self, d: Deployment, ctx: &JobContext) -> Result<(), JobError> {
         let state = &self.state;
@@ -590,13 +551,23 @@ impl DeployHandler {
             db::set_deployment_state(&state.pool, d.id, DeploymentState::Deploying, &stages)
                 .await?;
         }
-        let auth = registry_auth(state, &resource).await?;
+        // The resource's own registry credentials go only to the registry
+        // they are for (never to the registry of another image).
+        let own_auth = |image: String| {
+            let resource = resource.clone();
+            async move {
+                super::build::own_auth_for(state, &resource, &image)
+                    .await
+                    .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))
+            }
+        };
         // Resolve the tag to a digest and pin it in the snapshot.
         if d.image_digest.is_none() {
             let image = d
                 .image
                 .clone()
                 .ok_or_else(|| JobError::permanent("the deployment has no image"))?;
+            let auth = own_auth(image.clone()).await?;
             set_stage(
                 &mut stages,
                 Stage::RollOut,
@@ -607,7 +578,7 @@ impl DeployHandler {
                 .await?;
             let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
                 image: image.clone(),
-                auth: auth.clone(),
+                auth,
             }));
             let rec = hub
                 .dispatch(d.server_id, &cmd, &opts(state, &d, "pull", timeout))
@@ -651,6 +622,7 @@ impl DeployHandler {
             .ok_or_else(|| JobError::permanent("no pinned image"))?;
         let spec = snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
         // Built images live in the managed (or the org's external) registry.
+        let auth = own_auth(image.clone()).await?;
         let auth = match super::build::pull_auth(state, &resource, &image, auth).await {
             Ok(a) => a,
             Err(e @ kubeify_core::Error::InvalidInput(_)) => {

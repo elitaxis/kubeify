@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cert_distributions SET applied_revision = 0 WHERE server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c22d73ce573ccb013f3557953a1091e8677983d9d968f6f3fe59a6497224c0f"
+}

@@ -1197,7 +1197,13 @@ pub async fn upsert_status<'e>(e: impl PgExecutor<'e>, w: &StatusWrite<'_>) -> R
                desired_state = EXCLUDED.desired_state,
                desired_description = EXCLUDED.desired_description,
                target_url = COALESCE(EXCLUDED.target_url, github_commit_statuses.target_url),
-               attempts = 0, next_attempt_at = now(), updated_at = now()"#,
+               attempts = 0, next_attempt_at = now(), updated_at = now()
+           -- An older deployment of the same commit never takes the row back
+           -- from a newer one (a commit deployed again, e.g. a force-push back).
+           WHERE EXCLUDED.deployment_id IS NULL
+              OR github_commit_statuses.deployment_id IS NULL
+              OR (SELECT created_at FROM deployments WHERE id = EXCLUDED.deployment_id)
+                 >= (SELECT created_at FROM deployments WHERE id = github_commit_statuses.deployment_id)"#,
         Uuid::now_v7(),
         w.org_id as OrgId,
         w.installation_ref,
@@ -1248,6 +1254,11 @@ pub async fn untracked_deployments<'e>(
              AND d.config #>> '{source,repository,type}' = 'github'
              AND (d.commit_sha IS NOT NULL OR d.config #>> '{origin,commit}' IS NOT NULL)
              AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s WHERE s.deployment_id = d.id)
+             AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s
+                             JOIN deployments n ON n.id = s.deployment_id
+                             WHERE s.resource_id = d.resource_id
+                               AND s.sha = COALESCE(d.config #>> '{origin,commit}', d.commit_sha)
+                               AND n.created_at > d.created_at)
            ORDER BY d.created_at LIMIT 200"#,
     )
     .fetch_all(e)
@@ -1310,7 +1321,46 @@ pub async fn due_statuses(
     .await?)
 }
 
-/// Records a successful report.
+/// Statuses due for reporting (IDs only; see [`claim_status`]).
+pub async fn due_status_ids<'e>(e: impl PgExecutor<'e>, limit: i64) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id FROM github_commit_statuses
+           WHERE (reported_state IS DISTINCT FROM desired_state
+                  OR reported_description IS DISTINCT FROM desired_description)
+             AND next_attempt_at <= now() AND attempts < 10
+           ORDER BY next_attempt_at LIMIT $1"#,
+        limit,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Claims a due status for two minutes (one statement, no transaction held
+/// while GitHub is called): another instance skips it meanwhile. `None`:
+/// not due any more, or claimed elsewhere.
+pub async fn claim_status<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<CommitStatus>, DbError> {
+    Ok(sqlx::query_as!(
+        CommitStatus,
+        r#"UPDATE github_commit_statuses SET next_attempt_at = now() + interval '2 minutes'
+           WHERE id = $1
+             AND (reported_state IS DISTINCT FROM desired_state
+                  OR reported_description IS DISTINCT FROM desired_description)
+             AND next_attempt_at <= now() AND attempts < 10
+           RETURNING id, org_id AS "org_id: OrgId", installation_ref, repository, sha, context,
+                     resource_id AS "resource_id: ResourceId",
+                     deployment_id AS "deployment_id: DeploymentId", desired_state,
+                     desired_description, target_url, reported_state, reported_description,
+                     reported_at, attempts, next_attempt_at, last_error"#,
+        id,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Records a successful report (a change made meanwhile is due at once).
 pub async fn status_reported<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
@@ -1319,7 +1369,8 @@ pub async fn status_reported<'e>(
 ) -> Result<(), DbError> {
     sqlx::query!(
         r#"UPDATE github_commit_statuses SET reported_state = $2, reported_description = $3,
-                  reported_at = now(), attempts = 0, last_error = NULL WHERE id = $1"#,
+                  reported_at = now(), attempts = 0, last_error = NULL, next_attempt_at = now()
+           WHERE id = $1"#,
         id,
         state,
         description,
@@ -1466,4 +1517,340 @@ pub async fn app_by_state_hash<'e>(
     )
     .fetch_optional(e)
     .await?)
+}
+
+// ------------------------------------------------- preview bookkeeping
+
+/// Marks `env` as a pull request preview environment Kubeify created.
+pub async fn mark_preview_environment<'e>(
+    e: impl PgExecutor<'e>,
+    env: EnvironmentId,
+    org: OrgId,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO github_preview_environments (environment_id, org_id) VALUES ($1, $2)
+           ON CONFLICT DO NOTHING"#,
+        env as EnvironmentId,
+        org as OrgId,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Whether `env` was created as a pull request preview (even when its
+/// preview row is gone).
+pub async fn is_preview_environment<'e>(
+    e: impl PgExecutor<'e>,
+    env: EnvironmentId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM github_preview_environments WHERE environment_id = $1) AS "x!""#,
+        env as EnvironmentId,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Live preview environments no active preview tracks any more (their app,
+/// installation or template went away).
+pub async fn orphaned_preview_environments<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<EnvironmentId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT m.environment_id AS "id: EnvironmentId"
+           FROM github_preview_environments m
+           JOIN environments e ON e.id = m.environment_id AND e.deleted_at IS NULL
+           WHERE NOT EXISTS (SELECT 1 FROM github_previews p
+                             WHERE p.environment_id = m.environment_id AND p.state = 'active')
+           LIMIT 100"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Active previews whose template environment was deleted.
+pub async fn previews_of_deleted_templates<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT p.id FROM github_previews p
+           LEFT JOIN environments t ON t.id = p.template_environment_id
+           WHERE p.state = 'active' AND (t.id IS NULL OR t.deleted_at IS NOT NULL)
+           LIMIT 100"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Active previews of a template environment.
+pub async fn active_previews_of_template<'e>(
+    e: impl PgExecutor<'e>,
+    template: EnvironmentId,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT id FROM github_previews WHERE template_environment_id = $1 AND state = 'active'",
+        template as EnvironmentId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Active previews of an app's installations (`installation_id`: one
+/// installation by GitHub ID only).
+pub async fn active_previews_of_app<'e>(
+    e: impl PgExecutor<'e>,
+    app: Uuid,
+    installation_id: Option<i64>,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT p.id FROM github_previews p
+           JOIN github_installations i ON i.id = p.installation_ref
+           WHERE i.app_ref = $1 AND ($2::bigint IS NULL OR i.installation_id = $2)
+             AND p.state = 'active'"#,
+        app,
+        installation_id,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Locks a preview row by ID (waits for other holders).
+pub async fn lock_preview_by_id(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<Preview>, DbError> {
+    Ok(sqlx::query_as!(
+        Preview,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+                  template_environment_id AS "template_environment_id: EnvironmentId",
+                  environment_id AS "environment_id: EnvironmentId", installation_ref,
+                  repository_id, repository, pull_request, head_sha, head_ref, fork,
+                  secrets_included, state, note, comment_id, comment_hash, url, last_event_at,
+                  created_at, updated_at, closed_at
+           FROM github_previews WHERE id = $1 FOR UPDATE"#,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Previews of a pull request (any template), for teardown on close.
+pub async fn previews_of_pull_request<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+    repository_id: i64,
+    pull_request: i32,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id FROM github_previews
+           WHERE installation_ref = $1 AND repository_id = $2 AND pull_request = $3"#,
+        installation,
+        repository_id,
+        pull_request,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Serializes preview creation per template (transaction-scoped advisory
+/// lock), so two pull requests cannot both take the last slot.
+pub async fn lock_preview_template(
+    conn: &mut PgConnection,
+    template: EnvironmentId,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.previews:' || $1, 0))",
+        template.to_string(),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Repositories cached per installation of an org.
+pub async fn repository_counts<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<(Uuid, i64)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT i.id, count(r.repository_id) AS "n!"
+           FROM github_installations i
+           LEFT JOIN github_repositories r ON r.installation_ref = i.id
+           WHERE i.org_id = $1 GROUP BY i.id"#,
+        org as OrgId,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.n)).collect())
+}
+
+// --------------------------------------------------- waiting deploys
+
+/// The latest GitHub deploy waiting for a resource and key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDeploy {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// `branch:<name>` or `pr:<number>`.
+    pub key: String,
+    /// Identifies the row's current life (the waiting job).
+    pub generation: Uuid,
+    /// Bumped by every newer event.
+    pub version: i32,
+    /// Org.
+    pub org_id: OrgId,
+    /// Installation.
+    pub installation_ref: Uuid,
+    /// Delivery GUID of the event.
+    pub delivery_id: String,
+    /// When the delivery was received.
+    pub received_at: OffsetDateTime,
+    /// The event (`DeployOrigin` JSON).
+    pub origin: Value,
+    /// `pending` or `done`.
+    pub state: String,
+}
+
+/// A waiting deploy to record.
+#[derive(Debug, Clone)]
+pub struct PendingWrite<'a> {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Key.
+    pub key: &'a str,
+    /// Org.
+    pub org_id: OrgId,
+    /// Installation.
+    pub installation_ref: Uuid,
+    /// Delivery GUID.
+    pub delivery_id: &'a str,
+    /// Received.
+    pub received_at: OffsetDateTime,
+    /// Origin JSON.
+    pub origin: &'a Value,
+}
+
+/// Records an event as the latest for its resource and key unless a newer
+/// one (by receipt time) is already recorded; the same delivery again
+/// (redelivery) is accepted. `None`: a newer event wins.
+pub async fn upsert_pending_deploy<'e>(
+    e: impl PgExecutor<'e>,
+    w: &PendingWrite<'_>,
+) -> Result<Option<PendingDeploy>, DbError> {
+    Ok(sqlx::query_as!(
+        PendingDeploy,
+        r#"INSERT INTO github_pending_deploys (resource_id, key, generation, org_id,
+               installation_ref, delivery_id, received_at, origin)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (resource_id, key) DO UPDATE SET
+               generation = CASE WHEN github_pending_deploys.state = 'done'
+                                 THEN EXCLUDED.generation ELSE github_pending_deploys.generation END,
+               version = github_pending_deploys.version + 1,
+               installation_ref = EXCLUDED.installation_ref,
+               delivery_id = EXCLUDED.delivery_id,
+               received_at = EXCLUDED.received_at,
+               origin = EXCLUDED.origin,
+               state = 'pending',
+               updated_at = now()
+           WHERE github_pending_deploys.received_at < EXCLUDED.received_at
+              OR github_pending_deploys.delivery_id = EXCLUDED.delivery_id
+           RETURNING resource_id AS "resource_id: ResourceId", key, generation, version,
+                     org_id AS "org_id: OrgId", installation_ref, delivery_id, received_at,
+                     origin, state"#,
+        w.resource_id as ResourceId,
+        w.key,
+        Uuid::now_v7(),
+        w.org_id as OrgId,
+        w.installation_ref,
+        w.delivery_id,
+        w.received_at,
+        w.origin,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// The waiting deploy of a resource and key.
+pub async fn get_pending_deploy<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+    key: &str,
+) -> Result<Option<PendingDeploy>, DbError> {
+    Ok(sqlx::query_as!(
+        PendingDeploy,
+        r#"SELECT resource_id AS "resource_id: ResourceId", key, generation, version,
+                  org_id AS "org_id: OrgId", installation_ref, delivery_id, received_at,
+                  origin, state
+           FROM github_pending_deploys WHERE resource_id = $1 AND key = $2"#,
+        resource as ResourceId,
+        key,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Marks a waiting deploy done if no newer event replaced it since
+/// `version` was read (`false`: a newer one is waiting).
+pub async fn finish_pending_deploy<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+    key: &str,
+    version: i32,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE github_pending_deploys SET state = 'done', updated_at = now()
+           WHERE resource_id = $1 AND key = $2 AND version = $3"#,
+        resource as ResourceId,
+        key,
+        version,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Drops finished waiting-deploy rows older than 90 days.
+pub async fn prune_pending_deploys<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM github_pending_deploys WHERE state = 'done' AND updated_at < now() - interval '90 days'"
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
+}
+
+// ------------------------------------------------- replay protection
+
+/// Records the SHA-256 of a signed webhook body (`false`: seen before).
+pub async fn insert_delivery_hash(
+    conn: &mut PgConnection,
+    app: Uuid,
+    body_sha256: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"INSERT INTO github_delivery_hashes (app_ref, body_sha256) VALUES ($1, $2)
+           ON CONFLICT DO NOTHING"#,
+        app,
+        body_sha256,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Days a signed body is remembered (and the oldest event accepted).
+pub const DELIVERY_HASH_DAYS: i32 = 90;
+
+/// Drops body hashes older than [`DELIVERY_HASH_DAYS`].
+pub async fn prune_delivery_hashes<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM github_delivery_hashes WHERE received_at < now() - make_interval(days => $1)",
+        DELIVERY_HASH_DAYS,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }

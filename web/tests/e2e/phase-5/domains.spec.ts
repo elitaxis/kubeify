@@ -1,0 +1,144 @@
+import { mkdirSync } from "node:fs"
+import path from "node:path"
+import { randomUUID } from "node:crypto"
+import { expect, test, type Page } from "@playwright/test"
+import { Api, defaultOrg, ownerStatePath, sql, unique } from "../support/backend"
+import { review, settledPage } from "../support/ui"
+
+// Domains (Phase 5) against the real API: the resource Domains tab, the instance Domains settings (panel domain,
+// bootstrap port, generated names), an environment's generated domains and a server's edge routing. There is no
+// agent in this suite, so routing pushes stay pending ("Applying") or fail honestly.
+test.describe.configure({ mode: "serial" })
+
+const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-5")}/`
+mkdirSync(shots, { recursive: true })
+
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
+const serverId = randomUUID()
+const serverName = unique("e2e-p5-host")
+let projectId = ""
+let production = ""
+let webId = ""
+
+async function open(page: Page, url: string) {
+  await page.goto(url)
+  await settledPage(page)
+}
+
+test.beforeAll(async () => {
+  sql(
+    `INSERT INTO servers (id, name, status, hostname, facts, last_seen_at) VALUES ('${serverId}', '${serverName}', 'online', '${serverName}', '{"docker": {"state": "running"}, "memory_total_bytes": 8589934592}'::jsonb, now())`,
+  )
+  const owner = await Api.as(ownerStatePath, baseURL)
+  const org = await defaultOrg(owner)
+  const created = await owner.send<{ project: { id: string } }>("POST", `/orgs/${org.id}/projects`, { name: unique("storefront"), environments: ["production"] })
+  projectId = created.project.id
+  const detail = await owner.get<{ environments: { id: string; slug: string }[] }>(`/projects/${projectId}`)
+  production = detail.environments.find((env) => env.slug === "production")!.id
+  webId = (
+    await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: "web",
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.29-alpine" }, ports: [{ container_port: 80 }, { container_port: 9090 }] },
+    })
+  ).id
+  // One domain with every option, straight through the API.
+  await owner.send("POST", `/resources/${webId}/domains`, {
+    hostname: "shop.larchwood.dev",
+    www_redirect: "none",
+    ip_allowlist: ["203.0.113.0/24"],
+    rate_limit: { average: 20, burst: 50 },
+    basic_auth: [{ username: "ops", password: "quiet meadow pebble" }],
+    response_headers: { "X-Frame-Options": "DENY" },
+  })
+  await owner.dispose()
+})
+
+test("Domains tab: list, add with options, field errors, edit and remove", async ({ page }) => {
+  await open(page, `/resources/${webId}/domains`)
+  const table = page.getByRole("table", { name: "Domains of web" })
+  await expect(table.getByRole("row", { name: /shop\.larchwood\.dev/ })).toContainText("basic auth (1)")
+  await expect(table.getByRole("row", { name: /shop\.larchwood\.dev/ })).toContainText("1 allowed range")
+  await review(page, "domains-tab", shots)
+
+  await page.getByRole("button", { name: "Add domain" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add domain" })
+  await dialog.getByLabel("Domain", { exact: true }).fill("larchwood.dev")
+  await dialog.getByLabel("Path prefix").fill("/api")
+  await dialog.getByRole("switch", { name: "Remove the prefix" }).click()
+  await dialog.getByLabel("Container port").click()
+  await page.getByRole("option", { name: "9090" }).click()
+  await dialog.getByLabel("Allowed client addresses").fill("not-an-address")
+  await review(page, "domains-add-dialog", shots)
+  await dialog.getByRole("button", { name: "Add domain" }).click()
+  await expect(dialog.getByText(/an IP address or CIDR/)).toBeVisible()
+  await dialog.getByLabel("Allowed client addresses").fill("")
+  await dialog.getByRole("button", { name: "Add domain" }).click()
+  await expect(dialog).toBeHidden()
+  const added = table.getByRole("row", { name: /larchwood\.dev\/api/ })
+  await expect(added).toContainText("9090")
+  await expect(added).toContainText("prefix removed")
+
+  // The same name and path again is refused with the reason on the field.
+  await page.getByRole("button", { name: "Add domain" }).click()
+  const again = page.getByRole("dialog", { name: "Add domain" })
+  await again.getByLabel("Domain", { exact: true }).fill("shop.larchwood.dev")
+  await again.getByRole("button", { name: "Add domain" }).click()
+  await expect(again.getByText(/already in use/)).toBeVisible()
+  await again.getByRole("button", { name: "Cancel" }).click()
+
+  // Edit: basic auth users keep their password unless a new one is typed.
+  await table.getByRole("row", { name: /shop\.larchwood\.dev/ }).getByRole("button", { name: /Actions for shop\.larchwood\.dev/ }).click()
+  await page.getByRole("menuitem", { name: "Edit…" }).click()
+  const edit = page.getByRole("dialog", { name: "Edit shop.larchwood.dev" })
+  await expect(edit.getByLabel("Password")).toHaveAttribute("placeholder", "Unchanged")
+  await review(page, "domains-edit-dialog", shots)
+  await edit.getByRole("button", { name: "Cancel" }).click()
+
+  await added.getByRole("button", { name: /Actions for larchwood\.dev\/api/ }).click()
+  await page.getByRole("menuitem", { name: "Remove…" }).click()
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove domain" }).click()
+  await expect(added).toBeHidden()
+})
+
+test("instance settings: panel domain, bootstrap port guard and generated names", async ({ page }) => {
+  await open(page, "/settings/instance/domains")
+  await expect(page.getByRole("heading", { level: 1, name: "Domains" })).toBeVisible()
+  await page.getByLabel("Domain", { exact: true }).fill("kubeify.larchwood.dev")
+  await page.getByRole("button", { name: "Save panel domain" }).click()
+  await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeVisible()
+  // Disabling the bootstrap port needs a passing check first.
+  await expect(page.getByRole("button", { name: "Disable bootstrap port" })).toHaveAttribute("aria-disabled", "true")
+  await page.getByLabel("Wildcard base").fill("apps.larchwood.dev")
+  await page.getByRole("button", { name: "Save generated names" }).click()
+  await expect(page.getByRole("button", { name: "Save generated names" })).toBeDisabled()
+  await review(page, "settings-domains", shots)
+  // An app's domain cannot become the panel domain.
+  await page.getByLabel("Domain", { exact: true }).fill("shop.larchwood.dev")
+  await page.getByRole("button", { name: "Save panel domain" }).click()
+  await expect(page.getByText(/already routed to an app/)).toBeVisible()
+  // Clean up: no panel domain for later suites.
+  await page.getByLabel("Domain", { exact: true }).fill("")
+  await page.getByRole("button", { name: "Save panel domain" }).click()
+  await expect(page.getByText("The bootstrap port still serves the dashboard")).toBeHidden()
+})
+
+test("environment settings: generated domains; server settings: edge routing", async ({ page }) => {
+  await open(page, `/projects/${projectId}/environments/${production}?tab=domains`)
+  const toggle = page.getByRole("switch", { name: "Generate a domain for each app" })
+  await expect(toggle).not.toBeChecked()
+  await toggle.click()
+  await expect(toggle).toBeChecked()
+  await review(page, "environment-domains", shots)
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+
+  await open(page, `/servers/${serverId}/settings`)
+  const section = page.getByRole("region", { name: "Domains and edge router" })
+  await expect(section).toBeVisible()
+  await section.getByLabel("Public address").fill("198.51.99.40")
+  await section.getByRole("button", { name: "Save address" }).click()
+  await expect(section.getByRole("button", { name: "Save address" })).toBeDisabled()
+  await review(page, "server-routing", shots)
+})

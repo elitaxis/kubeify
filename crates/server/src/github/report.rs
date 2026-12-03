@@ -10,11 +10,13 @@
 //!   exponentially (at most 10 attempts).
 //! - **preview comments**: one comment per pull request and template,
 //!   created once and edited in place when the preview changes.
-//! - **housekeeping** (every minute): previews past their TTL are torn
-//!   down; deliveries older than 14 days (or beyond 2000 per app),
-//!   statuses older than 30 days and abandoned manifest flows are removed.
+//! - **housekeeping** ([`housekeeping`], run by the maintenance leader):
+//!   previews past their TTL and orphaned previews are torn down;
+//!   deliveries older than 14 days (or beyond 2000 per app), body hashes
+//!   older than 90 days, statuses older than 30 days and abandoned manifest
+//!   flows are removed.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kubeify_core::Error as CoreError;
 use kubeify_db::DbError;
@@ -34,7 +36,6 @@ pub const INTERVAL: Duration = Duration::from_secs(2);
 pub async fn run(state: AppState, stop: CancellationToken) {
     let mut tick = tokio::time::interval(INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_housekeeping: Option<Instant> = None;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -42,12 +43,6 @@ pub async fn run(state: AppState, stop: CancellationToken) {
         }
         if let Err(e) = once(&state).await {
             tracing::debug!(error = %e, "GitHub reporting failed");
-        }
-        if last_housekeeping.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-            last_housekeeping = Some(Instant::now());
-            if let Err(e) = housekeeping(&state).await {
-                tracing::warn!(error = %e, "GitHub housekeeping failed");
-            }
         }
     }
 }
@@ -61,14 +56,24 @@ pub async fn once(state: &AppState) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Housekeeping (also called by tests).
+/// Housekeeping: **leader only** (the maintenance leader calls it; tests
+/// call it directly). Previews idle past their TTL and previews nothing
+/// tracks any more are torn down (rows locked, so a concurrent event and
+/// the sweep never both act on one); old deliveries, body hashes, statuses,
+/// waiting-deploy rows and abandoned manifest flows are removed.
 pub async fn housekeeping(state: &AppState) -> Result<(), CoreError> {
     let expired = preview::expire(state).await?;
     if expired > 0 {
         tracing::info!(count = expired, "removed expired pull request previews");
     }
+    let swept = preview::sweep(state).await?;
+    if swept > 0 {
+        tracing::info!(count = swept, "removed orphaned pull request previews");
+    }
     gdb::prune_deliveries(&state.pool, 14, 2000).await?;
+    gdb::prune_delivery_hashes(&state.pool).await?;
     gdb::prune_statuses(&state.pool).await?;
+    gdb::prune_pending_deploys(&state.pool).await?;
     gdb::purge_expired_pending(&state.pool).await?;
     Ok(())
 }
@@ -130,15 +135,19 @@ async fn discover(state: &AppState) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Reports due commit statuses. Each row is claimed with one statement and
+/// written back with another: no transaction stays open while GitHub is
+/// called.
 async fn report_statuses(state: &AppState) -> Result<(), CoreError> {
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let due = gdb::due_statuses(&mut tx, 20).await?;
-    for s in due {
+    for id in gdb::due_status_ids(&state.pool, 20).await? {
+        let Some(s) = gdb::claim_status(&state.pool, id).await? else {
+            continue;
+        };
         let result = async {
-            let inst = gdb::get_installation(&mut *tx, s.installation_ref)
+            let inst = gdb::get_installation(&state.pool, s.installation_ref)
                 .await?
                 .ok_or_else(|| CoreError::Conflict("installation gone".into()))?;
-            let app = gdb::get_app(&mut *tx, inst.app_ref)
+            let app = gdb::get_app(&state.pool, inst.app_ref)
                 .await?
                 .ok_or_else(|| CoreError::Conflict("app gone".into()))?;
             let mut body = json!({
@@ -163,16 +172,15 @@ async fn report_statuses(state: &AppState) -> Result<(), CoreError> {
         .await;
         match result {
             Ok(()) => {
-                gdb::status_reported(&mut *tx, s.id, &s.desired_state, &s.desired_description)
+                gdb::status_reported(&state.pool, s.id, &s.desired_state, &s.desired_description)
                     .await?;
             }
             Err(e) => {
                 tracing::debug!(status = %s.id, error = %e, "cannot report a commit status");
-                gdb::status_failed(&mut *tx, s.id, &e.to_string()).await?;
+                gdb::status_failed(&state.pool, s.id, &e.to_string()).await?;
             }
         }
     }
-    tx.commit().await.map_err(DbError::from)?;
     Ok(())
 }
 

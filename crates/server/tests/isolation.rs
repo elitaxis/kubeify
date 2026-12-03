@@ -787,6 +787,54 @@ async fn database_exposure_needs_a_started_deploy() {
     assert_eq!(codes, [202, 409], "{a:?} {b:?}");
     finish_deployments(&c.db, &pg_id).await;
 
+    // Two concurrent exposure changes: one applies with its deploy, the
+    // other is refused and changes nothing; what is stored matches the
+    // deploy that started.
+    let unpublish = json!({"public": false});
+    let (a, b) = tokio::join!(
+        owner.put(&exposure, publish.clone()),
+        owner.put(&exposure, unpublish.clone())
+    );
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    let published_won = a.0.as_u16() == 200;
+    assert_eq!(is_public().await, published_won);
+    let (spec, deployed): (Value, Value) = sqlx::query_as(
+        "SELECT r.spec, d.config FROM resources r JOIN deployments d ON d.resource_id = r.id
+          WHERE r.id = $1 ORDER BY d.created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&pg_id).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let published = |v: &Value| {
+        v["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| !p["publish"].is_null())
+    };
+    assert_eq!(published(&spec), published_won, "{spec}");
+    assert_eq!(published(&deployed["spec"]), published_won, "{deployed}");
+    // The host port allocated with the change is in the deployment's
+    // snapshot (what the rollout publishes).
+    let host_ports = |cfg: &Value| {
+        cfg["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["host_port"].as_i64().is_some_and(|h| h > 0))
+            .count()
+    };
+    assert_eq!(host_ports(&deployed) > 0, published_won, "{deployed}");
+    finish_deployments(&c.db, &pg_id).await;
+    if published_won {
+        expect(&owner.put(&exposure, unpublish).await, 200);
+        finish_deployments(&c.db, &pg_id).await;
+    }
+    let expose_audits = audit_count(&c.db, "database.expose").await;
+
     // A freeze window refuses the deploy: the change is undone.
     let now = time::OffsetDateTime::now_utc();
     let fmt = |t: time::OffsetDateTime| {
@@ -816,7 +864,7 @@ async fn database_exposure_needs_a_started_deploy() {
             .await
             .unwrap();
     assert_eq!(ports, 0, "the published port is released again");
-    assert_eq!(audit_count(&c.db, "database.expose").await, 0);
+    assert_eq!(audit_count(&c.db, "database.expose").await, expose_audits);
     expect(
         &owner
             .delete(
@@ -837,11 +885,417 @@ async fn database_exposure_needs_a_started_deploy() {
             .await,
         200,
     );
-    let ok = expect(&owner.put(&exposure, publish).await, 200);
+    // The change waits with the request: nothing is published (and nothing
+    // audited as exposed) until the request is dispatched.
+    let ok = expect(&owner.put(&exposure, publish.clone()).await, 200);
     assert!(ok["deployment_id"].is_null(), "{ok}");
-    assert!(ok["deployment_request_id"].as_str().is_some(), "{ok}");
+    let req = ok["deployment_request_id"].as_str().unwrap().to_owned();
+    assert!(!is_public().await, "published before approval");
+    assert_eq!(audit_count(&c.db, "database.expose").await, expose_audits);
+    let pending: Value =
+        sqlx::query_scalar("SELECT pending_exposure FROM deployment_requests WHERE id = $1")
+            .bind(Uuid::parse_str(&req).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending["public"], true);
+    // Cancelled: still private.
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/deployment-requests/{req}/cancel"),
+                json!({"reason": "not now"}),
+            )
+            .await,
+        200,
+    );
+    assert!(!is_public().await);
+    // Approved and dispatched: applied with its deployment, then audited.
+    let ok = expect(&owner.put(&exposure, publish).await, 200);
+    let req = Uuid::parse_str(ok["deployment_request_id"].as_str().unwrap()).unwrap();
+    assert!(!is_public().await);
+    sqlx::query(
+        "UPDATE deployment_requests SET state = 'approved', decided_at = now() WHERE id = $1",
+    )
+    .bind(req)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let d = kubeify_server::deploy::controls::requests::dispatch(c.s.state(), req, None)
+        .await
+        .unwrap();
+    assert!(d.is_some(), "dispatched");
     assert!(is_public().await);
-    assert_eq!(audit_count(&c.db, "database.expose").await, 1);
+    let cfg: Value = sqlx::query_scalar("SELECT config FROM deployments WHERE id = $1")
+        .bind(d.unwrap().as_uuid())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(host_ports(&cfg), 1, "{cfg}");
+    assert_eq!(
+        audit_count(&c.db, "database.expose").await,
+        expose_audits + 1
+    );
+    c.s.shutdown().await;
+}
+
+/// Marks the resource's latest deployment succeeded and current (the agent
+/// never runs here); returns its ID.
+async fn succeed_latest(db: &TestDatabase, resource: &str) -> Uuid {
+    let rid = Uuid::parse_str(resource).unwrap();
+    let id: Uuid = sqlx::query_scalar(
+        "UPDATE deployments SET state = 'succeeded', finished_at = now()
+          WHERE id = (SELECT id FROM deployments WHERE resource_id = $1
+                      ORDER BY created_at DESC LIMIT 1)
+          RETURNING id",
+    )
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE resources SET current_deployment_id = $2, desired_state = 'running' WHERE id = $1",
+    )
+    .bind(rid)
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn request_state(db: &TestDatabase, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state, error_code FROM deployment_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+async fn deployment_count(db: &TestDatabase, resource: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM deployments WHERE resource_id = $1")
+        .bind(Uuid::parse_str(resource).unwrap())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+async fn approve_sql(db: &TestDatabase, id: Uuid) {
+    sqlx::query(
+        "UPDATE deployment_requests SET state = 'approved', decided_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// Approved requests never start after a cancel or supersede that won the
+/// race, against a release that changed since (stale), or from a source
+/// that is no longer allowed; an emergency rollback supersedes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn approved_requests_dispatch_only_when_still_valid() {
+    use kubeify_server::deploy::controls::requests::dispatch;
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Dispatch").await;
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/resources"),
+                image_app(
+                    "svc",
+                    &c.server_id,
+                    "mirror.gcr.io/library/nginx:1.29-alpine",
+                ),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let deploy = format!("/api/v1/resources/{rid}/deploy");
+    // Two releases with different configurations.
+    expect(&owner.post(&deploy, json!({})).await, 202);
+    let r1 = succeed_latest(&c.db, &rid).await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/variables"),
+                json!({"name": "MODE", "value": "two"}),
+            )
+            .await,
+        201,
+    );
+    expect(&owner.post(&deploy, json!({})).await, 202);
+    let r2 = succeed_latest(&c.db, &rid).await;
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1, "supersede_pending": false}),
+            )
+            .await,
+        200,
+    );
+    let request = || async {
+        let q = expect(&owner.post(&deploy, json!({})).await, 201);
+        Uuid::parse_str(q["id"].as_str().unwrap()).unwrap()
+    };
+
+    // A cancel (or supersede) commits while the dispatch waits for the
+    // request's lock: nothing starts.
+    for end in ["cancelled", "superseded"] {
+        let q = request().await;
+        approve_sql(&c.db, q).await;
+        let before = deployment_count(&c.db, &rid).await;
+        let mut tx = c.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM deployment_requests WHERE id = $1 FOR UPDATE")
+            .bind(q)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let st = c.s.state().clone();
+        let h = tokio::spawn(async move { dispatch(&st, q, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("UPDATE deployment_requests SET state = $2 WHERE id = $1")
+            .bind(q)
+            .bind(end)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(h.await.unwrap().unwrap(), None, "{end}");
+        assert_eq!(deployment_count(&c.db, &rid).await, before, "{end}");
+        assert_eq!(request_state(&c.db, q).await.0, end);
+    }
+
+    // An emergency rollback supersedes waiting requests.
+    let q = request().await;
+    approve_sql(&c.db, q).await;
+    let rb = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{rid}/rollback"),
+                json!({"deployment_id": r1, "emergency": true, "reason": "incident"}),
+            )
+            .await,
+        202,
+    );
+    assert_eq!(request_state(&c.db, q).await.0, "superseded");
+    assert_eq!(dispatch(c.s.state(), q, None).await.unwrap(), None);
+    let rb_id = succeed_latest(&c.db, &rid).await;
+    assert_eq!(rb_id.to_string(), rb["id"].as_str().unwrap());
+
+    // Approved against the rollback, but the running release changed
+    // since: stale, never started.
+    let q = request().await;
+    approve_sql(&c.db, q).await;
+    sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(&rid).unwrap())
+        .bind(r2)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let before = deployment_count(&c.db, &rid).await;
+    assert_eq!(dispatch(c.s.state(), q, None).await.unwrap(), None);
+    assert_eq!(
+        request_state(&c.db, q).await,
+        ("stale".to_owned(), Some("base_changed".to_owned()))
+    );
+    assert_eq!(deployment_count(&c.db, &rid).await, before);
+    assert_eq!(audit_count(&c.db, "deployment_request.stale").await, 1);
+
+    // Allowed sources tightened after approval: refused at dispatch.
+    let q = request().await;
+    approve_sql(&c.db, q).await;
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/allowed-sources"),
+                json!({"restrict_images": true, "images": ["ghcr.io/acme/*"]}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(dispatch(c.s.state(), q, None).await.unwrap(), None);
+    assert_eq!(
+        request_state(&c.db, q).await,
+        ("failed".to_owned(), Some("source_not_allowed".to_owned()))
+    );
+    assert_eq!(deployment_count(&c.db, &rid).await, before);
+    c.s.shutdown().await;
+}
+
+/// Restart never runs a stopped resource (and counts against quotas);
+/// nothing deploys into a deleted environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_needs_a_running_resource_and_its_quota() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (pid, env) = project(&owner, &c.org.to_string(), "Restart").await;
+    let app = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/resources"),
+                image_app(
+                    "web",
+                    &c.server_id,
+                    "mirror.gcr.io/library/nginx:1.29-alpine",
+                ),
+            )
+            .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    succeed_latest(&c.db, &rid).await;
+    let restart = format!("/api/v1/resources/{rid}/restart");
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(Uuid::parse_str(&rid).unwrap())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let before = deployment_count(&c.db, &rid).await;
+    let stopped = expect(&owner.post(&restart, json!({})).await, 409);
+    assert_eq!(stopped["reason"], "resource_stopped", "{stopped}");
+    assert_eq!(deployment_count(&c.db, &rid).await, before);
+    // Running, but a replica quota was lowered meanwhile: refused.
+    sqlx::query("UPDATE resources SET desired_state = 'running' WHERE id = $1")
+        .bind(Uuid::parse_str(&rid).unwrap())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/projects/{pid}/quota"),
+                json!({"max_replicas": 0}),
+            )
+            .await,
+        200,
+    );
+    let quota = expect(&owner.post(&restart, json!({})).await, 403);
+    assert_eq!(quota["reason"], "quota_exceeded", "{quota}");
+    expect(
+        &owner
+            .put(&format!("/api/v1/projects/{pid}/quota"), json!({}))
+            .await,
+        200,
+    );
+    expect(&owner.post(&restart, json!({})).await, 202);
+    finish_deployments(&c.db, &rid).await;
+    // A deleted environment takes no deploys (even from a stale view).
+    sqlx::query("UPDATE environments SET deleted_at = now(), purge_after = now() + interval '7 days' WHERE id = $1")
+        .bind(Uuid::parse_str(&env).unwrap())
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let before = deployment_count(&c.db, &rid).await;
+    let (code, _) = owner
+        .post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+        .await;
+    assert!(code.as_u16() == 404 || code.as_u16() == 409, "{code}");
+    assert_eq!(deployment_count(&c.db, &rid).await, before);
+    c.s.shutdown().await;
+}
+
+/// A project override that says nothing is not stored, so an org that
+/// tightens later wins; a loosening applies only with an org-level
+/// approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn org_tightening_beats_unapproved_project_loosening() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (pid, _) = project(&owner, &c.org.to_string(), "Policy").await;
+    let org_policy = format!("/api/v1/orgs/{}/runtime-policy", c.org);
+    let project_policy = format!("/api/v1/projects/{pid}/runtime-policy");
+    let base = expect(&owner.get(&org_policy).await, 200);
+    assert_eq!(base["block_root_user"], false);
+    let saved = expect(
+        &owner
+            .put(&project_policy, json!({"block_root_user": false}))
+            .await,
+        200,
+    );
+    assert!(saved["overrides"]["block_root_user"].is_null(), "{saved}");
+    let mut strict = base.clone();
+    strict["block_root_user"] = json!(true);
+    expect(&owner.put(&org_policy, strict).await, 200);
+    let v = expect(&owner.get(&project_policy).await, 200);
+    assert_eq!(v["effective"]["block_root_user"], true, "{v}");
+    // An override stored without an approval (e.g. before this rule): the
+    // org's toggle wins and the view says so.
+    sqlx::query(
+        "UPDATE project_runtime_policies SET block_root_user = false WHERE project_id = $1",
+    )
+    .bind(Uuid::parse_str(&pid).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let v = expect(&owner.get(&project_policy).await, 200);
+    assert_eq!(v["effective"]["block_root_user"], true, "{v}");
+    assert_eq!(v["unapproved"], json!(["block_root_user"]), "{v}");
+    // Saved by someone with settings:manage at the org: approved, applies.
+    let v = expect(
+        &owner
+            .put(&project_policy, json!({"block_root_user": false}))
+            .await,
+        200,
+    );
+    assert_eq!(v["effective"]["block_root_user"], false, "{v}");
+    assert_eq!(v["approvals"][0]["rule"], "block_root_user", "{v}");
+    assert!(v["unapproved"].as_array().unwrap().is_empty());
+    c.s.shutdown().await;
+}
+
+/// Registry hosts in brackets (IPv6 literals) are checked like any other:
+/// loopback, cloud metadata and mapped/compatible IPv4 forms are refused
+/// at save, for single images and compose services.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bracketed_ipv6_registries_are_checked() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Hosts").await;
+    let create = format!("/api/v1/environments/{env}/resources");
+    for (i, image) in [
+        "[::1]:5000/x:1",
+        "[fd00:ec2::254]:5000/x:1",
+        "[fd20:ce::254]/x:1",
+        "[::ffff:169.254.169.254]:80/x:1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let e = expect(
+            &owner
+                .post(&create, image_app(&format!("img{i}"), &c.server_id, image))
+                .await,
+            422,
+        );
+        assert_eq!(e["errors"][0]["code"], "host_not_allowed", "{image}: {e}");
+        let compose = expect(
+            &owner
+                .post(
+                    &create,
+                    json!({"name": format!("stack{i}"), "slug": format!("stack{i}"), "kind": "app",
+                           "placement": {"server_id": c.server_id},
+                           "spec": {"source": {"type": "compose",
+                                    "inline": format!("services:\n  web:\n    image: \"{image}\"\n")}}}),
+                )
+                .await,
+            422,
+        );
+        assert_eq!(
+            compose["errors"][0]["code"], "host_not_allowed",
+            "{image}: {compose}"
+        );
+    }
     c.s.shutdown().await;
 }
 

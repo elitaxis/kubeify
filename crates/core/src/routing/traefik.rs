@@ -1,0 +1,563 @@
+//! Traefik dynamic configuration for [`ServerRouting`] (pure functions; the
+//! agent writes the output into the edge and the control-plane Traefik).
+//!
+//! # Router priorities
+//!
+//! Traefik picks the matching router with the highest priority, so every
+//! router Kubeify writes has an explicit one:
+//!
+//! | Router | Priority |
+//! |---|---|
+//! | `kubeify-acme-http01` (`/.well-known/acme-challenge/`, port 80) | [`PRIORITY_ACME`] |
+//! | panel domain on port 80 (redirect to HTTPS) | [`PRIORITY_PANEL`] |
+//! | exact host (+ path prefix length) | [`PRIORITY_EXACT`] + len |
+//! | wildcard host `*.base` (+ path prefix length) | [`PRIORITY_WILDCARD`] + len |
+//!
+//! So the ACME challenge path always wins (no redirect, no auth in front of
+//! it), an exact name always beats a wildcard, and among routes of the same
+//! host the longest path prefix wins. On the control-plane Traefik the
+//! agents' SNI routers (`*.kubeify.internal`) and the HTTPS routers with a
+//! host (panel domain) keep precedence over the passthrough to the edge,
+//! which has TCP priority 1 and excludes those names explicitly; requests
+//! without SNI (an IP address) never match it.
+//!
+//! # Middleware chain (in order)
+//!
+//! IP allowlist → rate limit → basic auth → strip prefix → headers. Denied
+//! clients are refused before they can spend rate-limit budget or guess
+//! passwords; headers apply to what reaches the app.
+
+use serde_json::{Map, Value, json};
+
+use super::model::{AcmeTarget, ControlPlaneRouting, HttpRoute, ServerRouting, www_alias};
+
+/// ACME HTTP-01 router priority.
+pub const PRIORITY_ACME: u64 = 1_000_000;
+/// Panel domain redirect on port 80.
+pub const PRIORITY_PANEL: u64 = 900_000;
+/// Exact host routers (plus the path prefix length).
+pub const PRIORITY_EXACT: u64 = 200_000;
+/// Wildcard host routers (plus the path prefix length).
+pub const PRIORITY_WILDCARD: u64 = 100_000;
+/// The path HTTP-01 challenges use.
+pub const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
+/// Router name of the challenge route (shared contract with certificates).
+pub const ACME_ROUTER: &str = "kubeify-acme-http01";
+/// Shared HTTP→HTTPS redirect middleware.
+pub const HTTPS_REDIRECT: &str = "kubeify-https-redirect";
+
+/// Letters and digits of `s` (router/service names).
+#[must_use]
+pub fn compact(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// Service name of a route key's container port.
+#[must_use]
+pub fn service_name(key: &str, port: u16) -> String {
+    format!("h-{}-{port}", compact(key))
+}
+
+fn escape_regex(s: &str) -> String {
+    s.replace('.', "\\.")
+}
+
+/// Host matcher of a validated host name.
+#[must_use]
+pub fn host_rule(host: &str) -> String {
+    match host.strip_prefix("*.") {
+        Some(base) => format!("HostRegexp(`^[a-z0-9-]+\\.{}$`)", escape_regex(base)),
+        None => format!("Host(`{host}`)"),
+    }
+}
+
+fn rule(host: &str, path: &str) -> String {
+    if path == "/" {
+        host_rule(host)
+    } else {
+        format!("{} && PathPrefix(`{path}`)", host_rule(host))
+    }
+}
+
+/// Priority of a route on `host` under `path`.
+#[must_use]
+pub fn priority(host: &str, path: &str) -> u64 {
+    let base = if host.starts_with("*.") {
+        PRIORITY_WILDCARD
+    } else {
+        PRIORITY_EXACT
+    };
+    base + path.len() as u64
+}
+
+fn middlewares(r: &HttpRoute, mw: &mut Map<String, Value>) -> Vec<String> {
+    let id = compact(&r.id);
+    let mut chain = Vec::new();
+    let mut add = |suffix: &str, v: Value, chain: &mut Vec<String>| {
+        let name = format!("d-{id}-{suffix}");
+        mw.insert(name.clone(), v);
+        chain.push(name);
+    };
+    if !r.ip_allowlist.is_empty() {
+        add(
+            "allow",
+            json!({"ipAllowList": {"sourceRange": r.ip_allowlist}}),
+            &mut chain,
+        );
+    }
+    if let Some(rl) = r.rate_limit {
+        add(
+            "rl",
+            json!({"rateLimit": {"average": rl.average, "burst": rl.burst, "period": "1s"}}),
+            &mut chain,
+        );
+    }
+    if !r.basic_auth.is_empty() {
+        add(
+            "auth",
+            json!({"basicAuth": {"users": r.basic_auth, "removeHeader": true,
+                                 "realm": r.hostname}}),
+            &mut chain,
+        );
+    }
+    if r.strip_prefix && r.path_prefix != "/" {
+        add(
+            "strip",
+            json!({"stripPrefix": {"prefixes": [r.path_prefix]}}),
+            &mut chain,
+        );
+    }
+    if !r.request_headers.is_empty() || !r.response_headers.is_empty() {
+        let mut h = Map::new();
+        if !r.request_headers.is_empty() {
+            h.insert("customRequestHeaders".into(), json!(r.request_headers));
+        }
+        if !r.response_headers.is_empty() {
+            h.insert("customResponseHeaders".into(), json!(r.response_headers));
+        }
+        add("hdr", json!({"headers": h}), &mut chain);
+    }
+    chain
+}
+
+fn redirect_to(target: &str, https: bool) -> Value {
+    let scheme = if https { "https" } else { "http" };
+    json!({"redirectRegex": {
+        "regex": "^https?://[^/]+(.*)$",
+        "replacement": format!("{scheme}://{target}${{1}}"),
+        "permanent": true,
+    }})
+}
+
+/// Routers and middlewares of a server's edge (everything but the
+/// services, which depend on the current replicas). `local_acme` is the
+/// challenge upstream when [`AcmeTarget::Local`].
+#[must_use]
+pub fn edge_routing(spec: &ServerRouting, local_acme: Option<&str>) -> Value {
+    let mut routers = Map::new();
+    let mut mw = Map::new();
+    let mut services = Map::new();
+    if !spec.http_enabled() {
+        return json!({});
+    }
+    mw.insert(
+        HTTPS_REDIRECT.into(),
+        json!({"redirectScheme": {"scheme": "https", "permanent": true}}),
+    );
+    for r in &spec.routes {
+        let id = compact(&r.id);
+        let chain = middlewares(r, &mut mw);
+        let svc = service_name(&r.key, r.target_port);
+        let rl = rule(&r.hostname, &r.path_prefix);
+        let prio = priority(&r.hostname, &r.path_prefix);
+        routers.insert(
+            format!("d-{id}-tls"),
+            json!({"entryPoints": ["websecure"], "rule": rl, "priority": prio,
+                   "middlewares": chain, "service": svc, "tls": {}}),
+        );
+        let web = if r.https_redirect {
+            json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
+                   "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"})
+        } else {
+            json!({"entryPoints": ["web"], "rule": rl, "priority": prio,
+                   "middlewares": chain, "service": svc})
+        };
+        routers.insert(format!("d-{id}-web"), web);
+        if let Some(alias) = www_alias(&r.hostname, r.www_redirect) {
+            let arule = rule(&alias, &r.path_prefix);
+            let aprio = priority(&alias, &r.path_prefix);
+            mw.insert(format!("d-{id}-www"), redirect_to(&r.hostname, true));
+            mw.insert(
+                format!("d-{id}-www-web"),
+                redirect_to(&r.hostname, r.https_redirect),
+            );
+            routers.insert(
+                format!("d-{id}-alias-tls"),
+                json!({"entryPoints": ["websecure"], "rule": arule, "priority": aprio,
+                       "middlewares": [format!("d-{id}-www")], "service": "noop@internal",
+                       "tls": {}}),
+            );
+            routers.insert(
+                format!("d-{id}-alias-web"),
+                json!({"entryPoints": ["web"], "rule": arule, "priority": aprio,
+                       "middlewares": [format!("d-{id}-www-web")], "service": "noop@internal"}),
+            );
+        }
+    }
+    let acme_urls: Vec<String> = match &spec.acme {
+        AcmeTarget::None => Vec::new(),
+        AcmeTarget::Local => local_acme.map(str::to_owned).into_iter().collect(),
+        AcmeTarget::Mesh { urls } => urls.clone(),
+    };
+    if !acme_urls.is_empty() {
+        mw.insert(
+            "kubeify-acme-rl".into(),
+            json!({"rateLimit": {"average": 50, "burst": 100, "period": "1s"}}),
+        );
+        routers.insert(
+            ACME_ROUTER.into(),
+            json!({"entryPoints": ["web"], "rule": format!("PathPrefix(`{ACME_PREFIX}`)"),
+                   "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+                   "service": "kubeify-acme"}),
+        );
+        let servers: Vec<Value> = acme_urls.iter().map(|u| json!({"url": u})).collect();
+        services.insert(
+            "kubeify-acme".into(),
+            json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
+        );
+    }
+    if let Some(panel) = spec
+        .control_plane
+        .as_ref()
+        .and_then(|c| c.panel_domain.as_deref())
+    {
+        routers.insert(
+            "kubeify-panel-web".into(),
+            json!({"entryPoints": ["web"], "rule": host_rule(panel), "priority": PRIORITY_PANEL,
+                   "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
+        );
+    }
+    let mut http = Map::new();
+    http.insert("routers".into(), Value::Object(routers));
+    http.insert("middlewares".into(), Value::Object(mw));
+    if !services.is_empty() {
+        http.insert("services".into(), Value::Object(services));
+    }
+    json!({ "http": http })
+}
+
+/// HTTP services of one route key: every container port the routing needs,
+/// load-balanced over `backends` (container names). Empty backends give an
+/// empty server list (Traefik answers 503 until replicas run).
+#[must_use]
+pub fn http_services(key: &str, ports: &[u16], backends: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for p in ports {
+        let servers: Vec<Value> = backends
+            .iter()
+            .map(|b| json!({"url": format!("http://{b}:{p}")}))
+            .collect();
+        out.insert(
+            service_name(key, *p),
+            json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
+        );
+    }
+    out
+}
+
+/// Router and service names of the control-plane Traefik file.
+pub const CP_APPS_ROUTER: &str = "kubeify-apps";
+
+/// The control-plane Traefik's routing file (`kubeify-routing.yml`).
+/// `edge` is the edge's `websecure` address on the stack network
+/// (`kubeify-edge:443`) when app traffic on 443 must be passed through to
+/// it. The services `kubeify-server` and `kubeify-web` and the middleware
+/// `kubeify-headers` come from the installer's files (same provider).
+#[must_use]
+pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
+    let mut routers = Map::new();
+    let mut mw = Map::new();
+    if let Some(panel) = &cp.panel_domain {
+        routers.insert(
+            "kubeify-panel-api".into(),
+            json!({"entryPoints": ["websecure"],
+                   "rule": format!("{} && PathPrefix(`/api`)", host_rule(panel)),
+                   "priority": 200, "middlewares": ["kubeify-headers"],
+                   "service": "kubeify-server", "tls": {}}),
+        );
+        routers.insert(
+            "kubeify-panel-web".into(),
+            json!({"entryPoints": ["websecure"], "rule": host_rule(panel), "priority": 150,
+                   "middlewares": ["kubeify-headers"], "service": "kubeify-web", "tls": {}}),
+        );
+    }
+    if cp.bootstrap_disabled {
+        // Everything on the bootstrap port but the readiness probe the
+        // installer uses answers 403. The agents' passthrough routes on the
+        // same port are TCP routers and stay.
+        mw.insert(
+            "kubeify-bootstrap-closed".into(),
+            json!({"ipAllowList": {"sourceRange": ["255.255.255.255/32"]}}),
+        );
+        routers.insert(
+            "kubeify-bootstrap-closed".into(),
+            json!({"entryPoints": ["bootstrap"],
+                   "rule": "PathPrefix(`/`) && !Path(`/api/v1/ready`)",
+                   "priority": 1_000_000, "middlewares": ["kubeify-bootstrap-closed"],
+                   "service": "kubeify-web", "tls": {}}),
+        );
+    }
+    // HTTP-01 challenges from other servers' edges over the mesh.
+    mw.insert(
+        "kubeify-acme-rl".into(),
+        json!({"rateLimit": {"average": 50, "burst": 100, "period": "1s"}}),
+    );
+    routers.insert(
+        "kubeify-acme-mesh".into(),
+        json!({"entryPoints": ["mesh"], "rule": format!("PathPrefix(`{ACME_PREFIX}`)"),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
+               "service": "kubeify-server"}),
+    );
+    let mut out = json!({"http": {"routers": routers, "middlewares": mw}});
+    if let Some(edge) = edge {
+        let mut keep: Vec<String> = cp.panel_domain.iter().cloned().collect();
+        keep.extend(cp.keep_sni.iter().cloned());
+        keep.sort();
+        keep.dedup();
+        let mut r =
+            "HostSNIRegexp(`^.+$`) && !HostSNIRegexp(`^.+\\.kubeify\\.internal$`)".to_owned();
+        for k in &keep {
+            r.push_str(&format!(" && !HostSNI(`{k}`)"));
+        }
+        out["tcp"] = json!({
+            "routers": {CP_APPS_ROUTER: {"entryPoints": ["websecure"], "rule": r, "priority": 1,
+                                         "service": CP_APPS_ROUTER,
+                                         "tls": {"passthrough": true}}},
+            "services": {CP_APPS_ROUTER: {"loadBalancer": {
+                "serversTransport": "kubeify-apps-proxy",
+                "servers": [{"address": edge}]}}},
+            "serversTransports": {"kubeify-apps-proxy": {"proxyProtocol": {"version": 2}}},
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::routing::model::{RateLimit, WwwRedirect};
+
+    fn route(id: &str, host: &str, path: &str) -> HttpRoute {
+        HttpRoute {
+            id: id.into(),
+            key: "0190-res".into(),
+            network: "kubeify-env-x".into(),
+            hostname: host.into(),
+            path_prefix: path.into(),
+            strip_prefix: false,
+            target_port: 8080,
+            https_redirect: true,
+            www_redirect: WwwRedirect::None,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            basic_auth: Vec::new(),
+            ip_allowlist: Vec::new(),
+            rate_limit: None,
+        }
+    }
+
+    #[test]
+    fn redirects_http_to_https_by_default() {
+        let spec = ServerRouting {
+            routes: vec![route("a-1", "app.example.com", "/")],
+            ..ServerRouting::default()
+        };
+        let c = edge_routing(&spec, None);
+        let r = &c["http"]["routers"];
+        assert_eq!(
+            r["d-a1-tls"],
+            json!({"entryPoints": ["websecure"], "rule": "Host(`app.example.com`)",
+                   "priority": 200_001, "middlewares": [], "service": "h-0190res-8080",
+                   "tls": {}})
+        );
+        assert_eq!(r["d-a1-web"]["middlewares"], json!([HTTPS_REDIRECT]));
+        assert_eq!(r["d-a1-web"]["service"], "noop@internal");
+        assert_eq!(
+            c["http"]["middlewares"][HTTPS_REDIRECT]["redirectScheme"]["scheme"],
+            "https"
+        );
+        // No ACME target, no challenge router.
+        assert!(r.get(ACME_ROUTER).is_none());
+    }
+
+    #[test]
+    fn middleware_chain_order_and_plain_http() {
+        let mut r = route("b", "app.example.com", "/api");
+        r.strip_prefix = true;
+        r.https_redirect = false;
+        r.ip_allowlist = vec!["203.0.113.0/24".into()];
+        r.rate_limit = Some(RateLimit {
+            average: 10,
+            burst: 20,
+        });
+        r.basic_auth = vec!["ops:$2y$05$abc".into()];
+        r.request_headers = BTreeMap::from([("X-A".into(), "1".into())]);
+        let spec = ServerRouting {
+            routes: vec![r],
+            ..ServerRouting::default()
+        };
+        let c = edge_routing(&spec, None);
+        let tls = &c["http"]["routers"]["d-b-tls"];
+        assert_eq!(
+            tls["middlewares"],
+            json!(["d-b-allow", "d-b-rl", "d-b-auth", "d-b-strip", "d-b-hdr"])
+        );
+        assert_eq!(tls["rule"], "Host(`app.example.com`) && PathPrefix(`/api`)");
+        assert_eq!(tls["priority"], 200_004);
+        // Without the HTTPS redirect, port 80 serves the app through the
+        // same chain.
+        assert_eq!(
+            c["http"]["routers"]["d-b-web"]["middlewares"],
+            tls["middlewares"]
+        );
+        let mw = &c["http"]["middlewares"];
+        assert_eq!(mw["d-b-strip"]["stripPrefix"]["prefixes"], json!(["/api"]));
+        assert_eq!(mw["d-b-auth"]["basicAuth"]["removeHeader"], true);
+        assert_eq!(mw["d-b-rl"]["rateLimit"]["burst"], 20);
+        assert_eq!(mw["d-b-hdr"]["headers"]["customRequestHeaders"]["X-A"], "1");
+    }
+
+    #[test]
+    fn priorities_order_exact_wildcard_and_paths() {
+        assert!(priority("a.example.com", "/") > priority("*.example.com", "/very/long/path"));
+        assert!(priority("a.example.com", "/api") > priority("a.example.com", "/"));
+        const { assert!(PRIORITY_ACME > PRIORITY_PANEL && PRIORITY_PANEL > PRIORITY_EXACT + 300) };
+        assert_eq!(
+            host_rule("*.apps.example.com"),
+            "HostRegexp(`^[a-z0-9-]+\\.apps\\.example\\.com$`)"
+        );
+    }
+
+    #[test]
+    fn www_aliases_redirect_permanently() {
+        let mut r = route("c", "example.com", "/");
+        r.www_redirect = WwwRedirect::WwwToApex;
+        let c = edge_routing(
+            &ServerRouting {
+                routes: vec![r],
+                ..ServerRouting::default()
+            },
+            None,
+        );
+        let routers = &c["http"]["routers"];
+        assert_eq!(routers["d-c-alias-tls"]["rule"], "Host(`www.example.com`)");
+        assert_eq!(routers["d-c-alias-tls"]["middlewares"], json!(["d-c-www"]));
+        let mw = &c["http"]["middlewares"];
+        assert_eq!(
+            mw["d-c-www"]["redirectRegex"]["replacement"],
+            "https://example.com${1}"
+        );
+        assert_eq!(mw["d-c-www"]["redirectRegex"]["permanent"], true);
+        assert_eq!(
+            mw["d-c-www-web"]["redirectRegex"]["replacement"],
+            "https://example.com${1}"
+        );
+    }
+
+    #[test]
+    fn acme_and_panel_routers() {
+        let spec = ServerRouting {
+            routes: vec![route("a", "app.example.com", "/")],
+            acme: AcmeTarget::Mesh {
+                urls: vec!["http://10.213.128.1:8445".into()],
+            },
+            control_plane: Some(ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                ..ControlPlaneRouting::default()
+            }),
+            ..ServerRouting::default()
+        };
+        let c = edge_routing(&spec, None);
+        let acme = &c["http"]["routers"][ACME_ROUTER];
+        assert_eq!(acme["priority"], PRIORITY_ACME);
+        assert_eq!(acme["entryPoints"], json!(["web"]));
+        assert_eq!(acme["middlewares"], json!(["kubeify-acme-rl"]));
+        assert_eq!(
+            c["http"]["services"]["kubeify-acme"]["loadBalancer"]["servers"][0]["url"],
+            "http://10.213.128.1:8445"
+        );
+        let panel = &c["http"]["routers"]["kubeify-panel-web"];
+        assert_eq!(panel["rule"], "Host(`panel.example.com`)");
+        assert_eq!(panel["middlewares"], json!([HTTPS_REDIRECT]));
+        let local = edge_routing(
+            &ServerRouting {
+                acme: AcmeTarget::Local,
+                ..spec
+            },
+            Some("http://kubeify-server:8080"),
+        );
+        assert_eq!(
+            local["http"]["services"]["kubeify-acme"]["loadBalancer"]["servers"][0]["url"],
+            "http://kubeify-server:8080"
+        );
+        assert_eq!(edge_routing(&ServerRouting::default(), None), json!({}));
+    }
+
+    #[test]
+    fn services_follow_backends() {
+        let s = http_services(
+            "0190-res",
+            &[80, 8080],
+            &["web-a-0".into(), "web-a-1".into()],
+        );
+        assert_eq!(
+            s["h-0190res-8080"]["loadBalancer"]["servers"],
+            json!([{"url": "http://web-a-0:8080"}, {"url": "http://web-a-1:8080"}])
+        );
+        let empty = http_services("k", &[80], &[]);
+        assert_eq!(empty["h-k-80"]["loadBalancer"]["servers"], json!([]));
+    }
+
+    #[test]
+    fn control_plane_keeps_agent_names_and_the_panel() {
+        let cp = ControlPlaneRouting {
+            panel_domain: Some("panel.example.com".into()),
+            bootstrap_disabled: true,
+            keep_sni: vec!["cp.example.com".into()],
+        };
+        let c = control_plane(&cp, Some("kubeify-edge:443"));
+        let apps = &c["tcp"]["routers"][CP_APPS_ROUTER];
+        assert_eq!(apps["priority"], 1);
+        assert_eq!(
+            apps["rule"],
+            "HostSNIRegexp(`^.+$`) && !HostSNIRegexp(`^.+\\.kubeify\\.internal$`) && !HostSNI(`cp.example.com`) && !HostSNI(`panel.example.com`)"
+        );
+        assert_eq!(apps["tls"]["passthrough"], true);
+        assert_eq!(
+            c["tcp"]["serversTransports"]["kubeify-apps-proxy"]["proxyProtocol"]["version"],
+            2
+        );
+        assert_eq!(
+            c["http"]["routers"]["kubeify-panel-api"]["rule"],
+            "Host(`panel.example.com`) && PathPrefix(`/api`)"
+        );
+        let closed = &c["http"]["routers"]["kubeify-bootstrap-closed"];
+        assert_eq!(closed["entryPoints"], json!(["bootstrap"]));
+        assert_eq!(closed["rule"], "PathPrefix(`/`) && !Path(`/api/v1/ready`)");
+        assert_eq!(
+            c["http"]["routers"]["kubeify-acme-mesh"]["entryPoints"],
+            json!(["mesh"])
+        );
+        // Without an edge to forward to, no TCP router.
+        let none = control_plane(&ControlPlaneRouting::default(), None);
+        assert!(none.get("tcp").is_none());
+        assert!(none["http"]["routers"].get("kubeify-panel-api").is_none());
+        assert!(
+            none["http"]["routers"]
+                .get("kubeify-bootstrap-closed")
+                .is_none()
+        );
+    }
+}

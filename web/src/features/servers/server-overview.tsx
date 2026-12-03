@@ -426,6 +426,7 @@ function Mesh({ mesh, onRotateKey }: { mesh: Loaded<ServerMesh>; onRotateKey?: (
     <Section id="mesh" title="Private network" description={fresh} actions={wireguard ? <RotateKey onRotate={onRotateKey} blocked={rotating ? "A rotation is in progress." : undefined} /> : undefined}>
       <div className={styles.blocks}>
         {data.control_endpoint_public ? <ControlPublic /> : null}
+        {data.control_route_healthy ? null : <ControlRouteDown problem={data.control_route_problem} />}
         <DetailList items={items} termWidth="7rem" label="Mesh" />
         {data.peers.length > 0 ? (
           <DataTable label="Mesh peers" columns={peerColumns} rows={data.peers} rowKey={(row) => `${row.server_id}-${row.public_key}`} defaultSort={{ key: "peer", direction: "ascending" }} dense />
@@ -442,6 +443,15 @@ function ControlPublic() {
   return (
     <Notice tone="warning" title="The control endpoint is still public">
       Agents reach the control plane through the join port until the control-plane server is on the private network. Run kubeify install on it again once its mesh works.
+    </Notice>
+  )
+}
+
+// The route is mesh-only, but the control-plane server's latest mesh report doesn't show the mesh working.
+function ControlRouteDown({ problem }: { problem?: string | null }) {
+  return (
+    <Notice tone="danger" title="Agents may not reach the control plane">
+      {problem ?? "The control-plane server hasn’t recently reported a working private network."} Run kubeify status on the control-plane server.
     </Notice>
   )
 }

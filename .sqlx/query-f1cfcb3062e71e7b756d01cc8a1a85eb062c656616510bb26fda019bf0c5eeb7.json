@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO project_runtime_policies (project_id, org_id, block_privileged,\n               block_host_network, block_host_path_mounts, block_docker_socket_mounts,\n               block_root_user, require_pinned_digest, loosening_approvals, updated_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())\n           ON CONFLICT (project_id) DO UPDATE SET\n               block_privileged = EXCLUDED.block_privileged,\n               block_host_network = EXCLUDED.block_host_network,\n               block_host_path_mounts = EXCLUDED.block_host_path_mounts,\n               block_docker_socket_mounts = EXCLUDED.block_docker_socket_mounts,\n               block_root_user = EXCLUDED.block_root_user,\n               require_pinned_digest = EXCLUDED.require_pinned_digest,\n               loosening_approvals = EXCLUDED.loosening_approvals,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f1cfcb3062e71e7b756d01cc8a1a85eb062c656616510bb26fda019bf0c5eeb7"
+}

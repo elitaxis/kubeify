@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Test-only RSA key (the app's private key the mock "issues").
-pub(crate) const TEST_PEM: &str = include_str!("../../src/github/testdata/app-key.pem");
+pub(crate) const TEST_PEM: &str = include_str!("../../src/github/testdata/app-key-pkcs1.txt");
 pub(crate) const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
 // ------------------------------------------------------------ mock GitHub
 
@@ -262,9 +262,19 @@ impl Hook {
         (status, r.json().await.unwrap_or(Value::Null))
     }
 
+    /// Sends an event as a new delivery. Like GitHub's, every delivery's
+    /// body is unique (Kubeify refuses a signed body seen before under
+    /// another delivery ID as a replay), so a test marker is added.
     pub(crate) async fn send(&self, event: &str, payload: &Value) -> (u16, Value, String) {
         let delivery = Uuid::new_v4().to_string();
-        let body = serde_json::to_vec(payload).unwrap();
+        let mut payload = payload.clone();
+        if let Some(o) = payload.as_object_mut() {
+            o.insert(
+                "kubeify_test_delivery".into(),
+                Value::String(delivery.clone()),
+            );
+        }
+        let body = serde_json::to_vec(&payload).unwrap();
         let sig = sign(WEBHOOK_SECRET.as_bytes(), &body);
         let (s, v) = self.send_raw(event, &delivery, &body, Some(&sig)).await;
         (s, v, delivery)

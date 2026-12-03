@@ -152,6 +152,9 @@ enum AdminCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Serve the dashboard on the bootstrap port again, after it was
+    /// disabled in favour of a panel domain that stopped working.
+    OpenBootstrap,
 }
 
 fn main() -> ExitCode {
@@ -380,6 +383,19 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
                 }
             }
         }
+        AdminCommand::OpenBootstrap => match kubeify_server::routing::open_bootstrap(&pool).await {
+            Ok(true) => out(
+                "The bootstrap port serves the dashboard again (control-plane hosts apply it within seconds).\n",
+            ),
+            Ok(false) => out("The bootstrap port already serves the dashboard.\n"),
+            Err(e) => {
+                eprintln!(
+                    "kubeify-server admin open-bootstrap: {}",
+                    e.public_message()
+                );
+                ExitCode::FAILURE
+            }
+        },
         AdminCommand::ListAdmins { json } => match recovery::list_admins(&pool).await {
             Ok(admins) if json => out(&format!(
                 "{}\n",

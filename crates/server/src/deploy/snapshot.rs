@@ -377,7 +377,8 @@ fn access_of(
 /// loaded scope: each definition that references another resource resolves
 /// with its author's access (an active user's current grants) or the
 /// initiator's (`None` or the system actor: authors only, e.g. GitHub
-/// pushes).
+/// pushes). In a pull request preview environment, references between its
+/// own resources resolve (see below).
 pub async fn apply_ref_policy(
     state: &AppState,
     loaded: &mut LoadedScope,
@@ -409,6 +410,24 @@ pub async fn apply_ref_policy(
         && matches!(actor.principal(), Principal::Identity(_))
     {
         policy.initiator = access_of(actor, &loaded.resources);
+    }
+    // A pull request preview environment: its resources' contents were
+    // copied under the preview's secret policy (a fork's preview got no
+    // secret values), so references between them resolve — copied
+    // definitions have no author, and the GitHub event no person. The
+    // scope is this environment only; nothing outside it becomes readable.
+    if let Some(env) = loaded.resources.first().map(|r| r.environment_id)
+        && kubeify_db::github::is_preview_environment(&state.pool, env).await?
+    {
+        for r in &loaded.resources {
+            policy.initiator.insert(
+                r.slug.clone(),
+                vars::RefAccess {
+                    read: true,
+                    read_secret: true,
+                },
+            );
+        }
     }
     for a in authors {
         let id = kubeify_core::UserId::from_uuid(a);
@@ -444,6 +463,20 @@ pub fn resolve_errors(errors: &[vars::ResolveError]) -> Vec<FieldError> {
 /// Resolves a resource's variables (`422` listing every problem).
 pub fn resolve(scope: &Scope, slug: &str) -> Result<Vec<vars::Resolved>, ApiError> {
     vars::resolve(scope, slug).map_err(|errs| unprocessable(resolve_errors(&errs)))
+}
+
+/// The host ports allocated to a resource, as a snapshot records them.
+pub async fn ports_of<'e>(
+    e: impl sqlx::PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Value, kubeify_db::DbError> {
+    Ok(Value::Array(
+        db::resource_ports(e, resource)
+            .await?
+            .into_iter()
+            .map(|p| json!({"container_port": p.container_port, "protocol": p.protocol, "host_port": p.host_port}))
+            .collect(),
+    ))
 }
 
 /// Builds the snapshot of `resource` as configured now.
@@ -622,11 +655,7 @@ pub async fn build(
     if !errors.is_empty() {
         return Err(unprocessable(errors));
     }
-    let ports: Vec<Value> = db::resource_ports(&state.pool, resource.id)
-        .await?
-        .into_iter()
-        .map(|p| json!({"container_port": p.container_port, "protocol": p.protocol, "host_port": p.host_port}))
-        .collect();
+    let ports = ports_of(&state.pool, resource.id).await?;
     let config = json!({
         "spec": spec,
         "server_id": resource.server_id.map(|s| s.as_uuid()),

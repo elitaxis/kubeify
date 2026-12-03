@@ -157,6 +157,11 @@ function NetworkForm({ data }: { data: MeshSettings }) {
           Agents reach the control plane through the join port until the control-plane server is on the private network. Run kubeify install on it again once its mesh works.
         </Notice>
       ) : null}
+      {data.control_route_healthy ? null : (
+        <Notice tone="danger" title="Agents may not reach the control plane">
+          {data.control_route_problem ?? "The control-plane server hasn’t recently reported a working private network."} Run kubeify status on the control-plane server.
+        </Notice>
+      )}
       <Section id="provider" title="Provider" description="Chosen when Kubeify was installed; it can’t change." layout="aside">
         <DetailList items={providerItems} termWidth="7rem" label="Private network" />
       </Section>

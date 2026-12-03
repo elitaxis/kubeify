@@ -60,7 +60,8 @@ async fn processed(api: &Api, app: &str, delivery_id: &str) -> (String, String) 
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "delivery {delivery_id} not processed"
+            "delivery {delivery_id} not processed: {:?}",
+            delivery_state(api, app, delivery_id).await
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -153,6 +154,9 @@ async fn setup() -> Ctx {
                 &format!("127.0.0.1:{enroll}"),
             ),
             ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
+            // Teardown jobs wait for the (never running) agent: enough
+            // workers that webhook jobs never queue behind them.
+            ("KUBEIFY_JOBS_CONCURRENCY", "16"),
         ],
     )
     .await;
@@ -631,6 +635,12 @@ async fn webhooks_sources_and_push_deploys() {
     );
 }
 
+/// The preview environment slug of pull request `n` of `acme/api` (501)
+/// with the `production` template.
+fn pslug(n: i64) -> String {
+    kubeify_server::github::preview::preview_slug(n, "production", 501)
+}
+
 async fn env_by_slug(api: &Api, project: &str, slug: &str) -> Option<Value> {
     let l = expect(
         &api.get(&format!("/api/v1/projects/{project}/environments"))
@@ -736,7 +746,7 @@ async fn pull_request_previews() {
     let (st, res) = processed(api, app, &d).await;
     assert_eq!(st, "processed", "{res}");
     assert!(res.contains("preview created"), "{res}");
-    let penv = env_by_slug(api, &c.project, "pr-7-production")
+    let penv = env_by_slug(api, &c.project, &pslug(7))
         .await
         .expect("preview env");
     let penv_id = penv["id"].as_str().unwrap().to_owned();
@@ -825,7 +835,7 @@ async fn pull_request_previews() {
         .await;
     let (_, res) = processed(api, app, &d).await;
     assert!(res.contains("secrets withheld"), "{res}");
-    let fenv = env_by_slug(api, &c.project, "pr-8-production")
+    let fenv = env_by_slug(api, &c.project, &pslug(8))
         .await
         .expect("fork preview env");
     let fres = expect(
@@ -847,11 +857,7 @@ async fn pull_request_previews() {
         .await;
     let (_, res) = processed(api, app, &d).await;
     assert!(res.contains("limit of 2"), "{res}");
-    assert!(
-        env_by_slug(api, &c.project, "pr-9-production")
-            .await
-            .is_none()
-    );
+    assert!(env_by_slug(api, &c.project, &pslug(9)).await.is_none());
 
     // Forks off: skipped with a note in the comment.
     expect(
@@ -888,11 +894,7 @@ async fn pull_request_previews() {
         .send("pull_request", &pr_payload("closed", 7, SHA2, 501, true))
         .await;
     assert!(processed(api, app, &d).await.1.contains("removed (merged)"));
-    assert!(
-        env_by_slug(api, &c.project, "pr-7-production")
-            .await
-            .is_none()
-    );
+    assert!(env_by_slug(api, &c.project, &pslug(7)).await.is_none());
     let teardown: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE kind = 'resource.teardown' AND payload->>'resource_id' = $1",
     )
@@ -927,11 +929,7 @@ async fn pull_request_previews() {
     kubeify_server::github::report::housekeeping(c.s.state())
         .await
         .unwrap();
-    assert!(
-        env_by_slug(api, &c.project, "pr-8-production")
-            .await
-            .is_none()
-    );
+    assert!(env_by_slug(api, &c.project, &pslug(8)).await.is_none());
     let previews = expect(
         &api.get(&format!("/api/v1/environments/{}/github/previews", c.env))
             .await,
@@ -950,7 +948,7 @@ async fn pull_request_previews() {
         .send("pull_request", &pr_payload("reopened", 7, SHA2, 501, false))
         .await;
     processed(api, app, &d).await;
-    let penv = env_by_slug(api, &c.project, "pr-7-production")
+    let penv = env_by_slug(api, &c.project, &pslug(7))
         .await
         .expect("reopened");
     expect(
@@ -1067,4 +1065,532 @@ async fn import_and_installation_sync() {
         .await;
     assert_eq!(code, 202);
     assert_eq!(mock.seen.lock().unwrap().bad_auth, 0);
+}
+
+/// Waits until no deployment of the resource is in flight (builds fail
+/// here: no build server is online).
+async fn settled(db: &TestDatabase, resource: &str) {
+    let rid = Uuid::parse_str(resource).unwrap();
+    wait_for("deployments to end", Duration::from_secs(60), || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM deployments WHERE resource_id = $1
+              AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+        )
+        .bind(rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        n == 0
+    })
+    .await;
+}
+
+/// A push of an already deployed commit (force-push back) deploys again;
+/// a signed body replayed under a new delivery ID, an event older than 90
+/// days and an oversized body are refused; bodies above `server.body_limit`
+/// up to 25 MB are accepted; statuses use repository-scoped tokens; while
+/// a deployment runs only the latest event of a branch waits, and an older
+/// one arriving late never deploys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn pushes_replays_and_waiting_deploys() {
+    use kubeify_server::github::trigger::{self, Event, Started};
+    let c = setup().await;
+    let (api, hook, app) = (&c.api, &c.hook, &c.app);
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    for sha in [SHA1, SHA2, SHA1] {
+        let (_, _, d) = hook.send("push", &push_payload("main", sha, "x")).await;
+        let (st, res) = processed(api, app, &d).await;
+        assert_eq!(st, "processed", "{res}");
+        settled(&c.db, &rid).await;
+    }
+    let commits: Vec<Value> = deployments(&c.db, &rid)
+        .await
+        .into_iter()
+        .map(|(_, cfg)| cfg["commit"].clone())
+        .collect();
+    assert_eq!(commits, vec![json!(SHA1), json!(SHA2), json!(SHA1)]);
+    // The origin carries the app's web URL (GitHub Enterprise aware).
+    let (_, cfg) = deployments(&c.db, &rid).await.pop().unwrap();
+    assert_eq!(cfg["origin"]["web_url"], "https://git.test");
+    let d: Uuid = sqlx::query_scalar(
+        "SELECT id FROM deployments WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&rid).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    let view = expect(&api.get(&format!("/api/v1/deployments/{d}")).await, 200);
+    assert_eq!(view["deployment"]["origin"]["kind"], "push", "{view}");
+
+    // Replays: the same signed body under another delivery ID.
+    let body = serde_json::to_vec(&push_payload("main", SHA3, "replayed")).unwrap();
+    let sig = sign(WEBHOOK_SECRET.as_bytes(), &body);
+    let (s, _) = hook
+        .send_raw("push", "first-delivery", &body, Some(&sig))
+        .await;
+    assert_eq!(s, 202);
+    let (s, v) = hook
+        .send_raw("push", "second-delivery", &body, Some(&sig))
+        .await;
+    assert_eq!((s, v["result"].as_str()), (200, Some("duplicate")), "{v}");
+    processed(api, app, "first-delivery").await;
+    settled(&c.db, &rid).await;
+    // Events GitHub dates older than 90 days are not fresh deliveries.
+    let mut old = push_payload("main", SHA3, "old");
+    old["repository"]["pushed_at"] =
+        json!(time::OffsetDateTime::now_utc().unix_timestamp() - 100 * 86_400);
+    let (s, v, _) = hook.send("push", &old).await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["errors"][0]["code"], "delivery_stale");
+    // Bodies: above the router's 2 MiB but within 25 MB are read; above
+    // 25 MB is 413.
+    let mut big = push_payload("feature", SHA3, "big");
+    big["padding"] = json!("x".repeat(3 * 1024 * 1024));
+    let (s, v, _) = hook.send("push", &big).await;
+    assert_eq!(s, 202, "{v}");
+    let huge = vec![b' '; 26 * 1024 * 1024];
+    let (s, _) = hook
+        .send_raw(
+            "push",
+            "huge",
+            &huge,
+            Some(&sign(WEBHOOK_SECRET.as_bytes(), &huge)),
+        )
+        .await;
+    assert_eq!(s, 413);
+
+    // Commit statuses are posted with tokens for that one repository.
+    let mock = c.mock.clone();
+    wait_for("statuses", Duration::from_secs(60), || async {
+        !mock.seen.lock().unwrap().statuses.is_empty()
+    })
+    .await;
+    {
+        let seen = c.mock.seen.lock().unwrap();
+        assert!(
+            seen.token_requests
+                .iter()
+                .any(|t| t["repositories"] == json!(["api"])
+                    && t["permissions"] == json!({"statuses": "write"})),
+            "{:?}",
+            seen.token_requests
+        );
+    }
+    let statuses = expect(
+        &api.get(&format!("/api/v1/deployments/{d}/commit-statuses"))
+            .await,
+        200,
+    );
+    assert_eq!(statuses["items"][0]["sha"], SHA1, "{statuses}");
+    assert_eq!(
+        statuses["items"][0]["commit_url"],
+        format!("https://git.test/acme/api/commit/{SHA1}")
+    );
+
+    // Waiting deploys: an image resource whose deployment never ends here
+    // (its agent does not run).
+    let busy = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            json!({"name": "busy", "kind": "app", "placement": {"server_id": c.server_id},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"}}}),
+        )
+        .await,
+        201,
+    );
+    let bid = busy["id"].as_str().unwrap().to_owned();
+    expect(
+        &api.post(&format!("/api/v1/resources/{bid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let resource = kubeify_core::ResourceId::from_uuid(Uuid::parse_str(&bid).unwrap());
+    let installation = Uuid::parse_str(&c.installation).unwrap();
+    let origin = |sha: &str| kubeify_core::deploy::DeployOrigin {
+        kind: kubeify_core::deploy::OriginKind::Push,
+        provider: "github".into(),
+        repository: "acme/api".into(),
+        repository_id: Some(501),
+        branch: "main".into(),
+        commit: sha.into(),
+        ..kubeify_core::deploy::DeployOrigin::default()
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let ev = |id: &str, secs: i64| Event {
+        delivery_id: id.into(),
+        received_at: now - time::Duration::seconds(secs),
+    };
+    let st = c.s.state();
+    assert_eq!(
+        trigger::deploy(st, resource, installation, origin(SHA1), &ev("w1", 10))
+            .await
+            .unwrap(),
+        Started::Waiting
+    );
+    assert_eq!(
+        trigger::deploy(st, resource, installation, origin(SHA2), &ev("w2", 5))
+            .await
+            .unwrap(),
+        Started::Waiting
+    );
+    // Delivered late, but older than the waiting one: never deploys.
+    assert_eq!(
+        trigger::deploy(st, resource, installation, origin(SHA3), &ev("w3", 20))
+            .await
+            .unwrap(),
+        Started::Superseded
+    );
+    let (commit, state): (String, String) = sqlx::query_as(
+        "SELECT origin->>'commit', state FROM github_pending_deploys WHERE resource_id = $1",
+    )
+    .bind(Uuid::parse_str(&bid).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!((commit.as_str(), state.as_str()), (SHA2, "pending"));
+    let jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'github.deploy_later' AND payload->>'resource_id' = $1",
+    )
+    .bind(&bid)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 1, "one waiting job per branch");
+    // The running deployment ends: the latest event deploys, once.
+    sqlx::query(
+        "UPDATE deployments SET state = 'failed', finished_at = now()
+          WHERE resource_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+    )
+    .bind(Uuid::parse_str(&bid).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let db = &c.db;
+    wait_for("the waiting deploy", Duration::from_secs(90), || async {
+        deployments(db, &bid)
+            .await
+            .iter()
+            .any(|(_, cfg)| cfg["commit"] == SHA2)
+    })
+    .await;
+    let commits: Vec<Value> = deployments(&c.db, &bid)
+        .await
+        .into_iter()
+        .map(|(_, cfg)| cfg["commit"].clone())
+        .collect();
+    assert_eq!(commits, vec![Value::Null, json!(SHA2)], "{commits:?}");
+    wait_for("the waiting row done", Duration::from_secs(30), || async {
+        let s: String =
+            sqlx::query_scalar("SELECT state FROM github_pending_deploys WHERE resource_id = $1")
+                .bind(Uuid::parse_str(&bid).unwrap())
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        s == "done"
+    })
+    .await;
+}
+
+/// Previews respect quotas (skipped, with the reason in the comment), are
+/// removed on close straight from their rows (even with previews turned
+/// off), with their installation or app, with their template, and by the
+/// leader's sweep when nothing tracks them any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn previews_follow_quotas_and_their_owners() {
+    let c = setup().await;
+    let (api, hook, app) = (&c.api, &c.hook, &c.app);
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    let settings = format!("/api/v1/environments/{}/github/preview-settings", c.env);
+    expect(
+        &api.put(&settings, json!({"enabled": true, "max_previews": 10}))
+            .await,
+        200,
+    );
+    let open = |n: i64| async move {
+        let (_, _, d) = hook
+            .send("pull_request", &pr_payload("opened", n, SHA1, 501, false))
+            .await;
+        processed(api, app, &d).await
+    };
+    let project = c.project.as_str();
+    let live = |n: i64| async move { env_by_slug(api, project, &pslug(n)).await.is_some() };
+
+    // A project quota the copy would exceed: the preview is skipped.
+    let quota = format!("/api/v1/projects/{}/quota", c.project);
+    expect(&api.put(&quota, json!({"max_resources": 1})).await, 200);
+    let (st, res) = open(20).await;
+    assert_eq!(st, "processed");
+    assert!(res.contains("quotas"), "{res}");
+    assert!(!live(20).await);
+    let previews = expect(
+        &api.get(&format!("/api/v1/environments/{}/github/previews", c.env))
+            .await,
+        200,
+    );
+    let p20 = previews["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pull_request"] == 20)
+        .unwrap()
+        .clone();
+    assert_eq!(p20["state"], "skipped");
+    assert_eq!(p20["pull_request_url"], "https://git.test/acme/api/pull/20");
+    expect(&api.put(&quota, json!({})).await, 200);
+
+    // Closed while previews are off: still removed.
+    open(21).await;
+    assert!(live(21).await);
+    expect(&api.put(&settings, json!({"enabled": false})).await, 200);
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("closed", 21, SHA1, 501, false))
+        .await;
+    let (_, res) = processed(api, app, &d).await;
+    assert!(res.contains("removed"), "{res}");
+    assert!(!live(21).await);
+    expect(&api.put(&settings, json!({"enabled": true})).await, 200);
+
+    // Nothing tracks it any more: the sweep removes it.
+    open(22).await;
+    assert!(live(22).await);
+    sqlx::query("DELETE FROM github_previews WHERE pull_request = 22")
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    kubeify_server::github::report::housekeeping(c.s.state())
+        .await
+        .unwrap();
+    assert!(!live(22).await);
+
+    // Uninstalled on GitHub: its previews go first.
+    open(23).await;
+    assert!(live(23).await);
+    let mut uninstall = installation_payload();
+    uninstall["action"] = json!("deleted");
+    let (_, _, d) = hook.send("installation", &uninstall).await;
+    let (_, res) = processed(api, app, &d).await;
+    assert!(res.contains("1 preview(s) removed"), "{res}");
+    assert!(!live(23).await);
+
+    // Installed again; the app removed from Kubeify: previews go first.
+    let (_, _, d) = hook.send("installation", &installation_payload()).await;
+    processed(api, app, &d).await;
+    let insts = expect(
+        &api.get(&format!("/api/v1/orgs/{}/github/installations", c.org))
+            .await,
+        200,
+    );
+    let inst = insts["items"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(insts["items"][0]["repository_count"], 1, "{insts}");
+    assert_eq!(insts["items"][0]["account_url"], "https://git.test/acme");
+    // The template's resource points at the old installation: a second
+    // template environment builds from the new one.
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/projects/{}/environments", c.project),
+            json!({"name": "Staging", "slug": "staging"}),
+        )
+        .await,
+        201,
+    );
+    let staging = p["id"].as_str().unwrap().to_owned();
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{staging}/resources"),
+            github_app_body("web", &inst, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    expect(
+        &api.put(
+            &format!("/api/v1/environments/{staging}/github/preview-settings"),
+            json!({"enabled": true}),
+        )
+        .await,
+        200,
+    );
+    let staged = |n: i64| async move {
+        env_by_slug(
+            api,
+            project,
+            &kubeify_server::github::preview::preview_slug(n, "staging", 501),
+        )
+        .await
+        .is_some()
+    };
+    open(24).await;
+    assert!(staged(24).await);
+    // The template environment deleted: its previews go with it.
+    expect(
+        &api.delete(
+            &format!("/api/v1/environments/{staging}"),
+            Some(json!({"confirm": "staging"})),
+        )
+        .await,
+        200,
+    );
+    assert!(!staged(24).await);
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{staging}/restore"),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    open(25).await;
+    assert!(staged(25).await);
+    expect(
+        &api.delete(
+            &format!("/api/v1/github/apps/{app}"),
+            Some(json!({"confirm": "kubeify-acme"})),
+        )
+        .await,
+        204,
+    );
+    assert!(!staged(25).await);
+}
+
+/// The env of a resource's latest deployment (sealed bundle opened).
+async fn deployed_env(c: &Ctx, resource: &str) -> std::collections::BTreeMap<String, String> {
+    let (org, ct): (Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT org_id, secrets_ciphertext FROM deployments WHERE resource_id = $1
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(resource).unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    kubeify_server::deploy::snapshot::open_bundle(
+        &c.s.state().keyring,
+        kubeify_core::OrgId::from_uuid(org),
+        kubeify_core::ResourceId::from_uuid(Uuid::parse_str(resource).unwrap()),
+        &ct,
+    )
+    .await
+    .unwrap()
+    .env
+    .clone()
+}
+
+/// Inside a preview environment, `${{ RESOURCE.NAME }}` references to its
+/// own (copied) resources resolve although the copies have no author and
+/// the event no person; a fork's preview still gets no secret values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_references_resolve_within_the_preview() {
+    let c = setup().await;
+    let (api, hook, app) = (&c.api, &c.hook, &c.app);
+    let web = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    let web_id = web["id"].as_str().unwrap();
+    for (name, value, secret) in [("API_KEY", "s3cret-value", true), ("PORT", "8080", false)] {
+        expect(
+            &api.post(
+                &format!("/api/v1/resources/{web_id}/variables"),
+                json!({"name": name, "value": value, "secret": secret}),
+            )
+            .await,
+            201,
+        );
+    }
+    let worker = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            json!({"name": "worker", "kind": "app", "placement": {"server_id": c.server_id},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"}}}),
+        )
+        .await,
+        201,
+    );
+    let worker_id = worker["id"].as_str().unwrap();
+    for (name, value) in [
+        ("WEB_PORT", "${{ web.PORT }}"),
+        ("WEB_KEY", "${{ web.API_KEY }}"),
+    ] {
+        expect(
+            &api.post(
+                &format!("/api/v1/resources/{worker_id}/variables"),
+                json!({"name": name, "value": value}),
+            )
+            .await,
+            201,
+        );
+    }
+    expect(
+        &api.put(
+            &format!("/api/v1/environments/{}/github/preview-settings", c.env),
+            json!({"enabled": true, "include_secrets": true, "fork_previews": true}),
+        )
+        .await,
+        200,
+    );
+    let worker_in = |n: i64| {
+        let (api, project) = (api, c.project.clone());
+        async move {
+            let env = env_by_slug(api, &project, &pslug(n))
+                .await
+                .expect("preview");
+            let l = expect(
+                &api.get(&format!(
+                    "/api/v1/environments/{}/resources",
+                    env["id"].as_str().unwrap()
+                ))
+                .await,
+                200,
+            );
+            l["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["slug"] == "worker")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    // Same repository: the copy deploys with the references resolved.
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("opened", 31, SHA1, 501, false))
+        .await;
+    let (_, res) = processed(api, app, &d).await;
+    assert!(!res.contains("worker:"), "worker refused: {res}");
+    let w = worker_in(31).await;
+    let env = deployed_env(&c, &w).await;
+    assert_eq!(env["WEB_PORT"], "8080");
+    assert_eq!(env["WEB_KEY"], "s3cret-value");
+    // A fork: deploys too, but the secret it references was never copied.
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("opened", 32, SHA2, 999, false))
+        .await;
+    let (_, res) = processed(api, app, &d).await;
+    assert!(!res.contains("worker:"), "worker refused: {res}");
+    let w = worker_in(32).await;
+    let env = deployed_env(&c, &w).await;
+    assert_eq!(env["WEB_PORT"], "8080");
+    assert_eq!(env["WEB_KEY"], "");
 }

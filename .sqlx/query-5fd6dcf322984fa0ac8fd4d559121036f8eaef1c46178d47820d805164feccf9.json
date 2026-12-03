@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT key_authorization FROM acme_http_challenges WHERE token = $1 AND expires_at > now()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key_authorization",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_http_challenges",
+            "name": "key_authorization"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5fd6dcf322984fa0ac8fd4d559121036f8eaef1c46178d47820d805164feccf9"
+}

@@ -1,0 +1,143 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_pending_deploys (resource_id, key, generation, org_id,\n               installation_ref, delivery_id, received_at, origin)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT (resource_id, key) DO UPDATE SET\n               generation = CASE WHEN github_pending_deploys.state = 'done'\n                                 THEN EXCLUDED.generation ELSE github_pending_deploys.generation END,\n               version = github_pending_deploys.version + 1,\n               installation_ref = EXCLUDED.installation_ref,\n               delivery_id = EXCLUDED.delivery_id,\n               received_at = EXCLUDED.received_at,\n               origin = EXCLUDED.origin,\n               state = 'pending',\n               updated_at = now()\n           WHERE github_pending_deploys.received_at < EXCLUDED.received_at\n              OR github_pending_deploys.delivery_id = EXCLUDED.delivery_id\n           RETURNING resource_id AS \"resource_id: ResourceId\", key, generation, version,\n                     org_id AS \"org_id: OrgId\", installation_ref, delivery_id, received_at,\n                     origin, state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "installation_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "delivery_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "delivery_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "received_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "received_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "origin",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "origin"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_pending_deploys",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b04fba8173025004e7e42b4a5116b3cdda2f72f293c39b61ba8f9696e1a745f9"
+}

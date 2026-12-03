@@ -66,6 +66,12 @@ pub async fn start_with_key(
         ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
         ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),
         ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1h"),
+        // Never a real CA from tests: certificate orders fail fast against a
+        // closed local port unless a test points them at Pebble.
+        (
+            "KUBEIFY_CERTS_ACME_DIRECTORY_URL",
+            "https://127.0.0.1:9/directory",
+        ),
     ]
     .iter()
     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

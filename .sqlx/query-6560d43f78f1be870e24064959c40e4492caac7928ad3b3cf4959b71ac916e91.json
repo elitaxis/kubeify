@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cert_distributions SET last_attempt_at = now(), last_error = $3\n           WHERE server_id = $1 AND target = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6560d43f78f1be870e24064959c40e4492caac7928ad3b3cf4959b71ac916e91"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET images_retired_at = now()\n           WHERE id = ANY($1) AND images_retired_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a4f5d7fe70b9c81a188c30560956112a1e4876cc8c1efb38024d21f996d3cfea"
+}

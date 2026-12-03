@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT panel_domain, bootstrap_disabled, preview_base_domain, sslip_enabled,\n                  sslip_suffix\n           FROM routing_settings WHERE singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "panel_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "panel_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "bootstrap_disabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "bootstrap_disabled"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "preview_base_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "preview_base_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sslip_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "sslip_enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sslip_suffix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "sslip_suffix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "622148d9df17fb70aaf81c8b6482cd65dbe83960415ad1deb927b2ff9621605f"
+}

@@ -153,6 +153,12 @@ pub struct InstallState {
     /// asked yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firewall: Option<bool>,
+    /// The firewall change is applied but not confirmed (`--yes` without
+    /// proof that SSH stays open): it reverts on its own unless
+    /// `kubeify-agent firewall confirm` runs, so the next run checks (and
+    /// re-offers) it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firewall_pending: bool,
     /// Prerequisites the installer installed (never removed by uninstall).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerequisites_installed: Vec<String>,
@@ -237,6 +243,7 @@ mod tests {
             tailscale_login_server: None,
             mesh_port: None,
             firewall: None,
+            firewall_pending: false,
             prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,
             updated_at: now,

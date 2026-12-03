@@ -242,7 +242,9 @@ impl NetworkDown {
 }
 
 /// Runs `kubeify-agent network down --json`, reading its report whatever
-/// the exit code (agents from before `--json` fall back to the text form).
+/// the exit code. The teardown runs once: only an agent from before
+/// `--json` (which rejects the flag and does nothing) is asked again in the
+/// text form; any other output is read as text.
 pub fn network_down(layout: &AgentLayout) -> Result<NetworkDown> {
     let run = |args: &[&str]| {
         Command::new(&layout.binary)
@@ -260,27 +262,44 @@ pub fn network_down(layout: &AgentLayout) -> Result<NetworkDown> {
     if let Some(d) = NetworkDown::parse_json(&String::from_utf8_lossy(&out.stdout)) {
         return Ok(d);
     }
-    let out = run(&["network", "down"])?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut d = NetworkDown::default();
-    for l in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if l.starts_with("firewall restored") {
-            d.firewall_restored = true;
-        } else if !l.starts_with("firewall:") {
-            d.mesh_actions.push(l.to_owned());
+    let out = if rejects_json_flag(&out) {
+        run(&["network", "down"])?
+    } else {
+        out
+    };
+    Ok(NetworkDown::parse_text(&out))
+}
+
+/// The agent refused `--json` as a usage error (exit 2, before doing
+/// anything).
+fn rejects_json_flag(out: &std::process::Output) -> bool {
+    out.status.code() == Some(2) && String::from_utf8_lossy(&out.stderr).contains("--json")
+}
+
+impl NetworkDown {
+    /// Reads the text form of `network down`.
+    fn parse_text(out: &std::process::Output) -> Self {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut d = NetworkDown::default();
+        for l in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if l.starts_with("firewall restored") {
+                d.firewall_restored = true;
+            } else if !l.starts_with("firewall:") {
+                d.mesh_actions.push(l.to_owned());
+            }
         }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            d.mesh_error = Some(
+                err.lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("failed")
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        d
     }
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        d.mesh_error = Some(
-            err.lines()
-                .rfind(|l| !l.trim().is_empty())
-                .unwrap_or("failed")
-                .trim()
-                .to_owned(),
-        );
-    }
-    Ok(d)
 }
 
 /// The server ID of an enrolled agent (`status.json`, else `agent.toml`).
@@ -715,6 +734,67 @@ mod tests {
         };
         assert!(d.firewall_restored, "{d:?}");
         assert_eq!(d.mesh_error.as_deref(), Some("wg busy"));
+    }
+
+    /// Text output (not JSON) is read once: `network down` is not run a
+    /// second time unless the agent rejected `--json`.
+    #[test]
+    fn network_down_runs_once_unless_json_is_unknown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("runs");
+        let layout = |script: &str| {
+            let bin = dir.path().join(format!("agent-{}", script.len()));
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            AgentLayout {
+                binary: bin,
+                unit: dir.path().join("u"),
+                config_dir: dir.path().join("etc"),
+                state_dir: dir.path().join("var"),
+                systemd: false,
+            }
+        };
+        let run = |l: &AgentLayout| {
+            let mut tries = 0;
+            loop {
+                match network_down(l) {
+                    Ok(d) => break d,
+                    Err(_) if tries < 50 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let runs = || {
+            std::fs::read_to_string(&count)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // A current agent that printed text (e.g. a crash before the JSON).
+        let l = layout(&format!(
+            "#!/bin/sh\necho run >> '{}'\necho 'removed the kubeify0 interface'\necho 'firewall restored to its state before Kubeify'\nexit 1\n",
+            count.display()
+        ));
+        let d = run(&l);
+        assert_eq!(runs(), 1);
+        assert!(d.firewall_restored);
+        assert_eq!(
+            d.mesh_actions,
+            vec!["removed the kubeify0 interface".to_owned()]
+        );
+        // An agent from before `--json`: usage error, then the text form.
+        std::fs::remove_file(&count).unwrap();
+        let l = layout(&format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --json ] && {{ echo \"error: unexpected argument '--json' found\" >&2; exit 2; }}; done\necho run >> '{}'\necho 'firewall restored to its state before Kubeify'\n",
+            count.display()
+        ));
+        let d = run(&l);
+        assert_eq!(runs(), 1);
+        assert!(d.firewall_restored && d.mesh_error.is_none(), "{d:?}");
     }
 
     /// An assigned address with a mesh error is not a live mesh.

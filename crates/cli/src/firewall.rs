@@ -17,10 +17,15 @@
 //! ufw must deny incoming traffic by default for the policy to hold; when
 //! it does not, the admin is asked whether Kubeify may set it (`--yes`
 //! agrees; restored on uninstall).
+//!
+//! What [`offer`] returns is read back from the agent afterwards
+//! (`kubeify-agent firewall status --json`), not assumed: `kubeify install`
+//! records it, and a re-run re-offers a firewall that was reverted or is
+//! still unconfirmed.
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, AgentLayout};
 use crate::error::{Error, Result};
@@ -46,6 +51,62 @@ async fn agent_cmd(al: &AgentLayout, args: Vec<String>) -> Result<String> {
     })
     .await
     .map_err(|e| Error::Invalid(format!("agent task failed: {e}")))?
+}
+
+/// What this host's agent reports about the firewall (`kubeify-agent
+/// firewall status --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveFirewall {
+    /// Kubeify manages it (also while an apply is unconfirmed).
+    #[serde(default)]
+    pub managed: bool,
+    /// `nftables`, `ufw`, `firewalld` (empty: nothing applied).
+    #[serde(default)]
+    pub backend: String,
+    /// The live rules differ from the applied ones.
+    #[serde(default)]
+    pub drift: bool,
+    /// An apply is not confirmed yet: it reverts at `pending_deadline`
+    /// unless `kubeify-agent firewall confirm` runs.
+    #[serde(default)]
+    pub pending: bool,
+    /// When the unconfirmed apply reverts (unix seconds).
+    #[serde(default)]
+    pub pending_deadline: Option<i64>,
+    /// Why the last apply failed.
+    #[serde(default)]
+    pub error: String,
+}
+
+impl LiveFirewall {
+    /// Parses `firewall status --json` output.
+    #[must_use]
+    pub fn parse(out: &str) -> Option<Self> {
+        serde_json::from_str(out.trim()).ok()
+    }
+
+    /// Asks this host's agent (`None`: it cannot be asked).
+    #[must_use]
+    pub fn read(al: &AgentLayout) -> Option<Self> {
+        agent::run_agent(al, &["firewall", "status", "--json"])
+            .ok()
+            .and_then(|o| Self::parse(&o))
+    }
+
+    /// Managed and confirmed.
+    #[must_use]
+    pub const fn in_force(&self) -> bool {
+        self.managed && !self.pending
+    }
+}
+
+/// The firewall's state after [`offer`], as the agent reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Kubeify manages it.
+    pub managed: bool,
+    /// The apply is not confirmed yet (it reverts on its own).
+    pub pending: bool,
 }
 
 /// `kubeify-agent firewall plan --json`.
@@ -92,31 +153,80 @@ fn unattended(plan: &PlanView) -> Unattended {
     }
 }
 
-/// Offers the firewall; returns whether Kubeify now manages it.
-/// `previous`: the earlier answer (`Some(true)`: already managed — kept
-/// without asking again when nothing drifted).
+async fn read_live(al: &AgentLayout) -> Option<LiveFirewall> {
+    agent_cmd(
+        al,
+        vec!["firewall".into(), "status".into(), "--json".into()],
+    )
+    .await
+    .ok()
+    .and_then(|o| LiveFirewall::parse(&o))
+}
+
+/// What to record after [`offer`]: what the agent reports, else (it cannot
+/// be asked) what the installer did, marked unconfirmed so the next run
+/// checks again.
+fn settled(live: Option<&LiveFirewall>, assumed: Outcome) -> Outcome {
+    match live {
+        Some(l) => Outcome {
+            managed: l.managed,
+            pending: l.pending,
+        },
+        None => Outcome {
+            pending: assumed.managed,
+            ..assumed
+        },
+    }
+}
+
+/// Offers the firewall; returns its state as the agent reports it
+/// afterwards. `previous`: the earlier answer (`Some(true)`: already
+/// managed — kept without asking again when it is confirmed and nothing
+/// drifted).
 pub async fn offer(
     al: &AgentLayout,
     public_tcp: &[u16],
     answer: Answer,
     previous: Option<bool>,
-) -> Result<bool> {
+) -> Result<Outcome> {
+    let assumed = offer_inner(al, public_tcp, answer, previous).await?;
+    let live = read_live(al).await;
+    let out = settled(live.as_ref(), assumed);
+    if live.is_none() {
+        ui::warn(
+            "cannot read the host firewall state back from the agent (kubeify-agent firewall \
+             status); the next `kubeify install` checks it again",
+        );
+    } else if assumed.managed && !out.managed {
+        ui::warn(
+            "the agent reports that Kubeify does NOT manage the host firewall (the change was \
+             reverted); re-run `kubeify install` to be asked again",
+        );
+    }
+    Ok(out)
+}
+
+async fn offer_inner(
+    al: &AgentLayout,
+    public_tcp: &[u16],
+    answer: Answer,
+    previous: Option<bool>,
+) -> Result<Outcome> {
+    let not_changed = Outcome::default();
     let ports = ports_arg(public_tcp);
     if previous == Some(true)
-        && let Ok(out) = agent_cmd(
-            al,
-            vec!["firewall".into(), "status".into(), "--json".into()],
-        )
-        .await
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
-        && v["managed"] == true
-        && v["drift"] == false
+        && let Some(l) = read_live(al).await
+        && l.in_force()
+        && !l.drift
     {
         ui::detail(&format!(
             "host firewall: managed by Kubeify ({}), no drift",
-            v["backend"].as_str().unwrap_or("")
+            l.backend
         ));
-        return Ok(true);
+        return Ok(Outcome {
+            managed: true,
+            pending: false,
+        });
     }
     let plan = match agent_cmd(
         al,
@@ -142,7 +252,7 @@ pub async fn offer(
                      dnf install nftables), then re-run to be asked again",
                 );
             }
-            return Ok(false);
+            return Ok(not_changed);
         }
     };
     // Never apply a rule set that would cut off the public ports.
@@ -175,7 +285,7 @@ pub async fn offer(
                 "host firewall: not changed (ufw must deny incoming traffic by default; run \
                  `ufw default deny incoming` yourself or re-run to be asked again)",
             );
-            return Ok(false);
+            return Ok(not_changed);
         }
         extra.push("--ufw-default-deny".into());
     }
@@ -185,7 +295,7 @@ pub async fn offer(
     );
     if !prompt::confirm(answer, &question)? {
         ui::detail("host firewall: not changed (re-run to be asked again)");
-        return Ok(false);
+        return Ok(not_changed);
     }
     let mut argv = vec![
         "firewall".into(),
@@ -231,7 +341,10 @@ pub async fn offer(
                      then run:  kubeify-agent firewall confirm",
                     ports_arg(&plan.ssh_ports)
                 ));
-                return Ok(true);
+                return Ok(Outcome {
+                    managed: true,
+                    pending: true,
+                });
             }
         },
         Answer::Interactive => prompt::confirm(
@@ -247,11 +360,14 @@ pub async fn offer(
         )
         .await?;
         ui::warn("the firewall change was reverted; the previous rules are back");
-        return Ok(false);
+        return Ok(not_changed);
     }
     agent_cmd(al, vec!["firewall".into(), "confirm".into()]).await?;
     ui::detail("host firewall applied and confirmed (`kubeify-agent firewall status` shows it)");
-    Ok(true)
+    Ok(Outcome {
+        managed: true,
+        pending: false,
+    })
 }
 
 /// Whether a printed rule set allows TCP `port` (nft `tcp dport { ... }`,
@@ -329,6 +445,47 @@ mod tests {
             ..p
         };
         assert_eq!(nft.ufw_allows_by_default(), None);
+    }
+
+    /// N3: the recorded state is what the agent reports after the offer;
+    /// when it cannot be asked, an apply counts as unconfirmed (re-checked
+    /// by the next run).
+    #[test]
+    fn the_recorded_state_is_read_back() {
+        let confirmed = Outcome {
+            managed: true,
+            pending: false,
+        };
+        let live = LiveFirewall::parse(
+            r#"{"managed":true,"backend":"nftables","applied_at":1,"drift":false,
+                "drift_detail":"","ruleset":"","error":"","pending":true,
+                "pending_deadline":1700000000}"#,
+        )
+        .unwrap();
+        assert!(!live.in_force());
+        assert_eq!(live.pending_deadline, Some(1_700_000_000));
+        assert_eq!(
+            settled(Some(&live), confirmed),
+            Outcome {
+                managed: true,
+                pending: true
+            }
+        );
+        // Reverted meanwhile (the timer fired): not managed.
+        let reverted = LiveFirewall::parse(r#"{"managed":false,"drift":false}"#).unwrap();
+        assert_eq!(settled(Some(&reverted), confirmed), Outcome::default());
+        // An agent from before `pending` was reported.
+        let old = LiveFirewall::parse(r#"{"managed":true,"backend":"ufw","drift":false}"#).unwrap();
+        assert!(old.in_force());
+        assert_eq!(
+            settled(None, confirmed),
+            Outcome {
+                managed: true,
+                pending: true
+            }
+        );
+        assert_eq!(settled(None, Outcome::default()), Outcome::default());
+        assert!(LiveFirewall::parse("managed: true").is_none());
     }
 
     #[test]

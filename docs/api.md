@@ -480,9 +480,9 @@ All need `instance:servers`; changes are audited.
 
 | Route | Purpose |
 |---|---|
-| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (the agent control endpoint is routed on the public entrypoints: the route `kubeify install` last put in place and reported — `control_route` `public`/`mesh` with `control_route_reported_at`; the installer keeps the public route until it verified this host's agent connected through the mesh endpoint and restores it on any failure. Never reported (older installs, dev): no control-plane host's agent has reported its mesh working — an allocated address alone does not count. `false` while the mesh is down means the mesh-only route is unreachable: re-run `kubeify install`. A bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
+| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (the agent control endpoint is routed on the public entrypoints: the route `kubeify install` last put in place and reported — `control_route` `public`/`mesh` with `control_route_reported_at`; the installer keeps the public route until it verified this host's agent connected through the mesh endpoint and restores it on any failure. Never reported (older installs, dev): no control-plane host's agent has reported its mesh working — an allocated address alone does not count. `false` while the mesh is down means the mesh-only route is unreachable: re-run `kubeify install`. A bootstrap fallback, see `decisions.md`), `control_route_healthy` / `control_route_problem` (`false` with a reason when the route is `mesh` but no control-plane host's latest mesh report shows its mesh working, or that report is older than five metrics intervals — at least 5 minutes; `true` otherwise. `control_route` is instance-wide: with several control-plane instances it is the route `kubeify install` last reported on any of them), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
 | `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
-| `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public` and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
+| `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public`, `control_route_healthy` / `control_route_problem` (as in `GET /mesh`) and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
 | `POST /servers/{id}/mesh/rotate` | `202`. WireGuard: rotate the server's key at the next leader tick (staged, no dropped tunnels). Tailscale: no key is rotated (Tailscale manages node keys); the node's recorded tailnet address is released so it may report a new one, and for an hour it may receive the stored auth key again (e.g. to re-join after a logout). `409` for a server outside the mesh. Audited as `server.mesh_rotate`. |
 | `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`, `error`; `last_error` (why the last apply failed — the agent kept the previous rules and retries every 30 s; `null` when fine); `control_endpoint_public`; `reported_at`. Reported every five metrics intervals. |
 
@@ -814,19 +814,20 @@ container table, server Workloads and Terminal tabs).
 
 | Route | Who | Notes |
 |---|---|---|
-| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery`, `200 {"result":"pong"}` for `ping`; `429` past 600/min per app |
+| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery` or a signed body seen before (90 days), `200 {"result":"pong"}` for `ping`; `422 delivery_stale` for a `push`/`pull_request` older than 90 days; bodies up to 25 MB (`413` beyond); `429` past 600/min per client address or per app; `503` while too many deliveries are being read |
 | `GET /orgs/{org_id}/github/apps` · `GET /github/apps/{id}` | members | `state` `pending`/`active`, `webhook_url`, `install_url`; never credentials |
 | `POST /orgs/{org_id}/github/apps/manifest` | `provider:manage` | `{name?, organization?, web_url?, api_url?}` → `201 {app, post_url, manifest, state, expires_at}`; `409` without `server.public_base_url` |
 | `POST /github/apps/manifest/complete` | `provider:manage` | `{state, code}` from the redirect → the active app; `404` unknown/expired/used state; `503` GitHub refused the code |
 | `POST /orgs/{org_id}/github/apps` | `provider:manage` | import an existing app `{app_id, private_key, webhook_secret, web_url?, api_url?}` (checked with `GET /app`) |
 | `PUT /github/apps/{id}/credentials` | `provider:manage` | `{private_key?, webhook_secret?}` (write-only) |
-| `DELETE /github/apps/{id}` | `provider:manage` | `{"confirm": "<slug>"}` (`204`) |
-| `GET /orgs/{org_id}/github/installations` | members | installation `id` is what resource sources use |
+| `DELETE /github/apps/{id}` | `provider:manage` | `{"confirm": "<slug>"}` (`204`); its active previews are torn down first |
+| `GET /orgs/{org_id}/github/installations` | members | installation `id` is what resource sources use; `repository_count`, `account_url` (on the app's GitHub host) |
 | `POST /github/apps/{id}/installations/sync` | `provider:manage` | re-list installations and repositories from GitHub |
 | `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub |
 | `GET /github/apps/{id}/deliveries[?before=&limit=]` · `GET /github/deliveries/{id}` · `POST /github/deliveries/{id}/redeliver` | `provider:manage` | state `queued`/`processed`/`ignored`/`failed` with a `result` line; the single-delivery read includes `payload`; redeliver → `202` |
-| `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `environment:update` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment |
-| `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note`, `environment_id` |
+| `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment |
+| `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note` (why a preview was skipped, e.g. quotas), `environment_id`, `pull_request_url` (on the app's GitHub host) |
+| `GET /deployments/{id}/commit-statuses` | `resource:read` | the commit statuses Kubeify reports for the deployment: `state`, `description`, `reported_state`/`reported_at` (what GitHub last accepted), `last_error`, `commit_url` |
 
 Resource sources: `spec.source` `dockerfile` (or `compose`) with
 `"repository": {"type": "github", "installation_id": "<installation id>",
@@ -836,7 +837,10 @@ Resource sources: `spec.source` `dockerfile` (or `compose`) with
 `github_repository_not_found`, `github_repository_invalid`,
 `github_clone_url_invalid`. Deploys triggered by GitHub appear in the
 deployment history with `requested_label` `github:<login>`; their
-snapshot carries `origin` (see `DeployOrigin`) and `commit`.
+snapshot carries `origin` (see `DeployOrigin`, with `web_url`: `github.com`
+or the GitHub Enterprise Server) and `commit`, and deployments (list and
+detail) carry `origin`. Preview environments are named
+`pr-<number>-<repository hash>-<template>`.
 
 ### GitHub screens (Phase 4)
 
@@ -902,13 +906,19 @@ scope; all writes are audited.
 | `GET/PUT /environments/{id}/allowed-sources` | `restrict_repositories` + `repositories: [{repository, branches}]`, `allow_fork_pull_requests`, `restrict_images` + `images: [...]` (globs; `managed` = the managed registry). PUT replaces. |
 | `GET/POST /environments/{id}/freeze-windows`, `PATCH/DELETE /freeze-windows/{id}` | Windows `{name, reason, enabled, schedule}`; `schedule` is `{"kind": "one_off", "starts_at", "ends_at"}` or `{"kind": "recurring", "timezone", "weekdays": ["mon"…], "start_time": "HH:MM", "duration_minutes"}`. The list adds `frozen` (`{window_id, name, reason, frozen_until}` or `null`); each item has `active`, `next_starts_at`, `next_ends_at`. |
 | `GET/PUT /orgs/{id}/runtime-policy` | The six toggles (`block_privileged`, `block_host_network`, `block_host_path_mounts`, `block_docker_socket_mounts`, `block_root_user`, `require_pinned_digest`). |
-| `GET/PUT /projects/{id}/runtime-policy` | PUT: overrides (`null`/omitted = inherit). View: `overrides`, `org`, `effective`, `loosened` (rules the project turns off although the org blocks them; setting those needs `settings:manage` at the org). |
+| `GET/PUT /projects/{id}/runtime-policy` | PUT: overrides (`null`/omitted = inherit; turning a rule off that the org has off too is not stored). View: `overrides`, `org`, `effective`, `loosened` (rules the project turns off although the org blocks them, and that apply; setting those needs `settings:manage` at the org, recorded in `approvals: [{rule, approved_by, approved_at}]`), `unapproved` (loosening overrides without an org-level approval: the org's toggle applies). |
 | `GET/PUT /projects/{id}/quota`, `GET/PUT /environments/{id}/quota` | Limits `max_resources`, `max_replicas`, `max_cpu_millicores`, `max_memory_mb`, `max_storage_mb` (`null` = unlimited; all `null` removes the quota) plus current `usage`. |
 | `GET /orgs/{id}/deployment-requests` | Filters `project_id`, `environment_id`, `resource_id`, `state` (comma list), `actionable=true` (only what the caller can decide now — the approvals inbox), `limit` (≤ 200). Only requests of resources the caller can read. |
 | `GET /deployment-requests/{id}` | One request with `diff`, `decisions`, `actions`. |
 | `POST /deployment-requests/{id}/approve` | Body optional `{comment}`. `403` reasons `self_approval`, `approval_permission_required`, `approver_role_required`; `409` reasons `request_not_pending`, `request_expired`, `already_decided`. With enough approvals the response's `state` is `dispatched` (with `deployment_id`) or `approved` (waiting: `blocked_code` `frozen` / `deployment_in_progress`). |
 | `POST /deployment-requests/{id}/reject` | `{comment}` required (`422 reason_required`). |
 | `POST /deployment-requests/{id}/cancel` | Requester or `deploy:cancel`; optional `{reason}`. |
+
+Request states: `pending`, `approved`, `dispatched`, `rejected`,
+`cancelled`, `expired`, `superseded` (a newer request, or an emergency
+rollback), `failed` (a control refused it at dispatch, e.g.
+`source_not_allowed`) and `stale` (`error_code` `base_changed`: the
+running release changed after approval; request again).
 
 **Deploy triggers.** `POST /resources/{id}/deploy` (and redeploy/restart/
 start/stop) take `{idempotency_key?, reason?, override_freeze?}`;
@@ -920,9 +930,11 @@ environment — `201` + `DeploymentRequestView` with
 `source_not_allowed` (`source: {kind: repository|branch|image|fork,
 value}`), `policy_violation` (`rule`) or `quota_exceeded` (`quota: {scope,
 dimension, limit, used, missing_limit}`). Scale and resource
-create/update/restore can also answer `403 quota_exceeded`. Database
-exposure changes answer `deployment_id` or, in a protected environment,
-`deployment_request_id`.
+create/update/restore can also answer `403 quota_exceeded`; restart too,
+and `409 resource_stopped` on a stopped resource (start it instead).
+Database exposure changes answer `deployment_id` (applied with that
+deployment) or, in a protected environment, `deployment_request_id` (the
+change waits with the request and is applied when it is dispatched).
 
 ### Deploy controls screens (Phase 4)
 
@@ -967,6 +979,114 @@ Guidance for the UI (design option 01; every action in one place):
   approved, reject, cancel, supersede, expire, wait, fail) plus
   `deployment.deploy` with `request_id` and `approvers` in its metadata.
 
+### Routing (Phase 5): routes
+
+All under `/api/v1`, tag `routing`. Domain reads need `resource:read`;
+domain writes need `domain:manage` on the resource (environment
+auto-domains: on the environment); instance settings need an instance
+admin (`instance:settings`), org settings `settings:manage` at the org,
+server routing `instance:servers`. Every write is audited and pushed to the
+affected servers in the background (the response does not wait for the
+edge).
+
+| Route | Purpose |
+|---|---|
+| `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing}`: the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), and the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`). |
+| `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it). `201` + `DomainView`; `409` name/path taken (also by another org's domain, a www alias, or the panel domain); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
+| `GET/PUT/DELETE /domains/{id}` | One domain; PUT replaces it (same body as POST). DELETE `204`. Views never contain password hashes (`basic_auth_users` only); `url` is the domain's URL, `www_alias` the name that redirects to it, `kind` `custom`/`generated`/`preview`. |
+| `GET /domains/{id}/dns` | DNS hint: `{hostname, resolved, expected, status, message}` with `status` `ok` / `mismatch` / `unresolved` / `unknown`. A hint only; nothing blocks on it. Wildcards are probed with `kubeify-dns-check.<base>`. |
+| `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname}`). |
+| `GET/PUT /instance/routing` | `panel_domain`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`. PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. |
+| `POST /instance/routing/panel-check` | `{panel_domain, dns, certificate, https_ok, ready, message}`: DNS hint against the control-plane hosts, the certificate state (`valid` counts only when delivered to every control-plane Traefik) and `GET https://<panel>/api/v1/ready` from the control plane. |
+| `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). |
+| `GET/PUT /environments/{id}/routing` | `{auto_domains}`: every app and service with a TCP port gets a generated name. Turning it off keeps existing names. |
+| `GET/PUT /servers/{id}/routing` | The server's routing state (as in the domain list); PUT `{public_address}` overrides the address used for DNS hints and sslip.io-style names (`null`: detected). |
+
+### Domains screens (Phase 5)
+
+Guidance for the UI (design option 01; every action in one place):
+
+- **Resource → Domains** (`domain:manage` to change, read-only otherwise):
+  one table — domain (linked URL, a quiet second line summarising the
+  options: "HTTPS only · www.example.com redirects here · basic auth (2)"),
+  target port (`service:port` for compose), certificate status (the
+  certificate side's `<CertStatus>`), DNS ("Check" → a status dot with the
+  hint), row menu Edit… / Remove…. A quiet "Edge up to date" / "Applying"
+  status beside the Add button; a danger notice with `last_error` when the
+  edge did not apply the latest routing. The add/edit dialog holds every
+  option: host name with a "Check DNS" button, path prefix + "Remove the
+  prefix", container port (select from `ports`, a number input for
+  compose), compose service, HTTPS redirect switch, www redirect select,
+  basic-auth users (rows; stored passwords show "Unchanged"), allowed
+  addresses (textarea), rate limit (switch + two numbers), request and
+  response headers (`Name: value` lines). Field errors land on their field
+  (nested ones with their entry number).
+- **Settings → Domains** (instance admins): *Panel domain* (field, Save,
+  "Check panel domain" → DNS / certificate / HTTPS rows; "Disable bootstrap
+  port" stays disabled until the check passes and then asks for the typed
+  panel domain; "Enable bootstrap port" when closed); *Generated names*
+  (wildcard base, the sslip.io switch with its privacy note).
+- **Environment → Settings → Domains**: the generated-domains switch.
+- **Server → Settings → Domains and edge router** (instance admins): the
+  edge's state (revision, published ports, front door) and the public
+  address override.
+
+### Certificates (Phase 5): routes
+
+Tag `certificates`. Org objects: read with `org:read`; certificates change
+with `domain:manage` at the org, DNS providers with `provider:manage`.
+Instance-owned objects and the ACME settings need instance admin
+(`instance:settings`). Objects of another org answer `404`. Private keys,
+provider credentials and the EAB key are write-only: no response contains
+them.
+
+| Method and path | What |
+|---|---|
+| `GET`/`PUT /instance/acme` | ACME settings: `directory_url` (https), `contact_email`, `eab_kid`, `eab_hmac_key` (base64url; omitted keeps, `""` clears), `key_type` (`ecdsa_p256` default, `ecdsa_p384`, `rsa2048`, `rsa3072`, `rsa4096`), `renew_before_days` (1–60, default 30), `auto_issue` (default true). The view adds `saved`, `eab_hmac_key_set`, `account_url` and `presets` (Let's Encrypt, its staging, ZeroSSL). |
+| `GET`/`POST /orgs/{org}/certificates`, `GET`/`POST /instance/certificates` | List; order an ACME certificate: `domains` (1–100, `*.` allowed), `challenge` (`http-01` default, `dns-01`; wildcards always DNS-01 → `422 wildcard_needs_dns01` if `http-01` is asked), `dns_provider_id`, `key_type`, `name`. `201` with `{certificate, warnings}`; issuance runs in the background. |
+| `POST /orgs/{org}/certificates/upload`, `POST /instance/certificates/upload` | Upload `{name, chain_pem, key_pem, domains}`; `422` codes on the field: `certificate_invalid` (`chain_pem`), `key_invalid`/`key_mismatch` (`key_pem`), `certificate_not_valid_now`, `domain_not_covered` (`domains`). Expiring within 30 days is accepted with a warning. |
+| `GET`/`PATCH`/`DELETE /certificates/{id}` | Detail (adds `chain_pem`); rename or reassign an uploaded certificate's names; delete with `{"confirm": "<name>"}`. |
+| `POST /certificates/{id}/renew` | Renew now / retry now (ACME). `202`; `409` for uploads or while an order runs; `429 rate_limited` within a minute of the last change. |
+| `GET /orgs/{org}/certificates/status?hostnames=a,b`, `GET /instance/certificates/status?hostnames=…` | Per name: `state` (`valid`, `expiring`, `issuing`, `failed`, `pending`, `none`), `certificate` (`id`, `name`, `source`, `issuer`, `not_after`, `instance`), `reason`, `next_attempt_at`, `deliveries` (`server_id`, `target`, `applied`, `error`). |
+| `GET /dns-providers/kinds` | Provider kinds and their fields (`config` or write-only `credentials`). |
+| `GET`/`POST /orgs/{org}/dns-providers`, `GET`/`POST /instance/dns-providers` | List; add `{name, kind, zones, config, credentials}` (`409` for a duplicate name; `422 provider_invalid`, `address_not_allowed` for an org's RFC 2136 server on a refused address). Views carry `credentials_set` (field names only) and the last test result. |
+| `GET`/`PATCH`/`DELETE /dns-providers/{id}` | Detail; change (`credentials` replaced only when given); delete with `{"confirm": "<name>"}`. |
+| `POST /dns-providers/{id}/test` | Checks the credentials (Cloudflare/Route 53 list zones; RFC 2136 adds and removes a `_kubeify-test` TXT record in the first zone) → `{ok, message}`, also stored on the provider. |
+
+Unauthenticated, outside `/api`: `GET /.well-known/acme-challenge/{token}`
+(the HTTP-01 responder; `text/plain` key authorization or `404`).
+
+### Certificates screens (Phase 5)
+
+- **Settings → Organization → Certificates** (`/settings/certificates`):
+  the certificate table (name with its names on a quieter line, status dot
+  and sentence, source — Uploaded / ACME with the validation, a tag for
+  automatic ones —, issuer, expiry; rows open the certificate page), with
+  *Upload* and *Order certificate* in the page head (`domain:manage`); the
+  empty state carries the order action and a link to upload. Below, *DNS
+  providers* (`provider:manage` only): table with the zones, type and last
+  test; row menu Test connection / Edit / Delete; *Add DNS provider* opens a
+  dialog whose fields come from `/dns-providers/kinds`, credentials masked
+  and, when editing, shown as "Set" with Replace.
+- **Order dialog**: names (one per line), validation segmented control
+  (HTTP-01 disabled for wildcards), DNS provider select ("By zone"
+  default). **Upload dialog**: name, chain and key textareas (or a file),
+  names to serve. Field errors land on their field.
+- **Certificate page** (`/settings/certificates/{id}`): status and source
+  in the head, *Renew now* / *Retry now* (ACME); a danger notice with the
+  CA's message and the next attempt after a failure, a warning notice for
+  an uploaded certificate expiring soon; details (names, SANs, validity,
+  renewal due, validation, key, serial, SHA-256 to copy), the chain to copy
+  (never the key), and Delete with the typed name.
+- **Settings → Instance → Certificates** (instance admins): *ACME* (CA
+  preset select, directory URL, contact, EAB fields when the CA needs them
+  with the HMAC key write-only, key type, renew-before days, the automatic
+  issuance switch, Save), *Instance certificates* (panel domain,
+  instance-wide wildcards) and instance *DNS providers*, same components.
+- **Domains tab**: `<CertStatus hostname orgId />`
+  (`web/src/components/certs/cert-status.tsx`) shows one name's status;
+  `CertStatusView` renders an already loaded status.
+
 ### Reason codes
 
 `invalid_credentials`, `invalid_code`, `challenge_invalid`,
@@ -984,8 +1104,11 @@ session was signed out while the request ran), `default_org` /
 deploy controls (`frozen`, `source_not_allowed`, `policy_violation`,
 `quota_exceeded`, `commit_unresolved`, `self_approval`,
 `approval_permission_required`, `approver_role_required`,
-`request_not_pending`, `request_expired`, `already_decided`), plus the
-OAuth redirect reasons above. Branch on `code` first, then `reason`.
+`request_not_pending`, `request_expired`, `already_decided`),
+certificates (`key_mismatch`, `key_invalid`, `certificate_invalid`,
+`certificate_not_valid_now`, `domain_not_covered`, `wildcard_needs_dns01`,
+`provider_invalid`, `address_not_allowed` — field codes in `errors`), plus
+the OAuth redirect reasons above. Branch on `code` first, then `reason`.
 
 ## Request IDs
 

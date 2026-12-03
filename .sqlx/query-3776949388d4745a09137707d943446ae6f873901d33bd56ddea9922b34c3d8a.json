@@ -1,0 +1,292 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n           environment_id AS \"environment_id: EnvironmentId\",\n           resource_id AS \"resource_id: ResourceId\", component, hostname, path_prefix,\n           strip_prefix, target_port, https_redirect, www_redirect, request_headers,\n           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,\n           basic_auth_users, basic_auth_sealed, kind,\n           created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM domains WHERE hostname = $1 ORDER BY path_prefix",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "component",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "component"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "path_prefix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "path_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "strip_prefix",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "strip_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "target_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "target_port"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "https_redirect",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "https_redirect"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "www_redirect",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "www_redirect"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "request_headers",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "request_headers"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "response_headers",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "response_headers"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "ip_allowlist",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "ip_allowlist"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "rate_limit_average",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "rate_limit_average"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "rate_limit_burst",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "rate_limit_burst"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "basic_auth_users",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "basic_auth_users"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "basic_auth_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "basic_auth_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "3776949388d4745a09137707d943446ae6f873901d33bd56ddea9922b34c3d8a"
+}
