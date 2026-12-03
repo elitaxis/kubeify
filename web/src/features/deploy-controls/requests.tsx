@@ -25,7 +25,7 @@ import type { DeployOrigin, DeploymentRequest, DeploymentRequestList } from "@/l
 import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { useWorkspace } from "@/lib/workspace"
-import { approvalsHref, cannotDecideText, decisionError, githubCommitUrl, requestHref, requestStatus, timeLeft } from "./model"
+import { approvalsHref, cannotDecideText, decisionError, githubCommitUrl, githubWeb, requestHref, requestStatus, timeLeft } from "./model"
 import styles from "./requests.module.css"
 
 export function originLabel(origin: DeployOrigin | null | undefined): string | null {
@@ -49,7 +49,7 @@ function WhatRuns({ request }: { request: DeploymentRequest }) {
   const commit = shortCommit(request.commit)
   if (commit && request.origin?.provider === "github") {
     return (
-      <a className="link mono" href={githubCommitUrl(request.origin.repository, request.origin.commit)} target="_blank" rel="noreferrer">
+      <a className="link mono" href={githubCommitUrl(request.origin.repository, request.origin.commit, request.origin.web_url)} target="_blank" rel="noreferrer">
         {request.origin.repository}@{commit}
         <span className="visually-hidden"> (opens GitHub)</span>
       </a>
@@ -362,7 +362,7 @@ export function RequestScreen({ requestId }: { requestId: string }) {
                       value: (
                         <span>
                           {originLabel(origin)} in{" "}
-                          <a className="link" href={`https://github.com/${origin.repository}`} target="_blank" rel="noreferrer">
+                          <a className="link" href={`${githubWeb(origin.web_url)}/${origin.repository}`} target="_blank" rel="noreferrer">
                             {origin.repository}
                           </a>
                           {origin.actor ? ` by ${origin.actor}` : ""}

@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/ui/page-header"
 import { ResourceTabs } from "@/components/ui/resource-tabs"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { PreviewSettingsSection } from "@/features/github/previews"
+import { EnvironmentDomains } from "@/features/resources/environment-domains"
 import { LoadError } from "@/features/shared/load-error"
 import { ApiError } from "@/lib/api"
 import type { ProjectDetail } from "@/lib/api/types"
@@ -18,6 +19,7 @@ import { DeployControls } from "./environment-controls"
 const tabs = [
   { value: "controls", label: "Deploy controls" },
   { value: "previews", label: "Previews" },
+  { value: "domains", label: "Domains" },
 ]
 
 export function EnvironmentSettingsScreen({ projectId, environmentId }: { projectId: string; environmentId: string }) {
@@ -27,7 +29,8 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
   const perms = usePermissions({ orgId: project?.org_id, projectId, environmentId })
   const { query, ready } = useLocationParams()
   const [chosen, setChosen] = useState<string | null>(null)
-  const tab = chosen ?? (query.get("tab") === "previews" ? "previews" : "controls")
+  const asked = query.get("tab")
+  const tab = chosen ?? (asked === "previews" || asked === "domains" ? asked : "controls")
   const trail = [
     { label: "Projects", href: "/projects" as Route },
     ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : []),
@@ -70,13 +73,15 @@ export function EnvironmentSettingsScreen({ projectId, environmentId }: { projec
         onValueChange={(next) => {
           setChosen(next)
           const url = new URL(window.location.href)
-          if (next === "previews") url.searchParams.set("tab", "previews")
+          if (next === "previews" || next === "domains") url.searchParams.set("tab", next)
           else url.searchParams.delete("tab")
           window.history.replaceState(window.history.state, "", url)
         }}
       >
         {(value) =>
-          value !== tab ? null : value === "previews" ? (
+          value !== tab ? null : value === "domains" ? (
+            <EnvironmentDomains environment={environment} canEdit={perms.can("domain:manage")} />
+          ) : value === "previews" ? (
             <PreviewSettingsSection environment={environment} canEdit={perms.can("environment:update")} canReadSecrets={perms.can("env:read_secret")} />
           ) : (
             <DeployControls environment={environment} canEdit={perms.can("settings:manage")} />

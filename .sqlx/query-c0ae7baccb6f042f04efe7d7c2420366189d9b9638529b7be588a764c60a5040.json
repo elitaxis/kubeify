@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.environment_id AS \"id: EnvironmentId\"\n           FROM github_preview_environments m\n           JOIN environments e ON e.id = m.environment_id AND e.deleted_at IS NULL\n           WHERE NOT EXISTS (SELECT 1 FROM github_previews p\n                             WHERE p.environment_id = m.environment_id AND p.state = 'active')\n           LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_preview_environments",
+            "name": "environment_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0ae7baccb6f042f04efe7d7c2420366189d9b9638529b7be588a764c60a5040"
+}

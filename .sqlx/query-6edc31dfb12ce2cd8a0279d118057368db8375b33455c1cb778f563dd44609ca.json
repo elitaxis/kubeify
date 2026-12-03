@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_commit_statuses SET reported_state = $2, reported_description = $3,\n                  reported_at = now(), attempts = 0, last_error = NULL, next_attempt_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6edc31dfb12ce2cd8a0279d118057368db8375b33455c1cb778f563dd44609ca"
+}

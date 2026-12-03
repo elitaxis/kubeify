@@ -1,0 +1,146 @@
+"use client"
+
+import { RefreshCw } from "lucide-react"
+import type { Route } from "next"
+import { useRouter } from "next/navigation"
+import { useState } from "react"
+import { certStateLabel, certStateTone } from "@/components/certs/cert-status"
+import { Button } from "@/components/ui/button"
+import { Copyable } from "@/components/ui/copyable"
+import { DestructiveConfirm } from "@/components/ui/dialog"
+import { DetailList } from "@/components/ui/detail-list"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { SettingsBody } from "@/features/settings/settings-body"
+import { LoadError } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { formatDateTime, formatRelative } from "@/lib/format"
+import { usePermissions, useWorkspace } from "@/lib/workspace"
+import styles from "./certs.module.css"
+import type { Certificate } from "./types"
+
+export function CertificateScreen({ id }: { id: string }) {
+  const router = useRouter()
+  const { instanceAdmin } = useWorkspace()
+  const key = `/certificates/${id}`
+  const cert = useApi<Certificate>(key)
+  // An order in flight finishes within a minute or two.
+  usePolling(cert.data?.state === "issuing" || cert.data?.state === "pending" ? key : null, 3000)
+  const perms = usePermissions({ orgId: cert.data?.org_id })
+  const c = cert.data
+  const instanceOwned = c ? c.org_id === null || c.org_id === undefined : false
+  const canManage = c ? (instanceOwned ? instanceAdmin : perms.can("domain:manage")) : false
+  const settingsHref = (instanceOwned ? "/settings/instance/certificates" : "/settings/certificates") as Route
+  const [renewing, setRenewing] = useState(false)
+  const renew = async () => {
+    setRenewing(true)
+    try {
+      await api.post(`/certificates/${id}/renew`)
+      await invalidate(key)
+      notify.success(c?.chain_pem ? "Renewal started" : "Order started")
+    } catch (caught) {
+      notify.error("Couldn’t start the order", { description: errorMessage(caught) })
+    } finally {
+      setRenewing(false)
+    }
+  }
+  return (
+    <>
+      <PageHeader
+        title={c?.name ?? "Certificate"}
+        trail={[
+          { label: "Settings", href: "/settings" as Route },
+          { label: "Certificates", href: settingsHref },
+        ]}
+        status={c ? <Status tone={certStateTone(c.state)} label={certStateLabel(c.state, c.not_after)} /> : undefined}
+        meta={
+          c ? (
+            <>
+              <span>{c.source === "custom" ? "Uploaded" : c.challenge === "dns-01" ? "ACME, DNS-01" : "ACME, HTTP-01"}</span>
+              <span>{c.issuer ? `Issued by ${c.issuer}` : "Not issued yet"}</span>
+            </>
+          ) : undefined
+        }
+        actions={
+          c && canManage && c.source === "acme" ? (
+            <Button onClick={() => void renew()} disabled={renewing || c.state === "issuing"}>
+              <RefreshCw aria-hidden="true" />
+              {c.chain_pem ? "Renew now" : "Retry now"}
+            </Button>
+          ) : undefined
+        }
+      />
+      <SettingsBody>
+        {cert.error && !c ? (
+          <LoadError error={cert.error} onRetry={() => cert.reload()} what="the certificate" />
+        ) : !c ? (
+          <SkeletonLines lines={6} label="Loading the certificate…" />
+        ) : (
+          <div className={styles.page}>
+            {c.state === "failed" && c.last_error ? (
+              <Notice tone="danger" title="The last order failed" live>
+                {c.last_error}
+                {c.next_attempt_at ? <span className={styles.note}> Next attempt {formatDateTime(c.next_attempt_at)}.</span> : null}
+              </Notice>
+            ) : null}
+            {c.state === "expiring" && c.source === "custom" ? (
+              <Notice tone="warning" title="Upload a renewed certificate">
+                Nobody renews uploaded certificates but you. This one expires {formatRelative(c.not_after)}.
+              </Notice>
+            ) : null}
+            <Section id="details" title="Details">
+              <DetailList
+                termWidth="11rem"
+                items={[
+                  { term: "Serves", value: <span className="mono">{c.domains.join(", ")}</span> },
+                  { term: "Names in the certificate", value: c.sans.length ? <span className="mono">{c.sans.join(", ")}</span> : "—" },
+                  { term: "Valid from", value: formatDateTime(c.not_before) || "—" },
+                  { term: "Expires", value: formatDateTime(c.not_after) || "—" },
+                  ...(c.source === "acme"
+                    ? [
+                        { term: "Renewal", value: c.renew_after ? `Due ${formatRelative(c.renew_after)}` : "After the first issue" },
+                        { term: "Validation", value: c.challenge === "dns-01" ? "DNS-01" : "HTTP-01" },
+                        { term: "Key", value: c.key_type.replace("ecdsa_p", "ECDSA P-").replace("rsa", "RSA ") },
+                      ]
+                    : []),
+                  { term: "Serial", value: c.serial ? <span className="mono">{c.serial}</span> : "—" },
+                  { term: "SHA-256", value: c.fingerprint_sha256 ? <Copyable value={c.fingerprint_sha256} label="SHA-256 fingerprint" /> : "—" },
+                ]}
+              />
+            </Section>
+            {c.chain_pem ? (
+              <Section id="chain" title="Chain" description="Leaf first. The private key is never shown.">
+                <Copyable value={c.chain_pem} label="Certificate chain" variant="block" display={`${c.chain_pem.split("BEGIN CERTIFICATE").length - 1} certificates, ${c.chain_pem.length} bytes`} />
+              </Section>
+            ) : null}
+            {canManage ? (
+              <Section id="danger" title="Delete" layout="aside">
+                <DestructiveConfirm
+                  resourceName={c.name}
+                  resourceKind="certificate"
+                  actionLabel="Delete certificate"
+                  triggerLabel="Delete certificate"
+                  consequences={[
+                    "Traefik stops serving it on every server.",
+                    "Routed names it covered get a new one if automatic issuance is on; otherwise they fall back to Traefik’s default certificate.",
+                  ]}
+                  onConfirm={async () => {
+                    await api.delete(`/certificates/${id}`, { confirm: c.name })
+                    await invalidate((k) => k.includes("/certificates"))
+                    router.push(settingsHref)
+                  }}
+                />
+              </Section>
+            ) : null}
+          </div>
+        )}
+      </SettingsBody>
+    </>
+  )
+}

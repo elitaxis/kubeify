@@ -141,7 +141,7 @@ function PreviewList({ environment }: { environment: Environment }) {
               cell: (row) => (
                 <StackedCell
                   primary={
-                    <a className="link" href={`https://github.com/${row.repository}/pull/${row.pull_request}`} target="_blank" rel="noreferrer">
+                    <a className="link" href={row.pull_request_url ?? `https://github.com/${row.repository}/pull/${row.pull_request}`} target="_blank" rel="noreferrer">
                       #{row.pull_request}
                       <span className="visually-hidden"> on GitHub</span>
                     </a>

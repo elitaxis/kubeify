@@ -448,6 +448,41 @@ pub async fn control_plane_reports<'e>(
     .await?)
 }
 
+/// A control-plane server's latest mesh report with its time (the
+/// liveness of the mesh-only agent control route).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlaneMeshReport {
+    /// Server.
+    pub server_id: ServerId,
+    /// Reported overlay address (CIDR notation; empty = none).
+    pub overlay_address: String,
+    /// Reported mesh error (empty = working).
+    pub error: String,
+    /// When it was reported.
+    pub reported_at: OffsetDateTime,
+}
+
+/// The latest mesh report of every (non-removed) control-plane server
+/// that sent one, with its time.
+pub async fn control_plane_mesh_reports<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<ControlPlaneMeshReport>, DbError> {
+    Ok(sqlx::query_as!(
+        ControlPlaneMeshReport,
+        r#"SELECT s.id AS "server_id: ServerId",
+                  COALESCE(n.mesh_status->>'overlay_address', '') AS "overlay_address!",
+                  COALESCE(n.mesh_status->>'error', '') AS "error!",
+                  n.mesh_reported_at AS "reported_at!"
+           FROM servers s
+           JOIN server_network_status n ON n.server_id = s.id
+           WHERE s.is_control_plane AND s.removed_at IS NULL AND n.mesh_status IS NOT NULL
+             AND n.mesh_reported_at IS NOT NULL
+           ORDER BY s.id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Whether a (non-removed) server is a control-plane host.
 pub async fn is_control_plane<'e>(
     e: impl PgExecutor<'e>,

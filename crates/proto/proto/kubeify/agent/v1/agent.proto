@@ -290,6 +290,17 @@ message Command {
     DockerVolumeFiles docker_volume_files = 42;
     // Run a one-off job container (scheduled jobs) and wait for it.
     DockerRunJob docker_run_job = 43;
+
+    // Routing (Phase 5). Tags 70-79 are reserved for routing.
+    // The full HTTP routing of this server's edge (and, on a control-plane
+    // host, of the installer's Traefik). Sealed: carries basic-auth hashes.
+    EdgeApplyRouting edge_apply_routing = 70;
+
+    // TLS certificates (Phase 5, D12). Tags 80-89 are reserved for
+    // certificates.
+    // Installs the full set of certificates one Traefik serves (sealed:
+    // carries private keys).
+    ApplyCertificates apply_certificates = 80;
   }
 }
 
@@ -424,6 +435,12 @@ message CommandResult {
     ChannelClosed channel_closed = 40;
     VolumeFilesResult volume_files = 41;
     DockerJobResult docker_job = 42;
+
+    // Routing (Phase 5). Tags 70-79 are reserved for routing.
+    EdgeRoutingStatus edge_routing = 70;
+
+    // TLS certificates (Phase 5). Tags 80-89 are reserved for certificates.
+    CertificatesApplied certificates_applied = 80;
   }
 }
 
@@ -684,6 +701,10 @@ message EdgeSettings {
   string image = 1;
   // Probe helper image (busybox, pinned).
   string probe_image = 2;
+  // Host ports of the edge's `web` and `websecure` entrypoints (0 = 80 and
+  // 443). Tests use other ports.
+  uint32 web_port = 3;
+  uint32 websecure_port = 4;
 }
 
 // Converges a resource to `workload.replicas` healthy replicas of
@@ -1172,4 +1193,79 @@ message RelayPacket {
 message RenewCertificateRequest {
   // New CSR, DER-encoded; agents rotate their key on every renewal.
   bytes csr_der = 1;
+}
+
+// ---------------------------------------------------------------------
+// TLS certificates (Phase 5, D12): the control plane issues certificates
+// and delivers them to each Traefik as files plus one dynamic TLS file.
+
+// Which Traefik on the server.
+enum TlsTarget {
+  TLS_TARGET_UNSPECIFIED = 0;
+  // The per-server edge router (`kubeify-edge`).
+  TLS_TARGET_EDGE = 1;
+  // The installer's Traefik on a control-plane host (panel domain).
+  TLS_TARGET_CONTROL_PLANE = 2;
+}
+
+// One certificate with its key.
+message TlsCertificate {
+  // File stem: lowercase hex/UUID characters only.
+  string name = 1;
+  // PEM chain, leaf first.
+  bytes chain_pem = 2;
+  // PEM private key (PKCS#8). Secret.
+  bytes key_pem = 3;
+  // Names the certificate serves (informational).
+  repeated string domains = 4;
+  google.protobuf.Timestamp not_after = 5;
+  // SHA-256 of the leaf (DER).
+  bytes fingerprint_sha256 = 6;
+}
+
+// The complete desired set of one Traefik. Revisions only grow; an agent
+// ignores a revision older than the one it applied (and answers with the
+// applied one).
+message ApplyCertificates {
+  TlsTarget target = 1;
+  uint64 revision = 2;
+  repeated TlsCertificate certificates = 3;
+}
+
+message CertificatesApplied {
+  TlsTarget target = 1;
+  // The revision now in place (may be newer than the one sent).
+  uint64 revision = 2;
+  // Certificate names installed.
+  repeated string names = 3;
+  // Whether Traefik was reachable and the dynamic file installed in it
+  // (false: written to the host state only; installed when the edge is
+  // created).
+  bool installed = 4;
+}
+
+// ---------------------------------------------------------------------
+// Routing (Phase 5): domains on each server's edge router.
+
+// Replaces the server's HTTP routing. `spec` is the JSON form of
+// `kubeify_core::routing::ServerRouting` (control plane and agent ship
+// together). Revisions only grow; an older revision is ignored and
+// answered with the applied one.
+message EdgeApplyRouting {
+  uint64 revision = 1;
+  bytes spec = 2;
+  EdgeSettings edge = 3;
+}
+
+message EdgeRoutingStatus {
+  // The revision now in place.
+  uint64 applied_revision = 1;
+  // `websecure` is reached through the installer's Traefik (control-plane
+  // host) instead of its own host port.
+  bool front_door = 2;
+  // Non-fatal problems (no secrets), e.g. a control-plane routing section
+  // on a host without the installer's Traefik.
+  repeated string warnings = 3;
+  // Host ports the edge publishes now ("80/tcp", ...).
+  repeated string published = 4;
 }

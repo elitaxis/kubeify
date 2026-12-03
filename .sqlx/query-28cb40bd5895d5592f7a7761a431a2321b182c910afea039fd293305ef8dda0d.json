@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.hostname FROM domains d JOIN resources r ON r.id = d.resource_id\n           WHERE d.environment_id = $1 AND d.kind IN ('preview', 'generated')\n             AND r.deleted_at IS NULL\n           ORDER BY (r.kind = 'app') DESC, r.created_at, d.created_at LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28cb40bd5895d5592f7a7761a431a2321b182c910afea039fd293305ef8dda0d"
+}

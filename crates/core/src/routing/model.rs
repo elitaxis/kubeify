@@ -1,0 +1,689 @@
+//! Domains and the per-server routing document.
+//!
+//! A domain routes `hostname` (optionally under a path prefix) to one port
+//! of a resource (or of one compose service) on the server the resource is
+//! placed on. Everything user-supplied ends up inside Traefik rules or
+//! middleware options, so validation is strict: hostnames follow
+//! [`crate::validate::domain`], path prefixes and header values have a small
+//! character set (no backticks, quotes or control characters can reach a
+//! rule), CIDRs are parsed.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::deploy::spec::Problems;
+use crate::error::FieldError;
+use crate::validate::domain::{DomainName, DomainPolicy};
+
+/// Most headers per direction.
+pub const MAX_HEADERS: usize = 20;
+/// Most IP allowlist entries.
+pub const MAX_ALLOWLIST: usize = 100;
+/// Most basic-auth users per domain.
+pub const MAX_BASIC_AUTH_USERS: usize = 20;
+/// Longest path prefix.
+pub const MAX_PATH_LEN: usize = 256;
+/// Rate limit bounds (requests per second, burst).
+pub const MAX_RATE: u32 = 100_000;
+
+/// Host names Kubeify never routes for users: its own internal names and
+/// special-use TLDs that never resolve publicly.
+pub const RESERVED_SUFFIXES: &[&str] = &[
+    "kubeify.internal",
+    "localhost",
+    "local",
+    "internal",
+    "invalid",
+    "arpa",
+    "test",
+    "example",
+    "onion",
+];
+
+/// www ↔ apex redirect of a domain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WwwRedirect {
+    /// No alias.
+    #[default]
+    None,
+    /// The domain is the apex (`example.com`); `www.example.com` redirects
+    /// to it.
+    WwwToApex,
+    /// The domain is `www.example.com`; the apex redirects to it.
+    ApexToWww,
+}
+
+impl WwwRedirect {
+    /// Stored form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::WwwToApex => "www_to_apex",
+            Self::ApexToWww => "apex_to_www",
+        }
+    }
+    /// Parses the stored form (unknown → none).
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "www_to_apex" => Self::WwwToApex,
+            "apex_to_www" => Self::ApexToWww,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Traefik `rateLimit` (per client IP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RateLimit {
+    /// Average requests per second.
+    pub average: u32,
+    /// Burst size.
+    pub burst: u32,
+}
+
+/// The user-editable part of a domain (API input; stored as columns).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DomainConfig {
+    /// Host name (`app.example.com`, or `*.example.com` for every
+    /// subdomain).
+    pub hostname: String,
+    /// Path prefix (`/` = every path).
+    #[serde(default = "root")]
+    pub path_prefix: String,
+    /// Remove the prefix before the request reaches the app.
+    #[serde(default)]
+    pub strip_prefix: bool,
+    /// Container port receiving the traffic (default: the resource's
+    /// first port).
+    #[serde(default)]
+    pub target_port: Option<u16>,
+    /// Compose service (compose resources only).
+    #[serde(default)]
+    pub component: Option<String>,
+    /// Redirect plain HTTP to HTTPS (default on).
+    #[serde(default = "yes")]
+    pub https_redirect: bool,
+    /// www ↔ apex redirect.
+    #[serde(default)]
+    pub www_redirect: WwwRedirect,
+    /// Headers added to (or, with an empty value, removed from) requests.
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+    /// Headers added to (or removed from) responses.
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+    /// Client addresses allowed (IPs or CIDRs; empty = everyone).
+    #[serde(default)]
+    pub ip_allowlist: Vec<String>,
+    /// Per-client rate limit.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+}
+
+fn root() -> String {
+    "/".to_owned()
+}
+const fn yes() -> bool {
+    true
+}
+
+impl Default for DomainConfig {
+    fn default() -> Self {
+        Self {
+            hostname: String::new(),
+            path_prefix: root(),
+            strip_prefix: false,
+            target_port: None,
+            component: None,
+            https_redirect: true,
+            www_redirect: WwwRedirect::None,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            ip_allowlist: Vec::new(),
+            rate_limit: None,
+        }
+    }
+}
+
+/// Whether `host` (normalized) is a name Kubeify never routes for users.
+#[must_use]
+pub fn is_reserved_hostname(host: &str) -> bool {
+    let h = host.strip_prefix("*.").unwrap_or(host);
+    RESERVED_SUFFIXES
+        .iter()
+        .any(|s| h == *s || h.ends_with(&format!(".{s}")))
+}
+
+/// Normalizes and validates a host name for routing (wildcards allowed).
+pub fn parse_hostname(input: &str) -> Result<DomainName, (String, String)> {
+    let d = DomainName::parse(input.trim(), DomainPolicy::WILDCARD).map_err(|e| {
+        (
+            crate::error::ValidationFailure::code(&e).to_owned(),
+            e.to_string(),
+        )
+    })?;
+    if is_reserved_hostname(d.as_str()) {
+        return Err((
+            "domain_reserved".into(),
+            "this name is reserved (internal or special-use) and cannot be routed".into(),
+        ));
+    }
+    Ok(d)
+}
+
+/// The www alias of a domain (`(alias, target)`), if it has one.
+#[must_use]
+pub fn www_alias(hostname: &str, redirect: WwwRedirect) -> Option<String> {
+    match redirect {
+        WwwRedirect::None => None,
+        WwwRedirect::WwwToApex => Some(format!("www.{hostname}")),
+        WwwRedirect::ApexToWww => hostname.strip_prefix("www.").map(str::to_owned),
+    }
+}
+
+/// Whether a path prefix is acceptable (`/`, or `/seg/seg` of
+/// `[A-Za-z0-9._~-]`, no `..`, no trailing slash).
+#[must_use]
+pub fn valid_path_prefix(p: &str) -> bool {
+    if p == "/" {
+        return true;
+    }
+    p.len() <= MAX_PATH_LEN
+        && p.starts_with('/')
+        && !p.ends_with('/')
+        && p[1..].split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        })
+}
+
+fn valid_header_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_header_value(v: &str) -> bool {
+    v.len() <= 1024 && v.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// Headers Kubeify sets itself or that would break proxying.
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+    "proxy-connection",
+];
+
+/// Parses an IP or CIDR into normalized CIDR form.
+#[must_use]
+pub fn parse_cidr(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Ok(net) = s.parse::<ipnet::IpNet>() {
+        return Some(net.trunc().to_string());
+    }
+    s.parse::<IpAddr>().ok().map(|ip| match ip {
+        IpAddr::V4(_) => format!("{ip}/32"),
+        IpAddr::V6(_) => format!("{ip}/128"),
+    })
+}
+
+/// A basic-auth user name: letters, digits and `._@-`, at most 64.
+#[must_use]
+pub fn valid_basic_auth_user(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+}
+
+impl DomainConfig {
+    /// Validates and normalizes in place (hostname lowercase, CIDRs in
+    /// network form, headers sorted). `ports` are the container ports the
+    /// target exposes (empty: unknown, any port accepted); `is_compose`
+    /// requires a component.
+    pub fn normalize(&mut self, ports: &[u16], is_compose: bool) -> Vec<FieldError> {
+        let mut p = Problems::new("");
+        match parse_hostname(&self.hostname) {
+            Ok(d) => self.hostname = d.as_str().to_owned(),
+            Err((code, msg)) => p.push("hostname", &code, msg),
+        }
+        if !valid_path_prefix(&self.path_prefix) {
+            p.push(
+                "path_prefix",
+                "path_prefix_invalid",
+                "start with '/', no trailing '/'; letters, digits and . _ ~ - only",
+            );
+        }
+        if self.strip_prefix && self.path_prefix == "/" {
+            self.strip_prefix = false;
+        }
+        match self.target_port {
+            Some(0) => p.push("target_port", "port_invalid", "between 1 and 65535"),
+            Some(port) if !ports.is_empty() && !ports.contains(&port) => p.push(
+                "target_port",
+                "port_not_exposed",
+                format!(
+                    "port {port} is not one of the resource's ports ({})",
+                    ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            None if ports.is_empty() => p.push(
+                "target_port",
+                "required",
+                "the resource declares no port; set the container port",
+            ),
+            _ => {}
+        }
+        if self.target_port.is_none() {
+            self.target_port = ports.first().copied();
+        }
+        match (&self.component, is_compose) {
+            (None, true) => p.push(
+                "component",
+                "required",
+                "choose the compose service that receives the traffic",
+            ),
+            (Some(_), false) => p.push(
+                "component",
+                "not_allowed",
+                "only compose resources have services",
+            ),
+            (Some(c), true)
+                if c.is_empty()
+                    || c.len() > 63
+                    || !c
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+            {
+                p.push("component", "invalid", "not a compose service name");
+            }
+            _ => {}
+        }
+        let wildcard = self.hostname.starts_with("*.");
+        match self.www_redirect {
+            WwwRedirect::WwwToApex if wildcard || self.hostname.starts_with("www.") => p.push(
+                "www_redirect",
+                "www_redirect_invalid",
+                "www → apex needs the apex name here (example.com)",
+            ),
+            WwwRedirect::ApexToWww if !self.hostname.starts_with("www.") => p.push(
+                "www_redirect",
+                "www_redirect_invalid",
+                "apex → www needs the www name here (www.example.com)",
+            ),
+            _ => {}
+        }
+        for (field, headers) in [
+            ("request_headers", &mut self.request_headers),
+            ("response_headers", &mut self.response_headers),
+        ] {
+            if headers.len() > MAX_HEADERS {
+                p.push(field, "too_many", format!("at most {MAX_HEADERS} headers"));
+            }
+            let mut normalized = BTreeMap::new();
+            for (k, v) in headers.iter() {
+                if !valid_header_name(k) {
+                    p.push(
+                        &format!("{field}/{k}"),
+                        "header_name_invalid",
+                        "letters, digits and '-' only",
+                    );
+                } else if FORBIDDEN_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
+                    p.push(
+                        &format!("{field}/{k}"),
+                        "header_forbidden",
+                        "this header is managed by the proxy",
+                    );
+                }
+                if !valid_header_value(v) {
+                    p.push(
+                        &format!("{field}/{k}"),
+                        "header_value_invalid",
+                        "printable ASCII only, at most 1024 characters",
+                    );
+                }
+                normalized.insert(k.clone(), v.clone());
+            }
+            *headers = normalized;
+        }
+        if self.ip_allowlist.len() > MAX_ALLOWLIST {
+            p.push(
+                "ip_allowlist",
+                "too_many",
+                format!("at most {MAX_ALLOWLIST} entries"),
+            );
+        }
+        let mut cidrs = Vec::new();
+        for (i, c) in self.ip_allowlist.iter().enumerate() {
+            match parse_cidr(c) {
+                Some(n) => {
+                    if !cidrs.contains(&n) {
+                        cidrs.push(n);
+                    }
+                }
+                None => p.push(
+                    &format!("ip_allowlist/{i}"),
+                    "cidr_invalid",
+                    "an IP address or CIDR (203.0.113.0/24)",
+                ),
+            }
+        }
+        self.ip_allowlist = cidrs;
+        if let Some(r) = self.rate_limit
+            && (!(1..=MAX_RATE).contains(&r.average) || !(1..=MAX_RATE).contains(&r.burst))
+        {
+            p.push(
+                "rate_limit",
+                "rate_limit_invalid",
+                format!("average and burst between 1 and {MAX_RATE}"),
+            );
+        }
+        p.into_errors()
+    }
+}
+
+/// One routed domain as the agent renders it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRoute {
+    /// Domain ID (stable router names).
+    pub id: String,
+    /// Edge route key of the target (`naming::route_key`).
+    pub key: String,
+    /// Docker network the target's replicas (and the edge) share.
+    #[serde(default)]
+    pub network: String,
+    /// Host name (may be `*.base`).
+    pub hostname: String,
+    /// Path prefix (`/` = all).
+    pub path_prefix: String,
+    /// Strip the prefix.
+    pub strip_prefix: bool,
+    /// Container port.
+    pub target_port: u16,
+    /// Plain HTTP redirects to HTTPS.
+    pub https_redirect: bool,
+    /// www ↔ apex alias.
+    pub www_redirect: WwwRedirect,
+    /// Request headers.
+    pub request_headers: BTreeMap<String, String>,
+    /// Response headers.
+    pub response_headers: BTreeMap<String, String>,
+    /// `user:hash` lines (bcrypt).
+    pub basic_auth: Vec<String>,
+    /// Allowed client CIDRs.
+    pub ip_allowlist: Vec<String>,
+    /// Rate limit.
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// Routing of the installer's Traefik on a control-plane host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPlaneRouting {
+    /// The panel domain (dashboard + API on 443).
+    pub panel_domain: Option<String>,
+    /// The bootstrap port no longer serves the dashboard.
+    pub bootstrap_disabled: bool,
+    /// More SNI names the installer's Traefik keeps for itself (the
+    /// public base URL's host, so webhooks sent there keep working).
+    pub keep_sni: Vec<String>,
+}
+
+/// Where `/.well-known/acme-challenge/` goes from an edge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcmeTarget {
+    /// Not routed.
+    #[default]
+    None,
+    /// This host runs the control plane: `kubeify-server` on the stack's
+    /// edge network.
+    Local,
+    /// Control-plane hosts over the mesh (`http://<overlay>:8445`).
+    Mesh {
+        /// Upstream URLs.
+        urls: Vec<String>,
+    },
+}
+
+/// The full routing document of one server (`EdgeApplyRouting`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerRouting {
+    /// Grows with every change; older revisions are ignored.
+    pub revision: u64,
+    /// HTTP routes.
+    pub routes: Vec<HttpRoute>,
+    /// HTTP-01 challenge target.
+    #[serde(default)]
+    pub acme: AcmeTarget,
+    /// Set on control-plane servers.
+    #[serde(default)]
+    pub control_plane: Option<ControlPlaneRouting>,
+}
+
+impl ServerRouting {
+    /// Whether the edge must serve `web`/`websecure` (80/443).
+    #[must_use]
+    pub fn http_enabled(&self) -> bool {
+        !self.routes.is_empty()
+            || self
+                .control_plane
+                .as_ref()
+                .is_some_and(|c| c.panel_domain.is_some())
+    }
+
+    /// Container ports each route key needs a service for.
+    #[must_use]
+    pub fn ports_by_key(&self) -> BTreeMap<String, Vec<u16>> {
+        let mut out: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+        for r in &self.routes {
+            let v = out.entry(r.key.clone()).or_default();
+            if !v.contains(&r.target_port) {
+                v.push(r.target_port);
+            }
+        }
+        for v in out.values_mut() {
+            v.sort_unstable();
+        }
+        out
+    }
+
+    /// Every TLS name this server's edge serves (domains and www aliases).
+    #[must_use]
+    pub fn tls_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .routes
+            .iter()
+            .flat_map(|r| {
+                std::iter::once(r.hostname.clone()).chain(www_alias(&r.hostname, r.www_redirect))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(host: &str) -> DomainConfig {
+        DomainConfig {
+            hostname: host.into(),
+            ..DomainConfig::default()
+        }
+    }
+
+    #[test]
+    fn hostnames_are_normalized_and_reserved_names_refused() {
+        let mut c = cfg("App.Example.COM.");
+        assert!(c.normalize(&[80], false).is_empty());
+        assert_eq!(c.hostname, "app.example.com");
+        assert_eq!(c.target_port, Some(80));
+        for bad in [
+            "join.kubeify.internal",
+            "x.localhost",
+            "printer.local",
+            "a.test",
+            "*.svc.internal",
+            "10.0.0.1",
+            "a b.com",
+            "*.com",
+        ] {
+            let errs = cfg(bad).normalize(&[80], false);
+            assert!(
+                errs.iter().any(|e| e.field == "hostname"),
+                "{bad}: {errs:?}"
+            );
+        }
+        let mut w = cfg("*.apps.example.com");
+        assert!(w.normalize(&[80], false).is_empty());
+    }
+
+    #[test]
+    fn path_prefixes_cannot_inject_rules() {
+        for ok in ["/", "/api", "/api/v1", "/a.b_c~d-e"] {
+            assert!(valid_path_prefix(ok), "{ok}");
+        }
+        for bad in [
+            "", "api", "/api/", "//", "/a//b", "/..", "/a/../b", "/`)", "/a b", "/a'", "/a\"",
+            "/a%20",
+        ] {
+            assert!(!valid_path_prefix(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ports_components_and_redirects() {
+        let errs = DomainConfig {
+            target_port: Some(81),
+            ..cfg("a.example.com")
+        }
+        .normalize(&[80, 443], false);
+        assert_eq!(errs[0].code, "port_not_exposed");
+        assert_eq!(
+            cfg("a.example.com").normalize(&[], false)[0].field,
+            "target_port"
+        );
+        let mut c = DomainConfig {
+            target_port: Some(3000),
+            ..cfg("a.example.com")
+        };
+        assert!(c.normalize(&[], false).is_empty());
+        assert_eq!(
+            cfg("a.example.com").normalize(&[80], true)[0].field,
+            "component"
+        );
+        let errs = DomainConfig {
+            www_redirect: WwwRedirect::ApexToWww,
+            ..cfg("example.com")
+        }
+        .normalize(&[80], false);
+        assert_eq!(errs[0].code, "www_redirect_invalid");
+        assert!(
+            DomainConfig {
+                www_redirect: WwwRedirect::WwwToApex,
+                ..cfg("example.com")
+            }
+            .normalize(&[80], false)
+            .is_empty()
+        );
+        assert_eq!(
+            www_alias("www.example.com", WwwRedirect::ApexToWww).as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            www_alias("example.com", WwwRedirect::WwwToApex).as_deref(),
+            Some("www.example.com")
+        );
+    }
+
+    #[test]
+    fn headers_cidrs_and_rate_limits() {
+        let mut c = DomainConfig {
+            request_headers: BTreeMap::from([("X-Env".into(), "prod".into())]),
+            response_headers: BTreeMap::from([("Host".into(), "x".into())]),
+            ip_allowlist: vec!["203.0.113.7".into(), "10.1.2.3/8".into(), "nope".into()],
+            rate_limit: Some(RateLimit {
+                average: 0,
+                burst: 10,
+            }),
+            ..cfg("a.example.com")
+        };
+        let errs = c.normalize(&[80], false);
+        let codes: Vec<&str> = errs.iter().map(|e| e.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["header_forbidden", "cidr_invalid", "rate_limit_invalid"]
+        );
+        assert_eq!(c.ip_allowlist, ["203.0.113.7/32", "10.0.0.0/8"]);
+        let errs = DomainConfig {
+            request_headers: BTreeMap::from([("X-A".into(), "a\r\nb".into())]),
+            ..cfg("a.example.com")
+        }
+        .normalize(&[80], false);
+        assert_eq!(errs[0].code, "header_value_invalid");
+        assert!(valid_basic_auth_user("ops@example.com"));
+        assert!(!valid_basic_auth_user("a:b"));
+    }
+
+    #[test]
+    fn server_routing_helpers() {
+        let r = HttpRoute {
+            id: "d1".into(),
+            key: "res".into(),
+            network: "kubeify-env-x".into(),
+            hostname: "example.com".into(),
+            path_prefix: "/".into(),
+            strip_prefix: false,
+            target_port: 80,
+            https_redirect: true,
+            www_redirect: WwwRedirect::WwwToApex,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            basic_auth: Vec::new(),
+            ip_allowlist: Vec::new(),
+            rate_limit: None,
+        };
+        let s = ServerRouting {
+            routes: vec![
+                r.clone(),
+                HttpRoute {
+                    id: "d2".into(),
+                    target_port: 8080,
+                    hostname: "api.example.com".into(),
+                    www_redirect: WwwRedirect::None,
+                    ..r
+                },
+            ],
+            ..ServerRouting::default()
+        };
+        assert!(s.http_enabled());
+        assert_eq!(s.ports_by_key()["res"], [80, 8080]);
+        assert_eq!(
+            s.tls_names(),
+            ["api.example.com", "example.com", "www.example.com"]
+        );
+        assert!(!ServerRouting::default().http_enabled());
+    }
+}

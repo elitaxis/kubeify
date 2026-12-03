@@ -1,0 +1,120 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO acme_settings (id, directory_url, contact_email, eab_kid, eab_hmac_key,\n                                      key_type, renew_before_days, auto_issue, updated_by)\n           VALUES (TRUE, $1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT (id) DO UPDATE SET\n               directory_url = EXCLUDED.directory_url,\n               contact_email = EXCLUDED.contact_email,\n               eab_kid = EXCLUDED.eab_kid,\n               eab_hmac_key = CASE WHEN $9 THEN acme_settings.eab_hmac_key\n                                   ELSE EXCLUDED.eab_hmac_key END,\n               key_type = EXCLUDED.key_type,\n               renew_before_days = EXCLUDED.renew_before_days,\n               auto_issue = EXCLUDED.auto_issue,\n               updated_by = EXCLUDED.updated_by,\n               updated_at = now()\n           RETURNING directory_url, contact_email, eab_kid, eab_hmac_key, key_type,\n                     renew_before_days, auto_issue, updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "directory_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "directory_url"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "contact_email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "contact_email"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "eab_kid",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "eab_kid"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "eab_hmac_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "eab_hmac_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "key_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "key_type"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "renew_before_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "renew_before_days"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "auto_issue",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "auto_issue"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "acme_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int4",
+        "Bool",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "cb55b7dce37b1b623009e40f0a3883b31ef7a87a24519e90a2045690d3caf3c7"
+}

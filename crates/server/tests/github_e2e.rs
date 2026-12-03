@@ -685,7 +685,10 @@ async fn github_push_and_preview_end_to_end() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["slug"] == "pr-1-production")
+            .find(|e| {
+                e["slug"]
+                    == kubeify_server::github::preview::preview_slug(1, "production", 501).as_str()
+            })
             .and_then(|e| e["id"].as_str().map(str::to_owned))
     })
     .await;

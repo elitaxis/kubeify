@@ -1099,6 +1099,49 @@ async fn control_endpoint_needs_a_reported_working_mesh() {
         );
         assert_eq!(v["control_endpoint_public"], false, "{path}: {v}");
     }
+    // GLM R4: the route is reported as it is, but the control-plane host's
+    // latest mesh report (an error here) flags it unhealthy, in the server
+    // mesh view too.
+    assert_eq!(st["control_route_healthy"], false, "{st}");
+    assert!(
+        st["control_route_problem"]
+            .as_str()
+            .is_some_and(|p| p.contains("error one")),
+        "{st}"
+    );
+    let v = expect(
+        &api.get(&format!("/api/v1/servers/{}/mesh", a.id)).await,
+        200,
+    );
+    assert_eq!(v["control_route_healthy"], false, "{v}");
+    // Working, but the report is stale.
+    hub(&s)
+        .record_mesh_status(a.id, &report(&format!("{addr}/17"), ""))
+        .await;
+    sqlx::query(
+        "UPDATE server_network_status SET mesh_reported_at = now() - interval '1 hour' \
+         WHERE server_id = $1",
+    )
+    .bind(a.id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_route_healthy"], false, "{st}");
+    assert!(
+        st["control_route_problem"]
+            .as_str()
+            .is_some_and(|p| p.contains("s old")),
+        "{st}"
+    );
+    assert_eq!(st["control_endpoint_public"], false, "{st}");
+    // A fresh working report: healthy.
+    hub(&s)
+        .record_mesh_status(a.id, &report(&format!("{addr}/17"), ""))
+        .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_route_healthy"], true, "{st}");
+    assert_eq!(st["control_route_problem"], Value::Null, "{st}");
     // The installer restored the public route (mesh not verified).
     kubeify_db::activity::set_control_route(&db.pool, "public")
         .await

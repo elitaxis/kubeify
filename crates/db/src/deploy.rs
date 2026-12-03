@@ -1400,6 +1400,38 @@ pub async fn successful_releases<'e>(
     .await?)
 }
 
+/// Releases of a resource whose images were retired (removed from the
+/// server or the managed registry).
+pub async fn retired_releases<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Vec<DeploymentId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id: DeploymentId" FROM deployments
+           WHERE resource_id = $1 AND images_retired_at IS NOT NULL"#,
+        resource as ResourceId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Records that the images of these releases were retired (first time
+/// only).
+pub async fn mark_images_retired<'e>(
+    e: impl PgExecutor<'e>,
+    releases: &[DeploymentId],
+) -> Result<u64, DbError> {
+    let ids: Vec<Uuid> = releases.iter().map(|d| d.as_uuid()).collect();
+    Ok(sqlx::query!(
+        r#"UPDATE deployments SET images_retired_at = now()
+           WHERE id = ANY($1) AND images_retired_at IS NULL"#,
+        &ids,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
+}
+
 /// The deployment in flight for a resource, if any.
 pub async fn active_deployment<'e>(
     e: impl PgExecutor<'e>,

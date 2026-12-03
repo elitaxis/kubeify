@@ -34,7 +34,7 @@ pub fn fixed_reason(ip: IpAddr) -> Option<&'static str> {
             }
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(a) {
                 return fixed_reason(IpAddr::V4(v4));
             }
             let seg = a.segments();
@@ -44,12 +44,54 @@ pub fn fixed_reason(ip: IpAddr) -> Option<&'static str> {
                 Some("a non-unicast address")
             } else if seg[0] & 0xffc0 == 0xfe80 {
                 Some("a link-local address")
-            } else if seg[0] == 0xfd00 && seg[1] == 0x0ec2 {
+            } else if (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+                || (seg[0] == 0xfd20 && seg[1] == 0x00ce && seg[2] == 0)
+            {
+                // AWS (fd00:ec2::254) and Google Cloud (fd20:ce::254)
+                // instance metadata.
                 Some("a cloud metadata address")
             } else {
                 None
             }
         }
+    }
+}
+
+/// The IPv4 address an IPv6 address carries: IPv4-mapped
+/// (`::ffff:a.b.c.d`) or IPv4-compatible (`::a.b.c.d`, deprecated but still
+/// routed to the IPv4 address by some stacks). `::` and `::1` are not.
+#[must_use]
+pub fn embedded_ipv4(a: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    if a.is_unspecified() || a.is_loopback() {
+        return None;
+    }
+    a.to_ipv4()
+}
+
+/// Splits a registry `host[:port]` (IPv6 literals in brackets) into the
+/// host (without brackets) and the port (443 when none is given or it is
+/// not a number).
+#[must_use]
+pub fn split_registry_host(registry: &str) -> (String, u16) {
+    let r = registry.trim();
+    if let Some(rest) = r.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(443);
+        return (host.to_owned(), port);
+    }
+    if r.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (r.to_owned(), 443);
+    }
+    match r.rsplit_once(':') {
+        Some((h, p)) => (h.to_owned(), p.parse().unwrap_or(443)),
+        None => (r.to_owned(), 443),
     }
 }
 
@@ -75,9 +117,9 @@ pub fn in_cidr(ip: IpAddr, cidr: &str) -> bool {
             };
             u128::from(a) & mask == u128::from(n) & mask
         }
-        (IpAddr::V6(a), IpAddr::V4(_)) => a
-            .to_ipv4_mapped()
-            .is_some_and(|v4| in_cidr(IpAddr::V4(v4), cidr)),
+        (IpAddr::V6(a), IpAddr::V4(_)) => {
+            embedded_ipv4(a).is_some_and(|v4| in_cidr(IpAddr::V4(v4), cidr))
+        }
         _ => false,
     }
 }
@@ -156,9 +198,25 @@ mod tests {
             "168.63.129.16",
             "::ffff:168.63.129.16",
             "100.100.100.200",
+            // Google Cloud's IPv6 metadata address and its /48.
+            "fd20:ce::254",
+            "fd20:ce::1",
+            // IPv4-compatible addresses carry the IPv4 address too.
+            "::169.254.169.254",
+            "::127.0.0.1",
+            "::a9fe:a9fe",
+            "::ffff:169.254.169.254",
         ] {
             assert!(fixed_reason(ip(bad)).is_some(), "{bad}");
         }
+        assert_eq!(
+            fixed_reason(ip("fd20:ce::254")),
+            Some("a cloud metadata address")
+        );
+        assert_eq!(
+            fixed_reason(ip("::169.254.169.254")),
+            Some("a link-local (cloud metadata) address")
+        );
         assert_eq!(
             fixed_reason(ip("168.63.129.16")),
             Some("a cloud platform (metadata) address")
@@ -170,6 +228,9 @@ mod tests {
             "2a01:4f8::1",
             "168.63.129.17",
             "100.100.100.100",
+            "fd20:cf::254",
+            "fd20:ce:1::254",
+            "::8.8.8.8",
         ] {
             assert!(fixed_reason(ip(ok)).is_none(), "{ok}");
         }
@@ -181,9 +242,42 @@ mod tests {
         assert!(refused_reason(ip("10.213.128.9"), &internal).is_some());
         assert!(refused_reason(ip("172.31.250.3"), &internal).is_some());
         assert!(refused_reason(ip("::ffff:10.213.130.1"), &internal).is_some());
+        assert!(refused_reason(ip("::10.213.130.1"), &internal).is_some());
         assert!(refused_reason(ip("10.213.0.9"), &internal).is_none(), "LAN");
         assert!(!in_cidr(ip("10.0.0.1"), "garbage"));
         assert!(in_cidr(ip("fd7a:115c:a1e0::5"), "fd7a:115c:a1e0::/48"));
+    }
+
+    #[test]
+    fn registry_hosts_split_bracket_aware() {
+        let cases = [
+            ("[::1]:5000", ("::1", 5000)),
+            ("[fd00::1]:5000", ("fd00::1", 5000)),
+            (
+                "[::ffff:169.254.169.254]:80",
+                ("::ffff:169.254.169.254", 80),
+            ),
+            ("[::1]", ("::1", 443)),
+            ("registry.lan:5000", ("registry.lan", 5000)),
+            ("10.0.0.5", ("10.0.0.5", 443)),
+            ("ghcr.io", ("ghcr.io", 443)),
+            ("::1", ("::1", 443)),
+        ];
+        for (input, (h, p)) in cases {
+            assert_eq!(split_registry_host(input), (h.to_owned(), p), "{input}");
+        }
+        for bad in [
+            "[::1]:5000",
+            "[fd00:ec2::254]",
+            "[::ffff:169.254.169.254]:80",
+        ] {
+            let (h, _) = split_registry_host(bad);
+            assert!(
+                fixed_reason(h.parse().unwrap()).is_some()
+                    || refused_reason(h.parse().unwrap(), &["fd00::/8".to_owned()]).is_some(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

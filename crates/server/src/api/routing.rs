@@ -1,0 +1,984 @@
+//! Routing (Phase 5): domains of resources, DNS hints, the panel domain
+//! and bootstrap port (D8), preview domains, and each server's routing
+//! state.
+//!
+//! Every write is validated (host names, path prefixes, headers, CIDRs,
+//! rate limits, basic-auth users), checked for instance-wide conflicts
+//! under a per-name lock, audited, and then pushed to the affected
+//! servers in the background ([`crate::routing::kick`]); the response does
+//! not wait for the edge.
+
+use std::net::IpAddr;
+
+use axum::Json;
+use axum::extract::State;
+use http::StatusCode;
+use kubeify_core::authz::{InstancePermission, Permission};
+use kubeify_core::routing::model::{is_reserved_hostname, parse_hostname};
+use kubeify_core::validate::domain::{DomainName, DomainPolicy};
+use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ResourceId, ServerId};
+use kubeify_db::routing as db;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::common::{environment_target, load_environment, load_org};
+use super::resources::{load_authorized, load_resource, resource_target};
+use crate::actor::Caller;
+use crate::audit::{AuditEntry, AuditTarget, Mutation};
+use crate::error::{ApiError, ApiJson, ApiPath, Problem};
+use crate::routing::dns::{self, DnsCheck};
+use crate::routing::domains::{self, DomainRequest, DomainView};
+use crate::state::AppState;
+
+fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
+    CoreError::NotFound {
+        kind,
+        id: id.to_string(),
+    }
+    .into()
+}
+
+fn unique_conflict(e: kubeify_db::DbError) -> ApiError {
+    if e.unique_violation().is_some() {
+        CoreError::Conflict("this name and path are already in use".into()).into()
+    } else {
+        e.into()
+    }
+}
+
+fn domain_audit(d: &db::Domain) -> AuditTarget {
+    AuditTarget::org(d.org_id, "domain", d.id, &d.hostname)
+        .in_project(d.project_id)
+        .in_environment(d.environment_id)
+}
+
+/// The routing state of the server a resource is placed on.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ServerRoutingView {
+    /// Server.
+    pub server_id: Uuid,
+    /// Public address (override, else observed) used for DNS hints.
+    pub public_address: Option<String>,
+    /// Whether the address is an override.
+    pub public_address_override: bool,
+    /// Last revision pushed.
+    pub revision: i64,
+    /// Revision the edge confirmed.
+    pub applied_revision: i64,
+    /// The edge serves the latest routing.
+    pub in_sync: bool,
+    /// When the edge confirmed it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub applied_at: Option<time::OffsetDateTime>,
+    /// Last push failure.
+    pub last_error: Option<String>,
+    /// HTTPS reaches the edge through the installer's Traefik (control-plane
+    /// host).
+    pub front_door: bool,
+    /// Warnings from the agent.
+    pub warnings: Vec<String>,
+    /// Host ports the edge publishes.
+    pub published: Vec<String>,
+}
+
+async fn server_routing_view(
+    state: &AppState,
+    server: ServerId,
+) -> Result<ServerRoutingView, ApiError> {
+    let row = db::server_routing(&state.pool, server).await?;
+    let addr = crate::routing::public_address(state, server).await;
+    Ok(match row {
+        Some(r) => ServerRoutingView {
+            server_id: server.as_uuid(),
+            public_address: addr.map(|a| a.to_string()),
+            public_address_override: r.public_address.is_some(),
+            revision: r.revision,
+            applied_revision: r.applied_revision,
+            in_sync: r.applied_revision >= r.revision && r.last_error.is_none(),
+            applied_at: r.applied_at,
+            last_error: r.last_error,
+            front_door: r.front_door,
+            warnings: r.warnings,
+            published: r.published,
+        },
+        None => ServerRoutingView {
+            server_id: server.as_uuid(),
+            public_address: addr.map(|a| a.to_string()),
+            public_address_override: false,
+            revision: 0,
+            applied_revision: 0,
+            in_sync: true,
+            applied_at: None,
+            last_error: None,
+            front_door: false,
+            warnings: Vec::new(),
+            published: Vec::new(),
+        },
+    })
+}
+
+/// A resource's domains.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DomainList {
+    /// Domains (host name, path order).
+    pub domains: Vec<DomainView>,
+    /// Container ports a domain can target (empty for compose stacks:
+    /// any port of the chosen service).
+    pub ports: Vec<u16>,
+    /// The resource is a compose stack (domains name a service).
+    pub compose: bool,
+    /// Routing state of the resource's server (null until placed).
+    pub routing: Option<ServerRoutingView>,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/resources/{resource_id}/domains", tag = "routing", operation_id = "listDomains",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    responses(
+        (status = 200, description = "The resource's domains.", body = DomainList),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_domains(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+) -> Result<Json<DomainList>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceRead,
+    )
+    .await?;
+    let list = db::list_for_resource(&state.pool, r.id).await?;
+    let (ports, compose) = domains::target_ports(&r);
+    let routing = match r.server_id {
+        Some(s) => Some(server_routing_view(&state, s).await?),
+        None => None,
+    };
+    Ok(Json(DomainList {
+        domains: list.iter().map(DomainView::from).collect(),
+        ports,
+        compose,
+        routing,
+    }))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/resources/{resource_id}/domains", tag = "routing", operation_id = "createDomain",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = DomainRequest,
+    responses(
+        (status = 201, description = "Created; the edge is updated in the background.", body = DomainView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name (and path) is already in use, or it is the panel domain.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn create_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<DomainRequest>,
+) -> Result<(StatusCode, Json<DomainView>), ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::DomainManage,
+    )
+    .await?;
+    let id = Uuid::now_v7();
+    let w = domains::prepare(&state, &r, id, None, req).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::check_conflicts(m.conn(), r.org_id, id, &w).await?;
+    db::insert(
+        m.conn(),
+        id,
+        r.org_id,
+        r.project_id,
+        r.environment_id,
+        r.id,
+        "custom",
+        &w,
+        caller.user_id(),
+    )
+    .await
+    .map_err(unique_conflict)?;
+    let d = db::get(&mut *m.conn(), id)
+        .await?
+        .ok_or_else(|| not_found("domain", id))?;
+    let view = DomainView::from(&d);
+    m.commit(
+        AuditEntry::new("domain.create", domain_audit(&d))
+            .diff(None::<&DomainView>, Some(&view))
+            .metadata(serde_json::json!({"resource_id": r.id})),
+    )
+    .await?;
+    if let Some(s) = r.server_id {
+        crate::routing::kick(&state, s);
+    }
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Loads a domain and authorizes `permission` on its resource.
+async fn load_domain(
+    state: &AppState,
+    caller: &Caller,
+    id: Uuid,
+    permission: Permission,
+) -> Result<(db::Domain, kubeify_db::deploy::Resource), ApiError> {
+    let d = db::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("domain", id))?;
+    let r = load_resource(state, caller, d.resource_id, false)
+        .await
+        .map_err(|_| not_found("domain", id))?;
+    caller.authorize(permission, &resource_target(&r))?;
+    Ok((d, r))
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/domains/{domain_id}", tag = "routing", operation_id = "getDomain",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    responses(
+        (status = 200, description = "The domain.", body = DomainView),
+        (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+) -> Result<Json<DomainView>, ApiError> {
+    let (d, _) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
+    Ok(Json(DomainView::from(&d)))
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/domains/{domain_id}", tag = "routing", operation_id = "updateDomain",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    request_body = DomainRequest,
+    responses(
+        (status = 200, description = "Updated; the edge is updated in the background.", body = DomainView),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The name (and path) is already in use.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<DomainRequest>,
+) -> Result<Json<DomainView>, ApiError> {
+    let (before, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
+    let w = domains::prepare(&state, &r, before.id, Some(&before), req).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    domains::check_conflicts(m.conn(), r.org_id, before.id, &w).await?;
+    db::update(m.conn(), before.id, &w)
+        .await
+        .map_err(unique_conflict)?;
+    let d = db::get(&mut *m.conn(), before.id)
+        .await?
+        .ok_or_else(|| not_found("domain", before.id))?;
+    let old = DomainView::from(&before);
+    let view = DomainView::from(&d);
+    let mut meta = serde_json::json!({"resource_id": r.id});
+    if before.basic_auth_sealed != d.basic_auth_sealed {
+        meta["basic_auth_changed"] = serde_json::Value::Bool(true);
+    }
+    m.commit(
+        AuditEntry::new("domain.update", domain_audit(&d))
+            .diff(Some(&old), Some(&view))
+            .metadata(meta),
+    )
+    .await?;
+    if let Some(s) = r.server_id {
+        crate::routing::kick(&state, s);
+    }
+    Ok(Json(view))
+}
+
+#[utoipa::path(
+    delete, path = "/api/v1/domains/{domain_id}", tag = "routing", operation_id = "deleteDomain",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    responses(
+        (status = 204, description = "Deleted; the edge stops routing it in the background."),
+        (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn delete_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let (d, r) = load_domain(&state, &caller, domain_id, Permission::DomainManage).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::delete(m.conn(), d.id).await?;
+    m.commit(
+        AuditEntry::new("domain.delete", domain_audit(&d))
+            .diff(Some(&DomainView::from(&d)), None::<&DomainView>),
+    )
+    .await?;
+    if let Some(s) = r.server_id {
+        crate::routing::kick(&state, s);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn expected_addresses(state: &AppState, server: Option<ServerId>) -> Vec<IpAddr> {
+    match server {
+        Some(s) => crate::routing::public_address(state, s)
+            .await
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/domains/{domain_id}/dns", tag = "routing", operation_id = "checkDomainDns",
+    params(("domain_id" = Uuid, Path, description = "Domain ID")),
+    responses(
+        (status = 200, description = "Whether the name resolves to the resource's server (a hint, never a blocker).", body = DnsCheck),
+        (status = 404, description = "No such domain (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn check_domain_dns(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(domain_id): ApiPath<Uuid>,
+) -> Result<Json<DnsCheck>, ApiError> {
+    let (d, r) = load_domain(&state, &caller, domain_id, Permission::ResourceRead).await?;
+    let expected = expected_addresses(&state, r.server_id).await;
+    Ok(Json(dns::check(&d.hostname, &expected).await))
+}
+
+/// A host name to check before saving.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct DnsCheckRequest {
+    /// Host name (`app.example.com` or `*.example.com`).
+    pub hostname: String,
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/resources/{resource_id}/domains/dns-check", tag = "routing", operation_id = "checkHostnameDns",
+    params(("resource_id" = Uuid, Path, description = "Resource ID")),
+    request_body = DnsCheckRequest,
+    responses(
+        (status = 200, description = "Whether the name resolves to the resource's server.", body = DnsCheck),
+        (status = 404, description = "No such resource (or no access).", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Not a valid host name.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn check_hostname_dns(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(resource_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<DnsCheckRequest>,
+) -> Result<Json<DnsCheck>, ApiError> {
+    let r = load_authorized(
+        &state,
+        &caller,
+        ResourceId::from_uuid(resource_id),
+        Permission::ResourceRead,
+    )
+    .await?;
+    let host = parse_hostname(&req.hostname).map_err(|(code, message)| {
+        CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: "hostname".into(),
+            code,
+            message,
+        }])
+    })?;
+    let expected = expected_addresses(&state, r.server_id).await;
+    Ok(Json(dns::check(host.as_str(), &expected).await))
+}
+
+// ------------------------------------------------------ instance settings
+
+/// Instance routing settings.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RoutingSettingsView {
+    /// Panel domain: the dashboard and API on 443 (D8). Null: only the
+    /// bootstrap port.
+    pub panel_domain: Option<String>,
+    /// The bootstrap port no longer serves the dashboard (it still carries
+    /// the agents' join endpoint).
+    pub bootstrap_disabled: bool,
+    /// Wildcard base for generated names (`apps.example.com` → names like
+    /// `web-production-shop.apps.example.com`; needs a `*.apps.example.com`
+    /// DNS record).
+    pub preview_base_domain: Option<String>,
+    /// Fall back to sslip.io-style names (`<name>.<ip-dashed>.sslip.io`)
+    /// without a wildcard base. Off by default: a third-party DNS service
+    /// sees every lookup, and names are guessable from the server's IP.
+    pub sslip_enabled: bool,
+    /// DNS suffix of sslip.io-style names.
+    pub sslip_suffix: String,
+}
+
+impl From<db::RoutingSettings> for RoutingSettingsView {
+    fn from(s: db::RoutingSettings) -> Self {
+        Self {
+            panel_domain: s.panel_domain,
+            bootstrap_disabled: s.bootstrap_disabled,
+            preview_base_domain: s.preview_base_domain,
+            sslip_enabled: s.sslip_enabled,
+            sslip_suffix: s.sslip_suffix,
+        }
+    }
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/instance/routing", tag = "routing", operation_id = "getRoutingSettings",
+    responses(
+        (status = 200, description = "Instance routing settings.", body = RoutingSettingsView),
+        (status = 403, description = "Instance admins only.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_routing_settings(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<RoutingSettingsView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Settings)?;
+    Ok(Json(db::settings(&state.pool).await?.into()))
+}
+
+/// Changes instance routing settings (omitted fields unchanged; an empty
+/// string clears a name).
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct RoutingSettingsRequest {
+    /// Panel domain ("" to remove; removing it re-enables the bootstrap
+    /// port).
+    #[serde(default)]
+    pub panel_domain: Option<String>,
+    /// Disable the bootstrap port for the dashboard. Needs `confirm` (the
+    /// panel domain) and a passing panel check (valid certificate, HTTPS
+    /// answering) — otherwise `412 panel_not_ready`.
+    #[serde(default)]
+    pub bootstrap_disabled: Option<bool>,
+    /// Wildcard base ("" to remove).
+    #[serde(default)]
+    pub preview_base_domain: Option<String>,
+    /// sslip.io-style fallback.
+    #[serde(default)]
+    pub sslip_enabled: Option<bool>,
+    /// Typed panel domain, required to disable the bootstrap port.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+fn name_field(field: &str, input: &str) -> Result<Option<String>, ApiError> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let fail = |code: &str, message: String| {
+        ApiError::from(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: field.into(),
+            code: code.into(),
+            message,
+        }]))
+    };
+    let d = DomainName::parse(t, DomainPolicy::HOSTNAME).map_err(|e| {
+        fail(
+            kubeify_core::error::ValidationFailure::code(&e),
+            e.to_string(),
+        )
+    })?;
+    if is_reserved_hostname(d.as_str()) {
+        return Err(fail(
+            "domain_reserved",
+            "this name is reserved (internal or special-use)".into(),
+        ));
+    }
+    Ok(Some(d.as_str().to_owned()))
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/instance/routing", tag = "routing", operation_id = "updateRoutingSettings",
+    request_body = RoutingSettingsRequest,
+    responses(
+        (status = 200, description = "Saved; control-plane hosts are updated in the background.", body = RoutingSettingsView),
+        (status = 403, description = "Instance admins only.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The panel domain is used by an app's domain.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "`panel_not_ready`: the panel domain does not work yet over HTTPS with a valid certificate; the bootstrap port stays.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input or missing confirmation.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_routing_settings(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<RoutingSettingsRequest>,
+) -> Result<Json<RoutingSettingsView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Settings)?;
+    let before = db::settings(&state.pool).await?;
+    let mut next = before.clone();
+    if let Some(p) = &req.panel_domain {
+        next.panel_domain = name_field("panel_domain", p)?;
+        if next.panel_domain.is_none() {
+            next.bootstrap_disabled = false;
+        }
+    }
+    if let Some(b) = &req.preview_base_domain {
+        next.preview_base_domain = name_field("preview_base_domain", b)?;
+    }
+    if let Some(s) = req.sslip_enabled {
+        next.sslip_enabled = s;
+    }
+    if let Some(off) = req.bootstrap_disabled {
+        if off && !before.bootstrap_disabled {
+            let Some(panel) = next.panel_domain.clone() else {
+                return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+                    field: "bootstrap_disabled".into(),
+                    code: "panel_domain_required".into(),
+                    message: "set a panel domain first".into(),
+                }])
+                .into());
+            };
+            super::common::check_confirm(req.confirm.as_deref().unwrap_or(""), &panel)?;
+            if next.panel_domain != before.panel_domain {
+                return Err(CoreError::PreconditionFailed(
+                    "save the panel domain and check it before disabling the bootstrap port".into(),
+                )
+                .into());
+            }
+            let check = panel_check_for(&state, &panel).await;
+            if !check.ready {
+                return Err(CoreError::PreconditionFailed(format!(
+                    "the panel domain is not ready: {}",
+                    check.message
+                ))
+                .into());
+            }
+        }
+        next.bootstrap_disabled = off && next.panel_domain.is_some();
+    }
+    if next.panel_domain.is_some() && next.panel_domain == next.preview_base_domain {
+        return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+            field: "preview_base_domain".into(),
+            code: "same_as_panel".into(),
+            message: "the wildcard base cannot be the panel domain".into(),
+        }])
+        .into());
+    }
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if let Some(p) = &next.panel_domain
+        && next.panel_domain != before.panel_domain
+    {
+        db::lock_hostname(m.conn(), p).await?;
+        if !db::by_hostname(&mut *m.conn(), p).await?.is_empty()
+            || !db::alias_owners(&mut *m.conn(), p).await?.is_empty()
+        {
+            return Err(CoreError::Conflict(format!(
+                "'{p}' is already routed to an app; remove that domain first"
+            ))
+            .into());
+        }
+    }
+    db::put_settings(m.conn(), &next, caller.user_id()).await?;
+    let (old, new) = (
+        RoutingSettingsView::from(before.clone()),
+        RoutingSettingsView::from(next.clone()),
+    );
+    m.commit(
+        AuditEntry::new(
+            "instance.routing.update",
+            AuditTarget::instance("routing_settings", None, "routing"),
+        )
+        .diff(Some(&old), Some(&new)),
+    )
+    .await?;
+    crate::routing::kick_control_plane(&state);
+    if next.preview_base_domain != before.preview_base_domain || next.sslip_enabled {
+        let s = state.clone();
+        tokio::spawn(async move {
+            match crate::routing::ensure_generated(&s).await {
+                Ok(servers) => {
+                    for server in servers {
+                        crate::routing::kick(&s, server);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "generated domains"),
+            }
+        });
+    }
+    Ok(Json(new))
+}
+
+/// Whether the panel domain works.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PanelCheck {
+    /// The panel domain.
+    pub panel_domain: String,
+    /// DNS hint (expected: the control-plane hosts' addresses).
+    pub dns: DnsCheck,
+    /// Certificate state (`valid`, `expiring`, `issuing`, `failed`,
+    /// `pending`, `none`).
+    pub certificate: String,
+    /// `GET https://<panel>/api/v1/ready` succeeded with a trusted
+    /// certificate.
+    pub https_ok: bool,
+    /// Ready to disable the bootstrap port.
+    pub ready: bool,
+    /// What is missing, in plain words.
+    pub message: String,
+}
+
+async fn panel_check_for(state: &AppState, panel: &str) -> PanelCheck {
+    let mut expected = Vec::new();
+    if let Ok(servers) = db::control_plane_servers(&state.pool).await {
+        for s in servers {
+            expected.extend(crate::routing::public_address(state, s).await);
+        }
+    }
+    let dns = dns::check(panel, &expected).await;
+    // Valid for the switch: a valid (or expiring) certificate that every
+    // control-plane Traefik confirmed it serves.
+    let (certificate, delivered) =
+        match crate::certs::status::for_hostnames(&state.pool, None, &[panel.to_owned()]).await {
+            Ok(list) => list.first().map_or_else(
+                || ("none".to_owned(), false),
+                |s| {
+                    let cp: Vec<_> = s
+                        .deliveries
+                        .iter()
+                        .filter(|d| d.target == "control_plane")
+                        .collect();
+                    (
+                        serde_json::to_value(s.state)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        !cp.is_empty() && cp.iter().all(|d| d.applied),
+                    )
+                },
+            ),
+            Err(_) => ("unknown".to_owned(), false),
+        };
+    let https = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let r = client
+            .get(format!("https://{panel}/api/v1/ready"))
+            .send()
+            .await
+            .ok()?;
+        Some(r.status().is_success())
+    }
+    .await
+    .unwrap_or(false);
+    let cert_ok = matches!(certificate.as_str(), "valid" | "expiring") && delivered;
+    let ready = cert_ok && https;
+    let message = if ready {
+        "The panel domain answers over HTTPS with a trusted certificate.".to_owned()
+    } else if !cert_ok {
+        format!(
+            "No valid certificate for {panel} in place on the control plane yet (state: {certificate}{}). {}",
+            if delivered { "" } else { ", not delivered" },
+            dns.message
+        )
+    } else {
+        format!(
+            "https://{panel}/api/v1/ready did not answer from the control plane. {}",
+            dns.message
+        )
+    };
+    PanelCheck {
+        panel_domain: panel.to_owned(),
+        dns,
+        certificate,
+        https_ok: https,
+        ready,
+        message,
+    }
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/instance/routing/panel-check", tag = "routing", operation_id = "checkPanelDomain",
+    responses(
+        (status = 200, description = "DNS, certificate and HTTPS checks of the panel domain.", body = PanelCheck),
+        (status = 403, description = "Instance admins only.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "No panel domain set.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn check_panel_domain(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<PanelCheck>, ApiError> {
+    caller.authorize_instance(InstancePermission::Settings)?;
+    let Some(panel) = db::settings(&state.pool).await?.panel_domain else {
+        return Err(CoreError::Conflict("no panel domain is set".into()).into());
+    };
+    Ok(Json(panel_check_for(&state, &panel).await))
+}
+
+// ------------------------------------------------------- org settings
+
+/// An org's preview-domain settings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OrgRoutingSettings {
+    /// Wildcard base for this org's generated names (null: the instance's).
+    pub preview_base_domain: Option<String>,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/orgs/{org_id}/routing", tag = "routing", operation_id = "getOrgRouting",
+    params(("org_id" = Uuid, Path, description = "Org ID")),
+    responses(
+        (status = 200, description = "The org's routing settings.", body = OrgRoutingSettings),
+        (status = 404, description = "No such org (or not a member).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_org_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+) -> Result<Json<OrgRoutingSettings>, ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    Ok(Json(OrgRoutingSettings {
+        preview_base_domain: db::org_base(&state.pool, org.id).await?,
+    }))
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/orgs/{org_id}/routing", tag = "routing", operation_id = "updateOrgRouting",
+    params(("org_id" = Uuid, Path, description = "Org ID")),
+    request_body = OrgRoutingSettings,
+    responses(
+        (status = 200, description = "Saved (existing generated names keep their host).", body = OrgRoutingSettings),
+        (status = 403, description = "Missing settings:manage on the org.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_org_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(org_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<OrgRoutingSettings>,
+) -> Result<Json<OrgRoutingSettings>, ApiError> {
+    let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
+    caller.authorize(
+        Permission::SettingsManage,
+        &kubeify_core::authz::Target::Org { org_id: org.id },
+    )?;
+    let base = match &req.preview_base_domain {
+        Some(b) => name_field("preview_base_domain", b)?,
+        None => None,
+    };
+    let before = OrgRoutingSettings {
+        preview_base_domain: db::org_base(&state.pool, org.id).await?,
+    };
+    let after = OrgRoutingSettings {
+        preview_base_domain: base.clone(),
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::put_org_base(m.conn(), org.id, base.as_deref()).await?;
+    m.commit(
+        AuditEntry::new(
+            "org.routing.update",
+            AuditTarget::org(org.id, "org_routing", org.id, &org.slug),
+        )
+        .diff(Some(&before), Some(&after)),
+    )
+    .await?;
+    Ok(Json(after))
+}
+
+// --------------------------------------------------- environment settings
+
+/// Generated domains of an environment.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EnvironmentRouting {
+    /// Every app and service with a port gets a generated name (under the
+    /// wildcard base, or an sslip.io-style name when enabled).
+    pub auto_domains: bool,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/environments/{environment_id}/routing", tag = "routing", operation_id = "getEnvironmentRouting",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    responses(
+        (status = 200, description = "The environment's routing settings.", body = EnvironmentRouting),
+        (status = 404, description = "No such environment (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_environment_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+) -> Result<Json<EnvironmentRouting>, ApiError> {
+    let env = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    Ok(Json(EnvironmentRouting {
+        auto_domains: db::auto_domains(&state.pool, env.id).await?,
+    }))
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/environments/{environment_id}/routing", tag = "routing", operation_id = "updateEnvironmentRouting",
+    params(("environment_id" = Uuid, Path, description = "Environment ID")),
+    request_body = EnvironmentRouting,
+    responses(
+        (status = 200, description = "Saved; generated names appear within seconds (turning it off keeps existing ones).", body = EnvironmentRouting),
+        (status = 403, description = "Missing domain:manage on the environment.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such environment (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_environment_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(environment_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<EnvironmentRouting>,
+) -> Result<Json<EnvironmentRouting>, ApiError> {
+    let env = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?;
+    caller.authorize(Permission::DomainManage, &environment_target(&env))?;
+    let before = EnvironmentRouting {
+        auto_domains: db::auto_domains(&state.pool, env.id).await?,
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::put_auto_domains(m.conn(), env.id, req.auto_domains).await?;
+    m.commit(
+        AuditEntry::new(
+            "environment.routing.update",
+            AuditTarget::org(env.org_id, "environment", env.id, &env.slug)
+                .in_project(env.project_id)
+                .in_environment(env.id),
+        )
+        .diff(Some(&before), Some(&req)),
+    )
+    .await?;
+    if req.auto_domains {
+        let s = state.clone();
+        tokio::spawn(async move {
+            match crate::routing::ensure_generated(&s).await {
+                Ok(servers) => {
+                    for server in servers {
+                        crate::routing::kick(&s, server);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "generated domains"),
+            }
+        });
+    }
+    Ok(Json(req))
+}
+
+// ------------------------------------------------------- server routing
+
+async fn load_server(state: &AppState, id: Uuid) -> Result<kubeify_db::servers::Server, ApiError> {
+    kubeify_db::servers::get_server(&state.pool, ServerId::from_uuid(id))
+        .await?
+        .filter(|s| s.status != kubeify_db::servers::ServerStatus::Removed)
+        .ok_or_else(|| not_found("server", id))
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/servers/{server_id}/routing", tag = "routing", operation_id = "getServerRouting",
+    params(("server_id" = Uuid, Path, description = "Server ID")),
+    responses(
+        (status = 200, description = "What the server's edge routes and whether it is in sync.", body = ServerRoutingView),
+        (status = 403, description = "Missing instance:servers.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such server.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn get_server_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(server_id): ApiPath<Uuid>,
+) -> Result<Json<ServerRoutingView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let s = load_server(&state, server_id).await?;
+    Ok(Json(server_routing_view(&state, s.id).await?))
+}
+
+/// Server routing settings.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ServerRoutingRequest {
+    /// Public IP address for DNS hints and sslip.io-style names (null:
+    /// what Kubeify observes).
+    pub public_address: Option<String>,
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/servers/{server_id}/routing", tag = "routing", operation_id = "updateServerRouting",
+    params(("server_id" = Uuid, Path, description = "Server ID")),
+    request_body = ServerRoutingRequest,
+    responses(
+        (status = 200, description = "Saved.", body = ServerRoutingView),
+        (status = 403, description = "Missing instance:servers.", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "No such server.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Not an IP address.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn update_server_routing(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(server_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ServerRoutingRequest>,
+) -> Result<Json<ServerRoutingView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let s = load_server(&state, server_id).await?;
+    let addr = match req.public_address.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(a) => Some(
+            a.parse::<IpAddr>()
+                .map_err(|_| {
+                    ApiError::from(CoreError::InvalidInput(vec![kubeify_core::FieldError {
+                        field: "public_address".into(),
+                        code: "ip_invalid".into(),
+                        message: "an IPv4 or IPv6 address".into(),
+                    }]))
+                })?
+                .to_string(),
+        ),
+    };
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    db::set_public_address(m.conn(), s.id, addr.as_deref()).await?;
+    m.commit(
+        AuditEntry::new(
+            "server.routing.update",
+            AuditTarget::instance("server", Some(s.id.to_string()), &s.name),
+        )
+        .metadata(serde_json::json!({"public_address": addr})),
+    )
+    .await?;
+    Ok(Json(server_routing_view(&state, s.id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_validated() {
+        assert_eq!(
+            name_field("p", " Panel.Example.COM ").unwrap().as_deref(),
+            Some("panel.example.com")
+        );
+        assert!(name_field("p", "").unwrap().is_none());
+        assert!(name_field("p", "*.example.com").is_err());
+        assert!(name_field("p", "x.kubeify.internal").is_err());
+    }
+}

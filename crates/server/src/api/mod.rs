@@ -12,6 +12,7 @@ pub mod audit;
 pub mod auth;
 pub mod auth_admin;
 pub mod builds;
+pub mod certs;
 pub mod common;
 pub mod containers;
 pub mod cron;
@@ -28,6 +29,7 @@ pub mod mesh;
 pub mod orgs;
 pub mod projects;
 pub mod resources;
+pub mod routing;
 pub mod servers;
 pub mod system;
 pub mod terminal;
@@ -84,6 +86,8 @@ use crate::state::AppState;
         (name = "databases", description = "One-click databases (authenticated): Postgres, MySQL, MariaDB, MongoDB, Redis, Valkey — generated credentials, connection strings (masked unless `env:read_secret`), public exposure (off by default). A database is a resource of kind `database`: deploy, restart, stop, logs and delete through the resource endpoints."),
         (name = "cron", description = "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."),
         (name = "github", description = "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."),
+        (name = "routing", description = "Routing (Phase 5): domains of resources (several per resource, path prefixes, target port, HTTP→HTTPS and www↔apex redirects, request/response headers, basic auth, IP allowlists, rate limits), DNS hints, the panel domain and bootstrap port (D8), preview domains (wildcard base or sslip.io-style names) and each server's routing state. Requires an authenticated caller; writes need `domain:manage` (domains), instance admin (instance settings) or `settings:manage` (org settings). Guide: `docs/api.md` (Domains screens)."),
+        (name = "certificates", description = "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -303,6 +307,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(deployments::preview_deploy))
         .routes(routes!(deployments::list_deployments))
         .routes(routes!(deployments::get_deployment))
+        .routes(routes!(deployments::list_commit_statuses))
         .routes(routes!(deployments::diff_deployment))
         .routes(routes!(deployments::deployment_logs))
         .routes(routes!(deployments::cancel_deployment))
@@ -433,6 +438,77 @@ fn github_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(github::list_previews))
 }
 
+/// Routing (Phase 5): domains, DNS hints, panel domain, preview domains,
+/// server routing state. Authenticated like [`authenticated_routes`].
+fn routing_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routing::list_domains, routing::create_domain))
+        .routes(routes!(
+            routing::get_domain,
+            routing::update_domain,
+            routing::delete_domain
+        ))
+        .routes(routes!(routing::check_domain_dns))
+        .routes(routes!(routing::check_hostname_dns))
+        .routes(routes!(
+            routing::get_routing_settings,
+            routing::update_routing_settings
+        ))
+        .routes(routes!(routing::check_panel_domain))
+        .routes(routes!(
+            routing::get_org_routing,
+            routing::update_org_routing
+        ))
+        .routes(routes!(
+            routing::get_environment_routing,
+            routing::update_environment_routing
+        ))
+        .routes(routes!(
+            routing::get_server_routing,
+            routing::update_server_routing
+        ))
+}
+
+/// TLS certificates and DNS providers (Phase 5). Authenticated like
+/// [`authenticated_routes`].
+fn certs_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(certs::get_acme_settings, certs::put_acme_settings))
+        .routes(routes!(
+            certs::list_org_certificates,
+            certs::create_org_certificate
+        ))
+        .routes(routes!(certs::upload_org_certificate))
+        .routes(routes!(certs::org_status))
+        .routes(routes!(
+            certs::list_instance_certificates,
+            certs::create_instance_certificate
+        ))
+        .routes(routes!(certs::upload_instance_certificate))
+        .routes(routes!(certs::instance_status))
+        .routes(routes!(
+            certs::get_certificate,
+            certs::update_certificate,
+            certs::delete_certificate
+        ))
+        .routes(routes!(certs::renew_certificate))
+        .routes(routes!(certs::list_provider_kinds))
+        .routes(routes!(
+            certs::list_org_providers,
+            certs::create_org_provider
+        ))
+        .routes(routes!(
+            certs::list_instance_providers,
+            certs::create_instance_provider
+        ))
+        .routes(routes!(
+            certs::get_provider,
+            certs::update_provider,
+            certs::delete_provider
+        ))
+        .routes(routes!(certs::test_provider))
+}
+
 /// The public GitHub webhook receiver (signature-authenticated).
 fn github_webhook_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(crate::github::webhook::receive))
@@ -471,7 +547,9 @@ pub fn auth_router() -> Router<AppState> {
 pub fn authenticated_router() -> Router<AppState> {
     authenticated_routes()
         .merge(operations_routes())
+        .merge(certs_routes())
         .merge(github_routes())
+        .merge(routing_routes())
         .split_for_parts()
         .0
 }
@@ -491,7 +569,9 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge(auth_routes())
         .merge(authenticated_routes())
         .merge(operations_routes())
+        .merge(certs_routes())
         .merge(github_routes())
+        .merge(routing_routes())
         .merge(github_webhook_routes())
         .merge(dev_routes())
         .into_openapi()
@@ -640,6 +720,7 @@ mod tests {
             "/api/v1/resources/{resource_id}/deployments",
             "/api/v1/deployments/{deployment_id}",
             "/api/v1/deployments/{deployment_id}/diff",
+            "/api/v1/deployments/{deployment_id}/commit-statuses",
             "/api/v1/deployments/{deployment_id}/logs",
             "/api/v1/deployments/{deployment_id}/cancel",
             "/api/v1/deployments/{deployment_id}/events",

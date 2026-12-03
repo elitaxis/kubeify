@@ -1,0 +1,423 @@
+//! The `certs` leader: issue what routed names need, renew, alert, and
+//! keep every Traefik's certificate set current (convergence by revision),
+//! plus the `cert.distribute` job that delivers one set.
+//!
+//! Convergence: per (server, Traefik) the desired set is the best usable
+//! certificate of every name it routes. Its digest (IDs and fingerprints)
+//! changes on issuance, renewal, upload, deletion and routing changes;
+//! a change bumps `desired_revision`. While `applied_revision` lags and the
+//! server is online, a `cert.distribute` job delivers the full set
+//! (sealed); a server that comes back online is caught up on the next
+//! pass. Confirmed sets are re-sent every 12 hours, which also restores
+//! files an agent lost.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
+
+use kubeify_core::{OrgId, ServerId};
+use kubeify_db::certs::{self as db, Certificate};
+use kubeify_db::queue::{EnqueueOptions, Job, JobContext, JobError, JobHandler};
+use kubeify_db::servers::{self as sdb, ServerStatus};
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::hosts::EdgeTarget;
+use super::{acme, alerts, issue, select};
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::state::AppState;
+
+/// Confirmed sets are re-sent after this long.
+pub const RESEND_AFTER: time::Duration = time::Duration::hours(12);
+/// A failed delivery is retried after this long.
+pub const RETRY_DELIVERY: time::Duration = time::Duration::seconds(30);
+
+/// The leader loop: a pass every `certs.reconcile_interval` and on every
+/// `kubeify_certs` notification.
+pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
+    let mut listener = match sqlx::postgres::PgListener::connect_with(&state.pool).await {
+        Ok(mut l) => match l.listen(db::CHANNEL_CERTS).await {
+            Ok(()) => Some(l),
+            Err(e) => {
+                tracing::warn!(error = %e, "certificate reconciler cannot LISTEN; polling only");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "certificate reconciler cannot LISTEN; polling only");
+            None
+        }
+    };
+    let mut tick = tokio::time::interval(state.config.certs.reconcile_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = leadership.lost() => return,
+            _ = tick.tick() => {}
+            n = async {
+                match listener.as_mut() {
+                    Some(l) => l.recv().await.map(|_| ()),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if n.is_err() {
+                    listener = None;
+                }
+                // Coalesce bursts of notifications.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if let Err(e) = pass(&state).await {
+            tracing::warn!(error = %e, "certificate reconcile pass failed");
+        }
+    }
+}
+
+/// The certificate name a Traefik gets for `c` (stable per material).
+#[must_use]
+pub fn file_name(c: &Certificate) -> String {
+    let fp = c
+        .fingerprint_sha256
+        .as_deref()
+        .unwrap_or("0000000000000000");
+    format!("{}-{}", c.id.simple(), &fp[..fp.len().min(12)])
+}
+
+/// Digest of a desired set.
+#[must_use]
+pub fn set_digest(certs: &[&Certificate]) -> String {
+    let mut parts: Vec<String> = certs.iter().map(|c| file_name(c)).collect();
+    parts.sort();
+    hex::encode(Sha256::digest(parts.join(",").as_bytes()))
+}
+
+/// One reconcile pass.
+pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
+    let now = OffsetDateTime::now_utc();
+    let eff = acme::effective(state).await.ok();
+    let auto_issue = eff.as_ref().is_none_or(|e| e.auto_issue);
+    let key_type = eff
+        .as_ref()
+        .map_or("ecdsa_p256", |e| e.key_type.as_str())
+        .to_owned();
+    let routed = db::list_routed_hosts(&state.pool).await?;
+    let mut certs = db::list_all_certificates(&state.pool).await?;
+
+    // 1. Names without a usable certificate or a pending order.
+    let mut wanted: BTreeSet<(Option<OrgId>, String)> = BTreeSet::new();
+    for r in &routed {
+        wanted.insert((r.org_id, r.hostname.clone()));
+    }
+    if auto_issue {
+        for (org, host) in &wanted {
+            let covered = select::best_for(host, *org, &certs, now).is_some();
+            let ordered = select::acme_for(host, *org, &certs).next().is_some();
+            if covered || ordered {
+                continue;
+            }
+            let id = Uuid::now_v7();
+            let wildcard = host.starts_with("*.");
+            let mut tx = state.pool.begin().await?;
+            let c = db::insert_certificate(
+                &mut tx,
+                &db::NewCertificate {
+                    id,
+                    org_id: *org,
+                    source: "acme",
+                    name: host,
+                    domains: std::slice::from_ref(host),
+                    auto: true,
+                    challenge: Some(if wildcard { "dns-01" } else { "http-01" }),
+                    dns_provider_id: None,
+                    key_type: &key_type,
+                    created_by: None,
+                },
+            )
+            .await?;
+            issue::enqueue(&state.queue, &mut tx, c.id, c.updated_at, false).await?;
+            tx.commit().await?;
+            tracing::info!(hostname = %host, "ordering a certificate for a routed name");
+            certs.push(c);
+        }
+    }
+
+    // 2. Due issuance and renewals; unused automatic certificates go.
+    for c in &certs {
+        if c.source != "acme" {
+            continue;
+        }
+        let needed = !c.auto
+            || wanted.iter().any(|(org, h)| {
+                select::same_owner(c, *org) && c.domains.iter().any(|d| select::covers(d, h))
+            });
+        let due_retry = c.next_attempt_at.is_none_or(|t| t <= now);
+        let stale = c.issue_state == "issuing"
+            && c.issue_started_at
+                .is_some_and(|t| t < now - time::Duration::seconds(issue::STALE_CLAIM_SECS));
+        if !needed {
+            let unusable = !select::usable(c, now);
+            let past_renewal = c.renew_after.is_some_and(|t| t <= now);
+            if c.issue_state != "issuing" && (unusable || past_renewal) {
+                db::delete_certificate(&state.pool, c.id).await?;
+                tracing::info!(certificate = %c.id, "removed an unused automatic certificate");
+            }
+            continue;
+        }
+        let first = c.chain_pem.is_none() && c.issue_state != "issuing" && due_retry;
+        let renew = c.chain_pem.is_some()
+            && c.renew_after.is_some_and(|t| t <= now)
+            && c.issue_state != "issuing"
+            && due_retry;
+        if first || renew || stale {
+            let mut tx = state.pool.begin().await?;
+            issue::enqueue(&state.queue, &mut tx, c.id, c.updated_at, false).await?;
+            tx.commit().await?;
+        }
+    }
+    let certs = db::list_all_certificates(&state.pool).await?;
+
+    // 3. Desired set per (server, Traefik).
+    let mut desired: BTreeMap<(ServerId, String), Vec<&Certificate>> = BTreeMap::new();
+    for r in &routed {
+        let entry = desired.entry((r.server_id, r.target.clone())).or_default();
+        if let Some(c) = select::best_for(&r.hostname, r.org_id, &certs, now)
+            && !entry.iter().any(|x| x.id == c.id)
+        {
+            entry.push(c);
+        }
+    }
+    let existing = db::list_distributions(&state.pool).await?;
+    for d in &existing {
+        desired.entry((d.server_id, d.target.clone())).or_default();
+    }
+    let servers = sdb::list_servers(&state.pool, false).await?;
+    let online: HashSet<ServerId> = servers
+        .iter()
+        .filter(|s| s.status == ServerStatus::Online)
+        .map(|s| s.id)
+        .collect();
+    let mut in_use: HashSet<Uuid> = HashSet::new();
+    for ((server, target), set) in &desired {
+        in_use.extend(set.iter().map(|c| c.id));
+        if !servers.iter().any(|s| s.id == *server) {
+            continue;
+        }
+        let ids: Vec<Uuid> = set.iter().map(|c| c.id).collect();
+        let mut conn = state.pool.acquire().await?;
+        let d = db::set_desired(&mut conn, *server, target, &set_digest(set), &ids).await?;
+        drop(conn);
+        if !online.contains(server) {
+            continue;
+        }
+        let behind = d.applied_revision < d.desired_revision;
+        let resend = !behind && d.applied_at.is_some_and(|t| t < now - RESEND_AFTER);
+        let retry_ok = d
+            .last_attempt_at
+            .is_none_or(|t| t < now - RETRY_DELIVERY || d.last_error.is_none());
+        if (behind && retry_ok) || resend {
+            let attempt = d.last_attempt_at.map_or(0, |t| t.unix_timestamp_nanos());
+            let key = if resend {
+                format!(
+                    "cert.distribute:{server}:{target}:{}:resend:{}",
+                    d.desired_revision,
+                    now.unix_timestamp() / RESEND_AFTER.whole_seconds()
+                )
+            } else {
+                format!(
+                    "cert.distribute:{server}:{target}:{}:{attempt}",
+                    d.desired_revision
+                )
+            };
+            state
+                .queue
+                .enqueue(
+                    &DistributeJob {
+                        server_id: *server,
+                        target: target.clone(),
+                        revision: d.desired_revision,
+                    },
+                    EnqueueOptions {
+                        idempotency_key: Some(key),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+    }
+
+    // 4. Alerts, housekeeping.
+    alerts::check(state, &certs, &in_use, now).await;
+    db::purge_http_challenges(&state.pool).await?;
+    Ok(())
+}
+
+/// Deliver one Traefik's certificate set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistributeJob {
+    /// Server.
+    pub server_id: ServerId,
+    /// `edge` / `control_plane`.
+    pub target: String,
+    /// Revision to deliver.
+    pub revision: i64,
+}
+
+impl Job for DistributeJob {
+    const KIND: &'static str = "cert.distribute";
+    const MAX_ATTEMPTS: u32 = 3;
+}
+
+/// Handler for [`DistributeJob`].
+#[derive(Debug, Clone)]
+pub struct DistributeHandler {
+    /// State.
+    pub state: AppState,
+}
+
+/// Builds the sealed command for a set (decrypts every key).
+pub async fn build_command(
+    state: &AppState,
+    target: EdgeTarget,
+    revision: i64,
+    ids: &[Uuid],
+) -> Result<pb::ApplyCertificates, String> {
+    let mut certificates = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(c) = db::get_certificate(&state.pool, *id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let (Some(chain), Some(key_ct)) = (&c.chain_pem, &c.key_ciphertext) else {
+            continue;
+        };
+        let key = state
+            .keyring
+            .decrypt(&acme::key_context(c.org_id, c.id), key_ct)
+            .await
+            .map_err(|e| e.to_string())?;
+        certificates.push(pb::TlsCertificate {
+            name: file_name(&c),
+            chain_pem: chain.as_bytes().to_vec(),
+            key_pem: key.expose().to_vec(),
+            domains: select::served_names(&c).to_vec(),
+            not_after: c.not_after.map(crate::agents::commands::proto_time),
+            fingerprint_sha256: c
+                .fingerprint_sha256
+                .as_deref()
+                .and_then(|f| hex::decode(f).ok())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(pb::ApplyCertificates {
+        target: match target {
+            EdgeTarget::Edge => pb::TlsTarget::Edge,
+            EdgeTarget::ControlPlane => pb::TlsTarget::ControlPlane,
+        }
+        .into(),
+        revision: u64::try_from(revision).unwrap_or(0),
+        certificates,
+    })
+}
+
+impl JobHandler for DistributeHandler {
+    type Job = DistributeJob;
+
+    async fn handle(&self, job: DistributeJob, _ctx: JobContext) -> Result<(), JobError> {
+        let state = &self.state;
+        let retry = |e: &dyn std::fmt::Display| JobError::retryable(e.to_string());
+        let Some(target) = EdgeTarget::parse(&job.target) else {
+            return Err(JobError::permanent("unknown TLS target"));
+        };
+        let Some(d) = db::get_distribution(&state.pool, job.server_id, &job.target)
+            .await
+            .map_err(|e| retry(&e))?
+        else {
+            return Ok(());
+        };
+        // Superseded by a newer revision: that one has its own job.
+        if d.desired_revision != job.revision {
+            return Ok(());
+        }
+        db::record_attempt(&state.pool, job.server_id, &job.target, None)
+            .await
+            .map_err(|e| retry(&e))?;
+        let Some(hub) = state.agents.clone() else {
+            return Err(JobError::permanent("agents are disabled on this instance"));
+        };
+        let cmd = build_command(state, target, d.desired_revision, &d.certificate_ids)
+            .await
+            .map_err(|e| retry(&e))?;
+        let outcome = hub
+            .run(
+                job.server_id,
+                &AgentCommand::ApplyCertificates(Box::new(cmd)),
+                &DispatchOptions {
+                    deliver_within: Duration::from_secs(60),
+                    timeout: Some(Duration::from_secs(120)),
+                    idempotency_key: Some(format!(
+                        "certs:{}:{}:{}:{}",
+                        job.server_id,
+                        job.target,
+                        job.revision,
+                        OffsetDateTime::now_utc().unix_timestamp_nanos()
+                    )),
+                    requested_by: "system:certs".to_owned(),
+                },
+            )
+            .await;
+        let (server_id, target_name) = (job.server_id, job.target.clone());
+        let fail = |msg: String| async move {
+            let _ = db::record_attempt(&state.pool, server_id, &target_name, Some(&msg)).await;
+            Err(JobError::retryable(msg))
+        };
+        match outcome {
+            Ok(o) => match o.output {
+                Some(CommandOutput::CertificatesApplied(out))
+                    if i64::try_from(out.revision).unwrap_or(0) >= job.revision =>
+                {
+                    db::mark_applied(&state.pool, job.server_id, &job.target, job.revision)
+                        .await
+                        .map_err(|e| retry(&e))?;
+                    Ok(())
+                }
+                _ => {
+                    fail(
+                        o.error_message
+                            .or(o.error_code)
+                            .unwrap_or_else(|| format!("delivery ended {:?}", o.state)),
+                    )
+                    .await
+                }
+            },
+            Err(e) => fail(e.to_string()).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_follow_material() {
+        let mut a = super::select::tests_support::cert("acme", &["a.example.com"], 30);
+        let b = super::select::tests_support::cert("acme", &["b.example.com"], 30);
+        let d1 = set_digest(&[&a, &b]);
+        assert_eq!(d1, set_digest(&[&b, &a]), "order-independent");
+        a.fingerprint_sha256 = Some("ffffffffffffffffffff".into());
+        assert_ne!(d1, set_digest(&[&a, &b]), "renewal changes the set");
+        assert_eq!(set_digest(&[]), set_digest(&[]));
+        assert!(file_name(&a).ends_with("-ffffffffffff"));
+        assert!(kubeify_agent_name_ok(&file_name(&a)));
+    }
+
+    fn kubeify_agent_name_ok(n: &str) -> bool {
+        (1..=80).contains(&n.len())
+            && n.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+    }
+}

@@ -355,18 +355,35 @@ pub async fn project_runtime_policy<'e>(
     .await?)
 }
 
-/// Writes the project's overrides.
+/// The org-level approvals of a project's loosening overrides (a JSON
+/// object: rule name → `{"by", "label", "at"}`; empty without a row).
+pub async fn project_loosening_approvals<'e>(
+    e: impl PgExecutor<'e>,
+    project: ProjectId,
+) -> Result<Value, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT loosening_approvals FROM project_runtime_policies WHERE project_id = $1",
+        project as ProjectId,
+    )
+    .fetch_optional(e)
+    .await?
+    .unwrap_or_else(|| Value::Object(serde_json::Map::new())))
+}
+
+/// Writes the project's overrides and the org-level approvals of the
+/// loosening ones.
 pub async fn put_project_runtime_policy(
     conn: &mut PgConnection,
     org: OrgId,
     project: ProjectId,
     p: &ProjectRuntimePolicy,
+    approvals: &Value,
 ) -> Result<(), DbError> {
     sqlx::query!(
         r#"INSERT INTO project_runtime_policies (project_id, org_id, block_privileged,
                block_host_network, block_host_path_mounts, block_docker_socket_mounts,
-               block_root_user, require_pinned_digest, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+               block_root_user, require_pinned_digest, loosening_approvals, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
            ON CONFLICT (project_id) DO UPDATE SET
                block_privileged = EXCLUDED.block_privileged,
                block_host_network = EXCLUDED.block_host_network,
@@ -374,6 +391,7 @@ pub async fn put_project_runtime_policy(
                block_docker_socket_mounts = EXCLUDED.block_docker_socket_mounts,
                block_root_user = EXCLUDED.block_root_user,
                require_pinned_digest = EXCLUDED.require_pinned_digest,
+               loosening_approvals = EXCLUDED.loosening_approvals,
                updated_at = now()"#,
         project as ProjectId,
         org as OrgId,
@@ -383,6 +401,7 @@ pub async fn put_project_runtime_policy(
         p.block_docker_socket_mounts,
         p.block_root_user,
         p.require_pinned_digest,
+        approvals,
     )
     .execute(conn)
     .await?;
@@ -602,6 +621,8 @@ pub struct DeploymentRequest {
     pub error_code: Option<String>,
     /// Why dispatching failed (text).
     pub error_message: Option<String>,
+    /// A database exposure change applied when the request is dispatched.
+    pub pending_exposure: Option<Value>,
 }
 
 impl DeploymentRequest {
@@ -667,6 +688,8 @@ pub struct NewDeploymentRequest<'a> {
     pub requested_label: &'a str,
     /// Lifetime.
     pub ttl_seconds: i32,
+    /// Database exposure applied at dispatch.
+    pub pending_exposure: Option<&'a Value>,
 }
 
 /// Inserts a request with the next number (call with the resource locked).
@@ -679,11 +702,11 @@ pub async fn insert_request(
                number, trigger, required_approvals, approver_role_id, origin, rollback_to,
                release_id, source_deployment_id, image, image_digest, config, config_hash,
                secrets_ciphertext, replicas, base_deployment_id, diff, override_freeze, reason,
-               idempotency_key, requested_by, requested_label, expires_at)
+               idempotency_key, requested_by, requested_label, expires_at, pending_exposure)
            VALUES ($1, $2, $3, $4, $5,
                (SELECT COALESCE(MAX(number), 0) + 1 FROM deployment_requests WHERE resource_id = $5),
                $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-               $23, $24, $25, now() + make_interval(secs => $26))"#,
+               $23, $24, $25, now() + make_interval(secs => $26), $27)"#,
         r.id,
         r.org_id as OrgId,
         r.project_id as ProjectId,
@@ -710,6 +733,7 @@ pub async fn insert_request(
         r.requested_by as Option<UserId>,
         r.requested_label,
         f64::from(r.ttl_seconds),
+        r.pending_exposure,
     )
     .execute(conn)
     .await?;
@@ -733,7 +757,7 @@ pub async fn get_request<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message
+                  superseded_by, error_code, error_message, pending_exposure
            FROM deployment_requests WHERE id = $1"#,
         id,
     )
@@ -800,7 +824,7 @@ pub async fn list_requests<'e>(
                   reason, idempotency_key, requested_by AS "requested_by: UserId", requested_label,
                   created_at, expires_at, decided_at, decided_by AS "decided_by: UserId",
                   decided_label, decision_reason, deployment_id AS "deployment_id: DeploymentId",
-                  superseded_by, error_code, error_message
+                  superseded_by, error_code, error_message, pending_exposure
            FROM deployment_requests
            WHERE org_id = $1
              AND ($2::uuid IS NULL OR project_id = $2)
@@ -891,21 +915,27 @@ pub async fn decide_request(
     Ok(n > 0)
 }
 
-/// Records the deployment an approved request started.
+/// Records the deployment an approved request started. Only an approved
+/// request moves (`false`: it was cancelled, superseded or expired
+/// meanwhile and nothing changed).
 pub async fn mark_dispatched(
     conn: &mut PgConnection,
     id: Uuid,
     deployment: DeploymentId,
-) -> Result<(), DbError> {
-    sqlx::query!(
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
         r#"UPDATE deployment_requests
            SET state = 'dispatched', deployment_id = $2, error_code = NULL, error_message = NULL
-           WHERE id = $1"#,
+           WHERE id = $1 AND state = 'approved'"#,
         id,
         deployment as DeploymentId,
     )
     .execute(&mut *conn)
-    .await?;
+    .await?
+    .rows_affected();
+    if n != 1 {
+        return Ok(false);
+    }
     sqlx::query!(
         "UPDATE deployments SET request_id = $2 WHERE id = $1",
         deployment as DeploymentId,
@@ -913,7 +943,29 @@ pub async fn mark_dispatched(
     )
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(true)
+}
+
+/// Marks an approved request `stale`: the release it was approved against
+/// is no longer the current one. It never starts.
+pub async fn mark_stale(
+    conn: &mut PgConnection,
+    id: Uuid,
+    code: &str,
+    message: &str,
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
+        r#"UPDATE deployment_requests
+           SET state = 'stale', error_code = $2, error_message = $3
+           WHERE id = $1 AND state = 'approved'"#,
+        id,
+        code,
+        message,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
 }
 
 /// Notes why an approved request is still waiting (freeze, active
@@ -929,7 +981,7 @@ pub async fn note_dispatch(
         r#"UPDATE deployment_requests
            SET error_code = $2, error_message = $3,
                state = CASE WHEN $4 THEN 'failed' ELSE state END
-           WHERE id = $1"#,
+           WHERE id = $1 AND state = 'approved'"#,
         id,
         code,
         message,

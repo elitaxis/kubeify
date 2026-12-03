@@ -17,13 +17,18 @@ export function GithubOrigin({ origin }: { origin: DeployOrigin }) {
   return (
     <span>
       {what} ·{" "}
-      <a className="link mono" href={githubCommitUrl(origin.repository, origin.commit)} target="_blank" rel="noreferrer">
+      <a className="link mono" href={githubCommitUrl(origin.repository, origin.commit, origin.web_url)} target="_blank" rel="noreferrer">
         {origin.repository}@{origin.commit.slice(0, 7)}
         <span className="visually-hidden"> (opens GitHub)</span>
       </a>
       {origin.actor ? ` · by ${origin.actor}` : ""}
     </span>
   )
+}
+
+// "PR #12" or "push to main", for compact rows.
+export function originShort(origin: DeployOrigin): string {
+  return origin.kind === "pull_request" ? `PR #${origin.pull_request ?? "?"}` : origin.kind === "push" ? `push to ${origin.branch}` : "manual"
 }
 
 // GitHub accounts are recorded as "github:<login>".

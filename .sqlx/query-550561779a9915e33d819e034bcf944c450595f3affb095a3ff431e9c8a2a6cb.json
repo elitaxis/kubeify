@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id AS \"id: DeploymentId\", d.resource_id AS \"resource_id: ResourceId\",\n                  d.org_id AS \"org_id: OrgId\", d.config, d.commit_sha, d.state\n           FROM deployments d\n           WHERE d.created_at > now() - interval '1 day'\n             AND d.trigger = 'deploy'\n             AND d.config #>> '{source,repository,type}' = 'github'\n             AND (d.commit_sha IS NOT NULL OR d.config #>> '{origin,commit}' IS NOT NULL)\n             AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s WHERE s.deployment_id = d.id)\n             AND NOT EXISTS (SELECT 1 FROM github_commit_statuses s\n                             JOIN deployments n ON n.id = s.deployment_id\n                             WHERE s.resource_id = d.resource_id\n                               AND s.sha = COALESCE(d.config #>> '{origin,commit}', d.commit_sha)\n                               AND n.created_at > d.created_at)\n           ORDER BY d.created_at LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "config"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "commit_sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "commit_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "550561779a9915e33d819e034bcf944c450595f3affb095a3ff431e9c8a2a6cb"
+}

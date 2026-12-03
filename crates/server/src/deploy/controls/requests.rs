@@ -122,6 +122,7 @@ pub struct NewRequest<'a> {
     pub(crate) override_freeze: bool,
     pub(crate) reason: &'a str,
     pub(crate) idempotency_key: Option<&'a str>,
+    pub(crate) exposure: Option<ops::Exposure>,
 }
 
 /// The configuration diff a request would apply against the current
@@ -155,6 +156,11 @@ pub async fn create(
     let diff = request_diff(n.current, &n.source.config);
     let origin = n
         .origin
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    let exposure = n
+        .exposure
         .map(serde_json::to_value)
         .transpose()
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
@@ -204,6 +210,7 @@ pub async fn create(
             requested_by: caller.user_id(),
             requested_label: &caller.label,
             ttl_seconds: settings.request_ttl_seconds,
+            pending_exposure: exposure.as_ref(),
         },
     )
     .await
@@ -249,6 +256,7 @@ pub async fn create(
             "override_freeze": request.override_freeze,
             "reason": request.reason,
             "expires_at": request.expires_at,
+            "exposure": request.pending_exposure,
         })),
     );
     m.commit_many(entries).await?;
@@ -516,6 +524,12 @@ enum Blocked {
     Wait(&'static str, String),
     /// Never (policy, quota, resource gone).
     Fail(String, String),
+    /// The release it was approved against is no longer current: it has to
+    /// be requested (and approved) again.
+    Stale(String),
+    /// No longer approved (cancelled, superseded or expired meanwhile):
+    /// nothing to do.
+    Gone,
 }
 
 /// Starts an approved request through the normal pipeline (freeze,
@@ -549,6 +563,27 @@ pub async fn dispatch(
         Err(blocked) => {
             drop(tx);
             let (code, message, fail) = match blocked {
+                Blocked::Gone => return Ok(None),
+                Blocked::Stale(m) => {
+                    let mut tx = state
+                        .pool
+                        .begin()
+                        .await
+                        .map_err(kubeify_db::DbError::from)?;
+                    dc::lock_request(&mut tx, id).await?;
+                    if dc::mark_stale(&mut tx, id, "base_changed", &m).await? {
+                        let slug = resource.as_ref().map_or("resource", |x| x.slug.as_str());
+                        record(
+                            &mut tx,
+                            actor,
+                            AuditEntry::new("deployment_request.stale", audit_target(&r, slug))
+                                .metadata(json!({"code": "base_changed", "message": m})),
+                        )
+                        .await?;
+                    }
+                    tx.commit().await.map_err(kubeify_db::DbError::from)?;
+                    return Ok(None);
+                }
                 Blocked::Wait(c, m) => (c.to_owned(), m, false),
                 Blocked::Fail(c, m) => (c, m, true),
             };
@@ -602,6 +637,12 @@ async fn try_dispatch(
             "the resource no longer exists".into(),
         ));
     };
+    if env.deleted_at.is_some() {
+        return Err(Blocked::Fail(
+            "environment_deleted".into(),
+            "the environment was deleted".into(),
+        ));
+    }
     let locked = db::lock_resource(&mut *conn, resource.id)
         .await
         .map_err(db_fail)?
@@ -610,6 +651,13 @@ async fn try_dispatch(
             Blocked::Fail("resource_deleted".into(), "the resource was deleted".into())
         })?;
     dc::lock_request(&mut *conn, r.id).await.map_err(db_fail)?;
+    // Re-read under the lock: a cancel, reject, supersede or expiry that
+    // won the race leaves nothing to start.
+    let r = &dc::get_request(&mut *conn, r.id)
+        .await
+        .map_err(db_fail)?
+        .filter(|x| x.state == "approved" && x.expires_at > OffsetDateTime::now_utc())
+        .ok_or(Blocked::Gone)?;
     let server_id = locked.server_id.ok_or_else(|| {
         Blocked::Fail(
             "not_placed".into(),
@@ -633,10 +681,39 @@ async fn try_dispatch(
             format!("waiting for deployment #{} to finish", active.number),
         ));
     }
+    // Approved against another release than the one running now (a deploy
+    // or an emergency rollback happened since): approvers did not see this
+    // diff.
+    if base_drifted(
+        &mut *conn,
+        r.base_deployment_id,
+        locked.current_deployment_id,
+    )
+    .await
+    .map_err(db_fail)?
+    {
+        return Err(Blocked::Stale(
+            "the running release changed since this request was approved; request the deploy again"
+                .into(),
+        ));
+    }
     let trigger = Trigger::parse(&r.trigger)
         .ok_or_else(|| Blocked::Fail("invalid_trigger".into(), r.trigger.clone()))?;
     let spec = snapshot::spec_of(&r.config)
         .map_err(|e| Blocked::Fail("invalid_snapshot".into(), e.to_string()))?;
+    // Allowed sources may have been tightened since the request was made.
+    if matches!(trigger, Trigger::Deploy | Trigger::Rollback) {
+        let origin = serde_json::from_value::<DeployOrigin>(r.config["origin"].clone())
+            .ok()
+            .or_else(|| {
+                r.origin
+                    .clone()
+                    .and_then(|o| serde_json::from_value::<DeployOrigin>(o).ok())
+            });
+        super::sources::enforce(state, env, &spec, r.image.as_deref(), origin.as_ref())
+            .await
+            .map_err(api_fail)?;
+    }
     crate::deploy::policy::enforce_resource(&state.pool, &locked, &spec)
         .await
         .map_err(|e| api_fail(super::policy_refusal(e)))?;
@@ -661,6 +738,32 @@ async fn try_dispatch(
         release_id: r.release_id,
         replicas: r.replicas,
     };
+    // A database exposure change waits with the request: applied now.
+    let exposure = match &r.pending_exposure {
+        Some(v) => Some(
+            serde_json::from_value::<ops::Exposure>(v.clone())
+                .map_err(|e| Blocked::Fail("invalid_snapshot".into(), e.to_string()))?,
+        ),
+        None => None,
+    };
+    let was_public = match exposure {
+        Some(_) => kubeify_db::ops::get_database(&mut *conn, locked.id.as_uuid())
+            .await
+            .map_err(db_fail)?
+            .is_some_and(|d| d.public),
+        None => false,
+    };
+    let mut source = source;
+    if let Some(e) = exposure {
+        crate::api::databases::apply_exposure(state, &mut *conn, &locked, e)
+            .await
+            .map_err(api_fail)?;
+        // The host port was allocated just now: the snapshot publishes it.
+        source.config["ports"] = snapshot::ports_of(&mut *conn, locked.id)
+            .await
+            .map_err(db_fail)?;
+        source.config_hash = snapshot::hash_config(&source.config);
+    }
     let key = format!("request:{}", r.id);
     let d = ops::insert_and_enqueue(
         state,
@@ -686,9 +789,23 @@ async fn try_dispatch(
             api_fail(e)
         }
     })?;
-    dc::mark_dispatched(&mut *conn, r.id, d.id)
+    if !dc::mark_dispatched(&mut *conn, r.id, d.id)
+        .await
+        .map_err(db_fail)?
+    {
+        // Lost a race with a cancel/supersede: roll everything back.
+        return Err(Blocked::Gone);
+    }
+    if let Some(e) = exposure {
+        record(
+            &mut *conn,
+            actor,
+            crate::api::databases::exposure_audit(&locked, was_public, e)
+                .metadata(json!({"deployment_request_id": r.id, "deployment_id": d.id})),
+        )
         .await
         .map_err(db_fail)?;
+    }
     let approvers = dc::approvals(&mut *conn, r.id)
         .await
         .map_err(db_fail)?
@@ -718,6 +835,27 @@ async fn try_dispatch(
     .await
     .map_err(db_fail)?;
     Ok(d.id)
+}
+
+/// Whether the running release differs from the one a request was approved
+/// against (a redeploy of the same snapshot and image is no change).
+async fn base_drifted(
+    conn: &mut sqlx::PgConnection,
+    base: Option<DeploymentId>,
+    current: Option<DeploymentId>,
+) -> Result<bool, kubeify_db::DbError> {
+    if base == current {
+        return Ok(false);
+    }
+    let (Some(base), Some(current)) = (base, current) else {
+        return Ok(true);
+    };
+    let b = db::get_deployment(&mut *conn, base).await?;
+    let c = db::get_deployment(&mut *conn, current).await?;
+    Ok(match (b, c) {
+        (Some(b), Some(c)) => b.config_hash != c.config_hash || b.image_digest != c.image_digest,
+        _ => true,
+    })
 }
 
 /// Expires open requests past their lifetime; starts approved requests

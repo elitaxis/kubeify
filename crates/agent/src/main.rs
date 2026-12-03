@@ -384,6 +384,27 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
     match cmd {
         NetworkCommand::Up => {
             let mut ok = true;
+            // A pending apply whose revert timer did not survive the reboot
+            // (transient) is reverted (or re-armed) before anything else.
+            match fw.settle_pending().await {
+                Ok(
+                    firewall::Settled::Nothing
+                    | firewall::Settled::Armed
+                    | firewall::Settled::Reverted(firewall::Reverted::Nothing),
+                ) => {}
+                Ok(firewall::Settled::Reverted(_)) => {
+                    println!("firewall: reverted an unconfirmed apply whose revert timer was gone");
+                }
+                Ok(firewall::Settled::Rearmed(secs)) => {
+                    println!(
+                        "firewall: re-armed the revert timer of the unconfirmed apply ({secs} s left)"
+                    );
+                }
+                Err(e) => {
+                    eprintln!("kubeify-agent network up: {e}");
+                    ok = false;
+                }
+            }
             match mesh.restore().await {
                 Ok(true) => println!("mesh restored"),
                 Ok(false) => {
@@ -613,6 +634,8 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
         }
         FirewallCommand::Status { json } => {
             let s = fw.status().await;
+            // An unconfirmed apply (reverts at `deadline` unless confirmed).
+            let pending = fw.pending();
             if json {
                 println!(
                     "{}",
@@ -624,11 +647,13 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                         "drift_detail": s.drift_detail,
                         "ruleset": s.ruleset,
                         "error": s.error,
+                        "pending": pending.is_some(),
+                        "pending_deadline": pending.as_ref().and_then(|p| p.deadline),
                     })
                 );
             } else {
                 println!(
-                    "managed: {}\nbackend: {}\ndrift: {}{}{}\n{}",
+                    "managed: {}\nbackend: {}\ndrift: {}{}{}{}\n{}",
                     s.managed,
                     s.backend,
                     s.drift,
@@ -641,6 +666,16 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                         String::new()
                     } else {
                         format!("\nlast error: {}", s.error)
+                    },
+                    match &pending {
+                        Some(p) => format!(
+                            "\npending: NOT confirmed; reverts {} unless `kubeify-agent firewall confirm` runs",
+                            p.deadline.map_or_else(
+                                || "when its timer fires".to_owned(),
+                                |d| format!("at {d} (unix time)")
+                            )
+                        ),
+                        None => String::new(),
                     },
                     s.ruleset
                 );
@@ -666,6 +701,14 @@ async fn run(paths: Paths) -> ExitCode {
     });
     tracing::info!(version = VERSION, "kubeify-agent starting");
     let (mesh, fw) = host_network(&paths);
+    // An unconfirmed apply that outlived its revert timer (agent restarted
+    // after a reboot, or the timer's process died) is reverted, or its timer
+    // re-armed, before any re-apply (each refresh checks again).
+    match fw.settle_pending().await {
+        Ok(firewall::Settled::Nothing | firewall::Settled::Armed) => {}
+        Ok(s) => tracing::warn!(outcome = ?s, "settled an unconfirmed firewall apply"),
+        Err(e) => tracing::warn!(error = %e, "cannot settle the unconfirmed firewall apply"),
+    }
     // A managed firewall without a mesh is restored here; with a mesh, the
     // restored assignment re-applies it.
     if MeshManager::persisted(&paths).is_none()

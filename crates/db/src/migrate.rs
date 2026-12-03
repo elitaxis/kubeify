@@ -125,3 +125,72 @@ async fn applied_versions(conn: &mut PgConnection) -> Result<HashSet<i64>, DbErr
             .await?;
     Ok(versions.into_iter().collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Migrations after this one must build indexes on large, hot tables
+    /// without blocking writes (`docs/migrations.md`).
+    const RULE_SINCE: &str = "20261219153000";
+    /// Tables that grow large or take writes all the time.
+    const HOT: &[&str] = &[
+        "audit_log",
+        "jobs",
+        "sessions",
+        "server_events",
+        "server_metrics",
+        "deployment_logs",
+        "deployments",
+    ];
+
+    /// Index statements on a hot table in `sql` (comments removed,
+    /// whitespace collapsed, lower case).
+    fn hot_index_statements(sql: &str) -> Vec<String> {
+        let code: String = sql
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        code.split(';')
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.starts_with("create index") || s.starts_with("create unique index"))
+            .filter(|s| {
+                HOT.iter().any(|t| {
+                    s.contains(&format!(" on {t} "))
+                        || s.contains(&format!(" on {t}("))
+                        || s.contains(&format!(" on only {t} "))
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_indexes_on_hot_tables_are_built_concurrently() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let version = name.split('_').next().unwrap_or_default();
+            if version <= RULE_SINCE {
+                continue;
+            }
+            let sql = std::fs::read_to_string(&path).unwrap();
+            for stmt in hot_index_statements(&sql) {
+                assert!(
+                    stmt.contains(" concurrently ") && sql.starts_with("-- no-transaction"),
+                    "{name}: build indexes on hot tables with CREATE INDEX CONCURRENTLY in a \
+                     `-- no-transaction` migration (docs/migrations.md): {stmt}"
+                );
+            }
+        }
+        // The rule itself.
+        let old = "-- x\nCREATE INDEX audit_log_project_time_idx ON audit_log (project_id);";
+        assert_eq!(hot_index_statements(old).len(), 1);
+        assert!(hot_index_statements("CREATE INDEX x ON audit_logs_archive (a);").is_empty());
+        assert!(hot_index_statements("CREATE INDEX x ON certificates (org_id);").is_empty());
+        let good = "-- no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS x ON jobs (a);";
+        assert!(hot_index_statements(good)[0].contains(" concurrently "));
+    }
+}

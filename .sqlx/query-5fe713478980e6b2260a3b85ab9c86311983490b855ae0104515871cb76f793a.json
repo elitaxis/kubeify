@@ -1,0 +1,125 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", target, desired_revision, desired_set,\n                  certificate_ids, applied_revision, applied_at, last_attempt_at, last_error\n           FROM cert_distributions WHERE server_id = $1 AND target = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "target",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "desired_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "desired_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "desired_set",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "desired_set"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "certificate_ids",
+        "type_info": "UuidArray",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "certificate_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "applied_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "applied_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "applied_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "applied_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "last_attempt_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cert_distributions",
+            "name": "last_error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "5fe713478980e6b2260a3b85ab9c86311983490b855ae0104515871cb76f793a"
+}

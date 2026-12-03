@@ -67,6 +67,20 @@ pub struct Request {
     /// Roll back without approval and despite freeze windows
     /// (`deploy:emergency_rollback`, rollbacks only).
     pub emergency: bool,
+    /// A one-click database's exposure change, stored in the same
+    /// transaction as the deployment (or with the deployment request, and
+    /// applied when it is dispatched). The caller passes the resource with
+    /// the prospective spec.
+    pub exposure: Option<Exposure>,
+}
+
+/// A database exposure change (see [`Request::exposure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Exposure {
+    /// Publish the engine port on the server's public address.
+    pub public: bool,
+    /// Requested host port.
+    pub host_port: Option<u16>,
 }
 
 impl Request {
@@ -82,6 +96,7 @@ impl Request {
             reason: None,
             override_freeze: false,
             emergency: false,
+            exposure: None,
         }
     }
 }
@@ -130,6 +145,13 @@ impl Outcome {
 
 pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
     CoreError::Conflict(msg.into()).into()
+}
+
+/// A restart of a stopped resource would run it without the checks a
+/// start makes (quotas count only running workloads).
+fn stopped_restart() -> ApiError {
+    conflict("the resource is stopped; start it instead (restart only restarts running replicas)")
+        .with_extension("reason", json!("resource_stopped"))
 }
 
 /// The audit target of a resource.
@@ -255,7 +277,15 @@ pub async fn start(
         }
     }
     check_request(caller, resource, &req)?;
+    if env.deleted_at.is_some() || resource.deleted_at.is_some() {
+        return Err(conflict(
+            "the environment (or the resource) was deleted; nothing deploys there",
+        ));
+    }
     let kind = resource.kind()?;
+    if req.trigger == Trigger::Restart && resource.desired_state == "stopped" {
+        return Err(stopped_restart());
+    }
     if !kind.runs_containers() {
         return Err(conflict(format!(
             "{} resources do not deploy",
@@ -426,6 +456,7 @@ pub async fn start(
                 override_freeze: req.override_freeze,
                 reason: req.reason.as_deref().map(str::trim).unwrap_or_default(),
                 idempotency_key: req.idempotency_key.as_deref(),
+                exposure: req.exposure,
             },
         )
         .await?;
@@ -439,10 +470,48 @@ pub async fn start(
         .await?
         .filter(|r| r.deleted_at.is_none())
         .ok_or_else(|| not_found("resource", resource.id))?;
-    if !matches!(req.trigger, Trigger::Stop | Trigger::Restart) {
+    if locked.desired_state == "stopped" && req.trigger == Trigger::Restart {
+        return Err(stopped_restart());
+    }
+    // Every trigger that runs containers counts against the quotas
+    // (restart too: it never runs a stopped resource, but a quota may have
+    // been lowered since it started).
+    if req.trigger != Trigger::Stop {
         controls::quota::enforce(m.conn(), &locked, &quota_spec, true).await?;
     }
     let mut entries = Vec::new();
+    if let Some(e) = req.exposure {
+        crate::api::databases::apply_exposure(state, m.conn(), &locked, e).await?;
+        // The host port was allocated just now: the snapshot publishes it.
+        source.config["ports"] = snapshot::ports_of(m.conn(), locked.id).await?;
+        source.config_hash = snapshot::hash_config(&source.config);
+    }
+    // An emergency rollback replaces whatever approved or pending requests
+    // of the resource would have deployed next: they are superseded (and
+    // must be requested again against the rolled-back release).
+    if req.emergency {
+        for old in kubeify_db::deploy_controls::open_requests(m.conn(), locked.id).await? {
+            if kubeify_db::deploy_controls::decide_request(
+                m.conn(),
+                old,
+                "superseded",
+                Some((caller.user_id(), &caller.label)),
+                Some("superseded by an emergency rollback"),
+                None,
+            )
+            .await?
+                && let Some(o) = kubeify_db::deploy_controls::get_request(m.conn(), old).await?
+            {
+                entries.push(
+                    AuditEntry::new(
+                        "deployment_request.supersede",
+                        controls::requests::audit_target(&o, &locked.slug),
+                    )
+                    .metadata(json!({"emergency_rollback": true})),
+                );
+            }
+        }
+    }
     if req.trigger == Trigger::Scale {
         let mut new_spec = spec.clone();
         new_spec.replicas = u32::try_from(source.replicas).unwrap_or(1);

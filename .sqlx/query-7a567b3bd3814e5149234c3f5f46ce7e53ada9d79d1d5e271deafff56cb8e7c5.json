@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM acme_http_challenges WHERE certificate_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a567b3bd3814e5149234c3f5f46ce7e53ada9d79d1d5e271deafff56cb8e7c5"
+}

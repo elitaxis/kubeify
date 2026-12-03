@@ -82,13 +82,29 @@ host :443 (--join-port)  ──▶      │
   only after the same live check, and restore the public route
   (withdrawing the mesh entrypoint) on any failure. The flag reports the
   route the installer last put in place and recorded (`control_route`),
-  falling back to the mesh reports only when none was recorded.
+  falling back to the mesh reports only when none was recorded. It does
+  not lie about a mesh-only route that went dark: `control_route_healthy`
+  is `false` (with `control_route_problem`) when no control-plane host's
+  latest mesh report shows the mesh working or that report is older than
+  five metrics intervals (at least 5 minutes). `control_route` is one
+  value per instance (the control plane's database), set by `kubeify
+  install` on the control-plane host; with several control-plane
+  instances it is the route of the host that ran the installer last.
 - **Unconfirmed firewall changes are never made permanent behind their
   revert timer**: while an apply with `--confirm-within` is pending, the
   agent's periodic refresh and mesh updates apply nothing (they only
   record the newest mesh inputs); the revert restores the previous policy
   *and* the firewall settings from before the apply (unmanaged again if it
-  was not managed), so nothing re-applies the rolled-back change.
+  was not managed), so nothing re-applies the rolled-back change. The
+  revert timer itself is transient (a systemd timer is gone after a
+  reboot; the detached process can die), so the agent records the pending
+  apply's deadline and checks it at start-up, in `kubeify-agent network
+  up` (boot) and before every refresh: past the deadline (plus 30 s for
+  the timer to fire) the apply is reverted; before it, a missing timer is
+  re-armed for the time left (never longer than the original window).
+  Container starts that need new networks classified fail closed while an
+  apply is pending. `kubeify-agent firewall status --json` reports
+  `pending` / `pending_deadline`, and `kubeify status` warns about it.
 - **The way back to the control plane**: the join endpoint is public and
   stable, so an agent whose stored control endpoints all fail (e.g. the
   control-plane host's mesh address changed while the agent was offline)
@@ -336,6 +352,8 @@ install` / `kubeify join` (`--yes` agrees, `--firewall=skip` skips). Policy:
   is left for a later step. For the panel domain: Let's Encrypt via the
   control plane's own ACME client (D12, Phase 5); the bootstrap port can
   then be disabled.
+- Public certificates for app domains and the panel domain (Phase 5):
+  see [TLS certificates](#tls-certificates-phase-5).
 
 ## Node identity and the internal CA (Phase 2)
 
@@ -1175,7 +1193,9 @@ Since Phase 4 each rule is a per-org toggle with project overrides (see
 **Images.** Deploys always run an image pinned by digest (the tag is
 resolved when the deployment starts and recorded in its snapshot);
 rollbacks reuse the digest. Old images are removed only outside the
-rollback window and only if unused.
+rollback window and only if unused; the releases whose images were
+removed (from the server or the managed registry) are recorded, so raising
+`keep_images` later never offers a rollback whose image is gone.
 
 ## Builds (Phase 3): Git credentials, host keys, build secrets, registry
 
@@ -1257,7 +1277,9 @@ token, registry credentials and BuildKit secrets live in a tmpfs
 **Git servers and registries on internal addresses.** Git hosts and the
 registries builds push to are resolved on the build server right before
 use; loopback, link-local (cloud metadata, `169.254.0.0/16`,
-`fe80::/10`, `fd00:ec2::/32`), fixed cloud platform addresses outside
+`fe80::/10`, AWS `fd00:ec2::/32`, Google Cloud `fd20:ce::/48`; IPv4-mapped
+`::ffff:a.b.c.d` and IPv4-compatible `::a.b.c.d` forms are checked as
+the IPv4 address they carry), fixed cloud platform addresses outside
 those ranges (Azure's WireServer `168.63.129.16`, Alibaba Cloud's
 metadata `100.100.100.200`) and non-unicast addresses are always
 refused, and so are the private mesh (overlay, tailnet ranges) and the
@@ -1275,9 +1297,11 @@ Image pulls (`docker pull` by the Engine) are not resolved by the agent;
 registry IP literals in the never-allowed ranges are refused when saved —
 the image of an image source and every service image of an inline compose
 file — and, for a compose file read from a repository, when the deploy
-pins its images, before any pull (the managed registry is allowed). A
-compose stack's pulls and rollouts get the resource's registry
-credentials only for the registry those credentials name.
+pins its images, before any pull (the managed registry is allowed); IPv6
+literals in brackets (`[::1]:5000/x`) are split bracket-aware and checked
+like any other. A resource's registry credentials are sent only to the
+registry they name — for a compose stack's pulls and rollouts, and for a
+single image too (an image moved to another registry pulls anonymously).
 
 **Registry.** The managed registry is published only on its server's mesh
 address (D7; never on a public address — `ss -lntp` on the host shows the
@@ -1398,8 +1422,13 @@ problem+json with a stable `reason` (`frozen`, `source_not_allowed`,
 object's scope (environment, project, org) — Owners and Admins by default;
 Maintainers cannot unprotect production, lift a freeze or loosen a policy.
 Loosening a runtime rule that the org turns on, through a project override,
-needs `settings:manage` **at the org** (decision 2026-12-04). Every change
-is audited with a before/after diff.
+needs `settings:manage` **at the org** (decision 2026-12-04), and the
+approval is recorded with the override (who, when). An override that
+turns a rule off where the org has it off too is not stored, and a
+loosening without a recorded org-level approval does not apply — so an org
+that turns a rule on later is never silently undercut by an older project
+override (the project view lists such overrides as `unapproved`). Every
+change is audited with a before/after diff.
 
 **Protected environments.** Deploys and rollbacks into a protected
 environment become *deployment requests*. The snapshot (configuration,
@@ -1414,14 +1443,26 @@ through another of their API tokens (counted per user); Kubeify itself
 (GitHub-triggered requests) has no approving identity. Any eligible
 approver can reject (reason required). Requests expire (default 24 h,
 5 min–30 days) and a newer request supersedes older open ones (default
-on). Deleting a custom role that is an environment's approver role leaves
+on). The dispatch of an approved request re-reads it under its row lock
+(a cancel, rejection, supersede or expiry that won the race leaves nothing
+to start, and only an `approved` request becomes `dispatched`), and checks
+again that the running release is the one the approvers saw: if another
+deploy or an emergency rollback changed it, the request becomes `stale`
+(request again) instead of deploying a diff nobody approved. Allowed
+sources, runtime policy and quotas are checked again at dispatch; nothing
+deploys into a deleted environment. A one-click database's exposure change
+made in a protected environment waits with the request and is applied (and
+audited as `database.expose`) only when it is dispatched.
+Deleting a custom role that is an environment's approver role leaves
 nobody eligible (fails closed) until the setting changes; the settings view
 flags `approver_role_missing`.
 
 **Emergency rollback.** A rollback with `emergency: true` and a reason,
 by a holder of `deploy:emergency_rollback`, skips approval and freeze
 windows (not allowed sources, runtime policy or quotas) and is audited with
-the reason. Owners and Admins hold it by default.
+the reason. It supersedes the resource's pending and approved requests
+(they were made against the release being rolled back). Owners and Admins
+hold it by default.
 
 **Freeze windows.** While a window is active, new releases (deploy,
 redeploy, rollback) are refused with the window's name and when the freeze
@@ -1457,7 +1498,11 @@ memory, storage. With a CPU or memory quota, workloads must declare the
 matching limit (unlimited usage cannot be counted). Checked in the
 mutating transaction under a per-project advisory lock, so concurrent
 requests cannot both take the last slot. Lowering a quota below current
-usage keeps what runs and refuses growth.
+usage keeps what runs and refuses growth. Restart counts too, and is
+refused on a stopped resource (`resource_stopped`: use start), so a restart
+cannot run a workload the quota no longer has room for. Pull request
+preview copies count like any resource: a preview that does not fit is
+skipped, and the pull request comment says why.
 
 ## GitHub App integration (Phase 4)
 
@@ -1476,27 +1521,46 @@ usage keeps what runs and refuses growth.
   `pull_requests: write` (comments), `statuses: write`; events `push` and
   `pull_request`. No `administration`, `checks` or `deployments`.
 - **Webhook verification.** `POST /api/v1/github/webhooks/{app}` is public
-  and unauthenticated by design. Before anything else it applies a per-app
-  rate limit (600/min, burst 300) and the router-wide per-IP limit and body
-  cap (`server.body_limit`), then verifies `X-Hub-Signature-256` — HMAC-
-  SHA256 of the raw body with the app's webhook secret — with a
-  constant-time comparison (`Mac::verify_slice`). Unsigned or mis-signed
-  deliveries get `401` and nothing is stored. Signed deliveries are
-  recorded once per `X-GitHub-Delivery` (a unique key per app), so replays
-  of a captured delivery are acknowledged and ignored; deploys are
-  additionally idempotent per commit. Processing is asynchronous.
+  and unauthenticated by design. Before anything else it applies a per
+  client address limit (600/min, burst 300; IPv6 by /64, `X-Forwarded-For`
+  only from `server.rate_limit.trusted_proxies`), then streams the body —
+  at most GitHub's 25 MB, eight deliveries read at a time; the router-wide
+  `server.body_limit` does not apply to this route — through HMAC-SHA256
+  with the app's webhook secret (decrypted at most once a minute and again
+  whenever the app changes) and compares `X-Hub-Signature-256` in constant
+  time (`Mac::verify_slice`). Unsigned or mis-signed deliveries get `401`
+  and nothing is stored. Only signed deliveries count against the per-app
+  limit (600/min, burst 300), so unsigned traffic cannot use up GitHub's
+  budget. Processing is asynchronous.
+- **Replays.** The signature covers the body only, not the
+  `X-GitHub-Delivery` header, so a captured delivery could be sent again
+  under a new delivery ID. Deliveries are recorded once per delivery ID
+  **and** once per SHA-256 of the signed body (kept 90 days), and `push` /
+  `pull_request` payloads whose GitHub-set event time
+  (`repository.pushed_at`, `pull_request.updated_at`) is older than 90
+  days are refused (`422 delivery_stale`). A replay can therefore only
+  repeat what its original delivery asked for, and only after 90 days for
+  events without such a time (installation events, which are idempotent).
+  Deploys are idempotent per delivery and resource; per resource and
+  branch (or pull request) only the latest event waits while a deployment
+  runs, so an older event that arrives late never deploys over a newer
+  one.
 - **Tokens.** App JWTs (RS256, 9-minute lifetime) and installation tokens
   (1 hour) are minted on demand and cached in memory only until five
   minutes before expiry; they are never stored or logged. Clone tokens are
   scoped to the single repository with `contents: read`; they reach the
   build server sealed and are used through the existing tmpfs credential
-  helper (never argv or URLs) and scrubbed from build logs.
+  helper (never argv or URLs) and scrubbed from build logs. Commit statuses
+  and pull request comments use tokens scoped to the one repository with
+  only `statuses: write` or `pull_requests: write`; only the repository
+  listing uses an installation-wide token.
 - **Outbound requests (SSRF).** The GitHub API URL is admin-supplied (GitHub
   Enterprise Server). Every request resolves the host through a resolver
   that drops loopback, link-local/metadata and Kubeify's private networks
   (mesh overlay, the control plane's internal network) unless the host is
   in `deploy.allowed_internal_hosts`; IP-literal hosts are checked the same
-  way; redirects are never followed; answers are capped at 8 MiB. `https://`
+  way; redirects are never followed; answers are read in chunks and refused
+  past 8 MiB (never buffered beyond that). `https://`
   is required (plain HTTP to loopback exists only in `test-auth` test
   builds). Clone URLs must be `https://` on the app's own GitHub host, so an
   installation token is never sent elsewhere.
@@ -1509,11 +1573,23 @@ usage keeps what runs and refuses growth.
   `include_secrets`. Same-repository pull requests get secret values only
   with `include_secrets` (turning it on needs `env:read_secret`). Previews
   inherit the template's protection and deploy controls. A deleted fork
-  counts as a fork.
+  counts as a fork. Inside a preview environment, `${{ RESOURCE.NAME }}`
+  references between its own (copied) resources resolve although the copies
+  have no author and the event no person: their values were copied under
+  the preview's secret policy, so a fork's preview resolves them to empty
+  secrets. References never reach outside the environment. Build error
+  text in pull request comments is escaped (no Markdown, HTML, links or
+  `@mentions` from build output). Previews are torn down when their pull
+  request closes (straight from the preview rows, whatever the settings
+  say now), when they idle past their TTL (maintenance leader, rows
+  locked), with their app or installation, with their template
+  environment, and by a leader sweep for preview environments nothing
+  tracks any more.
 - **Who can do what.** Registering, rotating, removing apps, syncing
   installations and reading deliveries: `provider:manage`. Listing apps,
   installations and repositories: org members. Preview settings:
-  `environment:update` (+ `env:read_secret` for secrets). Deploys triggered
+  `settings:manage` (+ `env:read_secret` for secrets): previews run pull
+  request code with copies of the environment. Deploys triggered
   by GitHub are audited as `deployment.deploy` with actor label
   `github:<login>` and the origin in the metadata.
 - **Known limits.** The webhook route on 443 uses the bootstrap
@@ -1522,6 +1598,136 @@ usage keeps what runs and refuses growth.
   proxy in front or (not recommended) disable SSL verification in the
   app's webhook settings. Webhook payloads are kept 14 days for local
   redelivery (they contain commit messages and author names/emails).
+
+## Routing and domains (Phase 5)
+
+What changes in exposure:
+
+- **80 and 443 on every server.** `kubeify-edge` (Traefik, file provider,
+  no Docker socket, `cap_drop: ALL`, `no-new-privileges`, its API on the
+  container's loopback only) publishes `web` (80) and `websecure` (443) once
+  a domain (or the panel domain) is routed to that server, next to the raw
+  ports users publish. The host firewall opens exactly the host ports the
+  edge publishes (`edge/published.json`); installs already list 80/443.
+  On a control-plane host the edge publishes 80 only: 443 stays with the
+  installer's Traefik, which passes app SNI names through to the edge over
+  the stack's edge network with a PROXY v2 header. The edge trusts PROXY
+  headers on `websecure` from that network's subnet only, never from the
+  internet, so a client cannot fake its address.
+- **The agents' endpoints keep precedence on 443.** The passthrough to the
+  edge is the lowest-priority TCP router and explicitly excludes
+  `*.kubeify.internal`, the panel domain and the public base URL's host;
+  requests without SNI (IP addresses: the GitHub webhook route, the
+  bootstrap-time URL) never reach it. Unknown names on the edge get
+  Traefik's 404.
+- **Panel domain.** Routes the dashboard and `/api` on 443 under the
+  instance's own name (certificates from the control plane, D12). The
+  bootstrap port can then be closed **for the dashboard**: a router answers
+  403 for everything but `/api/v1/ready`; the port stays open for the join
+  endpoint. Closing it requires an instance admin, the typed panel domain,
+  and a live check from the control plane (a valid certificate delivered to
+  every control-plane Traefik, `https://<panel>/api/v1/ready` answering
+  with normal certificate verification); otherwise `412 panel_not_ready`.
+  Recovery from the host: `docker exec <prefix>-server /usr/local/bin/kubeify-server admin
+  open-bootstrap` (audited as `instance.routing.open_bootstrap`).
+- **Basic auth.** Passwords are hashed with bcrypt (cost 10) when saved;
+  the `user:hash` lines are sealed with the org's data key
+  (`routing.basic_auth`, bound to the domain ID) and never returned by the
+  API (views list user names only). They reach the agent inside the sealed
+  `EdgeApplyRouting` command and the edge's routing state file (0600, root).
+  Traefik removes the `Authorization` header before the request reaches the
+  app. Basic auth over plain HTTP is possible only when the domain's HTTPS
+  redirect is turned off; the dashboard says so.
+- **IP allowlists and rate limits** use the TCP peer (the real client on
+  80 and, through PROXY v2, on 443 of a control-plane host). They are
+  checked before basic auth. A CDN or load balancer in front makes its
+  addresses the clients: allow those ranges, or leave the allowlist empty.
+- **Input that reaches Traefik rules** is validated at the API: host names
+  (LDH, lowercase, punycode), path prefixes (`[A-Za-z0-9._~-]` segments),
+  header names and printable header values (no CR/LF; hop-by-hop and
+  `Host` refused), CIDRs parsed, rate limits bounded. Reserved and internal
+  names (`*.kubeify.internal`, `localhost`, `local`, `internal`, `test`, …)
+  are refused, as is a name another org uses or the panel domain.
+- **sslip.io-style names** (off by default; instance admins turn them on)
+  put the server's public IP into a host name served by a third-party DNS
+  service: it learns every lookup, and anyone can guess the names. They are
+  served over plain HTTP too. For anything public use a wildcard base.
+- **HTTP-01 challenges** are answered by the control plane (certificate
+  side); the edge's challenge route carries no middleware and has the
+  highest priority. Edges on other servers reach the control plane over the
+  mesh (`<overlay>:8445`, a plain-HTTP router for that path only): the edge
+  container, unlike workloads, is not on a workload network by default, so
+  the workload→mesh firewall drop does not apply to it. A compromised edge
+  could therefore reach mesh services that accept plain connections from
+  the overlay; the control endpoint still requires mTLS.
+- **Audit.** `domain.create|update|delete|generate`,
+  `instance.routing.update`, `org.routing.update`,
+  `environment.routing.update`, `server.routing.update`,
+  `instance.routing.open_bootstrap`; basic-auth changes are flagged without
+  their values.
+
+## TLS certificates (Phase 5)
+
+Per D12 the control plane runs ACME and holds every public certificate;
+Traefik's ACME is never used, so no Traefik holds an ACME account key or
+DNS credentials.
+
+- **Private keys.** A fresh key per issuance (ECDSA P-256 by default).
+  Keys (issued and uploaded) are stored as PKCS#8, encrypted with the
+  owner's data key (org, or instance for instance-owned certificates),
+  bound to the certificate's ID; no endpoint returns them, they are not
+  in audit entries or logs (only fingerprints, SANs, issuer, expiry). They
+  leave the control plane only inside a **sealed** `ApplyCertificates`
+  command (encrypted at rest in `agent_commands` with the instance data key,
+  carried over the agent's mTLS stream) to the servers whose Traefik routes
+  the names, and only the certificates for those names.
+- **On servers.** Host state `/var/lib/kubeify-agent/edge/certs/` (0700,
+  key files 0400, root) and in the edge container
+  `/etc/kubeify-edge/certs/` (0400); on control-plane hosts
+  `<traefik config>/certs/managed/` (0700, 0400, owned by the Traefik user
+  65532). Nothing is world-readable. Files of certificates no longer in a
+  server's set are deleted; deleting a certificate removes it from every
+  server on the next pass.
+- **ACME account key**: one per instance and directory, encrypted with the
+  instance data key. The EAB HMAC key (ZeroSSL and similar) is encrypted
+  and write-only. Certificates are **not revoked** at the CA when deleted
+  (the key never left Kubeify's control); revocation can be done at the CA
+  with the account if a key is suspected compromised.
+- **DNS provider credentials** (Cloudflare token, AWS keys, TSIG secret):
+  encrypted with the owner's data key, write-only (the API returns only
+  which fields are set), never logged; errors are reported without URLs.
+  Managing an org's providers needs `provider:manage`; instance providers
+  need instance admin. Use least privilege: a Cloudflare token limited to
+  `Zone:DNS:Edit` on the zones, an IAM policy limited to
+  `route53:ChangeResourceRecordSets`/`ListResourceRecordSets`/`GetChange` on
+  the hosted zone (plus `ListHostedZonesByName` without a configured zone
+  ID), a TSIG key allowed to update only `_acme-challenge` names. Route 53
+  can assume a role (STS, 15-minute credentials) instead of using the keys
+  directly. Records are removed after every validation, successful or not.
+- **SSRF.** Cloudflare and Route 53 endpoints are fixed by configuration.
+  An org's RFC 2136 server may not be a loopback, link-local or metadata
+  address, the mesh or the internal network (instance admins may point an
+  instance provider anywhere, e.g. a local BIND). The ACME directory is set
+  by instance admins only (https). Propagation checks only send DNS queries
+  to the configured resolvers and the zone's name servers.
+- **HTTP-01 responder** (`/.well-known/acme-challenge/{token}` on
+  `kubeify-server`, reached through Traefik on port 80): unauthenticated by
+  design; returns only the key authorization of a live token (public per
+  RFC 8555, nothing secret), validates the token's characters, and sits
+  behind the router-wide rate limit and Traefik's rate limit on the route.
+  Tokens expire after an hour and are deleted after each order.
+- **Rate limits (CA).** Failed orders back off from 10 minutes to a day (at
+  least an hour after `rateLimited`); automatic orders are created once per
+  routed name; "renew now" is limited to once a minute per certificate.
+  This keeps an instance well under Let's Encrypt's failed-validation and
+  duplicate-certificate limits. Tests use Pebble or Let's Encrypt staging,
+  never production.
+- **Uploads** are validated: the key must match the leaf, the chain must
+  link (each certificate signed by the next; it is reordered leaf first),
+  the certificate must be valid now and cover the names it is assigned to;
+  encrypted keys are refused. Uploading needs `domain:manage` at the org.
+- **Expiry**: `certificate.expiring` audit events at 21/7/3/1 days (see
+  `architecture.md`), before outages (spec §10).
 
 ## Not yet built
 
@@ -1545,7 +1751,8 @@ usage keeps what runs and refuses growth.
 | Terminal relay across instances | Postgres `NOTIFY` (best effort, 256 KiB/s); tested by unit tests only | a direct instance-to-instance channel if HA control planes need more |
 | Log scrubbing | exact matches of secret values (≥ 4 bytes; multi-line values line by line) on the agent, again on the control plane before deployment logs and stored command output; shorter secrets are accepted with a warning and are not masked (`decisions.md`) | encoded variants (base64/URL) if needed |
 | Database backups | the hook only (`backup.hook`) | Phase 7 |
-| GitHub webhooks on 443 | bootstrap (self-signed) certificate: GitHub needs a trusted proxy or disabled SSL verification; deliveries rate limited per app and per IP (in memory, per instance) | Phase 5: panel domain with Let's Encrypt on 443 |
+| GitHub webhooks on 443 | with a panel domain (Phase 5) the panel and webhook path are served with a public (ACME) certificate; without one, the bootstrap (self-signed) certificate as before; deliveries rate limited per IP and per app (in memory, per instance); replays deduplicated by body hash for 90 days | — |
+| Public certificates | built (above): ACME HTTP-01/DNS-01, uploads, renewal, distribution; DNS providers Cloudflare, Route 53, RFC 2136; certificates in Kubernetes Secrets come with Phase 6 | more DNS providers on demand; ARI (RFC 9773) renewal windows; revocation from the dashboard |
 | GitHub API egress | resolver drops loopback, metadata and Kubeify's private networks; no redirects; 8 MiB answers | Phase 10: egress policy for admin-supplied URLs |
 
 A full security review (auth flows, RBAC bypass, secret leakage, SSRF,

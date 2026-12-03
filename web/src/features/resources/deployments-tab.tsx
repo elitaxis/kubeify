@@ -19,11 +19,11 @@ import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { RollbackDialog } from "@/features/deploy-controls/trigger"
-import { actorLabel, GithubOrigin, originFromConfig } from "@/features/github/origin"
+import { actorLabel, GithubOrigin, originFromConfig, originShort } from "@/features/github/origin"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
+import type { CommitStatusList, DeployOrigin, Deployment, DeploymentDetail, DeploymentDiff, DeploymentList, DeploymentLogPage, DeploymentStreamMessage } from "@/lib/api/types"
 import { apiKey, invalidate, setCached, useApi, useNow } from "@/lib/data"
 import { formatDateTime, formatRelative } from "@/lib/format"
 import { socketUrl, useJsonStream } from "@/lib/stream"
@@ -131,7 +131,13 @@ export function DeploymentTable({ rows, loading = false, footer }: { rows: reado
               {row.source_deployment_id && row.trigger === "rollback" ? <span className={styles.muted}>uses an earlier image</span> : null}
             </span>
           }
-          secondary={shortCommit(row.commit) ? `${shortCommit(row.commit)} · ${sourceTypeLabel(row.source_type)}` : (shortDigest(row.image_digest) ?? row.image ?? undefined)}
+          secondary={
+            row.origin
+              ? `${originShort(row.origin)} · ${row.origin.commit.slice(0, 7)}`
+              : shortCommit(row.commit)
+                ? `${shortCommit(row.commit)} · ${sourceTypeLabel(row.source_type)}`
+                : (shortDigest(row.image_digest) ?? row.image ?? undefined)
+          }
           mono
           hideSecondaryOnNarrow
         />
@@ -253,7 +259,7 @@ export function DeploymentScreen({ deploymentId }: { deploymentId: string }) {
       logError={log.error}
       streaming={live && streamState === "open"}
       progress={live ? progress : null}
-      origin={originFromConfig(detail.data?.config)}
+      origin={detail.data?.deployment.origin ?? originFromConfig(detail.data?.config)}
     />
   )
 }
@@ -347,7 +353,7 @@ export function DeploymentView({
             {[deployment.error_code ? `Code ${deployment.error_code}.` : null, deployment.kept_previous ? "The previous release kept serving." : null].filter(Boolean).join(" ")}
           </Notice>
         ) : null}
-        {origin ? <p className={styles.muted}>GitHub shows this deploy’s state as a commit status on {origin.commit.slice(0, 7)}.</p> : null}
+        {origin ? <CommitStatusNote deploymentId={deployment.id} commit={origin.commit} skip={Boolean(sampleDiff)} /> : null}
         {deployment.trigger === "rollback" && deployment.source_deployment_id ? (
           <p className={styles.muted}>A rollback: it reuses an earlier release’s image, so nothing was built.</p>
         ) : null}
@@ -401,5 +407,31 @@ export function DeploymentView({
         </Link>
       </p>
     </>
+  )
+}
+
+// What Kubeify reports to GitHub for this deploy, and what GitHub last accepted.
+function CommitStatusNote({ deploymentId, commit, skip }: { deploymentId: string; commit: string; skip: boolean }) {
+  const statuses = useApi<CommitStatusList>(skip ? null : `/deployments/${deploymentId}/commit-statuses`)
+  const first = statuses.data?.items[0]
+  if (!first) return <p className={styles.muted}>GitHub shows this deploy’s state as a commit status on {commit.slice(0, 7)}.</p>
+  const reported = first.reported_state
+    ? `GitHub shows “${first.reported_state}”${first.reported_at ? ` since ${formatRelative(first.reported_at)}` : ""}`
+    : first.last_error
+      ? `not reported yet (${first.last_error})`
+      : "not reported yet"
+  return (
+    <p className={styles.muted}>
+      Commit status on{" "}
+      {first.commit_url ? (
+        <a className="link mono" href={first.commit_url} target="_blank" rel="noreferrer">
+          {first.sha.slice(0, 7)}
+          <span className="visually-hidden"> (opens GitHub)</span>
+        </a>
+      ) : (
+        <span className="mono">{first.sha.slice(0, 7)}</span>
+      )}
+      : {first.state} — {reported}.
+    </p>
   )
 }

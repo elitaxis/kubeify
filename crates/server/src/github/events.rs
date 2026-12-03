@@ -10,10 +10,20 @@ use sha2::Sha256;
 /// anywhere in the head commit's message).
 pub const SKIP_MARKERS: &[&str] = &["[skip deploy]", "[deploy skip]", "[skip ci]", "[ci skip]"];
 
-/// Verifies `X-Hub-Signature-256` (`sha256=<hex>`) over the raw body.
-/// The comparison is constant time (`Mac::verify_slice`).
+/// The HMAC-SHA256 of a webhook body, fed as the body streams in
+/// (`None`: an empty secret, which never verifies).
 #[must_use]
-pub fn verify_signature(secret: &[u8], body: &[u8], header: Option<&str>) -> bool {
+pub fn new_mac(secret: &[u8]) -> Option<Hmac<Sha256>> {
+    if secret.is_empty() {
+        return None;
+    }
+    <Hmac<Sha256> as KeyInit>::new_from_slice(secret).ok()
+}
+
+/// Checks a finished MAC against `X-Hub-Signature-256` (`sha256=<hex>`),
+/// in constant time (`Mac::verify_slice`).
+#[must_use]
+pub fn verify_mac(mac: Hmac<Sha256>, header: Option<&str>) -> bool {
     let Some(hex_sig) = header.and_then(|h| h.trim().strip_prefix("sha256=")) else {
         return false;
     };
@@ -23,14 +33,41 @@ pub fn verify_signature(secret: &[u8], body: &[u8], header: Option<&str>) -> boo
     let Ok(sig) = hex::decode(hex_sig) else {
         return false;
     };
-    if secret.is_empty() {
-        return false;
-    }
-    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret) else {
+    mac.verify_slice(&sig).is_ok()
+}
+
+/// Verifies `X-Hub-Signature-256` (`sha256=<hex>`) over the raw body.
+/// The comparison is constant time (`Mac::verify_slice`).
+#[must_use]
+pub fn verify_signature(secret: &[u8], body: &[u8], header: Option<&str>) -> bool {
+    let Some(mut mac) = new_mac(secret) else {
         return false;
     };
     mac.update(body);
-    mac.verify_slice(&sig).is_ok()
+    verify_mac(mac, header)
+}
+
+/// When the event a payload describes happened, where the payload says so
+/// reliably (GitHub sets it, the sender cannot): `push` →
+/// `repository.pushed_at`; `pull_request` → `pull_request.updated_at`.
+/// Unix seconds.
+#[must_use]
+pub fn payload_time(event: &str, v: &Value) -> Option<i64> {
+    match event {
+        "push" => match &v["repository"]["pushed_at"] {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => rfc3339(s),
+            _ => None,
+        },
+        "pull_request" => v["pull_request"]["updated_at"].as_str().and_then(rfc3339),
+        _ => None,
+    }
+}
+
+fn rfc3339(s: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(time::OffsetDateTime::unix_timestamp)
 }
 
 /// The signature header GitHub would send (tests and docs).
@@ -310,6 +347,29 @@ mod tests {
             b"Hello, World!",
             Some("sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"),
         ));
+    }
+
+    #[test]
+    fn streamed_mac_and_event_times() {
+        let body = br#"{"a":1}"#;
+        let mut mac = new_mac(b"k").unwrap();
+        mac.update(&body[..3]);
+        mac.update(&body[3..]);
+        assert!(verify_mac(mac, Some(&sign(b"k", body))));
+        assert!(new_mac(b"").is_none());
+        assert_eq!(
+            payload_time("push", &json!({"repository": {"pushed_at": 1_700_000_000}})),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            payload_time(
+                "pull_request",
+                &json!({"pull_request": {"updated_at": "2026-01-02T03:04:05Z"}})
+            ),
+            Some(1_767_323_045)
+        );
+        assert_eq!(payload_time("installation", &json!({})), None);
+        assert_eq!(payload_time("push", &json!({})), None);
     }
 
     #[test]

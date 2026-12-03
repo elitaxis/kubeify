@@ -35,7 +35,11 @@ pub const REMEMBER_RESULTS: Duration = Duration::from_secs(3600);
 const FIREWALL_RETRY: Duration = Duration::from_millis(500);
 
 /// Refreshes the host firewall for new Docker networks, trying three
-/// times; the last error otherwise.
+/// times; the last error otherwise. An unconfirmed apply still pending
+/// afterwards is an error too: the refresh applied nothing then (the
+/// pending apply's confirmation or revert decides), so the new networks'
+/// bridges are not classified yet. (One that outlived its revert timer is
+/// reverted by the refresh itself, see `Manager::settle_pending`.)
 async fn refresh_for_networks(
     fw: &crate::firewall::Manager,
     pause: Duration,
@@ -43,7 +47,14 @@ async fn refresh_for_networks(
     let mut last = String::new();
     for attempt in 1..=3u32 {
         match fw.refresh().await {
-            Ok(_) => return Ok(()),
+            Ok(_) if fw.pending().is_none() => return Ok(()),
+            Ok(_) => {
+                last = "an unconfirmed firewall change is pending (run `kubeify-agent firewall \
+                        confirm` or wait for its automatic revert); new networks are classified \
+                        after that"
+                    .to_owned();
+                tracing::warn!(attempt, "{last}");
+            }
             Err(e) => {
                 tracing::warn!(error = %e, attempt, "cannot update the firewall for new networks");
                 last = e.to_string();
@@ -464,7 +475,8 @@ impl Executor {
                 | Kind::BuildImage(_)
                 | Kind::BuildCacheClear(_)
                 | Kind::RegistryEnsure(_)
-                | Kind::RegistryGc(_)),
+                | Kind::RegistryGc(_)
+                | Kind::EdgeApplyRouting(_)),
             ) => self.execute_docker(request_id, k, cancel).await,
             Some(
                 k @ (Kind::OpenChannel(_)
@@ -472,11 +484,49 @@ impl Executor {
                 | Kind::DockerVolumeFiles(_)
                 | Kind::DockerRunJob(_)),
             ) => self.execute_ops(request_id, k, cancel).await,
+            Some(Kind::ApplyCertificates(c)) => self.apply_certificates(&c).await,
             None => result(
                 Status::Unsupported,
                 "this agent does not support the command (update the agent)",
                 "unsupported_command",
             ),
+        }
+    }
+
+    /// TLS certificates for one Traefik (Phase 5). Never logs key material.
+    async fn apply_certificates(&self, cmd: &pb::ApplyCertificates) -> pb::CommandResult {
+        use pb::command_result::{Output, Status};
+        let docker = self.docker.as_ref().and_then(|rt| rt.client().ok());
+        let outcome = match &self.docker {
+            Some(rt) => crate::tls_store::apply(docker.as_ref(), &rt.edge_dir(), cmd).await,
+            // Without Docker only the control-plane Traefik's files can be
+            // written (found at the installer's default path).
+            None if cmd.target == i32::from(pb::TlsTarget::ControlPlane) => {
+                match crate::tls_store::control_plane_config_dir(None).await {
+                    Some(dir) => crate::tls_store::apply_control_plane(
+                        &dir,
+                        cmd,
+                        Some(crate::tls_store::CP_TRAEFIK_UID),
+                    ),
+                    None => Err(crate::docker::RuntimeError::new(
+                        "control_plane_traefik_missing",
+                        "no control-plane Traefik on this server",
+                    )),
+                }
+            }
+            None => Err(crate::docker::RuntimeError::new(
+                "docker_unavailable",
+                "Docker is not available on this agent",
+            )),
+        };
+        match outcome {
+            Ok(out) => pb::CommandResult {
+                status: Status::Succeeded.into(),
+                error_message: String::new(),
+                error_code: String::new(),
+                output: Some(Output::CertificatesApplied(out)),
+            },
+            Err(e) => result(Status::Failed, &e.message, e.code),
         }
     }
 
@@ -493,6 +543,7 @@ impl Executor {
             pb::command::Kind::DockerRollout(_)
                 | pb::command::Kind::DockerStopResource(_)
                 | pb::command::Kind::DockerRemoveResource(_)
+                | pb::command::Kind::EdgeApplyRouting(_)
         );
         // New workload or build networks: the firewall classifies their
         // bridges (workloads never reach the mesh) before containers start.
@@ -642,6 +693,18 @@ impl Executor {
                 Ok(out) => ok(Output::RegistryGc(out)),
                 Err(e) => failed(e, None),
             },
+            // Routing (Phase 5).
+            Kind::EdgeApplyRouting(r) => {
+                let docker = match rt.client() {
+                    Ok(d) => d,
+                    Err(e) => return failed(e, None),
+                };
+                match crate::docker::edge::apply_routing(&docker, &rt.edge_dir(), &r, &report).await
+                {
+                    Ok(out) => ok(Output::EdgeRouting(out)),
+                    Err(e) => failed(e, None),
+                }
+            }
             _ => result(
                 Status::Unsupported,
                 "not a Docker command",
@@ -745,6 +808,33 @@ mod tests {
         refresh_for_networks(&fw, Duration::from_millis(1))
             .await
             .unwrap();
+
+        // N1: an unconfirmed apply in its window applies nothing, so the
+        // new networks are not classified: fail closed.
+        let plan = fw
+            .plan(&crate::firewall::MeshInputs::default())
+            .await
+            .unwrap();
+        fw.apply(&plan, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        let e = refresh_for_networks(&fw, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert!(e.contains("unconfirmed firewall change"), "{e}");
+        // One that outlived its revert timer is not "success" either: the
+        // refresh reverts it first, then classifies the networks.
+        let state = paths.state_dir.join("firewall.json");
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        v["pending_deadline"] = (time::OffsetDateTime::now_utc().unix_timestamp() - 3600).into();
+        std::fs::write(&state, serde_json::to_vec(&v).unwrap()).unwrap();
+        exec.fail.lock().unwrap().push("systemctl is-active".into());
+        refresh_for_networks(&fw, Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert!(fw.pending().is_none());
+        assert!(exec.table.lock().unwrap().is_some(), "re-applied");
     }
 
     #[tokio::test]

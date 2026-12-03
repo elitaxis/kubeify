@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployment_requests\n           SET state = 'dispatched', deployment_id = $2, error_code = NULL, error_message = NULL\n           WHERE id = $1 AND state = 'approved'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11bf81608c8ac21c5ba79cbcc9ee8bb7a726890e6ed20666c6ccec308963d2c2"
+}

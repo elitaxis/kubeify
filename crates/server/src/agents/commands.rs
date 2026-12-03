@@ -107,6 +107,12 @@ pub enum AgentCommand {
     RegistryEnsure(Box<pb::RegistryEnsure>),
     /// Builds: registry garbage collection.
     RegistryGc(Box<pb::RegistryGc>),
+    /// TLS (Phase 5): the full certificate set of one Traefik (carries
+    /// private keys).
+    ApplyCertificates(Box<pb::ApplyCertificates>),
+    /// Routing (Phase 5): the server's full HTTP routing (carries
+    /// basic-auth hashes).
+    EdgeApplyRouting(Box<pb::EdgeApplyRouting>),
 }
 
 impl AgentCommand {
@@ -137,6 +143,8 @@ impl AgentCommand {
             Self::BuildCacheClear(_) => "build_cache_clear",
             Self::RegistryEnsure(_) => "registry_ensure",
             Self::RegistryGc(_) => "registry_gc",
+            Self::ApplyCertificates(_) => "apply_certificates",
+            Self::EdgeApplyRouting(_) => "edge_apply_routing",
         }
     }
 
@@ -146,6 +154,8 @@ impl AgentCommand {
     pub fn carries_secrets(&self) -> bool {
         match self {
             Self::DockerRollout(_) | Self::BuildImage(_) | Self::RegistryEnsure(_) => true,
+            Self::ApplyCertificates(_) => true,
+            Self::EdgeApplyRouting(_) => true,
             Self::DockerPullImage(p) => p.auth.is_some(),
             Self::DockerRunJob(_) => true,
             Self::DockerVolumeFiles(f) => !f.data.is_empty(),
@@ -206,6 +216,8 @@ impl AgentCommand {
             Self::BuildCacheClear(c) => pb::command::Kind::BuildCacheClear((**c).clone()),
             Self::RegistryEnsure(c) => pb::command::Kind::RegistryEnsure((**c).clone()),
             Self::RegistryGc(c) => pb::command::Kind::RegistryGc((**c).clone()),
+            Self::ApplyCertificates(c) => pb::command::Kind::ApplyCertificates((**c).clone()),
+            Self::EdgeApplyRouting(c) => pb::command::Kind::EdgeApplyRouting((**c).clone()),
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -270,6 +282,10 @@ pub enum CommandOutput {
     RegistryStatus(Box<pb::RegistryStatus>),
     /// `registry_gc`.
     RegistryGc(Box<pb::RegistryGcResult>),
+    /// `apply_certificates`.
+    CertificatesApplied(Box<pb::CertificatesApplied>),
+    /// `edge_apply_routing`.
+    EdgeRouting(Box<pb::EdgeRoutingStatus>),
     /// No output.
     None,
 }
@@ -319,6 +335,12 @@ impl CommandOutput {
             }
             Some(pb::command_result::Output::RegistryGc(r)) => {
                 Self::RegistryGc(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::CertificatesApplied(r)) => {
+                Self::CertificatesApplied(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::EdgeRouting(r)) => {
+                Self::EdgeRouting(Box::new(r.clone()))
             }
             None => Self::None,
         }

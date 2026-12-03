@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_routing (server_id) VALUES ($1) ON CONFLICT (server_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "356f197d502c798fd56a514d8074b7394d2e2f049a00267503b69ee8ed630b62"
+}

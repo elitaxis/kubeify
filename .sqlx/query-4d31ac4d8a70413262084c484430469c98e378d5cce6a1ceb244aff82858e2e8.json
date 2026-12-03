@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id AS \"server_id: ServerId\", public_address, revision, spec_hash,\n                  applied_revision, applied_at, last_error, front_door, warnings, published\n           FROM server_routing WHERE server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "public_address",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "public_address"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "spec_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "spec_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "applied_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "applied_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "applied_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "applied_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "front_door",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "front_door"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "warnings",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "warnings"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "published",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "server_routing",
+            "name": "published"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4d31ac4d8a70413262084c484430469c98e378d5cce6a1ceb244aff82858e2e8"
+}

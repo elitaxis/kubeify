@@ -17,7 +17,8 @@
 //! 7. **timeout** — `server.request_timeout`, then 504 `timeout`.
 //! 8. **rate limit** — every request under `/api` (including unmatched
 //!    paths answered by the 404 fallback) except health/readiness.
-//! 9. **body limit** — `server.body_limit`, then 413.
+//! 9. **body limit** — `server.body_limit`, then 413 (the GitHub webhook
+//!    receiver caps deliveries itself at GitHub's 25 MB).
 
 pub mod origin;
 pub mod rate_limit;
@@ -98,7 +99,13 @@ pub fn router(state: AppState) -> Router {
 
     let mut root = Router::new()
         .route("/healthz", get(api::system::health))
-        .route("/readyz", get(api::system::ready));
+        .route("/readyz", get(api::system::ready))
+        // ACME HTTP-01 responder (Phase 5): public by design, Traefik routes
+        // the path here from port 80 of every server.
+        .route(
+            "/.well-known/acme-challenge/{token}",
+            get(crate::certs::http01::respond),
+        );
     if state.config.telemetry.metrics {
         root = root.route("/metrics", get(api::system::metrics));
     }
@@ -124,7 +131,7 @@ pub fn router(state: AppState) -> Router {
             limiter,
             rate_limit::api_layer,
         ))
-        .layer(RequestBodyLimitLayer::new(cfg.body_limit))
+        .layer(middleware::from_fn_with_state(cfg.body_limit, body_limit))
         .layer(DefaultBodyLimit::max(cfg.body_limit));
 
     Router::new()
@@ -134,6 +141,27 @@ pub fn router(state: AppState) -> Router {
         .fallback(not_found)
         .layer(stack)
         .with_state(state)
+}
+
+/// `server.body_limit` (413 beyond it), except on the GitHub webhook
+/// receiver, which reads deliveries of up to GitHub's 25 MB itself
+/// (streamed, capped; see [`crate::github::webhook`]).
+async fn body_limit(State(limit): State<usize>, req: Request, next: Next) -> Response {
+    use tower::{Layer as _, ServiceExt as _};
+    if crate::github::webhook::is_webhook_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let inner = next.map_request(|r: Request<tower_http::body::Limited<axum::body::Body>>| {
+        r.map(axum::body::Body::new)
+    });
+    match RequestBodyLimitLayer::new(limit)
+        .layer(inner)
+        .oneshot(req)
+        .await
+    {
+        Ok(r) => r.map(axum::body::Body::new),
+        Err(never) => match never {},
+    }
 }
 
 async fn not_found(req: Request) -> ApiError {

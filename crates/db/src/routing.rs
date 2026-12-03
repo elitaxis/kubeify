@@ -1,0 +1,678 @@
+//! Routing data access (Phase 5): domains, routing settings and the
+//! per-server routing state.
+//!
+//! Thin and typed: validation, authorization, auditing and the generation
+//! of each server's routing document live in `kubeify-server`
+//! (`routing`).
+
+use kubeify_core::{EnvironmentId, OrgId, ProjectId, ResourceId, ServerId, UserId};
+use serde_json::Value;
+use sqlx::{PgConnection, PgExecutor};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::DbError;
+
+/// A stored domain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Domain {
+    /// ID.
+    pub id: Uuid,
+    /// Org.
+    pub org_id: OrgId,
+    /// Project.
+    pub project_id: ProjectId,
+    /// Environment.
+    pub environment_id: EnvironmentId,
+    /// Target resource.
+    pub resource_id: ResourceId,
+    /// Compose service ('' = the resource itself).
+    pub component: String,
+    /// Host name.
+    pub hostname: String,
+    /// Path prefix.
+    pub path_prefix: String,
+    /// Strip the prefix.
+    pub strip_prefix: bool,
+    /// Container port.
+    pub target_port: i32,
+    /// HTTP → HTTPS.
+    pub https_redirect: bool,
+    /// `none`, `www_to_apex`, `apex_to_www`.
+    pub www_redirect: String,
+    /// Request headers (object).
+    pub request_headers: Value,
+    /// Response headers (object).
+    pub response_headers: Value,
+    /// Allowed CIDRs.
+    pub ip_allowlist: Vec<String>,
+    /// Rate limit average.
+    pub rate_limit_average: Option<i32>,
+    /// Rate limit burst.
+    pub rate_limit_burst: Option<i32>,
+    /// Basic-auth user names.
+    pub basic_auth_users: Vec<String>,
+    /// Sealed `user:hash` lines.
+    pub basic_auth_sealed: Option<Vec<u8>>,
+    /// `custom`, `generated`, `preview`.
+    pub kind: String,
+    /// Creator.
+    pub created_by: Option<UserId>,
+    /// Created.
+    pub created_at: OffsetDateTime,
+    /// Updated.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Everything written on create/update (IDs and ownership fixed on
+/// create).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainWrite {
+    /// Compose service.
+    pub component: String,
+    /// Host name.
+    pub hostname: String,
+    /// Path prefix.
+    pub path_prefix: String,
+    /// Strip.
+    pub strip_prefix: bool,
+    /// Port.
+    pub target_port: i32,
+    /// HTTP → HTTPS.
+    pub https_redirect: bool,
+    /// www redirect.
+    pub www_redirect: String,
+    /// Request headers.
+    pub request_headers: Value,
+    /// Response headers.
+    pub response_headers: Value,
+    /// CIDRs.
+    pub ip_allowlist: Vec<String>,
+    /// Rate limit average.
+    pub rate_limit_average: Option<i32>,
+    /// Rate limit burst.
+    pub rate_limit_burst: Option<i32>,
+    /// Basic-auth user names.
+    pub basic_auth_users: Vec<String>,
+    /// Sealed lines.
+    pub basic_auth_sealed: Option<Vec<u8>>,
+}
+
+/// Domains of a resource (hostname, path order).
+pub async fn list_for_resource<'e>(
+    e: impl PgExecutor<'e>,
+    resource: ResourceId,
+) -> Result<Vec<Domain>, DbError> {
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId",
+           resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
+           strip_prefix, target_port, https_redirect, www_redirect, request_headers,
+           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
+           basic_auth_users, basic_auth_sealed, kind,
+           created_by AS "created_by: UserId", created_at, updated_at
+           FROM domains WHERE resource_id = $1 ORDER BY hostname, path_prefix, id"#,
+        resource as ResourceId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// One domain.
+pub async fn get<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<Domain>, DbError> {
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId",
+           resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
+           strip_prefix, target_port, https_redirect, www_redirect, request_headers,
+           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
+           basic_auth_users, basic_auth_sealed, kind,
+           created_by AS "created_by: UserId", created_at, updated_at
+           FROM domains WHERE id = $1"#,
+        id,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Domains using `hostname` (any path).
+pub async fn by_hostname<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+) -> Result<Vec<Domain>, DbError> {
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId",
+           resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
+           strip_prefix, target_port, https_redirect, www_redirect, request_headers,
+           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
+           basic_auth_users, basic_auth_sealed, kind,
+           created_by AS "created_by: UserId", created_at, updated_at
+           FROM domains WHERE hostname = $1 ORDER BY path_prefix"#,
+        hostname,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Domains whose www alias is `hostname` (`www.<their apex>` or their
+/// apex).
+pub async fn alias_owners<'e>(
+    e: impl PgExecutor<'e>,
+    hostname: &str,
+) -> Result<Vec<Domain>, DbError> {
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+           environment_id AS "environment_id: EnvironmentId",
+           resource_id AS "resource_id: ResourceId", component, hostname, path_prefix,
+           strip_prefix, target_port, https_redirect, www_redirect, request_headers,
+           response_headers, ip_allowlist, rate_limit_average, rate_limit_burst,
+           basic_auth_users, basic_auth_sealed, kind,
+           created_by AS "created_by: UserId", created_at, updated_at
+           FROM domains
+           WHERE (www_redirect = 'www_to_apex' AND 'www.' || hostname = $1)
+              OR (www_redirect = 'apex_to_www' AND substr(hostname, 5) = $1)"#,
+        hostname,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Serializes changes to one host name (transaction-scoped).
+pub async fn lock_hostname(conn: &mut PgConnection, hostname: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.domain:' || $1, 0))",
+        hostname
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Creates a domain.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert(
+    conn: &mut PgConnection,
+    id: Uuid,
+    org: OrgId,
+    project: ProjectId,
+    environment: EnvironmentId,
+    resource: ResourceId,
+    kind: &str,
+    w: &DomainWrite,
+    created_by: Option<UserId>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO domains (id, org_id, project_id, environment_id, resource_id, component,
+               hostname, path_prefix, strip_prefix, target_port, https_redirect, www_redirect,
+               request_headers, response_headers, ip_allowlist, rate_limit_average,
+               rate_limit_burst, basic_auth_users, basic_auth_sealed, kind, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                   $18, $19, $20, $21)"#,
+        id,
+        org as OrgId,
+        project as ProjectId,
+        environment as EnvironmentId,
+        resource as ResourceId,
+        w.component,
+        w.hostname,
+        w.path_prefix,
+        w.strip_prefix,
+        w.target_port,
+        w.https_redirect,
+        w.www_redirect,
+        w.request_headers,
+        w.response_headers,
+        &w.ip_allowlist,
+        w.rate_limit_average,
+        w.rate_limit_burst,
+        &w.basic_auth_users,
+        w.basic_auth_sealed,
+        kind,
+        created_by as Option<UserId>,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Replaces a domain's settings.
+pub async fn update(conn: &mut PgConnection, id: Uuid, w: &DomainWrite) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE domains SET component = $2, hostname = $3, path_prefix = $4,
+               strip_prefix = $5, target_port = $6, https_redirect = $7, www_redirect = $8,
+               request_headers = $9, response_headers = $10, ip_allowlist = $11,
+               rate_limit_average = $12, rate_limit_burst = $13, basic_auth_users = $14,
+               basic_auth_sealed = $15, updated_at = now()
+           WHERE id = $1"#,
+        id,
+        w.component,
+        w.hostname,
+        w.path_prefix,
+        w.strip_prefix,
+        w.target_port,
+        w.https_redirect,
+        w.www_redirect,
+        w.request_headers,
+        w.response_headers,
+        &w.ip_allowlist,
+        w.rate_limit_average,
+        w.rate_limit_burst,
+        &w.basic_auth_users,
+        w.basic_auth_sealed,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes a domain.
+pub async fn delete(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!("DELETE FROM domains WHERE id = $1", id)
+        .execute(conn)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+/// Domains of live resources placed on `server` (resource, environment and
+/// project not deleted).
+pub async fn routed_on_server<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Vec<Domain>, DbError> {
+    Ok(sqlx::query_as!(
+        Domain,
+        r#"SELECT d.id, d.org_id AS "org_id: OrgId", d.project_id AS "project_id: ProjectId",
+           d.environment_id AS "environment_id: EnvironmentId",
+           d.resource_id AS "resource_id: ResourceId", d.component, d.hostname, d.path_prefix,
+           d.strip_prefix, d.target_port, d.https_redirect, d.www_redirect, d.request_headers,
+           d.response_headers, d.ip_allowlist, d.rate_limit_average, d.rate_limit_burst,
+           d.basic_auth_users, d.basic_auth_sealed, d.kind,
+           d.created_by AS "created_by: UserId", d.created_at, d.updated_at
+           FROM domains d
+           JOIN resources r ON r.id = d.resource_id
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE r.server_id = $1 AND r.deleted_at IS NULL AND en.deleted_at IS NULL
+             AND p.deleted_at IS NULL
+           ORDER BY d.hostname, d.path_prefix, d.id"#,
+        server as ServerId,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Servers that route any domain or may need routing (every server with a
+/// routing row or a placed resource that has domains, plus control-plane
+/// servers).
+pub async fn servers_to_sync<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT s.id AS "id!: ServerId" FROM servers s
+           WHERE s.status <> 'removed'
+             AND (s.is_control_plane
+                  OR EXISTS (SELECT 1 FROM server_routing sr WHERE sr.server_id = s.id)
+                  OR EXISTS (SELECT 1 FROM resources r JOIN domains d ON d.resource_id = r.id
+                             WHERE r.server_id = s.id))
+           ORDER BY s.id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+// ------------------------------------------------------------- settings
+
+/// Instance routing settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingSettings {
+    /// Panel domain.
+    pub panel_domain: Option<String>,
+    /// Bootstrap port closed for the dashboard.
+    pub bootstrap_disabled: bool,
+    /// Wildcard base.
+    pub preview_base_domain: Option<String>,
+    /// sslip.io-style fallback on.
+    pub sslip_enabled: bool,
+    /// Its DNS suffix.
+    pub sslip_suffix: String,
+}
+
+/// The instance settings (the row always exists).
+pub async fn settings<'e>(e: impl PgExecutor<'e>) -> Result<RoutingSettings, DbError> {
+    Ok(sqlx::query_as!(
+        RoutingSettings,
+        r#"SELECT panel_domain, bootstrap_disabled, preview_base_domain, sslip_enabled,
+                  sslip_suffix
+           FROM routing_settings WHERE singleton"#,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Writes the instance settings.
+pub async fn put_settings(
+    conn: &mut PgConnection,
+    s: &RoutingSettings,
+    by: Option<UserId>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE routing_settings SET panel_domain = $1, bootstrap_disabled = $2,
+               preview_base_domain = $3, sslip_enabled = $4, sslip_suffix = $5,
+               updated_at = now(), updated_by = $6
+           WHERE singleton"#,
+        s.panel_domain,
+        s.bootstrap_disabled,
+        s.preview_base_domain,
+        s.sslip_enabled,
+        s.sslip_suffix,
+        by as Option<UserId>,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// An org's wildcard base override.
+pub async fn org_base<'e>(e: impl PgExecutor<'e>, org: OrgId) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT preview_base_domain FROM org_routing_settings WHERE org_id = $1",
+        org as OrgId,
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
+}
+
+/// Sets (or clears) an org's wildcard base.
+pub async fn put_org_base(
+    conn: &mut PgConnection,
+    org: OrgId,
+    base: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO org_routing_settings (org_id, preview_base_domain) VALUES ($1, $2)
+           ON CONFLICT (org_id) DO UPDATE SET preview_base_domain = $2, updated_at = now()"#,
+        org as OrgId,
+        base,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether an environment's apps get generated domains.
+pub async fn auto_domains<'e>(e: impl PgExecutor<'e>, env: EnvironmentId) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT auto_domains FROM environment_routing WHERE environment_id = $1",
+        env as EnvironmentId,
+    )
+    .fetch_optional(e)
+    .await?
+    .unwrap_or(false))
+}
+
+/// Turns generated domains of an environment on or off.
+pub async fn put_auto_domains(
+    conn: &mut PgConnection,
+    env: EnvironmentId,
+    on: bool,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO environment_routing (environment_id, auto_domains) VALUES ($1, $2)
+           ON CONFLICT (environment_id) DO UPDATE SET auto_domains = $2, updated_at = now()"#,
+        env as EnvironmentId,
+        on,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A resource that should have a generated domain but has none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedCandidate {
+    /// Resource.
+    pub resource_id: ResourceId,
+    /// Org.
+    pub org_id: OrgId,
+    /// Project.
+    pub project_id: ProjectId,
+    /// Environment.
+    pub environment_id: EnvironmentId,
+    /// Resource slug.
+    pub resource_slug: String,
+    /// Environment slug.
+    pub environment_slug: String,
+    /// Project slug.
+    pub project_slug: String,
+    /// Server.
+    pub server_id: ServerId,
+    /// The resource spec.
+    pub spec: Value,
+    /// The environment is an active pull request preview.
+    pub preview: bool,
+}
+
+/// Apps and services placed on a server, in environments with generated
+/// domains (or active pull request previews), that have no generated or
+/// preview domain yet.
+pub async fn generated_candidates<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<GeneratedCandidate>, DbError> {
+    Ok(sqlx::query_as!(
+        GeneratedCandidate,
+        r#"SELECT r.id AS "resource_id: ResourceId", r.org_id AS "org_id: OrgId",
+                  r.project_id AS "project_id: ProjectId",
+                  r.environment_id AS "environment_id: EnvironmentId",
+                  r.slug AS resource_slug, en.slug AS environment_slug, p.slug AS project_slug,
+                  r.server_id AS "server_id!: ServerId", r.spec,
+                  EXISTS (SELECT 1 FROM github_previews g
+                          WHERE g.environment_id = r.environment_id AND g.state = 'active')
+                      AS "preview!"
+           FROM resources r
+           JOIN environments en ON en.id = r.environment_id
+           JOIN projects p ON p.id = r.project_id
+           LEFT JOIN environment_routing er ON er.environment_id = r.environment_id
+           WHERE r.deleted_at IS NULL AND en.deleted_at IS NULL AND p.deleted_at IS NULL
+             AND r.server_id IS NOT NULL AND r.kind IN ('app', 'service')
+             AND (COALESCE(er.auto_domains, FALSE)
+                  OR EXISTS (SELECT 1 FROM github_previews g
+                             WHERE g.environment_id = r.environment_id AND g.state = 'active'))
+             AND NOT EXISTS (SELECT 1 FROM domains d
+                             WHERE d.resource_id = r.id AND d.kind IN ('generated', 'preview'))
+           ORDER BY r.created_at
+           LIMIT 200"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// The first preview domain of an environment's resources.
+pub async fn preview_hostname<'e>(
+    e: impl PgExecutor<'e>,
+    env: EnvironmentId,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT d.hostname FROM domains d JOIN resources r ON r.id = d.resource_id
+           WHERE d.environment_id = $1 AND d.kind IN ('preview', 'generated')
+             AND r.deleted_at IS NULL
+           ORDER BY (r.kind = 'app') DESC, r.created_at, d.created_at LIMIT 1"#,
+        env as EnvironmentId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Fills the URL of active previews of `env` that have none (or another
+/// one). Returns how many changed.
+pub async fn set_preview_url(
+    conn: &mut PgConnection,
+    env: EnvironmentId,
+    url: &str,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE github_previews SET url = $2, updated_at = now()
+           WHERE environment_id = $1 AND state = 'active' AND url IS DISTINCT FROM $2"#,
+        env as EnvironmentId,
+        url,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+// ------------------------------------------------------ server routing
+
+/// What was pushed to a server and what it reported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRouting {
+    /// Server.
+    pub server_id: ServerId,
+    /// Public address override.
+    pub public_address: Option<String>,
+    /// Last pushed revision.
+    pub revision: i64,
+    /// Hash of the last pushed document.
+    pub spec_hash: String,
+    /// Revision the agent confirmed.
+    pub applied_revision: i64,
+    /// When.
+    pub applied_at: Option<OffsetDateTime>,
+    /// Last failure.
+    pub last_error: Option<String>,
+    /// `websecure` behind the installer's Traefik.
+    pub front_door: bool,
+    /// Agent warnings.
+    pub warnings: Vec<String>,
+    /// Published host ports.
+    pub published: Vec<String>,
+}
+
+/// The routing row of a server.
+pub async fn server_routing<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Option<ServerRouting>, DbError> {
+    Ok(sqlx::query_as!(
+        ServerRouting,
+        r#"SELECT server_id AS "server_id: ServerId", public_address, revision, spec_hash,
+                  applied_revision, applied_at, last_error, front_door, warnings, published
+           FROM server_routing WHERE server_id = $1"#,
+        server as ServerId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Locks (creating it) the routing row of a server for a revision bump.
+pub async fn lock_server_routing(
+    conn: &mut PgConnection,
+    server: ServerId,
+) -> Result<ServerRouting, DbError> {
+    sqlx::query!(
+        "INSERT INTO server_routing (server_id) VALUES ($1) ON CONFLICT (server_id) DO NOTHING",
+        server as ServerId,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(sqlx::query_as!(
+        ServerRouting,
+        r#"SELECT server_id AS "server_id: ServerId", public_address, revision, spec_hash,
+                  applied_revision, applied_at, last_error, front_door, warnings, published
+           FROM server_routing WHERE server_id = $1 FOR UPDATE"#,
+        server as ServerId,
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Records a new pushed revision.
+pub async fn set_revision(
+    conn: &mut PgConnection,
+    server: ServerId,
+    revision: i64,
+    hash: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE server_routing SET revision = $2, spec_hash = $3, updated_at = now()
+           WHERE server_id = $1"#,
+        server as ServerId,
+        revision,
+        hash,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the agent's answer (never moves `applied_revision` back).
+pub async fn record_applied<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    revision: i64,
+    front_door: bool,
+    warnings: &[String],
+    published: &[String],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE server_routing SET applied_revision = GREATEST(applied_revision, $2),
+               applied_at = now(), last_error = NULL, front_door = $3, warnings = $4,
+               published = $5, updated_at = now()
+           WHERE server_id = $1"#,
+        server as ServerId,
+        revision,
+        front_door,
+        warnings,
+        published,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Records a failed push.
+pub async fn record_error<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    error: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE server_routing SET last_error = $2, updated_at = now() WHERE server_id = $1",
+        server as ServerId,
+        error,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Sets a server's public address override.
+pub async fn set_public_address(
+    conn: &mut PgConnection,
+    server: ServerId,
+    address: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO server_routing (server_id, public_address) VALUES ($1, $2)
+           ON CONFLICT (server_id) DO UPDATE SET public_address = $2, updated_at = now()"#,
+        server as ServerId,
+        address,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Every control-plane server still in the pool.
+pub async fn control_plane_servers<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id: ServerId" FROM servers
+           WHERE is_control_plane AND status <> 'removed' ORDER BY id"#,
+    )
+    .fetch_all(e)
+    .await?)
+}

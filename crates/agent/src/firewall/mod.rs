@@ -26,7 +26,12 @@
 //! without systemd) that restores the previous policy (or, if there was
 //! none, the host's own rules) unless `kubeify-agent firewall confirm`
 //! runs in time — e.g. because the SSH session that ran the installer
-//! died. SSH ports are detected from `sshd -T`, `sshd_config`, listening
+//! died. The timer is transient (gone after a reboot) and the detached
+//! process can die, so the agent never relies on it alone: the pending
+//! apply's deadline is recorded, and at start-up, in `network up` (boot)
+//! and on every refresh ([`Manager::settle_pending`]) an overdue pending
+//! apply is reverted and one whose timer is gone is re-armed for the time
+//! left. SSH ports are detected from `sshd -T`, `sshd_config`, listening
 //! `sshd` sockets, socket-activated sshd (`ssh.socket` / `sshd.socket`:
 //! `systemctl show -p Listen` and the units' `ListenStream=`) and the
 //! current `SSH_CONNECTION`, and always allowed. Once an apply is confirmed
@@ -52,6 +57,13 @@ use crate::config::{Paths, write_private};
 
 /// Unit name of the revert timer.
 pub const REVERT_UNIT: &str = "kubeify-firewall-revert";
+
+/// Shortest revert timer.
+const MIN_REVERT_SECS: u64 = 10;
+/// How long after its deadline a pending apply is left to its own revert
+/// timer before [`Manager::settle_pending`] reverts it (no race with a
+/// timer that fires right now).
+pub const PENDING_GRACE_SECS: i64 = 30;
 
 /// Firewall failures.
 #[derive(Debug, thiserror::Error)]
@@ -383,6 +395,13 @@ struct Applied {
     table: bool,
     /// An unconfirmed apply's token (revert timer armed).
     pending: Option<String>,
+    /// When the unconfirmed apply's revert timer fires (unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_deadline: Option<i64>,
+    /// The unconfirmed apply's confirmation window (seconds): a re-armed
+    /// timer never runs longer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_window: Option<u64>,
     /// What was applied before the unconfirmed apply (restored by the
     /// revert timer); `None` = Kubeify managed nothing before.
     #[serde(default)]
@@ -432,6 +451,29 @@ impl SshEvidence {
         }
         !self.sshd_t.is_empty() && self.sshd_t == self.listening && self.sshd_t.is_subset(allowed)
     }
+}
+
+/// An unconfirmed apply waiting for `kubeify-agent firewall confirm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pending {
+    /// Its token.
+    pub token: String,
+    /// When its revert timer fires (unix seconds); `None`: recorded by an
+    /// agent from before deadlines were kept.
+    pub deadline: Option<i64>,
+}
+
+/// What [`Manager::settle_pending`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// No unconfirmed apply.
+    Nothing,
+    /// Unconfirmed, and its revert timer is armed.
+    Armed,
+    /// Unconfirmed, its timer was gone: re-armed for this many seconds.
+    Rearmed(u64),
+    /// Overdue (or its timer gone without a known deadline): reverted.
+    Reverted(Reverted),
 }
 
 /// A plan ready to apply.
@@ -743,8 +785,10 @@ impl Manager {
         // public by the user's explicit choice (spec §1).
         let mut public_tcp: BTreeSet<u16> = settings.public_tcp.iter().copied().collect();
         let mut public_udp: BTreeSet<u16> = settings.public_udp.iter().copied().collect();
-        let edge = crate::docker::edge::all_routes(&self.paths.state_dir.join("edge"));
-        for (port, proto) in crate::docker::edge::published(&edge.into_values().collect::<Vec<_>>())
+        // Plus the edge's `web`/`websecure` host ports once domains are
+        // routed here (Phase 5).
+        for (port, proto) in
+            crate::docker::edge::published_host_ports(&self.paths.state_dir.join("edge"))
         {
             if proto == "udp" {
                 public_udp.insert(port);
@@ -928,8 +972,10 @@ impl Manager {
         let token = match revert_after {
             Some(after) => {
                 let t = uuid::Uuid::now_v7().to_string();
-                self.arm_revert(after, &t).await?;
+                let secs = self.arm_revert(after, &t).await?;
                 st.pending = Some(t.clone());
+                st.pending_deadline = Some(now_unix().saturating_add_unsigned(secs));
+                st.pending_window = Some(secs);
                 self.save(&st)?;
                 Some(t)
             }
@@ -1152,12 +1198,14 @@ impl Manager {
             .is_ok_and(|o| o.trim() == "yes")
     }
 
-    async fn arm_revert(&self, after: Duration, token: &str) -> Result<(), FirewallError> {
+    /// Arms the revert timer for `token`; returns its duration (seconds).
+    async fn arm_revert(&self, after: Duration, token: &str) -> Result<u64, FirewallError> {
         let exe = std::env::current_exe().map_or_else(
             |_| "/usr/local/bin/kubeify-agent".to_owned(),
             |p| p.display().to_string(),
         );
-        let secs = after.as_secs().max(10).to_string();
+        let n = after.as_secs().max(MIN_REVERT_SECS);
+        let secs = n.to_string();
         let _ = self
             .exec
             .run(
@@ -1201,7 +1249,7 @@ impl Manager {
             )
             .await;
         if systemd.is_ok() {
-            return Ok(());
+            return Ok(n);
         }
         // No systemd: a detached process does the same.
         let script = format!(
@@ -1210,8 +1258,98 @@ impl Manager {
         self.exec
             .run(&s(&["setsid", "-f", "sh", "-c", &script]), None)
             .await
-            .map(|_| ())
+            .map(|_| n)
             .map_err(FirewallError::RevertTimer)
+    }
+
+    /// Whether the revert timer of `token` still exists: the transient
+    /// systemd timer (or its service, firing right now), else the detached
+    /// process (its command line carries the token).
+    async fn revert_timer_alive(&self, token: &str) -> bool {
+        for unit in ["timer", "service"] {
+            if self
+                .exec
+                .run(
+                    &s(&[
+                        "systemctl",
+                        "is-active",
+                        "--quiet",
+                        &format!("{REVERT_UNIT}.{unit}"),
+                    ]),
+                    None,
+                )
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        self.exec.list_dir("/proc").iter().any(|p| {
+            self.exec
+                .read(&format!("{p}/cmdline"))
+                .is_some_and(|c| c.contains(token))
+        })
+    }
+
+    /// The unconfirmed apply, if any.
+    #[must_use]
+    pub fn pending(&self) -> Option<Pending> {
+        let st = self.load();
+        st.pending.map(|token| Pending {
+            token,
+            deadline: st.pending_deadline,
+        })
+    }
+
+    /// Makes sure an unconfirmed apply never outlives its revert timer
+    /// (lost on reboot — the timer is transient — or a dead detached
+    /// process): past its deadline (plus [`PENDING_GRACE_SECS`]) it is
+    /// reverted; before it, a missing timer is re-armed for the time left
+    /// (never longer than the original window). Without a recorded
+    /// deadline (an older agent's apply) a missing timer means revert.
+    /// Run at start-up, by `network up` and before every refresh.
+    pub async fn settle_pending(&self) -> Result<Settled, FirewallError> {
+        let (token, deadline, window) = {
+            let st = self.load();
+            let Some(t) = st.pending else {
+                return Ok(Settled::Nothing);
+            };
+            (t, st.pending_deadline, st.pending_window)
+        };
+        let now = now_unix();
+        match deadline {
+            Some(d) if now < d.saturating_add(PENDING_GRACE_SECS) => {
+                if self.revert_timer_alive(&token).await {
+                    return Ok(Settled::Armed);
+                }
+                let left = u64::try_from(d.saturating_sub(now))
+                    .unwrap_or(0)
+                    .min(window.unwrap_or(u64::MAX))
+                    .max(MIN_REVERT_SECS);
+                let _g = self.lock.lock().await;
+                // Confirmed or reverted meanwhile: nothing to re-arm.
+                if self.load().pending.as_deref() != Some(token.as_str()) {
+                    return Ok(Settled::Nothing);
+                }
+                self.arm_revert(Duration::from_secs(left), &token).await?;
+                tracing::warn!(
+                    secs = left,
+                    "the revert timer of the unconfirmed firewall apply was gone; re-armed it"
+                );
+                return Ok(Settled::Rearmed(left));
+            }
+            Some(_) => {}
+            None => {
+                if self.revert_timer_alive(&token).await {
+                    return Ok(Settled::Armed);
+                }
+            }
+        }
+        let r = self.revert(RevertMode::Token(&token)).await?;
+        if r != Reverted::Nothing {
+            tracing::warn!("an unconfirmed firewall apply outlived its revert timer; reverted it");
+        }
+        Ok(Settled::Reverted(r))
     }
 
     /// Confirms the pending apply (disarms the revert timer) and stores its
@@ -1220,6 +1358,8 @@ impl Manager {
         let _g = self.lock.lock().await;
         let mut st = self.load();
         let had = st.pending.take().is_some();
+        st.pending_deadline = None;
+        st.pending_window = None;
         st.previous = None;
         st.previous_settings = None;
         self.save(&st)?;
@@ -1288,6 +1428,8 @@ impl Manager {
         };
         let r = self.apply_rules(&plan, &mut st).await;
         st.pending = None;
+        st.pending_deadline = None;
+        st.pending_window = None;
         // The rolled-back apply is no longer wanted: the restored policy's
         // inputs and settings are (the service's refresh follows them).
         st.desired_mesh = Some(plan.policy.mesh.clone());
@@ -1360,7 +1502,18 @@ impl Manager {
     /// mesh inputs are only recorded (its confirmation or revert decides,
     /// and the next refresh after that uses them). Re-applying here would
     /// make the unconfirmed change permanent without its revert timer.
+    /// A pending apply that outlived its timer is settled first
+    /// ([`Self::settle_pending`]), so it can never freeze the firewall.
     pub async fn update_mesh(&self, mesh: &MeshInputs) -> Result<bool, FirewallError> {
+        if let Err(e) = self.settle_pending().await {
+            let _g = self.lock.lock().await;
+            let mut st = self.load();
+            st.desired_mesh = Some(mesh.clone());
+            st.last_error = Some(e.to_string());
+            st.last_error_at = Some(now_unix());
+            let _ = self.save(&st);
+            return Err(e);
+        }
         {
             let _g = self.lock.lock().await;
             let mut st = self.load();
@@ -1827,6 +1980,195 @@ mod tests {
         );
         assert!(exec.table.lock().unwrap().is_none(), "table removed");
         assert_eq!(m.status().await.backend, "");
+    }
+
+    /// Rewrites `firewall.json` (tests: simulate what a reboot or a dead
+    /// timer process leaves behind).
+    fn edit_state(dir: &std::path::Path, f: impl FnOnce(&mut serde_json::Value)) {
+        let p = dir.join("var/firewall.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        f(&mut v);
+        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    /// N1: an unconfirmed apply whose revert timer is gone (transient timer
+    /// lost on reboot) and whose deadline passed is reverted by a fresh
+    /// manager (agent start-up, `network up`), not kept forever.
+    #[tokio::test]
+    async fn a_pending_apply_that_outlived_its_timer_is_reverted() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        m.apply(&plan, Some(Duration::from_secs(60)))
+            .await
+            .unwrap()
+            .unwrap();
+        let p = m.pending().unwrap();
+        let d = p.deadline.unwrap();
+        assert!((d - now_unix() - 60).abs() <= 2, "deadline {d}");
+        // "Reboot": the deadline is long past, the timer is gone.
+        edit_state(dir.path(), |v| {
+            v["pending_deadline"] = (now_unix() - 3600).into()
+        });
+        exec.fail.lock().unwrap().push("systemctl is-active".into());
+        let fresh = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        assert_eq!(
+            fresh.settle_pending().await.unwrap(),
+            Settled::Reverted(Reverted::Removed)
+        );
+        assert!(fresh.pending().is_none());
+        assert!(exec.table.lock().unwrap().is_none(), "rules removed");
+        assert_eq!(fresh.settle_pending().await.unwrap(), Settled::Nothing);
+
+        // Past the deadline, even a timer that still looks armed does not
+        // keep it (the grace period is over).
+        exec.fail.lock().unwrap().clear();
+        fresh
+            .apply(&plan, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        edit_state(dir.path(), |v| {
+            v["pending_deadline"] = (now_unix() - PENDING_GRACE_SECS - 1).into();
+        });
+        assert_eq!(
+            fresh.settle_pending().await.unwrap(),
+            Settled::Reverted(Reverted::Removed)
+        );
+
+        // An older agent's pending apply (no deadline): reverted only once
+        // its timer is gone.
+        fresh
+            .apply(&plan, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        edit_state(dir.path(), |v| {
+            v.as_object_mut().unwrap().remove("pending_deadline");
+        });
+        assert_eq!(fresh.pending().unwrap().deadline, None);
+        assert_eq!(fresh.settle_pending().await.unwrap(), Settled::Armed);
+        exec.fail.lock().unwrap().push("systemctl is-active".into());
+        assert_eq!(
+            fresh.settle_pending().await.unwrap(),
+            Settled::Reverted(Reverted::Removed)
+        );
+    }
+
+    /// N1: a pending apply with time left whose timer is gone is re-armed
+    /// for the remaining time (bounded by its window); a live timer is left
+    /// alone (systemd timer, or the detached process without systemd).
+    #[tokio::test]
+    async fn a_pending_apply_without_its_timer_is_rearmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut exec = FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        };
+        // A process list (`/proc/<pid>` entries) without the timer's process.
+        exec.files.insert("/proc/4242".into(), String::new());
+        exec.files
+            .insert("/proc/4242/cmdline".into(), "sleep\0".into());
+        let exec = Arc::new(exec);
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        let token = m
+            .apply(&plan, Some(Duration::from_secs(120)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.settle_pending().await.unwrap(), Settled::Armed);
+        exec.fail.lock().unwrap().push("systemctl is-active".into());
+        exec.log.lock().unwrap().clear();
+        let fresh = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let Settled::Rearmed(left) = fresh.settle_pending().await.unwrap() else {
+            panic!("not re-armed");
+        };
+        assert!((110..=120).contains(&left), "{left}");
+        let log = exec.log.lock().unwrap().join("\n");
+        assert!(
+            log.contains(&format!(
+                "systemd-run --unit=kubeify-firewall-revert --on-active={left}"
+            )) && log.contains(&format!("--if-unconfirmed {token}")),
+            "{log}"
+        );
+        // Still pending with its rules; the deadline is unchanged.
+        assert_eq!(fresh.pending().unwrap().token, token);
+        assert!(exec.table.lock().unwrap().is_some());
+        // A clock that jumped back never stretches the window.
+        edit_state(dir.path(), |v| {
+            v["pending_deadline"] = (now_unix() + 86_400).into();
+        });
+        assert_eq!(fresh.settle_pending().await.unwrap(), Settled::Rearmed(120));
+        // Without systemd: the detached process (its command line carries
+        // the token) counts as the timer; without it, it is re-armed.
+        exec.fail.lock().unwrap().push("systemd-run".into());
+        exec.log.lock().unwrap().clear();
+        assert!(matches!(
+            fresh.settle_pending().await.unwrap(),
+            Settled::Rearmed(_)
+        ));
+        assert!(
+            exec.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("setsid -f sh -c sleep") && l.contains(&token))
+        );
+        let mut with_child = FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        };
+        with_child.files.insert("/proc/4243".into(), String::new());
+        with_child.files.insert(
+            "/proc/4243/cmdline".into(),
+            format!(
+                "sh\0-c\0sleep 120; exec kubeify-agent firewall revert --if-unconfirmed {token}\0"
+            ),
+        );
+        with_child
+            .fail
+            .lock()
+            .unwrap()
+            .push("systemctl is-active".into());
+        let child = Manager::new(&paths(dir.path()), Arc::new(with_child), settings());
+        assert_eq!(child.settle_pending().await.unwrap(), Settled::Armed);
+        // Confirming clears the deadline.
+        assert!(fresh.confirm().await.unwrap());
+        assert!(fresh.pending().is_none());
+        assert_eq!(fresh.settle_pending().await.unwrap(), Settled::Nothing);
+    }
+
+    /// N1: a refresh never stays frozen behind a pending apply that
+    /// outlived its timer: it is reverted, then the refresh goes on with
+    /// the newest mesh inputs.
+    #[tokio::test]
+    async fn a_refresh_settles_a_stale_pending_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        m.apply(&plan, Some(Duration::from_secs(60))).await.unwrap();
+        let mut more = mesh();
+        more.wg_sources.push("203.0.113.6".parse().unwrap());
+        // Pending and in time: only recorded.
+        assert!(!m.update_mesh(&more).await.unwrap());
+        assert!(m.pending().is_some());
+        edit_state(dir.path(), |v| {
+            v["pending_deadline"] = (now_unix() - 3600).into()
+        });
+        exec.fail.lock().unwrap().push("systemctl is-active".into());
+        // Overdue: reverted, and (managed here, as no agent.toml restores
+        // the settings) the newest inputs are applied as usual.
+        m.refresh().await.unwrap();
+        assert!(m.pending().is_none());
+        let table = exec.table.lock().unwrap().clone().unwrap();
+        assert!(table.contains("203.0.113.6"), "{table}");
     }
 
     #[tokio::test]

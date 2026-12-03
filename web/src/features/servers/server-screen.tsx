@@ -26,6 +26,7 @@ import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
 import styles from "./servers.module.css"
+import { ServerRoutingSection } from "./server-routing"
 
 export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
 
@@ -135,6 +136,7 @@ function ServerSettings({ server, canManage }: { server: Server; canManage: bool
           ) : null}
         </form>
       </Section>
+      <ServerRoutingSection server={server} canManage={editable} />
       {editable && server.is_control_plane ? (
         <Section id="remove-server" title="Remove server" description="Not possible for the control-plane server." layout="aside">
           <p className={shared.muted}>

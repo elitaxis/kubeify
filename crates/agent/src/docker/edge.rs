@@ -1,41 +1,53 @@
 //! The per-server edge router: `kubeify-edge`, a Kubeify-managed Traefik
-//! that owns every published host port on the server.
+//! that owns every published host port on the server and, since Phase 5,
+//! the HTTP(S) entrypoints for domains.
 //!
 //! ```text
 //!   client ─▶ host:20000 ─▶ kubeify-edge (entrypoint p20000tcp)
 //!                              └─ TCP/UDP router ─▶ service: replicas "<container>:<port>"
-//!                                 (file provider; edge is attached to each environment network)
+//!   client ─▶ host:80/443 ─▶ kubeify-edge (web / websecure)
+//!                              └─ HTTP routers (domains, middlewares) ─▶ service: replicas
+//!   control-plane host: client ─▶ :443 installer Traefik ─(SNI passthrough, PROXY v2)─▶ edge:443
+//!                              (file provider; the edge joins each environment network)
 //! ```
 //!
 //! Replicas never publish host ports themselves, so any number of them (and
 //! the old and new generation during a rollout) can serve one published
-//! port; switching traffic is a dynamic configuration change that Traefik
-//! applies without dropping the listener. The agent confirms every change
-//! through Traefik's API (bound to the container's loopback only) before a
-//! rollout continues.
+//! port or domain; switching traffic is a dynamic configuration change that
+//! Traefik applies without dropping the listener. The agent confirms every
+//! change through Traefik's API (bound to the container's loopback only)
+//! before a rollout continues.
 //!
-//! State: one JSON file per resource under `<state>/edge/routes/` (ports,
-//! network, current backends). The Traefik static configuration
-//! (entrypoints) is derived from all of them; when the set of published
-//! ports changes, the edge container is recreated with the new port
-//! bindings (a short interruption of the server's other published ports —
-//! the documented limit until Phase 5 moves raw ports to long-lived
-//! entrypoints). Phase 5 adds the `web`/`websecure` entrypoints, HTTP
-//! routers for domains and certificates to the same container and
-//! configuration directory.
+//! State under `<state>/edge/`:
+//! - `routes/<key>.json`: per resource (or compose service) the published
+//!   ports, its network and the replicas receiving traffic;
+//! - `routing.json` (0600): the server's HTTP routing from the control plane
+//!   ([`ServerRouting`], `EdgeApplyRouting`);
+//! - `published.json`: the host ports the running edge publishes (the host
+//!   firewall opens them);
+//! - `certs/`: certificates (owned by [`crate::tls_store`]).
 //!
-//! A change never leaves the edge down: host ports that are new to it are
-//! test-bound first (a port another program holds fails that change with
-//! `host_port_in_use` before anything is touched), and if the recreated
-//! edge still does not start, the changed resource's routes go back to
-//! what they were and the edge is recreated with the last working set.
+//! Dynamic configuration (never restarts Traefik): one file per route key
+//! (TCP/UDP routers and services, HTTP services) and `kubeify-routing.yml`
+//! (HTTP routers and middlewares). Static configuration (entrypoints) is
+//! derived from the published ports and whether HTTP routing is enabled;
+//! only a change of *that* recreates the container. The replacement is
+//! created, configured and attached to its networks first and swapped in
+//! afterwards, so the interruption is the old container's stop plus the
+//! new one's start (≈1 s). A change never leaves the edge down: host ports
+//! that are new to it are test-bound first (a port another program holds
+//! fails that change with `host_port_in_use` before anything is touched),
+//! and if the new edge does not start, the previous state is restored and
+//! the edge recreated with it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bollard::Docker;
 use kubeify_core::deploy::naming;
+use kubeify_core::routing::model::AcmeTarget;
+use kubeify_core::routing::{ServerRouting, traefik as render};
 use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,8 +58,22 @@ use super::{RuntimeError, connect, exec};
 pub const DYNAMIC_DIR: &str = "/etc/kubeify-edge/dynamic";
 /// Traefik's API/ping entrypoint (container loopback only).
 pub const API_ADDR: &str = "127.0.0.1:9180";
-/// Label recording the published ports the edge was created with.
+/// Label recording the static layout the edge was created with.
 pub const LABEL_PORTS: &str = "kubeify.edge.ports";
+/// Routing file (routers and middlewares) in the edge.
+pub const ROUTING_FILE: &str = "kubeify-routing.yml";
+/// Routing file Kubeify writes into the control-plane Traefik.
+pub const CP_ROUTING_FILE: &str = "kubeify-routing.yml";
+/// Container name used while a replacement edge is prepared.
+pub const NEXT_CONTAINER: &str = "kubeify-edge-next";
+/// `web`/`websecure` ports inside the container.
+pub const WEB_PORT: u16 = 80;
+/// See [`WEB_PORT`].
+pub const WEBSECURE_PORT: u16 = 443;
+
+/// Serializes every change to the edge (rollouts of different resources,
+/// routing updates): each one reads and writes the shared state.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One published port of a resource.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,7 +89,7 @@ pub struct Route {
 /// A resource's routes and the replicas currently receiving traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceRoutes {
-    /// Resource ID.
+    /// Route key (resource ID, or `<resource>_<service>` for compose).
     pub resource_id: String,
     /// Environment network the replicas (and the edge) share.
     pub network: String,
@@ -86,8 +112,8 @@ fn service_name(resource: &str, r: &Route) -> String {
     )
 }
 
-/// Traefik dynamic configuration for one resource (empty without
-/// backends, which removes its routers).
+/// Traefik dynamic configuration for one resource's published ports
+/// (empty without backends, which removes its routers).
 #[must_use]
 pub fn dynamic_config(r: &ResourceRoutes) -> Value {
     if r.backends.is_empty() || r.ports.is_empty() {
@@ -136,6 +162,19 @@ pub fn dynamic_config(r: &ResourceRoutes) -> Value {
     Value::Object(out)
 }
 
+/// The full dynamic file of one route key: published ports plus the HTTP
+/// services its domains need (`http_ports`).
+#[must_use]
+pub fn key_config(r: &ResourceRoutes, http_ports: &[u16]) -> Value {
+    let mut v = dynamic_config(r);
+    if !http_ports.is_empty() {
+        v["http"] = json!({
+            "services": render::http_services(&r.resource_id, http_ports, &r.backends)
+        });
+    }
+    v
+}
+
 /// Every published port across resources.
 #[must_use]
 pub fn published(all: &[ResourceRoutes]) -> BTreeSet<(u16, String)> {
@@ -152,9 +191,63 @@ fn ports_label(ports: &BTreeSet<(u16, String)>) -> String {
         .join(",")
 }
 
-/// Traefik's command line for a set of published ports.
+/// The edge's static configuration: what only a new container can change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// Raw published ports (TCP/UDP passthrough).
+    pub raw: BTreeSet<(u16, String)>,
+    /// `web`/`websecure` entrypoints exist.
+    pub http: bool,
+    /// Host port of `web` (published when `http`).
+    pub web: u16,
+    /// Host port of `websecure`; `None` when the installer's Traefik owns
+    /// it (front door) — then it is reached over the stack network only.
+    pub websecure: Option<u16>,
+    /// PROXY protocol is trusted on `websecure` from this CIDR (front door).
+    pub trusted_proxy: Option<String>,
+}
+
+impl Layout {
+    /// Whether an edge container is needed at all.
+    #[must_use]
+    pub fn needed(&self) -> bool {
+        !self.raw.is_empty() || self.http
+    }
+
+    /// The container label. Without HTTP it equals the Phase 3 format, so
+    /// upgrading the agent does not recreate an existing edge.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let mut l = ports_label(&self.raw);
+        if self.http {
+            l.push_str(&format!(
+                ";web={};websecure={};proxy={}",
+                self.web,
+                self.websecure
+                    .map_or_else(|| "front".to_owned(), |p| p.to_string()),
+                self.trusted_proxy.as_deref().unwrap_or("")
+            ));
+        }
+        l
+    }
+
+    /// Host ports the container publishes.
+    #[must_use]
+    pub fn host_ports(&self) -> BTreeSet<(u16, String)> {
+        let mut out = self.raw.clone();
+        if self.http {
+            out.insert((self.web, "tcp".into()));
+            if let Some(p) = self.websecure {
+                out.insert((p, "tcp".into()));
+            }
+        }
+        out
+    }
+}
+
+/// Traefik's command line for a layout.
 #[must_use]
-pub fn traefik_args(ports: &BTreeSet<(u16, String)>) -> Vec<String> {
+pub fn traefik_args(layout: &Layout) -> Vec<String> {
     let mut args = vec![
         format!("--entrypoints.traefik.address={API_ADDR}"),
         "--api=true".to_owned(),
@@ -167,11 +260,23 @@ pub fn traefik_args(ports: &BTreeSet<(u16, String)>) -> Vec<String> {
         "--global.checknewversion=false".to_owned(),
         "--global.sendanonymoususage=false".to_owned(),
     ];
-    for (port, proto) in ports {
+    for (port, proto) in &layout.raw {
         args.push(format!(
             "--entrypoints.{}.address=:{port}/{proto}",
             entrypoint(*port, proto)
         ));
+    }
+    if layout.http {
+        args.push(format!("--entrypoints.web.address=:{WEB_PORT}"));
+        args.push(format!("--entrypoints.websecure.address=:{WEBSECURE_PORT}"));
+        // Requests finish when the edge is replaced.
+        args.push("--entrypoints.web.transport.lifecycle.gracetimeout=10s".to_owned());
+        args.push("--entrypoints.websecure.transport.lifecycle.gracetimeout=10s".to_owned());
+        if let Some(cidr) = &layout.trusted_proxy {
+            args.push(format!(
+                "--entrypoints.websecure.proxyprotocol.trustedips={cidr}"
+            ));
+        }
     }
     args
 }
@@ -222,7 +327,7 @@ pub fn tar(files: &[(String, Vec<u8>, u32)]) -> Vec<u8> {
     out
 }
 
-fn routes_dir(edge_dir: &Path) -> std::path::PathBuf {
+fn routes_dir(edge_dir: &Path) -> PathBuf {
     edge_dir.join("routes")
 }
 
@@ -241,15 +346,41 @@ fn load_all(edge_dir: &Path) -> Vec<ResourceRoutes> {
     out
 }
 
+fn io_err(e: std::io::Error) -> RuntimeError {
+    RuntimeError::new("edge_failed", format!("edge state: {e}"))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), RuntimeError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path
+        .parent()
+        .ok_or_else(|| RuntimeError::new("edge_failed", "edge state path"))?;
+    std::fs::create_dir_all(dir).map_err(io_err)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state")
+    ));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(io_err)?;
+    f.write_all(bytes).map_err(io_err)?;
+    f.sync_all().map_err(io_err)?;
+    std::fs::rename(&tmp, path).map_err(io_err)
+}
+
 fn save(edge_dir: &Path, r: &ResourceRoutes) -> Result<(), RuntimeError> {
-    let dir = routes_dir(edge_dir);
-    let io = |e: std::io::Error| RuntimeError::new("edge_failed", format!("edge state: {e}"));
-    std::fs::create_dir_all(&dir).map_err(io)?;
-    let tmp = dir.join(format!(".{}.json.tmp", r.resource_id));
     let bytes = serde_json::to_vec_pretty(r)
         .map_err(|e| RuntimeError::new("edge_failed", e.to_string()))?;
-    std::fs::write(&tmp, bytes).map_err(io)?;
-    std::fs::rename(&tmp, dir.join(format!("{}.json", r.resource_id))).map_err(io)
+    write_atomic(
+        &routes_dir(edge_dir).join(format!("{}.json", r.resource_id)),
+        &bytes,
+        0o600,
+    )
 }
 
 /// The routes of one resource, if it has any.
@@ -260,31 +391,56 @@ pub fn load(edge_dir: &Path, resource_id: &str) -> Option<ResourceRoutes> {
         .find(|r| r.resource_id == resource_id)
 }
 
+/// The server's HTTP routing (default: none).
+#[must_use]
+pub fn load_routing(edge_dir: &Path) -> ServerRouting {
+    std::fs::read(edge_dir.join("routing.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_routing(edge_dir: &Path, r: &ServerRouting) -> Result<(), RuntimeError> {
+    let bytes =
+        serde_json::to_vec(r).map_err(|e| RuntimeError::new("edge_failed", e.to_string()))?;
+    write_atomic(&edge_dir.join("routing.json"), &bytes, 0o600)
+}
+
+fn save_published(edge_dir: &Path, ports: &BTreeSet<(u16, String)>) {
+    let list: Vec<String> = ports.iter().map(|(p, t)| format!("{p}/{t}")).collect();
+    if let Ok(b) = serde_json::to_vec(&list) {
+        let _ = write_atomic(&edge_dir.join("published.json"), &b, 0o600);
+    }
+}
+
+/// Host ports the edge publishes (raw ports from the routes, plus `web`
+/// and `websecure` as last applied): the host firewall opens them.
+#[must_use]
+pub fn published_host_ports(edge_dir: &Path) -> BTreeSet<(u16, String)> {
+    let mut out = published(&load_all(edge_dir));
+    if let Ok(b) = std::fs::read(edge_dir.join("published.json"))
+        && let Ok(list) = serde_json::from_slice::<Vec<String>>(&b)
+    {
+        out.extend(parse_ports_label(&list.join(",")));
+    }
+    out
+}
+
 /// Staging directory for configuration files (not watched by Traefik).
 pub const STAGING_DIR: &str = "/etc/kubeify-edge/staging";
 
-/// Writes resource configuration files into the edge container. On a
-/// running edge every file is staged outside the watched directory first
-/// and then renamed into place (atomic on one filesystem), so Traefik never
-/// reads a half-written file: a partial file would briefly drop the
-/// resource's TCP routers and the entrypoint would answer with Traefik's
-/// HTTP fallback (404) until the next change.
-async fn upload(
+/// Writes configuration files into an edge container. On a running edge
+/// every file is staged outside the watched directory first and then
+/// renamed into place (atomic on one filesystem), so Traefik never reads a
+/// half-written file: a partial file would briefly drop the resource's TCP
+/// routers and the entrypoint would answer with Traefik's HTTP fallback
+/// (404) until the next change.
+async fn upload_files(
     docker: &Docker,
-    routes: &[ResourceRoutes],
-    blank: &[&str],
+    container: &str,
+    files: &[(String, Vec<u8>)],
     running: bool,
 ) -> Result<(), RuntimeError> {
-    let mut files: Vec<(String, Vec<u8>)> = routes
-        .iter()
-        .map(|r| {
-            (
-                format!("{}.yml", r.resource_id),
-                dynamic_config(r).to_string().into_bytes(),
-            )
-        })
-        .collect();
-    files.extend(blank.iter().map(|id| (format!("{id}.yml"), b"{}".to_vec())));
     if files.is_empty() {
         return Ok(());
     }
@@ -295,7 +451,7 @@ async fn upload(
         .collect();
     docker
         .upload_to_container(
-            naming::EDGE_CONTAINER,
+            container,
             Some(bollard::query_parameters::UploadToContainerOptions {
                 path: "/".to_owned(),
                 ..Default::default()
@@ -314,7 +470,7 @@ async fn upload(
             .map(|(name, _)| format!("{STAGING_DIR}/{name}")),
     );
     cmd.push(format!("{DYNAMIC_DIR}/"));
-    let out = exec(docker, naming::EDGE_CONTAINER, cmd, Duration::from_secs(10)).await?;
+    let out = exec(docker, container, cmd, Duration::from_secs(10)).await?;
     if out.exit_code == 0 {
         Ok(())
     } else {
@@ -348,33 +504,74 @@ async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
     serde_json::from_str(&out.output).ok()
 }
 
-/// Waits until Traefik serves exactly the configuration of `r`.
-async fn confirm(docker: &Docker, r: &ResourceRoutes) -> Result<(), RuntimeError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let mut reuploaded = false;
-    loop {
-        let mut ok = true;
+fn servers_of(v: Option<&Value>, field: &str) -> BTreeSet<String> {
+    v.and_then(|v| v["loadBalancer"]["servers"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s[field].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether Traefik serves exactly the configuration of `r` (published
+/// ports and HTTP services).
+async fn serves(docker: &Docker, r: &ResourceRoutes, http_ports: &[u16]) -> bool {
+    if !r.backends.is_empty() {
         for p in &r.ports {
             let svc = service_name(&r.resource_id, p);
             let got = api_get(docker, &format!("/api/{}/services/{svc}@file", p.protocol)).await;
-            let servers: BTreeSet<String> = got
-                .as_ref()
-                .and_then(|v| v["loadBalancer"]["servers"].as_array().cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|s| s["address"].as_str().map(str::to_owned))
-                .collect();
             let want: BTreeSet<String> = r
                 .backends
                 .iter()
                 .map(|b| format!("{b}:{}", p.container_port))
                 .collect();
-            if servers != want {
-                ok = false;
-                break;
+            if servers_of(got.as_ref(), "address") != want {
+                return false;
             }
         }
-        if ok {
+        for p in http_ports {
+            let svc = render::service_name(&r.resource_id, *p);
+            let got = api_get(docker, &format!("/api/http/services/{svc}@file")).await;
+            let want: BTreeSet<String> = r
+                .backends
+                .iter()
+                .map(|b| format!("http://{b}:{p}"))
+                .collect();
+            if servers_of(got.as_ref(), "url") != want {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether Traefik knows every router of `routing`.
+async fn serves_routing(docker: &Docker, routing: &ServerRouting) -> bool {
+    for r in &routing.routes {
+        let name = format!("d-{}-tls", render::compact(&r.id));
+        if api_get(docker, &format!("/api/http/routers/{name}@file"))
+            .await
+            .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Waits until `check` holds, re-uploading `files` once if it does not.
+async fn confirm<F, Fut>(
+    docker: &Docker,
+    files: &[(String, Vec<u8>)],
+    check: F,
+) -> Result<(), RuntimeError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut reuploaded = false;
+    loop {
+        if check().await {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -386,7 +583,7 @@ async fn confirm(docker: &Docker, r: &ResourceRoutes) -> Result<(), RuntimeError
         // A file read mid-write is re-read on the next change: re-upload
         // once if the first attempt does not show up.
         if !reuploaded && deadline - tokio::time::Instant::now() < Duration::from_secs(15) {
-            upload(docker, std::slice::from_ref(r), &[], true).await?;
+            upload_files(docker, naming::EDGE_CONTAINER, files, true).await?;
             reuploaded = true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -422,103 +619,248 @@ async fn wait_ready(docker: &Docker) -> Result<(), RuntimeError> {
     ))
 }
 
-/// (Re)creates the edge for `ports`, attached to `networks`, loaded with
-/// `routes`. Removes it when `ports` is empty.
-async fn recreate(
-    docker: &Docker,
-    settings: &pb::EdgeSettings,
-    ports: &BTreeSet<(u16, String)>,
-    routes: &[ResourceRoutes],
-    report: &dyn super::Report,
-) -> Result<(), RuntimeError> {
-    super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
-    if ports.is_empty() {
-        return Ok(());
-    }
-    report.log(
-        pb::log_chunk::Stream::System,
-        &format!(
-            "[edge] (re)starting the edge router for ports {}",
-            ports_label(ports)
-        ),
-    );
-    super::pull(docker, &settings.image, None, &super::ops::Quiet).await?;
-    let mut bindings = HashMap::new();
-    let mut exposed = Vec::new();
-    for (port, proto) in ports {
-        let key = format!("{port}/{proto}");
-        exposed.push(key.clone());
-        bindings.insert(
-            key,
-            Some(vec![bollard::models::PortBinding {
-                host_ip: None,
-                host_port: Some(port.to_string()),
-            }]),
-        );
-    }
-    let labels = HashMap::from([
-        (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
-        (naming::LABEL_ROLE.to_owned(), naming::ROLE_EDGE.to_owned()),
-        (LABEL_PORTS.to_owned(), ports_label(ports)),
-    ]);
-    docker
-        .create_container(
-            Some(bollard::query_parameters::CreateContainerOptions {
-                name: Some(naming::EDGE_CONTAINER.to_owned()),
-                platform: String::new(),
-            }),
-            bollard::models::ContainerCreateBody {
-                image: Some(settings.image.clone()),
-                cmd: Some(traefik_args(ports)),
-                labels: Some(labels),
-                exposed_ports: Some(exposed),
-                host_config: Some(bollard::models::HostConfig {
-                    port_bindings: Some(bindings),
-                    cap_drop: Some(vec!["ALL".into()]),
-                    security_opt: Some(vec!["no-new-privileges:true".into()]),
-                    memory: Some(256 * 1024 * 1024),
-                    restart_policy: Some(bollard::models::RestartPolicy {
-                        name: Some(bollard::models::RestartPolicyNameEnum::UNLESS_STOPPED),
-                        maximum_retry_count: None,
-                    }),
-                    log_config: Some(bollard::models::HostConfigLogConfig {
-                        typ: Some("json-file".into()),
-                        config: Some(HashMap::from([
-                            ("max-size".to_owned(), "10m".to_owned()),
-                            ("max-file".to_owned(), "3".to_owned()),
-                        ])),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|e| RuntimeError::docker("edge_failed", "creating the edge router", &e))?;
-    // Configuration lands in the container's own filesystem before start
-    // (no host bind mount: works with every Docker setup).
-    upload(docker, routes, &[], false).await?;
-    let networks: BTreeSet<&str> = routes.iter().map(|r| r.network.as_str()).collect();
-    for n in networks {
-        connect(docker, n, naming::EDGE_CONTAINER, None).await?;
-    }
-    docker
-        .start_container(
-            naming::EDGE_CONTAINER,
-            None::<bollard::query_parameters::StartContainerOptions>,
-        )
-        .await
-        .map_err(|e| {
-            RuntimeError::docker(
-                "edge_failed",
-                "starting the edge router (is a published port already in use on the host?)",
-                &e,
-            )
-        })?;
-    wait_ready(docker).await
+// ------------------------------------------------------ control plane
+
+/// The installer's Traefik on a control-plane host, as the agent sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpTraefik {
+    /// Host directory mounted at `/etc/traefik`.
+    pub config_dir: PathBuf,
+    /// The stack's edge network (the edge joins it).
+    pub network: Option<String>,
+    /// Its subnet (PROXY protocol is trusted from there).
+    pub subnet: Option<String>,
+    /// Install prefix (`kubeify`): the API is `<prefix>-server:8080`.
+    pub prefix: String,
+    /// Host ports it publishes.
+    pub host_ports: BTreeSet<u16>,
 }
 
-async fn current_ports(docker: &Docker) -> Option<(String, bool, String)> {
+/// Finds the installer's Traefik (labels `dev.kubeify.managed=true`,
+/// `dev.kubeify.component=traefik`). `None` on other servers.
+pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
+    let filters = HashMap::from([(
+        "label".to_owned(),
+        vec![
+            "dev.kubeify.managed=true".to_owned(),
+            "dev.kubeify.component=traefik".to_owned(),
+        ],
+    )]);
+    let list = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            all: true,
+            filters: Some(filters),
+            ..Default::default()
+        }))
+        .await
+        .ok()?;
+    let c = list.into_iter().next()?;
+    let id = c.id?;
+    let info = docker
+        .inspect_container(
+            &id,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+        .ok()?;
+    let prefix = info
+        .config
+        .as_ref()
+        .and_then(|c| c.labels.as_ref())
+        .and_then(|l| l.get("dev.kubeify.instance").cloned())
+        .unwrap_or_else(|| "kubeify".to_owned());
+    let config_dir = info
+        .mounts
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| m.destination.as_deref() == Some("/etc/traefik"))
+        .and_then(|m| m.source)
+        .map_or_else(|| PathBuf::from("/etc/kubeify/traefik"), PathBuf::from);
+    let host_ports: BTreeSet<u16> = info
+        .host_config
+        .as_ref()
+        .and_then(|h| h.port_bindings.clone())
+        .unwrap_or_default()
+        .values()
+        .flatten()
+        .flatten()
+        .filter_map(|b| b.host_port.as_deref().and_then(|p| p.parse().ok()))
+        .collect();
+    let mut network = None;
+    let mut subnet = None;
+    let names: Vec<String> = info
+        .network_settings
+        .as_ref()
+        .and_then(|n| n.networks.as_ref())
+        .map(|n| n.keys().cloned().collect())
+        .unwrap_or_default();
+    for n in names {
+        let Ok(net) = docker
+            .inspect_network(&n, None::<bollard::query_parameters::InspectNetworkOptions>)
+            .await
+        else {
+            continue;
+        };
+        if net.internal == Some(true) {
+            continue;
+        }
+        subnet = net
+            .ipam
+            .and_then(|i| i.config)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|c| c.subnet.filter(|s| !s.contains(':')));
+        network = Some(n);
+        break;
+    }
+    Some(CpTraefik {
+        config_dir,
+        network,
+        subnet,
+        prefix,
+        host_ports,
+    })
+}
+
+/// Writes (or, without a control-plane section, removes) Kubeify's routing
+/// file in the control-plane Traefik.
+fn write_control_plane(
+    cp: &CpTraefik,
+    routing: &ServerRouting,
+    front_door: bool,
+) -> Result<(), RuntimeError> {
+    let path = cp.config_dir.join("dynamic").join(CP_ROUTING_FILE);
+    let Some(section) = &routing.control_plane else {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    };
+    let edge = front_door.then(|| format!("{}:{WEBSECURE_PORT}", naming::EDGE_CONTAINER));
+    let body = render::control_plane(section, edge.as_deref()).to_string();
+    write_atomic(&path, body.as_bytes(), 0o644)?;
+    // The installer's Traefik runs as uid 65532 (distroless nonroot).
+    let _ = std::os::unix::fs::chown(&path, Some(65532), Some(65532));
+    Ok(())
+}
+
+// --------------------------------------------------------- convergence
+
+/// Everything the edge should serve, derived from the state files.
+struct Desired {
+    routes: Vec<ResourceRoutes>,
+    routing: ServerRouting,
+    cp: Option<CpTraefik>,
+    layout: Layout,
+    local_acme: Option<String>,
+}
+
+impl Desired {
+    async fn load(docker: &Docker, edge_dir: &Path, settings: &pb::EdgeSettings) -> Self {
+        let routes = load_all(edge_dir);
+        let routing = load_routing(edge_dir);
+        let cp = if routing.control_plane.is_some() || routing.acme == AcmeTarget::Local {
+            control_plane_traefik(docker).await
+        } else {
+            None
+        };
+        let web = u16::try_from(settings.web_port)
+            .ok()
+            .filter(|p| *p != 0)
+            .unwrap_or(WEB_PORT);
+        let websecure = u16::try_from(settings.websecure_port)
+            .ok()
+            .filter(|p| *p != 0)
+            .unwrap_or(WEBSECURE_PORT);
+        let front = cp
+            .as_ref()
+            .filter(|c| c.host_ports.contains(&websecure) && c.network.is_some());
+        let layout = Layout {
+            raw: published(&routes),
+            http: routing.http_enabled(),
+            web,
+            websecure: if front.is_some() {
+                None
+            } else {
+                Some(websecure)
+            },
+            trusted_proxy: front.and_then(|c| c.subnet.clone()),
+        };
+        let local_acme = cp
+            .as_ref()
+            .map(|c| format!("http://{}-server:8080", c.prefix));
+        Self {
+            routes,
+            routing,
+            cp,
+            layout,
+            local_acme,
+        }
+    }
+
+    fn front_door(&self) -> bool {
+        self.layout.http && self.layout.websecure.is_none()
+    }
+
+    /// Dynamic files: one per route key (published ports or domains) and
+    /// the routing file.
+    fn files(&self, only: Option<&str>) -> Vec<(String, Vec<u8>)> {
+        let http = self.routing.ports_by_key();
+        let mut keys: BTreeSet<String> =
+            self.routes.iter().map(|r| r.resource_id.clone()).collect();
+        keys.extend(http.keys().cloned());
+        let mut out = Vec::new();
+        for key in keys {
+            if only.is_some_and(|o| o != key) {
+                continue;
+            }
+            let r = self
+                .routes
+                .iter()
+                .find(|r| r.resource_id == key)
+                .cloned()
+                .unwrap_or_else(|| ResourceRoutes {
+                    resource_id: key.clone(),
+                    network: String::new(),
+                    ports: Vec::new(),
+                    backends: Vec::new(),
+                });
+            let ports = http.get(&key).cloned().unwrap_or_default();
+            out.push((
+                format!("{key}.yml"),
+                key_config(&r, &ports).to_string().into_bytes(),
+            ));
+        }
+        if only.is_none() {
+            out.push((
+                ROUTING_FILE.to_owned(),
+                render::edge_routing(&self.routing, self.local_acme.as_deref())
+                    .to_string()
+                    .into_bytes(),
+            ));
+        }
+        out
+    }
+
+    /// Networks the edge must be attached to.
+    fn networks(&self) -> BTreeSet<String> {
+        let mut n: BTreeSet<String> = self
+            .routes
+            .iter()
+            .filter(|r| {
+                !r.ports.is_empty() || self.routing.routes.iter().any(|h| h.key == r.resource_id)
+            })
+            .map(|r| r.network.clone())
+            .collect();
+        n.extend(self.routing.routes.iter().map(|r| r.network.clone()));
+        if let Some(net) = self.cp.as_ref().and_then(|c| c.network.clone()) {
+            n.insert(net);
+        }
+        n.retain(|x| !x.is_empty());
+        n
+    }
+}
+
+async fn current_edge(docker: &Docker) -> Option<(String, bool, String)> {
     let c = docker
         .inspect_container(
             naming::EDGE_CONTAINER,
@@ -554,15 +896,289 @@ pub fn unavailable_ports(ports: &BTreeSet<(u16, String)>) -> Vec<(u16, String)> 
         .collect()
 }
 
-/// The ports the running edge was created with (its label).
+/// The ports a layout label publishes (raw part and `web`/`websecure`).
 fn parse_ports_label(label: &str) -> BTreeSet<(u16, String)> {
-    label
+    let (raw, http) = label.split_once(';').unwrap_or((label, ""));
+    let mut out: BTreeSet<(u16, String)> = raw
         .split(',')
         .filter_map(|p| {
             let (port, proto) = p.split_once('/')?;
             Some((port.parse().ok()?, proto.to_owned()))
         })
-        .collect()
+        .collect();
+    for kv in http.split(';') {
+        if let Some(("web" | "websecure", v)) = kv.split_once('=')
+            && let Ok(p) = v.parse::<u16>()
+        {
+            out.insert((p, "tcp".to_owned()));
+        }
+    }
+    out
+}
+
+/// Creates the edge for `d` under [`NEXT_CONTAINER`], then swaps it in for
+/// the running one. Removes the edge when nothing needs it.
+async fn recreate(
+    docker: &Docker,
+    edge_dir: &Path,
+    settings: &pb::EdgeSettings,
+    d: &Desired,
+    report: &dyn super::Report,
+) -> Result<(), RuntimeError> {
+    super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
+    if !d.layout.needed() {
+        return super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await;
+    }
+    let ports = d.layout.host_ports();
+    report.log(
+        pb::log_chunk::Stream::System,
+        &format!(
+            "[edge] (re)starting the edge router for ports {}",
+            ports_label(&ports)
+        ),
+    );
+    super::pull(docker, &settings.image, None, &super::ops::Quiet).await?;
+    let mut bindings = HashMap::new();
+    let mut exposed = Vec::new();
+    let mut bind = |container: u16, proto: &str, host: u16| {
+        let key = format!("{container}/{proto}");
+        exposed.push(key.clone());
+        bindings.insert(
+            key,
+            Some(vec![bollard::models::PortBinding {
+                host_ip: None,
+                host_port: Some(host.to_string()),
+            }]),
+        );
+    };
+    for (port, proto) in &d.layout.raw {
+        bind(*port, proto, *port);
+    }
+    if d.layout.http {
+        bind(WEB_PORT, "tcp", d.layout.web);
+        if let Some(p) = d.layout.websecure {
+            bind(WEBSECURE_PORT, "tcp", p);
+        }
+    }
+    let labels = HashMap::from([
+        (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
+        (naming::LABEL_ROLE.to_owned(), naming::ROLE_EDGE.to_owned()),
+        (LABEL_PORTS.to_owned(), d.layout.label()),
+    ]);
+    docker
+        .create_container(
+            Some(bollard::query_parameters::CreateContainerOptions {
+                name: Some(NEXT_CONTAINER.to_owned()),
+                platform: String::new(),
+            }),
+            bollard::models::ContainerCreateBody {
+                image: Some(settings.image.clone()),
+                cmd: Some(traefik_args(&d.layout)),
+                labels: Some(labels),
+                exposed_ports: Some(exposed),
+                host_config: Some(bollard::models::HostConfig {
+                    port_bindings: Some(bindings),
+                    cap_drop: Some(vec!["ALL".into()]),
+                    security_opt: Some(vec!["no-new-privileges:true".into()]),
+                    // Ports 80/443 inside the container without capabilities.
+                    sysctls: Some(HashMap::from([(
+                        "net.ipv4.ip_unprivileged_port_start".to_owned(),
+                        "0".to_owned(),
+                    )])),
+                    memory: Some(256 * 1024 * 1024),
+                    restart_policy: Some(bollard::models::RestartPolicy {
+                        name: Some(bollard::models::RestartPolicyNameEnum::UNLESS_STOPPED),
+                        maximum_retry_count: None,
+                    }),
+                    log_config: Some(bollard::models::HostConfigLogConfig {
+                        typ: Some("json-file".into()),
+                        config: Some(HashMap::from([
+                            ("max-size".to_owned(), "10m".to_owned()),
+                            ("max-file".to_owned(), "3".to_owned()),
+                        ])),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| RuntimeError::docker("edge_failed", "creating the edge router", &e))?;
+    // Everything lands in the new container's own filesystem before it
+    // starts (no host bind mount: works with every Docker setup).
+    let prepared = async {
+        upload_files(docker, NEXT_CONTAINER, &d.files(None), false).await?;
+        // Certificates are best effort here: without them Traefik serves its
+        // default certificate, and the certificate side re-delivers.
+        if let Err(e) = crate::tls_store::install_into_container(
+            docker,
+            NEXT_CONTAINER,
+            &crate::tls_store::edge_host_dir(edge_dir),
+        )
+        .await
+        {
+            report.log(
+                pb::log_chunk::Stream::System,
+                &format!("[edge] certificates not installed yet: {}", e.message),
+            );
+        }
+        for n in d.networks() {
+            connect(docker, &n, NEXT_CONTAINER, None).await?;
+        }
+        Ok::<(), RuntimeError>(())
+    }
+    .await;
+    if let Err(e) = prepared {
+        let _ = super::stop_and_remove(docker, NEXT_CONTAINER, 0).await;
+        return Err(e);
+    }
+    // Swap: the old edge finishes in-flight requests while it stops.
+    super::stop_and_remove(docker, naming::EDGE_CONTAINER, 3).await?;
+    if let Err(e) = docker
+        .start_container(
+            NEXT_CONTAINER,
+            None::<bollard::query_parameters::StartContainerOptions>,
+        )
+        .await
+    {
+        let _ = super::stop_and_remove(docker, NEXT_CONTAINER, 0).await;
+        return Err(RuntimeError::docker(
+            "edge_failed",
+            "starting the edge router (is a published port already in use on the host?)",
+            &e,
+        ));
+    }
+    docker
+        .rename_container(
+            NEXT_CONTAINER,
+            bollard::query_parameters::RenameContainerOptions {
+                name: naming::EDGE_CONTAINER.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| RuntimeError::docker("edge_failed", "renaming the edge router", &e))?;
+    wait_ready(docker).await?;
+    // Certificates delivered while the replacement was prepared.
+    if let Err(e) = crate::tls_store::install_into_edge(docker, edge_dir).await {
+        report.log(
+            pb::log_chunk::Stream::System,
+            &format!("[edge] certificates not installed yet: {}", e.message),
+        );
+    }
+    Ok(())
+}
+
+/// What a convergence changes.
+enum Change<'a> {
+    /// One route key's state (rollout, scale, stop, remove).
+    Key(&'a str),
+    /// The server's routing (every file).
+    Routing,
+}
+
+/// Brings the edge to the state files. Returns whether the edge was
+/// recreated.
+async fn converge(
+    docker: &Docker,
+    edge_dir: &Path,
+    settings: &pb::EdgeSettings,
+    change: &Change<'_>,
+    report: &dyn super::Report,
+) -> Result<Desired, RuntimeError> {
+    let d = Desired::load(docker, edge_dir, settings).await;
+    let current = current_edge(docker).await;
+    let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
+        *running && *label == d.layout.label() && *image == settings.image
+    });
+    if up_to_date {
+        for n in d.networks() {
+            connect(docker, &n, naming::EDGE_CONTAINER, None).await?;
+        }
+        let files = match change {
+            Change::Key(k) => d.files(Some(k)),
+            Change::Routing => d.files(None),
+        };
+        upload_files(docker, naming::EDGE_CONTAINER, &files, true).await?;
+        confirm_all(docker, &d, change, &files).await?;
+    } else {
+        if !d.layout.needed() {
+            super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
+            save_published(edge_dir, &BTreeSet::new());
+            return Ok(d);
+        }
+        // Ports the running edge does not hold yet must be free on the
+        // host: otherwise only this change fails.
+        let held = match &current {
+            Some((label, true, _)) => parse_ports_label(label),
+            _ => BTreeSet::new(),
+        };
+        let fresh: BTreeSet<(u16, String)> =
+            d.layout.host_ports().difference(&held).cloned().collect();
+        let busy = unavailable_ports(&fresh);
+        if !busy.is_empty() {
+            let list: Vec<String> = busy
+                .iter()
+                .map(|(p, proto)| format!("{p}/{proto}"))
+                .collect();
+            return Err(RuntimeError::new(
+                "host_port_in_use",
+                format!(
+                    "host port {} is already in use on this server by another program; the other published ports keep working",
+                    list.join(", ")
+                ),
+            ));
+        }
+        recreate(docker, edge_dir, settings, &d, report).await?;
+        confirm_all(docker, &d, &Change::Routing, &d.files(None)).await?;
+    }
+    save_published(edge_dir, &d.layout.host_ports());
+    Ok(d)
+}
+
+async fn confirm_all(
+    docker: &Docker,
+    d: &Desired,
+    change: &Change<'_>,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), RuntimeError> {
+    let http = d.routing.ports_by_key();
+    let keys: Vec<&ResourceRoutes> = d
+        .routes
+        .iter()
+        .filter(|r| match change {
+            Change::Key(k) => r.resource_id == *k,
+            Change::Routing => true,
+        })
+        .collect();
+    let routing = matches!(change, Change::Routing);
+    let (keys, http, spec) = (&keys, &http, &d.routing);
+    confirm(docker, files, move || async move {
+        for r in keys {
+            let ports = http.get(&r.resource_id).cloned().unwrap_or_default();
+            if !serves(docker, r, &ports).await {
+                return false;
+            }
+        }
+        !routing || serves_routing(docker, spec).await
+    })
+    .await
+}
+
+/// Recreates the edge from the state files after a failed change was
+/// rolled back (best effort, logged).
+async fn restore_edge(
+    docker: &Docker,
+    edge_dir: &Path,
+    settings: &pb::EdgeSettings,
+    report: &dyn super::Report,
+) {
+    report.log(
+        pb::log_chunk::Stream::System,
+        "[edge] the change did not apply; restoring the previous edge router",
+    );
+    if let Err(e) = converge(docker, edge_dir, settings, &Change::Routing, report).await {
+        tracing::error!(error = %e.message, "cannot restore the edge router");
+    }
 }
 
 /// Puts a resource's routes back to `previous` (or forgets them).
@@ -578,7 +1194,8 @@ fn restore(edge_dir: &Path, resource_id: &str, previous: Option<&ResourceRoutes>
 }
 
 /// Applies a resource's routes (new backends, new or removed ports) and
-/// waits until the edge serves them.
+/// waits until the edge serves them. The backends are recorded even when
+/// nothing is published, so domains added later find the replicas.
 pub async fn apply(
     docker: &Docker,
     edge_dir: &Path,
@@ -586,71 +1203,24 @@ pub async fn apply(
     routes: ResourceRoutes,
     report: &dyn super::Report,
 ) -> Result<(), RuntimeError> {
+    let _guard = LOCK.lock().await;
     let previous = load(edge_dir, &routes.resource_id);
-    if routes.ports.is_empty() && previous.is_none() {
-        return Ok(());
-    }
     save(edge_dir, &routes)?;
-    let all: Vec<ResourceRoutes> = load_all(edge_dir)
-        .into_iter()
-        .filter(|r| !r.ports.is_empty())
-        .collect();
-    let ports = published(&all);
-    let current = current_ports(docker).await;
-    let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
-        *running && *label == ports_label(&ports) && *image == settings.image
-    });
-    if !up_to_date {
-        // Ports the running edge does not hold yet must be free on the
-        // host: otherwise only this change fails.
-        let held = match &current {
-            Some((label, true, _)) => parse_ports_label(label),
-            _ => BTreeSet::new(),
-        };
-        let fresh: BTreeSet<(u16, String)> = ports.difference(&held).cloned().collect();
-        let busy = unavailable_ports(&fresh);
-        if !busy.is_empty() {
-            restore(edge_dir, &routes.resource_id, previous.as_ref());
-            let list: Vec<String> = busy
-                .iter()
-                .map(|(p, proto)| format!("{p}/{proto}"))
-                .collect();
-            return Err(RuntimeError::new(
-                "host_port_in_use",
-                format!(
-                    "host port {} is already in use on this server by another program; the other published ports keep working",
-                    list.join(", ")
-                ),
-            ));
-        }
-        if let Err(e) = recreate(docker, settings, &ports, &all, report).await {
-            // Never leave the edge down: back to the last working set.
-            restore(edge_dir, &routes.resource_id, previous.as_ref());
-            let last: Vec<ResourceRoutes> = load_all(edge_dir)
-                .into_iter()
-                .filter(|r| !r.ports.is_empty())
-                .collect();
-            let last_ports = published(&last);
-            report.log(
-                pb::log_chunk::Stream::System,
-                "[edge] the new port set did not start; restoring the previous edge router",
-            );
-            if let Err(e2) = recreate(docker, settings, &last_ports, &last, report).await {
-                tracing::error!(error = %e2.message, "cannot restore the edge router");
-            }
-            return Err(e);
-        }
-        if ports.is_empty() {
-            return Ok(());
-        }
-    } else {
-        connect(docker, &routes.network, naming::EDGE_CONTAINER, None).await?;
-        upload(docker, std::slice::from_ref(&routes), &[], true).await?;
-    }
-    if routes.ports.is_empty() {
+    let has_http = load_routing(edge_dir)
+        .routes
+        .iter()
+        .any(|r| r.key == routes.resource_id);
+    if routes.ports.is_empty() && previous.as_ref().is_none_or(|p| p.ports.is_empty()) && !has_http
+    {
         return Ok(());
     }
-    confirm(docker, &routes).await
+    let key = routes.resource_id.clone();
+    if let Err(e) = converge(docker, edge_dir, settings, &Change::Key(&key), report).await {
+        restore(edge_dir, &key, previous.as_ref());
+        restore_edge(docker, edge_dir, settings, report).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Forgets a resource's routes (and its published ports).
@@ -661,25 +1231,42 @@ pub async fn remove(
     resource_id: &str,
     report: &dyn super::Report,
 ) -> Result<(), RuntimeError> {
+    let _guard = LOCK.lock().await;
     let path = routes_dir(edge_dir).join(format!("{resource_id}.json"));
     if !path.exists() {
         return Ok(());
     }
-    std::fs::remove_file(&path)
-        .map_err(|e| RuntimeError::new("edge_failed", format!("edge state: {e}")))?;
-    let all: Vec<ResourceRoutes> = load_all(edge_dir)
-        .into_iter()
-        .filter(|r| !r.ports.is_empty())
-        .collect();
-    let ports = published(&all);
-    match current_ports(docker).await {
-        Some((label, true, image)) if label == ports_label(&ports) && image == settings.image => {
-            upload(docker, &[], &[resource_id], true).await
+    let previous = load(edge_dir, resource_id);
+    std::fs::remove_file(&path).map_err(io_err)?;
+    let mattered = previous.as_ref().is_some_and(|p| !p.ports.is_empty())
+        || load_routing(edge_dir)
+            .routes
+            .iter()
+            .any(|r| r.key == resource_id);
+    if !mattered {
+        return Ok(());
+    }
+    if current_edge(docker).await.is_none() {
+        return Ok(());
+    }
+    // The key's file becomes empty (or keeps empty HTTP services for its
+    // domains, which then answer 503).
+    let d = Desired::load(docker, edge_dir, settings).await;
+    let up_to_date = current_edge(docker)
+        .await
+        .is_some_and(|(label, running, image)| {
+            running && label == d.layout.label() && image == settings.image
+        });
+    if up_to_date {
+        let mut files = d.files(Some(resource_id));
+        if files.is_empty() {
+            files.push((format!("{resource_id}.yml"), b"{}".to_vec()));
         }
-        Some(_) | None if !ports.is_empty() => {
-            recreate(docker, settings, &ports, &all, report).await
-        }
-        _ => super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await,
+        upload_files(docker, naming::EDGE_CONTAINER, &files, true).await
+    } else {
+        converge(docker, edge_dir, settings, &Change::Routing, report)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -690,6 +1277,138 @@ pub fn all_routes(edge_dir: &Path) -> BTreeMap<String, ResourceRoutes> {
         .into_iter()
         .map(|r| (r.resource_id.clone(), r))
         .collect()
+}
+
+/// Whether a route key is safe as a file name.
+#[must_use]
+pub fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 128
+        && !k.starts_with('.')
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Finds the running replicas of a route key that has no state yet (it was
+/// deployed before the agent recorded backends without published ports).
+async fn discover(docker: &Docker, key: &str, network: &str) -> Option<ResourceRoutes> {
+    let (resource, component) = key.split_once('_').unwrap_or((key, ""));
+    let mut labels = vec![
+        format!("{}=true", naming::LABEL_MANAGED),
+        format!("{}={resource}", naming::LABEL_RESOURCE),
+        format!("{}={}", naming::LABEL_ROLE, naming::ROLE_REPLICA),
+    ];
+    if !component.is_empty() {
+        labels.push(format!("{}={component}", naming::LABEL_COMPONENT));
+    }
+    let list = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            all: false,
+            filters: Some(HashMap::from([("label".to_owned(), labels)])),
+            ..Default::default()
+        }))
+        .await
+        .ok()?;
+    let mut backends: Vec<String> = list
+        .into_iter()
+        .filter(|c| {
+            component.is_empty()
+                || c.labels
+                    .as_ref()
+                    .and_then(|l| l.get(naming::LABEL_COMPONENT))
+                    .is_some_and(|v| v == component)
+        })
+        .filter_map(|c| {
+            c.names?
+                .first()
+                .map(|n| n.trim_start_matches('/').to_owned())
+        })
+        .collect();
+    backends.sort();
+    Some(ResourceRoutes {
+        resource_id: key.to_owned(),
+        network: network.to_owned(),
+        ports: Vec::new(),
+        backends,
+    })
+}
+
+/// Applies the server's routing document (`EdgeApplyRouting`): HTTP
+/// routers on the edge (without restarting it unless `web`/`websecure`
+/// appear or disappear) and, on a control-plane host, the installer
+/// Traefik's routing file.
+pub async fn apply_routing(
+    docker: &Docker,
+    edge_dir: &Path,
+    cmd: &pb::EdgeApplyRouting,
+    report: &dyn super::Report,
+) -> Result<pb::EdgeRoutingStatus, RuntimeError> {
+    let mut spec: ServerRouting = serde_json::from_slice(&cmd.spec)
+        .map_err(|e| RuntimeError::new("invalid_command", format!("routing document: {e}")))?;
+    spec.revision = cmd.revision;
+    if let Some(bad) = spec.routes.iter().find(|r| !valid_key(&r.key)) {
+        return Err(RuntimeError::new(
+            "invalid_command",
+            format!("invalid route key {:?}", bad.key),
+        ));
+    }
+    let settings = cmd.edge.clone().unwrap_or_default();
+    let _guard = LOCK.lock().await;
+    let previous = load_routing(edge_dir);
+    let mut warnings = Vec::new();
+    if spec.revision < previous.revision {
+        return Ok(pb::EdgeRoutingStatus {
+            applied_revision: previous.revision,
+            front_door: false,
+            warnings: vec!["an older routing revision was ignored".into()],
+            published: published_host_ports(edge_dir)
+                .iter()
+                .map(|(p, t)| format!("{p}/{t}"))
+                .collect(),
+        });
+    }
+    for r in &spec.routes {
+        if load(edge_dir, &r.key).is_none()
+            && let Some(found) = discover(docker, &r.key, &r.network).await
+        {
+            save(edge_dir, &found)?;
+        }
+    }
+    save_routing(edge_dir, &spec)?;
+    let d = match converge(docker, edge_dir, &settings, &Change::Routing, report).await {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = save_routing(edge_dir, &previous);
+            restore_edge(docker, edge_dir, &settings, report).await;
+            return Err(e);
+        }
+    };
+    match (&d.cp, &spec.control_plane) {
+        (Some(cp), _) => {
+            if let Err(e) = write_control_plane(cp, &spec, d.front_door()) {
+                warnings.push(format!(
+                    "cannot write the control-plane Traefik's routing: {}",
+                    e.message
+                ));
+            }
+        }
+        (None, Some(_)) => warnings.push(
+            "this server has a control-plane routing section but no installer Traefik was found"
+                .into(),
+        ),
+        (None, None) => {}
+    }
+    Ok(pb::EdgeRoutingStatus {
+        applied_revision: spec.revision,
+        front_door: d.front_door(),
+        warnings,
+        published: d
+            .layout
+            .host_ports()
+            .iter()
+            .map(|(p, t)| format!("{p}/{t}"))
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -739,13 +1458,70 @@ mod tests {
     }
 
     #[test]
+    fn key_config_adds_http_services_for_domains() {
+        let c = key_config(&routes(), &[8080]);
+        assert!(c["tcp"].is_object());
+        assert_eq!(
+            c["http"]["services"]["h-0190abc-8080"]["loadBalancer"]["servers"],
+            json!([{"url": "http://web-aa-0:8080"}, {"url": "http://web-aa-1:8080"}])
+        );
+        // Not deployed yet: an empty server list (503), routers stay valid.
+        let mut none = routes();
+        none.backends.clear();
+        let c = key_config(&none, &[80]);
+        assert_eq!(
+            c["http"]["services"]["h-0190abc-80"]["loadBalancer"]["servers"],
+            json!([])
+        );
+        assert!(c.get("tcp").is_none());
+    }
+
+    #[test]
     fn static_config() {
-        let ports = published(&[routes()]);
-        assert_eq!(ports_label(&ports), "20000/tcp,20001/udp");
-        let args = traefik_args(&ports);
+        let layout = Layout {
+            raw: published(&[routes()]),
+            ..Layout::default()
+        };
+        // Without HTTP the label keeps the Phase 3 format: upgrading the
+        // agent does not recreate an existing edge.
+        assert_eq!(layout.label(), "20000/tcp,20001/udp");
+        let args = traefik_args(&layout);
         assert!(args.contains(&"--entrypoints.p20000tcp.address=:20000/tcp".to_owned()));
         assert!(args.contains(&"--entrypoints.p20001udp.address=:20001/udp".to_owned()));
         assert!(args.contains(&format!("--entrypoints.traefik.address={API_ADDR}")));
+        assert!(!args.iter().any(|a| a.contains("websecure")));
+        let http = Layout {
+            http: true,
+            web: 80,
+            websecure: Some(443),
+            ..layout.clone()
+        };
+        assert_eq!(
+            http.label(),
+            "20000/tcp,20001/udp;web=80;websecure=443;proxy="
+        );
+        assert!(http.host_ports().contains(&(443, "tcp".into())));
+        let args = traefik_args(&http);
+        assert!(args.contains(&"--entrypoints.web.address=:80".to_owned()));
+        assert!(args.contains(&"--entrypoints.websecure.address=:443".to_owned()));
+        let front = Layout {
+            websecure: None,
+            trusted_proxy: Some("172.30.0.0/16".into()),
+            ..http
+        };
+        assert!(!front.host_ports().contains(&(443, "tcp".into())));
+        assert!(traefik_args(&front).contains(
+            &"--entrypoints.websecure.proxyprotocol.trustedips=172.30.0.0/16".to_owned()
+        ));
+        assert_eq!(
+            parse_ports_label(&front.label()),
+            BTreeSet::from([
+                (80, "tcp".to_owned()),
+                (20000, "tcp".to_owned()),
+                (20001, "udp".to_owned())
+            ])
+        );
+        assert!(!Layout::default().needed());
     }
 
     #[test]
@@ -811,5 +1587,29 @@ mod tests {
         save(dir.path(), &routes()).unwrap();
         assert_eq!(load(dir.path(), "0190-abc"), Some(routes()));
         assert_eq!(all_routes(dir.path()).len(), 1);
+        let spec = ServerRouting {
+            revision: 4,
+            ..ServerRouting::default()
+        };
+        save_routing(dir.path(), &spec).unwrap();
+        assert_eq!(load_routing(dir.path()), spec);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("routing.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        save_published(dir.path(), &BTreeSet::from([(80, "tcp".to_owned())]));
+        assert!(published_host_ports(dir.path()).contains(&(80, "tcp".to_owned())));
+        assert!(published_host_ports(dir.path()).contains(&(20000, "tcp".to_owned())));
+    }
+
+    #[test]
+    fn route_keys_are_file_safe() {
+        assert!(valid_key("0190a-bc"));
+        assert!(valid_key("0190a-bc_web.1"));
+        for bad in ["", ".x", "a/b", "../x", "a b"] {
+            assert!(!valid_key(bad), "{bad}");
+        }
     }
 }

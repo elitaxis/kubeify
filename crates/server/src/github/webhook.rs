@@ -1,21 +1,36 @@
 //! `POST /api/v1/github/webhooks/{app_id}` and the `github.webhook` job.
 //!
 //! The route is public (GitHub calls it) and does as little as possible
-//! before trusting the request: per-app rate limit → the app must exist →
-//! `X-Hub-Signature-256` over the raw body (HMAC-SHA256 with the app's
-//! webhook secret, constant-time compare) → header and JSON checks → the
-//! delivery is recorded (unique per app and `X-GitHub-Delivery`, so
-//! replays and redeliveries are acknowledged and ignored) and a job is
-//! queued in the same transaction. All work (deploys, previews,
+//! before trusting the request: per-client-IP rate limit → the app must
+//! exist (its webhook secret is cached decrypted for a minute) → the body
+//! is streamed (at most GitHub's 25 MB; `server.body_limit` does not apply
+//! here, a few deliveries are read at a time) through HMAC-SHA256 with the
+//! app's webhook secret → `X-Hub-Signature-256` compared in constant time →
+//! per-app rate limit (signed deliveries only, so unsigned junk cannot use
+//! up GitHub's budget) → header and JSON checks → the delivery is recorded
+//! and a job queued in the same transaction. All work (deploys, previews,
 //! installation bookkeeping) happens in the job, retried on transient
-//! failures. Body size is capped by `server.body_limit` (default 2 MiB).
+//! failures.
+//!
+//! **Replays**: the signature covers the body only, not the
+//! `X-GitHub-Delivery` header, so a captured delivery could be sent again
+//! under a new delivery ID. Kubeify therefore also deduplicates on the
+//! SHA-256 of the signed body (kept 90 days) and refuses `push` and
+//! `pull_request` payloads whose GitHub-set event time
+//! (`repository.pushed_at`, `pull_request.updated_at`) is older than that.
+//! A replay can only repeat what the original delivery asked for, and only
+//! after the 90 days for events without such a time.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::State;
-use bytes::Bytes;
+use axum::extract::{ConnectInfo, Request, State};
+use futures::StreamExt as _;
+use hmac::Mac as _;
 use http::{HeaderMap, StatusCode};
 use kubeify_core::ErrorCode;
 use kubeify_core::deploy::spec::ResourceSpec;
@@ -24,14 +39,23 @@ use kubeify_db::github::{self as gdb, GithubApp, InstallationWrite, RepositoryWr
 use kubeify_db::queue::{EnqueueOptions, Job, JobContext, JobError, JobHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::events;
 use super::{app, preview, source, trigger};
 use crate::error::{ApiError, ApiPath, Problem};
-use crate::http::rate_limit::KeyedLimiter;
+use crate::http::rate_limit::{KeyedLimiter, bucket, client_ip};
 use crate::state::AppState;
+
+/// Largest delivery accepted (GitHub caps payloads at 25 MB).
+pub const MAX_BODY: usize = 25 * 1024 * 1024;
+/// Deliveries read at the same time (bounds memory: each may be 25 MB).
+const CONCURRENT_READS: usize = 8;
+/// How long a decrypted webhook secret is cached.
+const SECRET_TTL: Duration = Duration::from_secs(60);
 
 /// What the webhook endpoint answers.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -42,7 +66,15 @@ pub struct WebhookAck {
     pub delivery_id: Option<Uuid>,
 }
 
-fn limiter() -> &'static KeyedLimiter<Uuid> {
+/// Whether `path` is the webhook receiver (exempt from the router-wide
+/// body limit: the handler caps the body itself).
+#[must_use]
+pub fn is_webhook_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/github/webhooks/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+fn app_limiter() -> &'static KeyedLimiter<Uuid> {
     static L: OnceLock<KeyedLimiter<Uuid>> = OnceLock::new();
     L.get_or_init(|| {
         KeyedLimiter::per_minute(
@@ -52,14 +84,88 @@ fn limiter() -> &'static KeyedLimiter<Uuid> {
     })
 }
 
+fn ip_limiter() -> &'static KeyedLimiter<IpAddr> {
+    static L: OnceLock<KeyedLimiter<IpAddr>> = OnceLock::new();
+    L.get_or_init(|| {
+        KeyedLimiter::per_minute(
+            NonZeroU32::new(600).unwrap_or(NonZeroU32::MIN),
+            NonZeroU32::new(300).unwrap_or(NonZeroU32::MIN),
+        )
+    })
+}
+
+fn reads() -> &'static tokio::sync::Semaphore {
+    static S: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    S.get_or_init(|| tokio::sync::Semaphore::new(CONCURRENT_READS))
+}
+
+struct CachedSecret {
+    secret: Zeroizing<String>,
+    updated_at: time::OffsetDateTime,
+    until: Instant,
+}
+
+fn secrets() -> &'static Mutex<HashMap<Uuid, CachedSecret>> {
+    static C: OnceLock<Mutex<HashMap<Uuid, CachedSecret>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops an app's cached webhook secret (credentials rotated, app
+/// removed).
+pub fn forget_secret(app: Uuid) {
+    if let Ok(mut c) = secrets().lock() {
+        c.remove(&app);
+    }
+}
+
+/// The app's webhook secret (decrypted at most once a minute, and again
+/// whenever the app row changed).
+async fn webhook_secret(state: &AppState, a: &GithubApp) -> Result<Zeroizing<String>, ApiError> {
+    if let Ok(mut c) = secrets().lock() {
+        let now = Instant::now();
+        c.retain(|_, v| v.until > now);
+        if let Some(v) = c.get(&a.id).filter(|v| v.updated_at == a.updated_at) {
+            return Ok(v.secret.clone());
+        }
+    }
+    let creds = app::open(state, a).await?;
+    let secret = creds.webhook_secret.clone();
+    if let Ok(mut c) = secrets().lock() {
+        c.insert(
+            a.id,
+            CachedSecret {
+                secret: secret.clone(),
+                updated_at: a.updated_at,
+                until: Instant::now() + SECRET_TTL,
+            },
+        );
+    }
+    Ok(secret)
+}
+
 fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn too_large() -> ApiError {
+    ApiError::http(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Some(format!("the delivery is larger than {MAX_BODY} bytes")),
+    )
+}
+
+fn rate_limited(after: u64) -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        format!("too many deliveries; retry in {after}s"),
+    )
 }
 
 /// Receives a GitHub webhook delivery. **Public** (called by GitHub):
 /// authenticated by the `X-Hub-Signature-256` HMAC of the body with the
 /// app's webhook secret. Deliveries are deduplicated by
-/// `X-GitHub-Delivery` and processed asynchronously.
+/// `X-GitHub-Delivery` and by the signed body, and processed
+/// asynchronously. Bodies up to 25 MB.
 #[utoipa::path(
     post, path = "/api/v1/github/webhooks/{app_id}", tag = "github", operation_id = "receiveGithubWebhook",
     params(
@@ -68,29 +174,35 @@ fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
         ("X-GitHub-Delivery" = String, Header, description = "Delivery GUID"),
         ("X-Hub-Signature-256" = String, Header, description = "`sha256=` HMAC of the body"),
     ),
-    request_body(content = Object, content_type = "application/json", description = "The event payload (raw body)."),
+    request_body(content = Object, content_type = "application/json", description = "The event payload (raw body, at most 25 MB)."),
     responses(
         (status = 200, description = "Already received (replay) or `ping`.", body = WebhookAck),
         (status = 202, description = "Queued for processing.", body = WebhookAck),
         (status = 401, description = "Missing or invalid signature.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such app.", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Body too large.", body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "Malformed headers or payload.", body = Problem, content_type = "application/problem+json"),
-        (status = 429, description = "Too many deliveries for this app.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Malformed headers or payload, or an event older than 90 days.", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "Too many deliveries from this address or for this app.", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Too many deliveries being read; retry.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn receive(
     State(state): State<AppState>,
     ApiPath(app_id): ApiPath<Uuid>,
-    headers: HeaderMap,
-    body: Bytes,
+    req: Request,
 ) -> Result<(StatusCode, Json<WebhookAck>), ApiError> {
-    if let Err(after) = limiter().check(&app_id) {
-        return Err(ApiError::new(
-            ErrorCode::RateLimited,
-            format!("too many deliveries; retry in {after}s"),
-        ));
-    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    let client = bucket(client_ip(
+        peer,
+        req.headers(),
+        &state.config.server.rate_limit.trusted_proxies,
+    ));
+    // Per address first: an unauthenticated sender cannot use up the app's
+    // budget (that is only counted for signed deliveries, below).
+    ip_limiter().check(&client).map_err(rate_limited)?;
     let not_found = || {
         ApiError::from(kubeify_core::Error::NotFound {
             kind: "github_app",
@@ -101,20 +213,44 @@ pub async fn receive(
         .await?
         .filter(|a| a.state == "active")
         .ok_or_else(not_found)?;
-    let creds = app::open(&state, &app).await?;
-    if !events::verify_signature(
-        creds.webhook_secret.as_bytes(),
-        &body,
-        header(&headers, "x-hub-signature-256"),
-    ) {
-        tracing::warn!(app = %app.id, "GitHub webhook with a missing or invalid signature");
-        return Err(ApiError::new(
-            ErrorCode::Unauthenticated,
-            "the webhook signature is missing or invalid",
-        )
-        .with_extension("reason", json!("webhook_signature_invalid")));
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    if header(&headers, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > MAX_BODY)
+    {
+        return Err(too_large());
     }
-    drop(creds);
+    let secret = webhook_secret(&state, &app).await?;
+    let Some(mut mac) = events::new_mac(secret.as_bytes()) else {
+        return Err(signature_invalid(&app));
+    };
+    drop(secret);
+    // Read (and hash) the body, a bounded number of deliveries at a time.
+    let _permit = tokio::time::timeout(Duration::from_secs(10), reads().acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "busy; retry the delivery"))?;
+    let mut raw = Vec::new();
+    let mut digest = Sha256::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError::invalid_field("body", "body_invalid", "the body could not be read")
+        })?;
+        if raw.len() + chunk.len() > MAX_BODY {
+            return Err(too_large());
+        }
+        mac.update(&chunk);
+        digest.update(&chunk);
+        raw.extend_from_slice(&chunk);
+    }
+    if !events::verify_mac(mac, header(&headers, "x-hub-signature-256")) {
+        return Err(signature_invalid(&app));
+    }
+    app_limiter().check(&app.id).map_err(rate_limited)?;
+    let body_hash = hex::encode(digest.finalize());
     let event = header(&headers, "x-github-event").unwrap_or_default();
     let delivery = header(&headers, "x-github-delivery").unwrap_or_default();
     if !events::valid_event(event) {
@@ -140,8 +276,19 @@ pub async fn receive(
             }),
         ));
     }
-    let payload: Value = serde_json::from_slice(&body)
+    let payload: Value = serde_json::from_slice(&raw)
         .map_err(|_| ApiError::invalid_field("body", "json_invalid", "not a JSON document"))?;
+    drop(raw);
+    // Older than the replay window: never a fresh delivery.
+    let oldest = time::OffsetDateTime::now_utc().unix_timestamp()
+        - i64::from(gdb::DELIVERY_HASH_DAYS) * 86_400;
+    if events::payload_time(event, &payload).is_some_and(|t| t < oldest) {
+        return Err(ApiError::invalid_field(
+            "body",
+            "delivery_stale",
+            "the event is older than 90 days (a replayed delivery?)",
+        ));
+    }
     let action = payload["action"]
         .as_str()
         .map(|s| s.chars().take(64).collect::<String>());
@@ -154,6 +301,15 @@ pub async fn receive(
         .begin()
         .await
         .map_err(kubeify_db::DbError::from)?;
+    let duplicate = || {
+        Ok((
+            StatusCode::OK,
+            Json(WebhookAck {
+                result: "duplicate".into(),
+                delivery_id: None,
+            }),
+        ))
+    };
     let inserted = gdb::insert_delivery(
         &mut tx,
         &gdb::NewDelivery {
@@ -170,13 +326,12 @@ pub async fn receive(
     )
     .await?;
     if inserted.is_none() {
-        return Ok((
-            StatusCode::OK,
-            Json(WebhookAck {
-                result: "duplicate".into(),
-                delivery_id: None,
-            }),
-        ));
+        return duplicate();
+    }
+    // The same signed body under another delivery ID: a replay.
+    if !gdb::insert_delivery_hash(&mut tx, app.id, &body_hash).await? {
+        tracing::warn!(app = %app.id, delivery, "GitHub webhook body replayed under a new delivery ID");
+        return duplicate();
     }
     state
         .queue
@@ -194,6 +349,15 @@ pub async fn receive(
             delivery_id: Some(id),
         }),
     ))
+}
+
+fn signature_invalid(app: &GithubApp) -> ApiError {
+    tracing::warn!(app = %app.id, "GitHub webhook with a missing or invalid signature");
+    ApiError::new(
+        ErrorCode::Unauthenticated,
+        "the webhook signature is missing or invalid",
+    )
+    .with_extension("reason", json!("webhook_signature_invalid"))
 }
 
 /// Processes one recorded delivery.
@@ -232,7 +396,11 @@ impl JobHandler for WebhookHandler {
         let Some(app) = gdb::get_app(&state.pool, d.app_ref).await? else {
             return Ok(());
         };
-        let result = process(state, &app, &d.event, &d.payload).await;
+        let ev = trigger::Event {
+            delivery_id: d.delivery_id.clone(),
+            received_at: d.received_at,
+        };
+        let result = process(state, &app, &d.event, &d.payload, &ev).await;
         let (st, text) = match result {
             Ok(Outcome::Processed(t)) => ("processed", t),
             Ok(Outcome::Ignored(t)) => ("ignored", t),
@@ -254,11 +422,12 @@ async fn process(
     app: &GithubApp,
     event: &str,
     payload: &Value,
+    ev: &trigger::Event,
 ) -> Result<Outcome, kubeify_core::Error> {
     match event {
         "installation" => installation(state, app, payload).await,
         "installation_repositories" => installation_repositories(state, app, payload).await,
-        "push" => push(state, app, payload).await,
+        "push" => push(state, app, payload, ev).await,
         "pull_request" => {
             let Some(pr) = events::pull_request(payload) else {
                 return Ok(Outcome::Ignored(format!(
@@ -274,7 +443,7 @@ async fn process(
             if inst.suspended {
                 return Ok(Outcome::Ignored("the installation is suspended".into()));
             }
-            preview::on_pull_request(state, app, &inst, &pr)
+            preview::on_pull_request(state, app, &inst, &pr, ev)
                 .await
                 .map(Outcome::Processed)
         }
@@ -337,9 +506,21 @@ async fn installation(
     };
     match action {
         "deleted" => {
-            gdb::delete_installation(&state.pool, app.id, gh_id).await?;
+            // Its previews go first (their rows go with the installation).
+            let mut tx = state
+                .pool
+                .begin()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            let ids = gdb::active_previews_of_app(&mut *tx, app.id, Some(gh_id)).await?;
+            let n = preview::close_previews(state, &mut tx, &ids, "the GitHub App was uninstalled")
+                .await?;
+            gdb::delete_installation(&mut *tx, app.id, gh_id).await?;
+            tx.commit().await.map_err(kubeify_db::DbError::from)?;
             super::client::forget_app(app.id);
-            Ok(Outcome::Processed(format!("installation {gh_id} removed")))
+            Ok(Outcome::Processed(format!(
+                "installation {gh_id} removed ({n} preview(s) removed)"
+            )))
         }
         "suspend" | "unsuspend" => {
             gdb::set_installation_suspended(&state.pool, app.id, gh_id, action == "suspend")
@@ -419,6 +600,7 @@ async fn push(
     state: &AppState,
     app: &GithubApp,
     payload: &Value,
+    ev: &trigger::Event,
 ) -> Result<Outcome, kubeify_core::Error> {
     let Some(p) = events::push(payload) else {
         return Ok(Outcome::Ignored("not a branch push".into()));
@@ -468,11 +650,12 @@ async fn push(
         pull_request: None,
         actor: p.sender.clone(),
         fork: false,
+        web_url: Some(app.web_url.clone()),
     };
     let mut out = Vec::new();
     for r in targets {
         // Preview copies track pull request refs and never match a branch.
-        let started = trigger::deploy(state, r.id, inst.id, origin.clone()).await?;
+        let started = trigger::deploy(state, r.id, inst.id, origin.clone(), ev).await?;
         out.push(match started {
             trigger::Started::Queued(d) => format!("{}: deployment {d} queued", r.id),
             trigger::Started::AwaitingApproval(q) => format!("{}: awaiting approval ({q})", r.id),
@@ -480,7 +663,25 @@ async fn push(
             trigger::Started::Waiting => {
                 format!("{}: waiting for the running deploy", r.id)
             }
+            trigger::Started::Superseded => {
+                format!("{}: superseded by a newer push", r.id)
+            }
         });
     }
     Ok(Outcome::Processed(out.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_paths() {
+        assert!(is_webhook_path(
+            "/api/v1/github/webhooks/0190a0a0-0000-7000-8000-000000000000"
+        ));
+        assert!(!is_webhook_path("/api/v1/github/webhooks/"));
+        assert!(!is_webhook_path("/api/v1/github/webhooks/x/y"));
+        assert!(!is_webhook_path("/api/v1/github/apps"));
+    }
 }

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT loosening_approvals FROM project_runtime_policies WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "loosening_approvals",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "loosening_approvals"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a219572076b8093fc3e89f646f952fe29fec6c1d5bc97b9178aa732684f04b37"
+}

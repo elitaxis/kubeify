@@ -509,7 +509,13 @@ function Installations({ app, orgId, canManage }: { app: GithubApp; orgId: strin
               ),
             },
             { key: "type", header: "Type", cell: (row) => (row.account_type === "Organization" ? "Organization" : "User"), muted: true, hideOnNarrow: true },
-            { key: "repos", header: "Repositories", cell: (row) => (row.repository_selection === "all" ? "All" : "Selected"), muted: true },
+            {
+              key: "repos",
+              header: "Repositories",
+              cell: (row) => `${row.repository_selection === "all" ? "All" : "Selected"} · ${row.repository_count}`,
+              muted: true,
+              sortValue: (row) => row.repository_count,
+            },
             { key: "synced", header: "Last sync", cell: (row) => (row.repositories_synced_at ? formatRelative(row.repositories_synced_at) : "Never"), muted: true, align: "end", hideOnNarrow: true },
           ]}
         />

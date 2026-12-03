@@ -31,6 +31,11 @@
 #      control route (no mesh entrypoint published, state not claiming the
 #      mesh, the API reporting control_route=public); then the mesh is
 #      repaired and a third run moves the route back to the mesh;
+#   2c. (N3/N2, round 4) the firewall is reverted behind the installer's
+#      back: `kubeify status` is degraded and a `--yes` re-run without SSH
+#      proof re-offers it, records it as unconfirmed and `kubeify status`
+#      says so; its real revert timer fires, and the next run re-offers
+#      and confirms it (status healthy again);
 #   3. a Docker-published port outside the policy is unreachable from here
 #      (the forward chain drops it before Docker's rules);
 #   4. joins a second server (privileged systemd container with its own
@@ -47,6 +52,9 @@
 #      (LocateControl, node certificate) and reconnects over the mesh;
 #   6. blocks the node's direct WireGuard UDP (a NAT'd node) and waits for
 #      the relay fallback over 443, then pings over the overlay again;
+#   6b. (N1, round 4) an unconfirmed apply on the node loses its revert
+#      timer: inside its window `network up` re-arms it; past its deadline
+#      the restarted agent reverts it;
 #   7. uninstalls the node and purges the control plane, and compares the
 #      final `nft list ruleset` with the one from step 1.
 set -eu
@@ -204,8 +212,8 @@ boot_issuer control.kubeify.internal | grep -q "kubeify-server" && fail "the con
 echo "control.kubeify.internal is not routed publicly (443 or $PORT)"
 on "kubeify status" | tee "$WORK/status.out" | sed -n '1,14p'
 grep -q "Agent control: mesh only (10.213.128.1:8445)" "$WORK/status.out" || fail "kubeify status does not report the mesh-only control endpoint"
-on "kubeify status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("healthy", d["healthy"], "control_endpoint_public", d["control_endpoint_public"], d["control_endpoint_public_ports"]); sys.exit(0 if d["healthy"] and not d["control_endpoint_public"] and not d["control_endpoint_public_ports"] else 1)' \
-  || fail "kubeify status --json does not report a healthy, mesh-only control endpoint"
+on "kubeify status --json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("healthy", d["healthy"], "control_endpoint_public", d["control_endpoint_public"], d["control_endpoint_public_ports"], "agent", d["agent"], "firewall pending", d["firewall"]["pending"], "problems", d["problems"]); sys.exit(0 if d["healthy"] and not d["control_endpoint_public"] and not d["control_endpoint_public_ports"] and d["agent"]["endpoint"] == "10.213.128.1:8445" and not d["firewall"]["pending"] and not d["problems"] else 1)' \
+  || fail "kubeify status --json does not report a healthy, mesh-only control endpoint (agent on the mesh endpoint, firewall confirmed)"
 
 say "the firewall on the control-plane host"
 on "nft list table inet kubeify" | tee "$WORK/cp-nft.txt"
@@ -265,8 +273,8 @@ set -e
 sed -n '1,14p' "$WORK/status-down.out"
 [ "$code" = 2 ] || fail "kubeify status exited $code with the mesh down (want 2, degraded)"
 grep -q "this host's mesh is NOT up" "$WORK/status-down.out" || fail "kubeify status does not say the mesh is down"
-on "kubeify status --json" | py "m = d['mesh']; print('mesh check', m); sys.exit(0 if not d['healthy'] and not m['up'] and m['error'] else 1)" \
-  || fail "kubeify status --json does not report the live mesh check as down"
+on "kubeify status --json" | py "m = d['mesh']; print('mesh check', m, 'problems', d['problems']); sys.exit(0 if not d['healthy'] and not m['up'] and m['error'] and any('not connected' in p for p in d['problems']) else 1)" \
+  || fail "kubeify status --json does not report the live mesh check as down (and the agent as not connected)"
 
 say "F1: re-run install with the mesh down: the public route is kept, nothing claims the mesh"
 on "env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-down.out" || fail "the re-run failed"
@@ -299,6 +307,49 @@ grep -q "agents now reach the control plane over the mesh" "$WORK/install-up.out
 on "kubeify status" | grep -q "Agent control: mesh only (10.213.128.1:8445)" || fail "kubeify status does not report the mesh-only route after the repair"
 api GET /mesh | py "sys.exit(0 if d['control_route'] == 'mesh' and not d['control_endpoint_public'] else 1)" || fail "the API does not report the mesh route after the repair"
 on "kubeify-agent status | grep endpoint" | grep -q "10.213.128.1:8445" || fail "the control-plane agent is not back on the mesh endpoint"
+healthy_route() { api GET /mesh | py "print('control_route_healthy', d['control_route_healthy'], d['control_route_problem']); sys.exit(0 if d['control_route_healthy'] and d['control_route_problem'] is None else 1)"; }
+wait_for "the API to report the mesh route healthy" 90 healthy_route
+
+say "N3: the firewall is reverted behind the installer's back: status degrades, a re-run re-offers it"
+on "kubeify-agent firewall revert"
+set +e
+on "kubeify status" >"$WORK/status-fw-off.out" 2>&1
+code=$?
+set -e
+grep WARNING "$WORK/status-fw-off.out" || true
+[ "$code" = 2 ] || fail "kubeify status exited $code with the firewall reverted (want 2)"
+grep -q "does not manage the host firewall" "$WORK/status-fw-off.out" || fail "kubeify status does not say the firewall is not managed"
+# --yes without SSH proof: no SSH_CONNECTION, and an `sshd` that cannot
+# report its configuration (the listening socket alone proves nothing).
+on "mkdir -p $R/nosshd && printf '#!/bin/sh\nexit 1\n' > $R/nosshd/sshd && chmod +x $R/nosshd/sshd"
+on "env -u SSH_CONNECTION PATH=$R/nosshd:\$PATH $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-unconfirmed.out" || fail "the unconfirmed re-run failed"
+grep -q "Kubeify would apply this rule set" "$WORK/install-unconfirmed.out" || fail "the re-run did not re-offer the firewall"
+grep -q "NOT confirmed" "$WORK/install-unconfirmed.out" || fail "the re-run confirmed without SSH proof"
+on "cat /etc/kubeify/install.json" | py "print('firewall', d.get('firewall'), 'firewall_pending', d.get('firewall_pending')); sys.exit(0 if d.get('firewall') and d.get('firewall_pending') else 1)" \
+  || fail "install.json does not record the unconfirmed firewall"
+on "kubeify-agent firewall status --json" | py "print('pending', d['pending'], 'deadline', d['pending_deadline']); sys.exit(0 if d['managed'] and d['pending'] and d['pending_deadline'] else 1)" \
+  || fail "the agent does not report the pending apply"
+set +e
+on "kubeify status" >"$WORK/status-fw-pending.out" 2>&1
+code=$?
+set -e
+[ "$code" = 2 ] || fail "kubeify status exited $code with an unconfirmed firewall (want 2)"
+grep -q "Firewall:    applied, NOT confirmed" "$WORK/status-fw-pending.out" || fail "kubeify status does not show the unconfirmed firewall"
+echo "SSH still works while the change is unconfirmed: $(on hostname)"
+say "N3: the revert timer fires (the change is not confirmed): unmanaged again, the next run re-offers it"
+fw_unmanaged() { on "kubeify-agent firewall status --json" | py "sys.exit(0 if not d['managed'] and not d['pending'] else 1)"; }
+wait_for "the revert timer to restore the host's rules" 260 fw_unmanaged
+set +e
+on "kubeify status" >"$WORK/status-fw-reverted.out" 2>&1
+code=$?
+set -e
+[ "$code" = 2 ] || fail "kubeify status exited $code after the revert (want 2)"
+grep -q "does not manage the host firewall" "$WORK/status-fw-reverted.out" || fail "kubeify status does not say the firewall was reverted"
+on "env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-reoffer.out" || fail "the re-offer run failed"
+grep -q "host firewall applied and confirmed" "$WORK/install-reoffer.out" || fail "the next run did not re-offer and confirm the firewall"
+on "cat /etc/kubeify/install.json" | py "sys.exit(0 if d.get('firewall') and not d.get('firewall_pending') else 1)" || fail "install.json still records an unconfirmed firewall"
+on "kubeify status" >"$WORK/status-fw-back.out" 2>&1 || { cat "$WORK/status-fw-back.out"; fail "kubeify status is not healthy after the firewall was confirmed"; }
+on "rm -rf $R/nosshd"
 CP_FW_BEFORE=$(fw_applied_at)
 
 api POST /join-tokens '{"server_name":"node-2"}' >"$WORK/join.json"
@@ -410,6 +461,37 @@ on "ping -c 3 -W 3 $NODE_IP" || fail "control plane -> node over the relay"
 node "kubeify-agent status | grep -e state -e endpoint"
 api GET "/servers/$NODE_ID/mesh" | py "print('API relay_in_use', d['relay_in_use'])"
 node "nft delete table inet natsim"
+
+say "N1: an unconfirmed apply on the node never outlives its revert timer"
+fw_json() { node "kubeify-agent firewall status --json" | py "$1"; }
+node "kubeify-agent firewall apply --public-tcp 80,443 --confirm-within 600 | tail -n 1"
+fw_json "print('pending', d['pending'], 'deadline', d['pending_deadline']); sys.exit(0 if d['pending'] and d['pending_deadline'] else 1)" || fail "the node reports no pending apply"
+# The timer is lost inside the window (a reboot drops transient units):
+# the boot-time `network up` (agent not running yet) re-arms it.
+node_script <<'EOF'
+systemctl stop kubeify-agent
+systemctl stop kubeify-firewall-revert.timer
+systemctl is-active kubeify-firewall-revert.timer || true
+EOF
+node "kubeify-agent network up" | tee "$WORK/node-network-up.out"
+grep -q "re-armed the revert timer" "$WORK/node-network-up.out" || fail "network up did not re-arm the lost timer"
+node "systemctl is-active kubeify-firewall-revert.timer" || fail "no revert timer after network up"
+fw_json "sys.exit(0 if d['pending'] else 1)" || fail "the apply is no longer pending"
+# Past its deadline with the timer gone: the starting agent reverts it to
+# the confirmed policy.
+node_script <<'EOF'
+systemctl stop kubeify-firewall-revert.timer
+sed -i 's/"pending_deadline": [0-9]*/"pending_deadline": 1000/' /var/lib/kubeify-agent/firewall.json
+grep pending /var/lib/kubeify-agent/firewall.json
+systemctl start kubeify-agent
+EOF
+not_pending() { fw_json "sys.exit(0 if not d['pending'] and d['managed'] and not d['drift'] else 1)"; }
+wait_for "the starting agent to revert the overdue apply" 60 not_pending
+node_script <<'EOF' || fail "the agent did not log the revert"
+journalctl -u kubeify-agent --no-pager -n 80 | grep -i -e 'outlived its revert timer' -e 'settled an unconfirmed'
+EOF
+node "ping -c 2 -W 2 10.213.128.1" || fail "tunnel broken after the revert"
+echo "the overdue apply was reverted to the confirmed policy"
 
 say "uninstall the node: its firewall is restored"
 node "kubeify uninstall --yes" | tee "$WORK/node-uninstall.out" | tail -n 8

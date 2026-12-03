@@ -96,17 +96,110 @@ pub fn loosened(org: RuntimePolicy, project: ProjectRuntimePolicy) -> Vec<&'stat
     out
 }
 
+/// Rule names, in the order of [`RuntimePolicy`]'s fields.
+pub const RULES: [&str; 6] = [
+    "block_privileged",
+    "block_host_network",
+    "block_host_path_mounts",
+    "block_docker_socket_mounts",
+    "block_root_user",
+    "require_pinned_digest",
+];
+
+fn rule_values(
+    org: RuntimePolicy,
+    p: &mut ProjectRuntimePolicy,
+) -> [(&'static str, bool, &mut Option<bool>); 6] {
+    [
+        (RULES[0], org.block_privileged, &mut p.block_privileged),
+        (RULES[1], org.block_host_network, &mut p.block_host_network),
+        (
+            RULES[2],
+            org.block_host_path_mounts,
+            &mut p.block_host_path_mounts,
+        ),
+        (
+            RULES[3],
+            org.block_docker_socket_mounts,
+            &mut p.block_docker_socket_mounts,
+        ),
+        (RULES[4], org.block_root_user, &mut p.block_root_user),
+        (
+            RULES[5],
+            org.require_pinned_digest,
+            &mut p.require_pinned_digest,
+        ),
+    ]
+}
+
+/// The overrides as stored: an override that turns a rule off where the
+/// org has it off too says nothing and is dropped (it would otherwise
+/// silently loosen the rule when the org turns it on later). Stricter
+/// overrides (on) are kept: they never loosen anything.
+#[must_use]
+pub fn normalize(org: RuntimePolicy, mut p: ProjectRuntimePolicy) -> ProjectRuntimePolicy {
+    for (_, org_on, over) in rule_values(org, &mut p) {
+        if !org_on && *over == Some(false) {
+            *over = None;
+        }
+    }
+    p
+}
+
+/// Whether `rule`'s loosening was approved at the org level.
+#[must_use]
+pub fn approved(approvals: &serde_json::Value, rule: &str) -> bool {
+    approvals
+        .get(rule)
+        .is_some_and(serde_json::Value::is_object)
+}
+
+/// The overrides in force: a loosening (off where the org has the rule on)
+/// applies only with a recorded org-level approval; otherwise the org's
+/// toggle wins (e.g. the org turned the rule on after the override was
+/// saved).
+#[must_use]
+pub fn in_force(
+    org: RuntimePolicy,
+    mut p: ProjectRuntimePolicy,
+    approvals: &serde_json::Value,
+) -> ProjectRuntimePolicy {
+    for (rule, org_on, over) in rule_values(org, &mut p) {
+        if org_on && *over == Some(false) && !approved(approvals, rule) {
+            *over = None;
+        }
+    }
+    p
+}
+
+/// Loosening overrides that do not apply (no org-level approval).
+#[must_use]
+pub fn unapproved(
+    org: RuntimePolicy,
+    p: ProjectRuntimePolicy,
+    approvals: &serde_json::Value,
+) -> Vec<&'static str> {
+    loosened(org, p)
+        .into_iter()
+        .filter(|r| !approved(approvals, r))
+        .collect()
+}
+
 /// The effective policy for workloads in an environment (org toggles with
-/// the project's overrides; environments have no policy of their own).
+/// the project's overrides in force; environments have no policy of their
+/// own).
 pub async fn effective(
     pool: &PgPool,
     org: OrgId,
     project: ProjectId,
     _environment: EnvironmentId,
 ) -> Result<RuntimePolicy, DbError> {
-    let o = dc::org_runtime_policy(pool, org).await?;
-    let p = dc::project_runtime_policy(pool, project).await?;
-    Ok(resolve(org_policy(o), p))
+    let o = org_policy(dc::org_runtime_policy(pool, org).await?);
+    let Some(p) = dc::project_runtime_policy(pool, project).await? else {
+        return Ok(o);
+    };
+    let approvals = dc::project_loosening_approvals(pool, project).await?;
+    Ok(resolve(o, Some(in_force(o, p, &approvals))))
 }
 
 /// The policy for a resource kind: one-click databases run curated images
@@ -266,6 +359,44 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn org_tightening_wins_over_unapproved_loosening() {
+        let org_off = RuntimePolicy {
+            block_root_user: false,
+            ..RuntimePolicy::default()
+        };
+        // Saved while the org had the rule off: says nothing, not stored.
+        let saved = normalize(
+            org_off,
+            ProjectRuntimePolicy {
+                block_root_user: Some(false),
+                require_pinned_digest: Some(true),
+                ..ProjectRuntimePolicy::default()
+            },
+        );
+        assert_eq!(saved.block_root_user, None);
+        assert_eq!(saved.require_pinned_digest, Some(true));
+        // The org tightens: the org's toggle applies.
+        let org_on = RuntimePolicy {
+            block_root_user: true,
+            ..RuntimePolicy::default()
+        };
+        let none = serde_json::json!({});
+        assert!(resolve(org_on, Some(in_force(org_on, saved, &none))).block_root_user);
+        // An old row that still holds the loosening, without an approval:
+        // ignored (and reported).
+        let legacy = ProjectRuntimePolicy {
+            block_root_user: Some(false),
+            ..ProjectRuntimePolicy::default()
+        };
+        assert!(resolve(org_on, Some(in_force(org_on, legacy, &none))).block_root_user);
+        assert_eq!(unapproved(org_on, legacy, &none), vec!["block_root_user"]);
+        // With a recorded org-level approval it applies.
+        let ok = serde_json::json!({"block_root_user": {"by": null, "label": "admin", "at": "x"}});
+        assert!(!resolve(org_on, Some(in_force(org_on, legacy, &ok))).block_root_user);
+        assert!(unapproved(org_on, legacy, &ok).is_empty());
     }
 
     #[test]

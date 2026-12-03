@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET next_attempt_at = NULL, renew_after = LEAST(renew_after, now()),\n               updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "faf78ff32fa46b020e02e0133af17456d6ce2959826e5ea5010f3f393ff0b1b5"
+}

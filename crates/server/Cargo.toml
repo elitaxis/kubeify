@@ -34,7 +34,7 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 ring.workspace = true
-x509-parser.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 rcgen = { workspace = true, features = ["x509-parser"] }
 
 axum.workspace = true
@@ -80,6 +80,7 @@ curve25519-dalek.workspace = true
 zeroize.workspace = true
 lettre.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
+bcrypt.workspace = true
 argon2.workspace = true
 hmac.workspace = true
 sha1.workspace = true
@@ -90,6 +91,10 @@ url.workspace = true
 rand.workspace = true
 jiff.workspace = true
 regex.workspace = true
+instant-acme.workspace = true
+hickory-proto.workspace = true
+rsa.workspace = true
+http-body-util.workspace = true
 
 [features]
 default = []

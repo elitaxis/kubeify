@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id AS \"id!: ServerId\" FROM servers s\n           WHERE s.status <> 'removed'\n             AND (s.is_control_plane\n                  OR EXISTS (SELECT 1 FROM server_routing sr WHERE sr.server_id = s.id)\n                  OR EXISTS (SELECT 1 FROM resources r JOIN domains d ON d.resource_id = r.id\n                             WHERE r.server_id = s.id))\n           ORDER BY s.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: ServerId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d2b277207b48997cfb8dbc3bfa6d7b3e80198b822e9837e28fb3179b2c401ba4"
+}

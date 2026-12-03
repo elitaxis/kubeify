@@ -85,6 +85,10 @@ pub struct DeploymentView {
     pub image_digest: Option<String>,
     /// Commit built (Git sources; pinned when the build fetched it).
     pub commit: Option<String>,
+    /// The event that triggered it (GitHub push or pull request; with the
+    /// GitHub web URL, `github.com` or a GitHub Enterprise Server); absent
+    /// for manual deploys.
+    pub origin: Option<kubeify_core::deploy::DeployOrigin>,
     /// Source type (`image`, `dockerfile`, `git`, `compose`).
     pub source_type: Option<String>,
     /// Server the images were built on.
@@ -146,6 +150,7 @@ fn view(
         image: d.image.clone(),
         image_digest: d.image_digest.clone(),
         commit: d.config["commit"].as_str().map(str::to_owned),
+        origin: serde_json::from_value(d.config["origin"].clone()).ok(),
         source_type: d.config["source"]["type"].as_str().map(str::to_owned),
         // Only deploys build; redeploys and rollbacks reuse a release.
         build_server_id: (d.trigger == "deploy")
@@ -791,6 +796,85 @@ pub async fn get_deployment(
             .await?
             .contains(&d.id);
     Ok(Json(DeploymentDetail { deployment, config }))
+}
+
+/// A commit status Kubeify reports to GitHub for a deployment.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CommitStatusView {
+    /// `owner/name`.
+    pub repository: String,
+    /// Commit.
+    pub sha: String,
+    /// Status context (`kubeify/<project>/<environment>/<resource>`).
+    pub context: String,
+    /// What Kubeify reports (`pending`, `success`, `failure`, `error`).
+    pub state: String,
+    /// Its description.
+    pub description: String,
+    /// What GitHub last accepted (`null`: not reported yet).
+    pub reported_state: Option<String>,
+    /// When.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub reported_at: Option<OffsetDateTime>,
+    /// Why the last report failed.
+    pub last_error: Option<String>,
+    /// The commit on GitHub (the app's web URL).
+    pub commit_url: Option<String>,
+}
+
+/// Commit statuses of a deployment.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CommitStatusList {
+    /// Statuses (one per repository and context).
+    pub items: Vec<CommitStatusView>,
+}
+
+/// The commit statuses Kubeify reports to GitHub for a deployment and
+/// what GitHub last accepted (`resource:read`).
+#[utoipa::path(
+    get, path = "/api/v1/deployments/{deployment_id}/commit-statuses", tag = "deployments", operation_id = "listDeploymentCommitStatuses",
+    params(("deployment_id" = Uuid, Path, description = "Deployment ID")),
+    responses(
+        (status = 200, description = "Statuses (empty for deployments not from GitHub).", body = CommitStatusList),
+        (status = 404, description = "No such deployment (or no access).", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn list_commit_statuses(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(deployment_id): ApiPath<Uuid>,
+) -> Result<Json<CommitStatusList>, ApiError> {
+    let (d, _) = load_deployment(&state, &caller, deployment_id, Permission::ResourceRead).await?;
+    let mut items = Vec::new();
+    for s in kubeify_db::github::statuses_of_deployment(&state.pool, d.id).await? {
+        let web = match kubeify_db::github::get_installation(&state.pool, s.installation_ref)
+            .await?
+        {
+            Some(i) if i.org_id == d.org_id => kubeify_db::github::get_app(&state.pool, i.app_ref)
+                .await?
+                .map(|a| a.web_url),
+            _ => None,
+        };
+        items.push(CommitStatusView {
+            commit_url: web.map(|w| {
+                format!(
+                    "{}/{}/commit/{}",
+                    w.trim_end_matches('/'),
+                    s.repository,
+                    s.sha
+                )
+            }),
+            repository: s.repository,
+            sha: s.sha,
+            context: s.context,
+            state: s.desired_state,
+            description: s.desired_description,
+            reported_state: s.reported_state,
+            reported_at: s.reported_at,
+            last_error: s.last_error,
+        });
+    }
+    Ok(Json(CommitStatusList { items }))
 }
 
 /// Diff target.

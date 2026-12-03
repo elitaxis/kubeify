@@ -7,6 +7,7 @@
 //! `auth_key_set`.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -91,6 +92,15 @@ pub struct MeshSettingsView {
     /// The route `kubeify install` last reported (`public` or `mesh`;
     /// `null`: never reported).
     pub control_route: Option<String>,
+    /// `false` when the route is mesh-only but no control-plane host's
+    /// agent recently reported its mesh working (its latest report has an
+    /// error, or is older than five metrics intervals, at least five
+    /// minutes): agents may not reach the control endpoint. The route is
+    /// still reported as it is (`control_endpoint_public` stays `false`);
+    /// `control_route_problem` says why. `true` otherwise.
+    pub control_route_healthy: bool,
+    /// Why `control_route_healthy` is `false`.
+    pub control_route_problem: Option<String>,
     /// When it was reported.
     #[serde(with = "time::serde::rfc3339::option")]
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -105,13 +115,67 @@ pub struct MeshSettingsView {
     pub updated_at: OffsetDateTime,
 }
 
+/// The agent control route as the views report it.
+struct RouteState {
+    /// `MeshSettingsView.control_endpoint_public`.
+    public: bool,
+    /// What the installer reported.
+    reported: Option<kubeify_db::activity::ControlRoute>,
+    /// `MeshSettingsView.control_route_problem` (`None`: healthy).
+    problem: Option<String>,
+}
+
+/// Shortest age at which a control-plane host's mesh report no longer
+/// shows the mesh-only control route alive.
+const MIN_REPORT_STALE: Duration = Duration::from_secs(300);
+
+/// Why a mesh-only control route may be unreachable (`None`: some
+/// control-plane host's latest mesh report, no older than `stale_after`,
+/// shows its mesh working). Other routes: `None`.
+fn control_route_problem(
+    route: Option<&str>,
+    reports: &[db::ControlPlaneMeshReport],
+    now: OffsetDateTime,
+    stale_after: Duration,
+) -> Option<String> {
+    if route != Some("mesh") {
+        return None;
+    }
+    let working = |r: &&db::ControlPlaneMeshReport| {
+        crate::agents::mesh::working_address(&r.overlay_address, &r.error).is_some()
+    };
+    let age = |r: &db::ControlPlaneMeshReport| (now - r.reported_at).whole_seconds().max(0);
+    let limit = i64::try_from(stale_after.as_secs()).unwrap_or(i64::MAX);
+    if reports.iter().filter(working).any(|r| age(r) <= limit) {
+        return None;
+    }
+    Some(match (reports.iter().find(working), reports.first()) {
+        (Some(r), _) => format!(
+            "the control-plane server's last mesh report is {} s old: its agent may not reach \
+             the mesh-only control endpoint",
+            age(r)
+        ),
+        (None, Some(r)) if !r.error.trim().is_empty() => format!(
+            "the control-plane server's mesh reports an error ({}): agents may not reach the \
+             mesh-only control endpoint; re-run `kubeify install` there",
+            r.error.trim()
+        ),
+        (None, Some(_)) => "the control-plane server reports no mesh address: agents may not \
+                            reach the mesh-only control endpoint; re-run `kubeify install` there"
+            .to_owned(),
+        (None, None) => "no control-plane server has reported its mesh yet: the mesh-only \
+                         control endpoint is unverified"
+            .to_owned(),
+    })
+}
+
 /// Whether the agent control endpoint is routed publicly (see
 /// `MeshSettingsView.control_endpoint_public`): the route the installer
 /// reported, else the hub's view (refreshed from the latest reports
 /// first). Without the agent subsystem: `true` (the conservative answer).
-async fn control_endpoint_public(
-    state: &AppState,
-) -> (bool, Option<kubeify_db::activity::ControlRoute>) {
+/// A mesh-only route is also checked against the control-plane hosts'
+/// latest mesh reports (`control_route_healthy`).
+async fn control_route_state(state: &AppState) -> RouteState {
     let reported = match kubeify_db::activity::control_route(&state.pool).await {
         Ok(r) => r,
         Err(e) => {
@@ -120,7 +184,11 @@ async fn control_endpoint_public(
         }
     };
     let Some(hub) = state.agents.as_ref() else {
-        return (true, reported);
+        return RouteState {
+            public: true,
+            reported,
+            problem: None,
+        };
     };
     // Current reported state, not the cache of the last push.
     if let Err(e) = hub.mesh().refresh(&state.pool).await {
@@ -130,12 +198,37 @@ async fn control_endpoint_public(
         Some(r) => r.route == "public",
         None => hub.mesh().control_endpoints().is_empty(),
     };
-    (public, reported)
+    let route = reported.as_ref().map(|r| r.route.as_str());
+    let problem = if route == Some("mesh") {
+        match db::control_plane_mesh_reports(&state.pool).await {
+            Ok(reports) => control_route_problem(
+                route,
+                &reports,
+                OffsetDateTime::now_utc(),
+                (state.config.agent.metrics_interval * 5).max(MIN_REPORT_STALE),
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the control-plane mesh reports");
+                Some(format!("cannot read the control-plane mesh reports: {e}"))
+            }
+        }
+    } else {
+        None
+    };
+    RouteState {
+        public,
+        reported,
+        problem,
+    }
 }
 
 async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsView, ApiError> {
     // Refreshes the hub's view too.
-    let (public, route) = control_endpoint_public(state).await;
+    let RouteState {
+        public,
+        reported: route,
+        problem,
+    } = control_route_state(state).await;
     let s = db::settings(&state.pool).await?.ok_or_else(|| {
         ApiError::from(CoreError::Unavailable(
             "the mesh is not initialized yet".into(),
@@ -153,6 +246,8 @@ async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsV
         control_endpoints: hub.mesh().control_endpoints(),
         control_endpoint_public: public,
         control_route: route.as_ref().map(|r| r.route.clone()),
+        control_route_healthy: problem.is_none(),
+        control_route_problem: problem,
         control_route_reported_at: route.map(|r| r.reported_at),
         relay_endpoint: (provider == Provider::Wireguard)
             .then(|| hub.default_join_address())
@@ -473,6 +568,10 @@ pub struct ServerMeshView {
     /// there is then no mesh control endpoint at all, so "public" is the
     /// conservative answer rather than a statement that agents connect.
     pub control_endpoint_public: bool,
+    /// See `MeshSettings.control_route_healthy`.
+    pub control_route_healthy: bool,
+    /// See `MeshSettings.control_route_problem`.
+    pub control_route_problem: Option<String>,
     /// Peers with handshake age.
     pub peers: Vec<MeshPeerView>,
 }
@@ -519,6 +618,7 @@ pub async fn get_server_mesh(
         .and_then(|v| serde_json::from_value(v).ok());
     let reported_at = status.as_ref().and_then(|s| s.mesh_reported_at);
     let applied = status.as_ref().map_or(0, |s| s.applied_revision);
+    let route = control_route_state(&state).await;
     let names: HashMap<String, String> = servers_db::list_servers(&state.pool, false)
         .await?
         .into_iter()
@@ -547,7 +647,9 @@ pub async fn get_server_mesh(
             .is_some_and(|r| r.peers.iter().any(|p| p.relayed)),
         reported_at,
         report: report.clone(),
-        control_endpoint_public: control_endpoint_public(&state).await.0,
+        control_endpoint_public: route.public,
+        control_route_healthy: route.problem.is_none(),
+        control_route_problem: route.problem,
         peers: Vec::new(),
     };
     match provider.as_str() {
@@ -700,6 +802,59 @@ pub async fn get_server_firewall(
             .map(|r| r.error.clone())
             .filter(|e| !e.is_empty()),
         report,
-        control_endpoint_public: control_endpoint_public(&state).await.0,
+        control_endpoint_public: control_route_state(&state).await.public,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(
+        addr: &str,
+        error: &str,
+        age_secs: i64,
+        now: OffsetDateTime,
+    ) -> db::ControlPlaneMeshReport {
+        db::ControlPlaneMeshReport {
+            server_id: ServerId::from_uuid(Uuid::nil()),
+            overlay_address: addr.into(),
+            error: error.into(),
+            reported_at: now - time::Duration::seconds(age_secs),
+        }
+    }
+
+    /// GLM R4: a mesh-only control route is reported as it is, but flagged
+    /// unhealthy when the control-plane host's latest mesh report has an
+    /// error, no address, or is stale.
+    #[test]
+    fn a_mesh_route_without_a_live_mesh_report_is_unhealthy() {
+        let now = OffsetDateTime::now_utc();
+        let stale = Duration::from_secs(300);
+        let ok = report("10.213.128.1/17", "", 30, now);
+        assert_eq!(
+            control_route_problem(Some("mesh"), std::slice::from_ref(&ok), now, stale),
+            None
+        );
+        // Other routes are not checked.
+        for route in [None, Some("public")] {
+            assert_eq!(control_route_problem(route, &[], now, stale), None);
+        }
+        let none = control_route_problem(Some("mesh"), &[], now, stale).unwrap();
+        assert!(none.contains("no control-plane server"), "{none}");
+        let err = report("10.213.128.1/17", "Cannot find device", 5, now);
+        let p =
+            control_route_problem(Some("mesh"), std::slice::from_ref(&err), now, stale).unwrap();
+        assert!(p.contains("Cannot find device"), "{p}");
+        let old = report("10.213.128.1/17", "", 900, now);
+        let p = control_route_problem(Some("mesh"), &[old], now, stale).unwrap();
+        assert!(p.contains("900 s old"), "{p}");
+        let p = control_route_problem(Some("mesh"), &[report("", "", 5, now)], now, stale).unwrap();
+        assert!(p.contains("no mesh address"), "{p}");
+        // One working, fresh control-plane host is enough.
+        assert_eq!(
+            control_route_problem(Some("mesh"), &[err, ok], now, stale),
+            None
+        );
+    }
 }

@@ -122,6 +122,8 @@ export async function start() {
     KUBEIFY_TELEMETRY_METRICS: "false",
     // The installer defaults to the built-in WireGuard mesh; recorded on first start.
     KUBEIFY_AGENT_MESH_PROVIDER: "wireguard",
+    // Never a real CA from tests: orders fail fast against a closed local port.
+    KUBEIFY_CERTS_ACME_DIRECTORY_URL: "https://127.0.0.1:9/directory",
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })
   child.unref()

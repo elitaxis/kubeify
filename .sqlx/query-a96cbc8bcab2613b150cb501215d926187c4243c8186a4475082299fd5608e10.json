@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_pending_deploys WHERE state = 'done' AND updated_at < now() - interval '90 days'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a96cbc8bcab2613b150cb501215d926187c4243c8186a4475082299fd5608e10"
+}

@@ -149,6 +149,10 @@ pub struct GithubInstallationView {
     pub suspended: bool,
     /// Last repository listing.
     pub repositories_synced_at: Option<String>,
+    /// Repositories it can access (from the last listing and webhooks).
+    pub repository_count: i64,
+    /// The account on GitHub (the app's web URL).
+    pub account_url: Option<String>,
 }
 
 impl From<Installation> for GithubInstallationView {
@@ -162,6 +166,8 @@ impl From<Installation> for GithubInstallationView {
             repository_selection: i.repository_selection,
             suspended: i.suspended,
             repositories_synced_at: i.repositories_synced_at.map(rfc3339),
+            repository_count: 0,
+            account_url: None,
         }
     }
 }
@@ -723,9 +729,10 @@ pub async fn rotate_credentials(
 }
 
 /// Removes an app registration (`provider:manage`; type the app's slug,
-/// or its name while pending). Its installations, deliveries, previews
-/// and statuses go with it; resources built from its repositories stop
-/// deploying. Uninstall or delete the app on GitHub separately.
+/// or its name while pending). Its active pull request previews are torn
+/// down first; its installations, deliveries, previews and statuses go
+/// with it; resources built from its repositories stop deploying.
+/// Uninstall or delete the app on GitHub separately.
 #[utoipa::path(
     delete, path = "/api/v1/github/apps/{app_id}", tag = "github", operation_id = "deleteGithubApp",
     params(("app_id" = Uuid, Path, description = "Kubeify GitHub App ID")),
@@ -746,9 +753,19 @@ pub async fn delete_app(
     caller.authorize(Permission::ProviderManage, &org_target(a.org_id))?;
     check_confirm(&req.confirm, a.slug.as_deref().unwrap_or(&a.name))?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Its pull request previews go first (their rows go with the app).
+    let previews = gdb::active_previews_of_app(m.conn(), a.id, None).await?;
+    let removed = crate::github::preview::close_previews(
+        &state,
+        m.conn(),
+        &previews,
+        "the GitHub App was removed from Kubeify",
+    )
+    .await?;
     gdb::delete_app(m.conn(), a.id).await?;
     m.commit(
-        AuditEntry::new("github_app.delete", app_audit(&a)).metadata(json!({"app_id": a.app_id})),
+        AuditEntry::new("github_app.delete", app_audit(&a))
+            .metadata(json!({"app_id": a.app_id, "previews_removed": removed})),
     )
     .await?;
     client::forget_app(a.id);
@@ -773,13 +790,41 @@ pub async fn list_installations(
 ) -> Result<Json<GithubInstallationList>, ApiError> {
     let org = load_org(&state, &caller, OrgId::from_uuid(org_id)).await?;
     caller.authorize(Permission::OrgRead, &org_target(org.id))?;
-    Ok(Json(GithubInstallationList {
-        items: gdb::list_installations(&state.pool, org.id, None)
+    Ok(Json(installation_list(&state, org.id, None).await?))
+}
+
+/// An org's installations (of one app) with repository counts and links.
+async fn installation_list(
+    state: &AppState,
+    org: OrgId,
+    app: Option<Uuid>,
+) -> Result<GithubInstallationList, ApiError> {
+    let counts: std::collections::HashMap<Uuid, i64> = gdb::repository_counts(&state.pool, org)
+        .await?
+        .into_iter()
+        .collect();
+    let webs: std::collections::HashMap<Uuid, String> = gdb::list_apps(&state.pool, org)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a.web_url))
+        .collect();
+    Ok(GithubInstallationList {
+        items: gdb::list_installations(&state.pool, org, app)
             .await?
             .into_iter()
-            .map(Into::into)
+            .map(|i| {
+                let id = i.id;
+                let account_url = webs
+                    .get(&i.app_ref)
+                    .map(|w| format!("{}/{}", w.trim_end_matches('/'), i.account_login));
+                GithubInstallationView {
+                    repository_count: counts.get(&id).copied().unwrap_or(0),
+                    account_url,
+                    ..i.into()
+                }
+            })
             .collect(),
-    }))
+    })
 }
 
 /// Fetches the app's installations from GitHub and refreshes their
@@ -840,13 +885,7 @@ pub async fn sync_installations(
             tracing::debug!(installation = %inst.id, error = ?e.to_problem().detail, "repository listing failed");
         }
     }
-    Ok(Json(GithubInstallationList {
-        items: gdb::list_installations(&state.pool, a.org_id, Some(a.id))
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    }))
+    Ok(Json(installation_list(&state, a.org_id, Some(a.id)).await?))
 }
 
 /// Lists the repositories an installation can access (members).
@@ -1182,14 +1221,14 @@ pub async fn get_preview_settings(
 }
 
 /// Sets an environment's pull request preview settings
-/// (`environment:update`; `env:read_secret` to include secrets).
+/// (`settings:manage`; `env:read_secret` to include secrets).
 #[utoipa::path(
     put, path = "/api/v1/environments/{environment_id}/github/preview-settings", tag = "github", operation_id = "setPreviewSettings",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
     request_body = PreviewSettingsView,
     responses(
         (status = 200, description = "Stored.", body = PreviewSettingsView),
-        (status = 403, description = "Missing environment:update (or env:read_secret).", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing settings:manage (or env:read_secret).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "The environment is itself a preview.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -1208,7 +1247,9 @@ pub async fn set_preview_settings(
     )
     .await?;
     let target = environment_target(&env);
-    caller.authorize(Permission::EnvironmentUpdate, &target)?;
+    // Previews run pull request code (forks too) with copies of the
+    // environment: a settings change, not an environment edit.
+    caller.authorize(Permission::SettingsManage, &target)?;
     if req.include_secrets {
         caller.authorize(Permission::EnvReadSecret, &target)?;
     }
@@ -1294,6 +1335,9 @@ pub struct PreviewView {
     pub note: String,
     /// Preview domain URL (arrives with preview domains).
     pub url: Option<String>,
+    /// The pull request on GitHub (`github.com` or the GitHub Enterprise
+    /// Server the app belongs to).
+    pub pull_request_url: Option<String>,
     /// Last event.
     pub last_event_at: String,
     /// Created.
@@ -1329,11 +1373,33 @@ pub async fn list_previews(
     )
     .await?;
     caller.authorize(Permission::ProjectRead, &environment_target(&env))?;
+    let mut webs: std::collections::HashMap<Uuid, Option<String>> =
+        std::collections::HashMap::new();
+    let previews = gdb::list_previews(&state.pool, env.id).await?;
+    for p in &previews {
+        if webs.contains_key(&p.installation_ref) {
+            continue;
+        }
+        let web = match gdb::get_installation(&state.pool, p.installation_ref).await? {
+            Some(i) => gdb::get_app(&state.pool, i.app_ref)
+                .await?
+                .map(|a| a.web_url),
+            None => None,
+        };
+        webs.insert(p.installation_ref, web);
+    }
     Ok(Json(PreviewList {
-        items: gdb::list_previews(&state.pool, env.id)
-            .await?
+        items: previews
             .into_iter()
             .map(|p| PreviewView {
+                pull_request_url: webs.get(&p.installation_ref).cloned().flatten().map(|w| {
+                    format!(
+                        "{}/{}/pull/{}",
+                        w.trim_end_matches('/'),
+                        p.repository,
+                        p.pull_request
+                    )
+                }),
                 id: p.id,
                 environment_id: p.environment_id.map(|e| e.as_uuid()),
                 repository: p.repository,

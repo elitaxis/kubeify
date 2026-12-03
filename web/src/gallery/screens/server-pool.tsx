@@ -180,6 +180,8 @@ const mesh = (now: number): ServerMesh => ({
   reported_at: iso(now, 40_000),
   report: null,
   control_endpoint_public: false,
+  control_route_healthy: true,
+  control_route_problem: null,
   peers: [
     { server_id: "0193b3f2-0001-7000-8000-000000000001", name: "ams-1", public_key: "a", endpoint: "203.0.113.11:51820", last_handshake: iso(now, 42_000), handshake_age_secs: 42, relayed: false, allowed_ips: ["10.210.0.1/32"], rx_bytes: 1, tx_bytes: 1 },
     { server_id: "0193b3f2-0002-7000-8000-000000000002", name: "ams-2", public_key: "b", endpoint: "203.0.113.12:51820", last_handshake: iso(now, 97_000), handshake_age_secs: 97, relayed: false, allowed_ips: ["10.210.0.2/32"], rx_bytes: 1, tx_bytes: 1 },

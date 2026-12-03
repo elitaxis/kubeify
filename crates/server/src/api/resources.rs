@@ -716,10 +716,8 @@ pub(crate) async fn check_image_host(
     if managed.as_deref() == Some(r.registry()) {
         return Ok(());
     }
-    let (host, port) = match r.registry().rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
-        _ => (r.registry().to_owned(), 443),
-    };
+    // Bracket-aware: `[::1]:5000` is the IPv6 loopback on port 5000.
+    let (host, port) = kubeify_core::validate::net::split_registry_host(r.registry());
     crate::deploy::git::check_host_literal(state, field, &host, port).await
 }
 

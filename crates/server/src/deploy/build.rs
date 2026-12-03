@@ -845,8 +845,16 @@ fn registry_host(host: &str) -> String {
     }
 }
 
+/// Whether registry credentials for `server` may be sent when pulling
+/// `image` (only to the registry they are for).
+#[must_use]
+pub fn credentials_apply(server: &str, image: &str) -> bool {
+    ImageRef::parse(image).is_ok_and(|r| registry_host(server) == registry_host(r.registry()))
+}
+
 /// The resource's own registry credentials when they are for `image`'s
-/// registry (a compose stack's other images never receive them).
+/// registry (a compose stack's other images, and a single image moved to
+/// another registry, never receive them).
 pub async fn own_auth_for(
     state: &AppState,
     resource: &Resource,
@@ -855,9 +863,9 @@ pub async fn own_auth_for(
     let Some(ct) = &resource.registry_auth else {
         return Ok(None);
     };
-    let Ok(r) = ImageRef::parse(image) else {
+    if ImageRef::parse(image).is_err() {
         return Ok(None);
-    };
+    }
     let plain = state
         .keyring
         .decrypt(
@@ -868,7 +876,7 @@ pub async fn own_auth_for(
         .map_err(CoreError::from)?;
     let auth: snapshot::RegistryAuth =
         serde_json::from_slice(plain.expose()).map_err(CoreError::internal)?;
-    if registry_host(&auth.server) != registry_host(r.registry()) {
+    if !credentials_apply(&auth.server, image) {
         return Ok(None);
     }
     Ok(Some(pb::RegistryAuth {
@@ -1340,4 +1348,39 @@ pub fn repository_of(spec: &ResourceSpec) -> Option<(String, String)> {
 #[must_use]
 pub fn is_github(spec: &ResourceSpec) -> bool {
     spec.source.as_ref().and_then(Source::github).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_registry_credentials_go_only_to_their_registry() {
+        assert!(credentials_apply("ghcr.io", "ghcr.io/acme/web:1"));
+        assert!(credentials_apply(
+            "GHCR.io",
+            "ghcr.io/acme/web@sha256:{}"
+                .replace("{}", &"a".repeat(64))
+                .as_str()
+        ));
+        assert!(credentials_apply("index.docker.io", "nginx:1"));
+        assert!(credentials_apply("docker.io", "acme/web:1"));
+        assert!(credentials_apply(
+            "registry.lan:5000",
+            "registry.lan:5000/x:1"
+        ));
+        // A single image switched to another registry, a lookalike host or
+        // another port never receives them.
+        assert!(!credentials_apply("ghcr.io", "evil.example/acme/web:1"));
+        assert!(!credentials_apply(
+            "ghcr.io",
+            "ghcr.io.evil.example/acme/web:1"
+        ));
+        assert!(!credentials_apply(
+            "registry.lan:5000",
+            "registry.lan:5001/x:1"
+        ));
+        assert!(!credentials_apply("ghcr.io", "nginx:1"));
+        assert!(!credentials_apply("ghcr.io", "not a reference"));
+    }
 }

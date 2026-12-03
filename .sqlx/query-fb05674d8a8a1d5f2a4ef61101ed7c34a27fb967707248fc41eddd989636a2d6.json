@@ -1,0 +1,364 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", source, name, domains, auto, challenge,\n                  dns_provider_id, key_type, chain_pem, key_ciphertext, sans, issuer, serial,\n                  fingerprint_sha256, not_before, not_after, issue_state, issue_started_at,\n                  last_error, last_error_at, failures, next_attempt_at, renew_after,\n                  acme_account_id, acme_order_url, created_by AS \"created_by: UserId\",\n                  created_at, updated_at\n           FROM certificates WHERE org_id IS NULL OR org_id IS NOT DISTINCT FROM $1\n           ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "domains",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "domains"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "auto",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "auto"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "challenge",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "challenge"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "dns_provider_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "dns_provider_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "key_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "key_type"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "chain_pem",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "chain_pem"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "key_ciphertext",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "key_ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "sans",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "sans"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "issuer",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "issuer"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "serial",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "serial"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "fingerprint_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "fingerprint_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "not_before",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "not_before"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "not_after",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "not_after"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "issue_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "issue_state"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "issue_started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "issue_started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "last_error_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "last_error_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "next_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "next_attempt_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "renew_after",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "renew_after"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "acme_account_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "acme_account_id"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "acme_order_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "acme_order_url"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "certificates",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "fb05674d8a8a1d5f2a4ef61101ed7c34a27fb967707248fc41eddd989636a2d6"
+}

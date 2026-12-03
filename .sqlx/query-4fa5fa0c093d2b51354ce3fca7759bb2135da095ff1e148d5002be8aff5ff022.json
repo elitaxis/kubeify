@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates\n           SET chain_pem = $2, key_ciphertext = $3, sans = $4, issuer = $5, serial = $6,\n               fingerprint_sha256 = $7, not_before = $8, not_after = $9, renew_after = $10,\n               acme_account_id = COALESCE($11, acme_account_id),\n               acme_order_url = COALESCE($12, acme_order_url),\n               issue_state = 'idle', issue_started_at = NULL, last_error = NULL,\n               last_error_at = NULL, failures = 0, next_attempt_at = NULL, updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "TextArray",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4fa5fa0c093d2b51354ce3fca7759bb2135da095ff1e148d5002be8aff5ff022"
+}

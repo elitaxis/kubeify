@@ -206,3 +206,119 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (last writer's) current access or the deploy initiator's; GitHub-triggered
   deploys have no human initiator and use the author's alone. Built-ins
   (`${{ api.KUBEIFY_HOSTNAME }}`) need no access.
+- **2026-12-03, spec §6 / D8 / D9 (Phase 5 routing): who owns 80 and 443.**
+  Every server's `kubeify-edge` serves domains on 80 and 443. On a
+  control-plane host the installer's Traefik already owns 443 (join, relay,
+  bootstrap-time control, the GitHub webhook route) and must keep it, so
+  there the edge takes 80 only and the installer's Traefik passes every
+  other SNI name through to the edge (lowest-priority TCP router, PROXY v2 so
+  allowlists and rate limits see real clients); the agent writes that
+  router, the panel domain's routers and the bootstrap gate into the
+  installer's dynamic directory. App domains therefore terminate TLS in the
+  edge everywhere; only the panel domain terminates in the installer's
+  Traefik. Requests without SNI (IP addresses) stay with the installer's
+  routers.
+- **2026-12-03, spec §6 (Phase 5): the edge-recreate blip.** Resolves the
+  2026-12-02 note for everything but raw ports: domains, redirects,
+  middlewares, certificates and backends are dynamic configuration (staged,
+  renamed, confirmed) and never restart Traefik — measured: adding domains
+  and rolling deploys through a domain under probe loops, zero failed
+  requests, same container. Changing the *set of raw published ports* (or
+  `web`/`websecure` appearing the first time) still needs a new container:
+  Traefik has no runtime entrypoints and Docker cannot bind one host port
+  to two containers. The replacement is now prepared first (configuration,
+  certificates, networks) and swapped in, so the interruption is the old
+  container's stop plus the new one's start — about a second on that
+  server, for HTTP domains too (measured 0.7–1 s). Port changes of one
+  rollout are applied in one replacement. Accepted; a host-network edge
+  with `SO_REUSEPORT` handover could remove it but would address replicas
+  by IP (which changes on restart) — not worth it now.
+- **2026-12-03, spec §6 (Phase 5): sslip.io-style fallback off by
+  default.** Generated names use the org's or instance's wildcard base. An
+  instance admin may enable `<label>.<ip-dashed>.sslip.io` names when there
+  is no base: they need no DNS setup, but a third-party DNS service sees
+  every lookup and the names are guessable from the IP, and certificates for
+  them often fail (shared rate limits), so they are also served over plain
+  HTTP (no HTTPS redirect).
+- **2026-12-03, D8 (Phase 5): "disable the bootstrap port" closes it for
+  the dashboard, not the socket.** The bootstrap entrypoint also carries the
+  agents' join endpoint (installs with `--join-port 0`) and the installer's
+  health check, and only the installer may change Traefik's static
+  configuration or published ports. Disabling adds a router answering 403
+  for everything but `/api/v1/ready`; it requires a passing panel-domain
+  check (valid certificate delivered to every control-plane Traefik, HTTPS
+  answering with normal verification). Recovery: `kubeify-server admin
+  open-bootstrap` inside the server container.
+- **2026-12-03, spec §5 compose (Phase 5): compose `services.<name>.domains`
+  is not routed.** That Phase 3 field stays accepted (so stored specs keep
+  validating), but routing reads the Domains model only: a compose domain
+  names its service and container port there (compose files are not parsed
+  for ports). Generated domains skip compose stacks.
+- **2026-12-03, D12 (Phase 5 certificates): how the control plane does
+  ACME.** (1) *Account scope*: one ACME account per instance and directory
+  URL, chosen by instance admins (Let's Encrypt by default; staging, ZeroSSL
+  with external account binding, or any RFC 8555 directory). Rate limits
+  and terms are per account and the CA is an infrastructure choice; orgs
+  that need another CA upload their certificates. (2) *HTTP-01 responder*:
+  the control plane, not the agents. Tokens live in Postgres and any
+  `kubeify-server` instance answers `/.well-known/acme-challenge/{token}`
+  (multi-instance safe, no agent listens on a port); each Traefik routes the
+  path there — over the stack network on control-plane hosts, over the mesh
+  from other servers. (3) *Delivery*: per server and Traefik the full set
+  as one sealed agent command with a growing revision (convergence: lagging
+  online servers get the set, confirmed sets are re-sent every 12 h).
+  (4) *Which certificate serves a name*: uploaded first, then exact name
+  over wildcard, then longest validity; org certificates never serve
+  another org, instance-owned ones serve all. (5) *Expiry alerts*: at 21/7/3/1
+  days for uploaded certificates; for ACME certificates only once renewal is
+  overdue (a 90-day certificate renewing 30 days ahead never alerts; a
+  short-lived one renewed at half its lifetime does not alert on issue).
+  (6) *Deleting* a certificate does not revoke it at the CA (the key never
+  left Kubeify); unused automatic certificates are not renewed and are
+  removed. (7) *DNS-01 providers*: Cloudflare, Route 53 and RFC 2136 (TSIG)
+  built in, per org or instance; an org's RFC 2136 server may not point at
+  the host, link-local/metadata addresses, the mesh or the internal network.
+- **2026-12-03, D8 (Phase 5 certificates): the panel domain's
+  certificate.** Issued like any routed name (instance-owned, HTTP-01; the
+  CA reaches the responder through the control-plane host's `kubeify-edge`
+  on port 80) and delivered into the installer's Traefik
+  (`<config>/certs/managed/`, `dynamic/kubeify-certs.yml`) on every
+  control-plane host. It replaces the self-signed certificate **for the
+  panel host name only**; the bootstrap port keeps the installer's
+  self-signed certificate (it is reached by IP, which public CAs do not
+  issue for). The panel switches to 443 / the bootstrap port can be closed
+  once the certificate is valid and delivered (see the routing note above).
+- **2026-12-05, Phase 4 review (deploy controls, GitHub): where the review
+  left a choice.**
+  (1) *Approved requests and the running release*: a request is approved
+  against the release that ran when it was made. If another release runs
+  at dispatch (a different configuration or image; a redeploy of the same
+  snapshot is no change), the request becomes `stale` and has to be
+  requested again; an emergency rollback supersedes the resource's
+  pending and approved requests.
+  (2) *Project policy overrides*: an override that turns a rule off where
+  the org has it off too is not stored (it said nothing and would silently
+  loosen the rule once the org turns it on). Stricter overrides are kept.
+  A loosening applies only with a recorded org-level approval (who saved
+  it with `settings:manage` at the org, and when); without one the org's
+  toggle wins and the project view lists it as `unapproved`.
+  (3) *References in previews*: inside a pull request preview environment
+  `${{ RESOURCE.NAME }}` references between its own resources resolve —
+  their values were copied under the preview's secret policy, so a fork's
+  preview resolves them to empty secrets; the copies keep no author (an
+  author's access would let a fork preview resolve the template's
+  secrets). Outside the environment nothing is reachable.
+  (4) *GitHub deploy ordering*: deploys are idempotent per delivery and
+  resource (a later push of an earlier commit deploys again); while a
+  deployment runs, one waiting event per resource and branch (or pull
+  request) is kept — the latest by receipt — and a waiting deploy that
+  gives up after 40 minutes reports `error` on its commit.
+  (5) *Webhook replays*: the signature does not cover the delivery ID, so
+  signed bodies are deduplicated for 90 days and `push`/`pull_request`
+  events GitHub dates older than that are refused.
+  (6) *Preview settings* need `settings:manage` (they run pull request
+  code with copies of the environment), like the other deploy controls.
+  (7) *Registry hosts*: `fd00::/8` other than the AWS metadata prefix is a
+  private (ULA) range like `10.0.0.0/8` — allowed unless it is one of
+  Kubeify's own networks; Google Cloud's `fd20:ce::/48` metadata range is
+  always refused.

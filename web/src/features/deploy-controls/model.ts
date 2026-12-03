@@ -183,6 +183,11 @@ export function durationLabel(seconds: number): string {
   return `${Math.round(seconds / 60)} minutes`
 }
 
-export function githubCommitUrl(repository: string, commit: string, webUrl = "https://github.com"): string {
-  return `${webUrl}/${repository}/commit/${commit}`
+export function githubCommitUrl(repository: string, commit: string, webUrl?: string | null): string {
+  return `${githubWeb(webUrl)}/${repository}/commit/${commit}`
+}
+
+// github.com, or the GitHub Enterprise Server the event came from.
+export function githubWeb(webUrl?: string | null): string {
+  return (webUrl || "https://github.com").replace(/\/+$/, "")
 }

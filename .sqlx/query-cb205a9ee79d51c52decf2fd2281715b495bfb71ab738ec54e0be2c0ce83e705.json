@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO org_routing_settings (org_id, preview_base_domain) VALUES ($1, $2)\n           ON CONFLICT (org_id) DO UPDATE SET preview_base_domain = $2, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb205a9ee79d51c52decf2fd2281715b495bfb71ab738ec54e0be2c0ce83e705"
+}

@@ -17,7 +17,7 @@ ignore = [
     # pulled in by `openidconnect` only to verify RS256/PS256 ID-token
     # signatures with providers' public keys; Kubeify never holds an RSA
     # private key. Remove once openidconnect moves to rsa 0.10.
-    { id = "RUSTSEC-2023-0071", reason = "only RSA public-key signature verification (OIDC ID tokens) is used" },
+    { id = "RUSTSEC-2023-0071", reason = "no RSA private-key operation goes through this crate: it verifies OIDC ID token signatures and generates/re-encodes certificate keys (Phase 5); signing uses ring, TLS uses the key in Traefik" },
 ]
 
 [licenses]
