@@ -133,40 +133,50 @@ export type EnvironmentBuildSettings = S["EnvironmentBuildSettings"]
 export type QueuedJob = S["QueuedJob"]
 
 // Deployment log lines (`GET /deployments/{id}/logs` and the events stream).
-export type DeploymentLogLine = S["LogLineView"]
-export type DeploymentLogPage = S["LogPage"]
+export type DeploymentLogLine = S["DeploymentLogLine"]
+export type DeploymentLogPage = S["DeploymentLogPage"]
 
-// The OpenAPI document names two different types LogLineView/LogPage (deployments and resource logs), so the
-// resource log shapes below are written by hand from crates/server/src/api/logs.rs.
-export type LogLevel = "unknown" | "debug" | "info" | "warn" | "error"
+// Resource logs (search and live tail).
+export type LogLevel = S["ResourceLogLine"]["level"]
+export type ResourceLogLine = S["ResourceLogLine"]
+export type ResourceLogPage = S["ResourceLogPage"]
 
-export interface ResourceLogLine {
-  seq: number
-  at: string
-  container: string
-  replica: number
-  deployment_id?: string | null
-  role: string
-  stream: string
-  level: LogLevel
-  line: string
-}
+// WebSocket messages (documented components of the OpenAPI document).
+export type LogStreamMessage = S["LogStreamMessage"]
+export type DeploymentStreamMessage = S["DeploymentStreamMessage"]
+export type TerminalServerMessage = S["TerminalServerMessage"]
 
-export interface ResourceLogPage {
-  items: ResourceLogLine[]
-  next_before?: string | null
-  scanned: number
-  scan_limited: boolean
-}
+// Project activity and resource release summaries.
+export type ActivityItem = S["ActivityItem"]
+export type ActivityPage = S["ActivityPage"]
+export type ReleaseSummary = S["ReleaseSummaryView"]
 
-export type LogStreamMessage = { type: "lines"; lines: ResourceLogLine[] } | { type: "gap"; skipped: number }
-
-export type DeploymentStreamMessage =
-  | { type: "snapshot"; deployment: Deployment }
-  | { type: "logs"; lines: DeploymentLogLine[] }
-  | { type: "progress"; percent?: number | null; message?: string | null }
-
-export type TerminalServerMessage =
-  | { type: "opened"; session_id: string; recorded: boolean; idle_timeout_seconds: number; max_session_seconds: number }
-  | { type: "closed"; exit_code?: number | null; reason?: string | null }
-  | { type: "error"; message: string }
+// Phase 4: GitHub App, previews and deploy controls.
+export type GithubApp = S["GithubAppView"]
+export type GithubInstallation = S["GithubInstallationView"]
+export type GithubRepositoryView = S["GithubRepositoryView"]
+export type GithubDelivery = S["GithubDeliveryView"]
+export type GithubDeliveryList = S["GithubDeliveryList"]
+export type ManifestFlow = S["ManifestFlow"]
+export type GithubRepositorySource = S["GithubRepository"]
+export type PreviewSettings = S["PreviewSettingsView"]
+export type Preview = S["PreviewView"]
+export type DeployOrigin = S["DeployOrigin"]
+export type ProtectionView = S["ProtectionView"]
+export type AllowedSources = S["AllowedSources"]
+export type RepositoryRule = S["RepositoryRule"]
+export type FreezeSchedule = S["FreezeSchedule"]
+export type FreezeWindow = S["FreezeWindowView"]
+export type FreezeWindowList = S["FreezeWindowList"]
+export type FreezeStatus = S["FreezeStatus"]
+export type Weekday = S["Weekday"]
+export type RuntimePolicy = S["RuntimePolicy"]
+export type PolicyOverrides = S["PolicyOverrides"]
+export type ProjectPolicy = S["ProjectPolicyView"]
+export type QuotaView = S["QuotaView"]
+export type QuotaLimits = S["QuotaLimitsView"]
+export type QuotaUsage = S["Usage"]
+export type DeploymentRequest = S["DeploymentRequestView"]
+export type DeploymentRequestList = S["DeploymentRequestList"]
+export type ApprovalDecision = S["ApprovalView"]
+export type RoleSummary = S["RoleSummary"]

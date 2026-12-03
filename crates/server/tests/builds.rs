@@ -39,6 +39,8 @@ const DIND: &str = "mirror.gcr.io/library/docker:29-dind";
 const ALPINE: &str = "mirror.gcr.io/library/alpine:3.22";
 const BUSYBOX: &str = "mirror.gcr.io/library/busybox:1.37";
 const SECRET: &str = "npm-0xS3CR3T-b4c0n";
+/// `kubeify` / `kubeify-test-pw` (bcrypt) for the private registry.
+const HTPASSWD: &str = "kubeify:$2y$05$exN.u8C8nVMQVsq5CRBEIe1yDf77djOCNfOrWg./fapCdJ3K0vgki";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -353,9 +355,14 @@ async fn builds_end_to_end() {
             &format!("127.0.0.1:{dport}:2375"),
             "-v",
             &format!("{}:/etc/docker/certs.d", certs.display()),
+            // A private registry (inside the Engine) by name, plain HTTP
+            // (`--insecure-registry` below).
+            "--add-host",
+            "privreg.test:127.0.0.1",
             DIND,
             "--host=tcp://0.0.0.0:2375",
             "--host=unix:///var/run/docker.sock",
+            "--insecure-registry=privreg.test:5000",
         ],
     );
     if !ok {
@@ -785,6 +792,100 @@ async fn builds_end_to_end() {
     assert!(stack_containers.contains("web Up"), "{stack_containers}");
     assert!(stack_containers.contains("client Up"), "{stack_containers}");
     assert!(!logs_s.contains(SECRET));
+
+    // A compose service from a private registry that requires auth: the
+    // resource's credentials pin and roll it out.
+    dind.ok(&[
+        "run",
+        "-d",
+        "--name",
+        "privreg",
+        "-p",
+        "127.0.0.1:5000:5000",
+        "-e",
+        "REGISTRY_AUTH=htpasswd",
+        "-e",
+        "REGISTRY_AUTH_HTPASSWD_REALM=test",
+        "-e",
+        "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd",
+        "--entrypoint",
+        "sh",
+        kubeify_server::config::DEFAULT_REGISTRY_IMAGE,
+        "-c",
+        &format!(
+            "mkdir -p /auth && echo '{HTPASSWD}' > /auth/htpasswd && exec registry serve /etc/distribution/config.yml"
+        ),
+    ]);
+    let private = "privreg.test:5000/team/busybox:1";
+    let in_engine = |script: &str| run("docker", &["exec", &name, "sh", "-c", script]);
+    wait_for("the private registry", Duration::from_secs(60), || async {
+        in_engine(
+            "echo kubeify-test-pw | docker login privreg.test:5000 -u kubeify --password-stdin",
+        )
+        .0
+    })
+    .await;
+    let (ok, out) = in_engine(&format!(
+        "docker pull -q {BUSYBOX} && docker tag {BUSYBOX} {private} && docker push -q {private} \
+         && docker rmi {private} && docker logout privreg.test:5000"
+    ));
+    assert!(ok, "{out}");
+    let priv_stack = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env_id}/resources"),
+            json!({"name": "Private", "kind": "app", "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "compose", "inline": format!(
+                       "services:\n  app:\n    image: {private}\n    command: [\"sleep\", \"3600\"]\n")},
+                            "build": {"allow_app_server": true}}}),
+        )
+        .await,
+        201,
+    );
+    let pid = priv_stack["id"].as_str().unwrap().to_owned();
+    // Without credentials the pull is refused…
+    let dp = expect(
+        &api.post(&format!("/api/v1/resources/{pid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dp_id = dp["id"].as_str().unwrap().to_owned();
+    let dp = wait_deployment(&api, &dp_id).await;
+    assert_eq!(dp["deployment"]["state"], "failed", "{dp}");
+    let denied = logs(&api, &dp_id).await.to_lowercase();
+    assert!(
+        denied.contains("unauthorized")
+            || denied.contains("no basic auth")
+            || denied.contains("authentication required"),
+        "refused for lack of credentials: {denied}"
+    );
+    // … with them, pinning and the rollout work.
+    expect(
+        &api.put(
+            &format!("/api/v1/resources/{pid}/registry-credentials"),
+            json!({"server": "privreg.test:5000", "username": "kubeify",
+                   "password": "kubeify-test-pw"}),
+        )
+        .await,
+        200,
+    );
+    let dp = expect(
+        &api.post(&format!("/api/v1/resources/{pid}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    let dp_id = dp["id"].as_str().unwrap().to_owned();
+    let dp = wait_deployment(&api, &dp_id).await;
+    let dp_logs = logs(&api, &dp_id).await;
+    assert_eq!(dp["deployment"]["state"], "succeeded", "{dp}\n{dp_logs}");
+    assert!(!dp_logs.contains("kubeify-test-pw"), "{dp_logs}");
+    let running = dind.ok(&[
+        "ps",
+        "--filter",
+        &format!("label=kubeify.resource={pid}"),
+        "--format",
+        "{{.Label \"kubeify.component\"}} {{.Status}}",
+    ]);
+    assert!(running.contains("app Up"), "{running}");
 
     // A build context or Dockerfile that resolves outside the checkout
     // (symbolic links the repository commits) is refused: `/cache` held

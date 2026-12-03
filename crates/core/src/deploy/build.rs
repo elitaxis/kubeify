@@ -653,6 +653,10 @@ pub fn verify_host_keys(recorded: &[HostKey], presented: &[HostKey]) -> HostKeyD
     }
 }
 
+/// Shortest secret value logs are scrubbed of (shorter ones would mask
+/// ordinary output; the API warns when such a secret is saved).
+pub const MIN_SCRUB_LEN: usize = 4;
+
 /// Replaces secret values in output lines with `[redacted]`.
 ///
 /// Values shorter than four bytes are not masked (too noisy); multi-line
@@ -679,7 +683,10 @@ impl Scrubber {
                 set.insert(line.trim().to_owned());
             }
         }
-        let mut needles: Vec<String> = set.into_iter().filter(|s| s.len() >= 4).collect();
+        let mut needles: Vec<String> = set
+            .into_iter()
+            .filter(|s| s.len() >= MIN_SCRUB_LEN)
+            .collect();
         needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Self { needles }
     }

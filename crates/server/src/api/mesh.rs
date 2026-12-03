@@ -74,12 +74,27 @@ pub struct MeshSettingsView {
     pub revision: i64,
     /// Control endpoints agents use (mesh addresses of control-plane nodes).
     pub control_endpoints: Vec<String>,
-    /// The control endpoint is still public: agents reach it through the
-    /// join address on 443 because no control-plane host's agent has
-    /// reported its mesh working yet (an allocated but never-applied
+    /// The agent control endpoint (`control.kubeify.internal`) is routed
+    /// on the public entrypoints (the join address and the bootstrap
+    /// port). This is the route `kubeify install` last put in place and
+    /// reported (`control_route`): the installer keeps the public route
+    /// until it has verified, live, that the control-plane host's agent
+    /// connects through the mesh endpoint, and restores it on any failure.
+    /// When no route was ever reported (installs from before this was
+    /// recorded, dev setups) it falls back to: no control-plane host's
+    /// agent reports its mesh working (an allocated but never-applied
     /// address does not count), or there is no mesh. A bootstrap fallback
-    /// until the mesh is up (`docs/decisions.md`, D7 note).
+    /// until the mesh is up (`docs/decisions.md`, D7 note). `false` with a
+    /// mesh that is down means agents cannot reach the control endpoint
+    /// at all (the route is mesh-only); re-run `kubeify install` there.
     pub control_endpoint_public: bool,
+    /// The route `kubeify install` last reported (`public` or `mesh`;
+    /// `null`: never reported).
+    pub control_route: Option<String>,
+    /// When it was reported.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub control_route_reported_at: Option<OffsetDateTime>,
     /// Relay endpoint for nodes that cannot reach each other directly.
     pub relay_endpoint: Option<String>,
     /// Tailscale settings (Tailscale provider only).
@@ -90,16 +105,37 @@ pub struct MeshSettingsView {
     pub updated_at: OffsetDateTime,
 }
 
-/// Whether agents still reach the control plane over the public route.
-fn control_endpoint_public(hub: &AgentHub) -> bool {
-    hub.mesh().control_endpoints().is_empty()
-}
-
-async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsView, ApiError> {
+/// Whether the agent control endpoint is routed publicly (see
+/// `MeshSettingsView.control_endpoint_public`): the route the installer
+/// reported, else the hub's view (refreshed from the latest reports
+/// first). Without the agent subsystem: `true` (the conservative answer).
+async fn control_endpoint_public(
+    state: &AppState,
+) -> (bool, Option<kubeify_db::activity::ControlRoute>) {
+    let reported = match kubeify_db::activity::control_route(&state.pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the reported control route");
+            None
+        }
+    };
+    let Some(hub) = state.agents.as_ref() else {
+        return (true, reported);
+    };
     // Current reported state, not the cache of the last push.
     if let Err(e) = hub.mesh().refresh(&state.pool).await {
         tracing::warn!(error = %e, "cannot refresh the mesh control endpoints");
     }
+    let public = match &reported {
+        Some(r) => r.route == "public",
+        None => hub.mesh().control_endpoints().is_empty(),
+    };
+    (public, reported)
+}
+
+async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsView, ApiError> {
+    // Refreshes the hub's view too.
+    let (public, route) = control_endpoint_public(state).await;
     let s = db::settings(&state.pool).await?.ok_or_else(|| {
         ApiError::from(CoreError::Unavailable(
             "the mesh is not initialized yet".into(),
@@ -115,7 +151,9 @@ async fn settings_view(state: &AppState, hub: &AgentHub) -> Result<MeshSettingsV
         rotation_interval_secs: s.rotation_interval_secs,
         revision: s.revision,
         control_endpoints: hub.mesh().control_endpoints(),
-        control_endpoint_public: control_endpoint_public(hub),
+        control_endpoint_public: public,
+        control_route: route.as_ref().map(|r| r.route.clone()),
+        control_route_reported_at: route.map(|r| r.reported_at),
         relay_endpoint: (provider == Provider::Wireguard)
             .then(|| hub.default_join_address())
             .flatten(),
@@ -509,7 +547,7 @@ pub async fn get_server_mesh(
             .is_some_and(|r| r.peers.iter().any(|p| p.relayed)),
         reported_at,
         report: report.clone(),
-        control_endpoint_public: state.agents.as_ref().is_none_or(control_endpoint_public),
+        control_endpoint_public: control_endpoint_public(&state).await.0,
         peers: Vec::new(),
     };
     match provider.as_str() {
@@ -662,6 +700,6 @@ pub async fn get_server_firewall(
             .map(|r| r.error.clone())
             .filter(|e| !e.is_empty()),
         report,
-        control_endpoint_public: state.agents.as_ref().is_none_or(control_endpoint_public),
+        control_endpoint_public: control_endpoint_public(&state).await.0,
     }))
 }

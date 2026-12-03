@@ -23,6 +23,7 @@ pub mod build;
 pub mod compose;
 pub mod dotenv;
 pub mod naming;
+pub mod origin;
 pub mod placement;
 pub mod policy;
 pub mod ports;
@@ -30,6 +31,7 @@ pub mod spec;
 pub mod state;
 pub mod vars;
 
+pub use origin::{DeployOrigin, OriginKind};
 pub use policy::{RuntimePolicy, Violation};
 pub use spec::{ResourceKind, ResourceSpec, Source};
 pub use state::{DeploymentState, Stage, StageState, Trigger};

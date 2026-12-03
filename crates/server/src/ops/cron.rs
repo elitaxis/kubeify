@@ -380,6 +380,13 @@ impl JobHandler for CronRunHandler {
                 };
                 let spec =
                     snapshot::spec_of(&d.config).map_err(|e| JobError::permanent(e.to_string()))?;
+                // Runtime policy (spec §4): checked before every run, so a
+                // tightened policy stops scheduled runs of an older release.
+                if let Err(e) =
+                    crate::deploy::policy::enforce_resource(&state.pool, &resource, &spec).await
+                {
+                    return fail(format!("blocked by the runtime policy: {e}")).await;
+                }
                 let Some(ct) = d.secrets_ciphertext.as_ref() else {
                     return fail("the app's release has no snapshot".into()).await;
                 };

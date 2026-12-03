@@ -1,0 +1,184 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, app_ref, org_id AS \"org_id: OrgId\", delivery_id, event, action,\n                  installation_id, repository, payload, state, result, attempts, received_at,\n                  processed_at\n           FROM github_deliveries WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "app_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "app_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "delivery_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "delivery_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "event",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "event"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "action",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "result",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "received_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "received_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "processed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_deliveries",
+            "name": "processed_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "548773b8a681842129bd8f3ce17c052365de8ae48567d173093497f3ca26aa7f"
+}

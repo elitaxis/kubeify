@@ -1,9 +1,11 @@
 "use client"
 
-import { FolderOpen, LogOut, Plus, Server as ServerIcon, Settings2, UserRound } from "lucide-react"
+import { FolderOpen, GitBranch, LogOut, Plus, Server as ServerIcon, Settings2, ShieldCheck, UserRound } from "lucide-react"
 import type { Route } from "next"
 import { useMemo, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
+import { approvalsHref } from "@/features/deploy-controls/model"
+import { useActionableCount } from "@/features/deploy-controls/requests"
 import { requestAddServer } from "@/features/servers/add-intent"
 import { accountNav, instanceSettings, orgSettings, personalSettings } from "@/features/settings/nav"
 import type { Server } from "@/lib/api/types"
@@ -76,6 +78,22 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
     [projects],
   )
 
+  const deployGroup = useMemo<PaletteGroup>(
+    () => ({
+      id: "deploy-controls",
+      label: "Deploy controls",
+      order: 12,
+      commands: [
+        { kind: "link" as const, id: "approvals", label: "Approvals inbox", href: approvalsHref, icon: ShieldCheck, keywords: ["approve", "reject", "deployment requests", "protected", "waiting"] },
+        ...(permissions.can("provider:manage")
+          ? [{ kind: "link" as const, id: "github:connect", label: "Connect GitHub", href: "/settings/integrations/github" as Route, icon: GitBranch, keywords: ["github app", "integration", "push to deploy"] }]
+          : []),
+        { kind: "link" as const, id: "runtime-policy", label: "Organization runtime policy", href: "/settings/runtime-policy" as Route, icon: ShieldCheck, keywords: ["privileged", "root", "digest", "policy"] },
+      ],
+    }),
+    [permissions],
+  )
+
   const settingsGroup = useMemo<PaletteGroup>(() => {
     const groups = [orgSettings, ...(instanceAdmin ? [instanceSettings] : []), personalSettings]
     return {
@@ -118,6 +136,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   )
 
   useRegisterCommands(projectGroup)
+  useRegisterCommands(deployGroup)
   useRegisterCommands(serverGroup)
   useRegisterCommands(settingsGroup)
   useRegisterCommands(accountGroup)
@@ -131,6 +150,7 @@ export function LiveShell({ children }: { children: ReactNode }) {
   // Same key as the servers page, which polls it, so the count follows along.
   const serverList = useApi<Server[]>("/servers")
   const servers = useMemo(() => serverList.data?.filter((server) => !server.removed_at) ?? [], [serverList.data])
+  const approvals = useActionableCount()
 
   const workspace = useMemo<Workspace>(
     () => ({
@@ -145,10 +165,11 @@ export function LiveShell({ children }: { children: ReactNode }) {
         paths: [`/projects/${project.id}`],
       })),
       serverCount: servers.length > 0 ? servers.length : undefined,
+      approvals: { count: approvals, href: approvalsHref },
       account: { name: user.display_name || user.email, email: user.email, initials: initials(user.display_name, user.email) },
       onSignOut: () => void signOut(),
     }),
-    [org, orgs, selectOrg, projects, servers.length, user, signOut],
+    [org, orgs, selectOrg, projects, servers.length, approvals, user, signOut],
   )
 
   return (

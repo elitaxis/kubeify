@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_repositories WHERE installation_ref = $1 AND repository_id = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e75c1b154e1831bfff32e14417f5bc599b810938d318bd248547038d4eb0f0c9"
+}

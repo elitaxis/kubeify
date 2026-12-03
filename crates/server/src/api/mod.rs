@@ -7,6 +7,7 @@
 //! at `GET /api/v1/openapi.json`.
 
 pub mod account;
+pub mod activity;
 pub mod audit;
 pub mod auth;
 pub mod auth_admin;
@@ -15,7 +16,9 @@ pub mod common;
 pub mod containers;
 pub mod cron;
 pub mod databases;
+pub mod deploy_controls;
 pub mod deployments;
+pub mod github;
 pub mod instance;
 pub mod jobs;
 pub mod logs;
@@ -80,6 +83,7 @@ use crate::state::AppState;
         (name = "operations", description = "Operations (authenticated): container logs (search and live tail over WebSocket), terminals into containers and host shells (WebSocket), terminal session history and recordings, container lists and actions, the volume file browser, operations settings. WebSocket protocols: see `docs/api.md`."),
         (name = "databases", description = "One-click databases (authenticated): Postgres, MySQL, MariaDB, MongoDB, Redis, Valkey — generated credentials, connection strings (masked unless `env:read_secret`), public exposure (off by default). A database is a resource of kind `database`: deploy, restart, stop, logs and delete through the resource endpoints."),
         (name = "cron", description = "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."),
+        (name = "github", description = "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -88,7 +92,12 @@ use crate::state::AppState;
         ErrorCodeSchema,
         FieldErrorSchema,
         jobs::JobStreamMessage,
-        audit::ExportFormat
+        audit::ExportFormat,
+        // WebSocket message types (documented components; see `docs/api.md`).
+        deployments::DeploymentStreamMessage,
+        logs::LogStreamMessage,
+        crate::ops::terminal::ServerMessage,
+        crate::ops::terminal::ClientMessage
     )),
 )]
 struct ApiDoc;
@@ -177,6 +186,7 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             projects::delete_project
         ))
         .routes(routes!(projects::restore_project))
+        .routes(routes!(activity::project_activity))
         .routes(routes!(
             projects::list_environments,
             projects::create_environment
@@ -187,6 +197,44 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             projects::delete_environment
         ))
         .routes(routes!(projects::restore_environment))
+        // Deploy controls (Phase 4).
+        .routes(routes!(
+            deploy_controls::get_protection,
+            deploy_controls::set_protection
+        ))
+        .routes(routes!(
+            deploy_controls::get_allowed_sources,
+            deploy_controls::set_allowed_sources
+        ))
+        .routes(routes!(
+            deploy_controls::list_freeze_windows,
+            deploy_controls::create_freeze_window
+        ))
+        .routes(routes!(
+            deploy_controls::update_freeze_window,
+            deploy_controls::delete_freeze_window
+        ))
+        .routes(routes!(
+            deploy_controls::get_org_policy,
+            deploy_controls::set_org_policy
+        ))
+        .routes(routes!(
+            deploy_controls::get_project_policy,
+            deploy_controls::set_project_policy
+        ))
+        .routes(routes!(
+            deploy_controls::get_project_quota,
+            deploy_controls::set_project_quota
+        ))
+        .routes(routes!(
+            deploy_controls::get_environment_quota,
+            deploy_controls::set_environment_quota
+        ))
+        .routes(routes!(deploy_controls::list_requests))
+        .routes(routes!(deploy_controls::get_request))
+        .routes(routes!(deploy_controls::approve_request))
+        .routes(routes!(deploy_controls::reject_request))
+        .routes(routes!(deploy_controls::cancel_request))
         .routes(routes!(members::list_members, members::add_member))
         .routes(routes!(members::change_member_role, members::remove_member))
         .routes(routes!(members::list_roles, members::create_role))
@@ -362,6 +410,34 @@ fn operations_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(cron::cancel_cron_run))
 }
 
+/// GitHub App integration (Phase 4). Authenticated like
+/// [`authenticated_routes`].
+fn github_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(github::list_apps, github::import_app))
+        .routes(routes!(github::start_manifest))
+        .routes(routes!(github::complete_manifest))
+        .routes(routes!(github::get_app, github::delete_app))
+        .routes(routes!(github::rotate_credentials))
+        .routes(routes!(github::list_installations))
+        .routes(routes!(github::sync_installations))
+        .routes(routes!(github::list_repositories))
+        .routes(routes!(github::sync_repositories))
+        .routes(routes!(github::list_deliveries))
+        .routes(routes!(github::get_delivery))
+        .routes(routes!(github::redeliver))
+        .routes(routes!(
+            github::get_preview_settings,
+            github::set_preview_settings
+        ))
+        .routes(routes!(github::list_previews))
+}
+
+/// The public GitHub webhook receiver (signature-authenticated).
+fn github_webhook_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(crate::github::webhook::receive))
+}
+
 fn dev_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(jobs::get_job))
@@ -377,7 +453,11 @@ pub fn system_router() -> Router<AppState> {
 
 /// Always-on API routes (including the public session routes).
 pub fn public_router() -> Router<AppState> {
-    public_routes().merge(session_routes()).split_for_parts().0
+    public_routes()
+        .merge(session_routes())
+        .merge(github_webhook_routes())
+        .split_for_parts()
+        .0
 }
 
 /// Unauthenticated sign-in, sign-up, setup and recovery routes (the
@@ -391,6 +471,7 @@ pub fn auth_router() -> Router<AppState> {
 pub fn authenticated_router() -> Router<AppState> {
     authenticated_routes()
         .merge(operations_routes())
+        .merge(github_routes())
         .split_for_parts()
         .0
 }
@@ -410,6 +491,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge(auth_routes())
         .merge(authenticated_routes())
         .merge(operations_routes())
+        .merge(github_routes())
+        .merge(github_webhook_routes())
         .merge(dev_routes())
         .into_openapi()
 }
@@ -601,6 +684,22 @@ mod tests {
             "/api/v1/cron-runs/{run_id}",
             "/api/v1/cron-runs/{run_id}/logs",
             "/api/v1/cron-runs/{run_id}/cancel",
+            // GitHub App integration (Phase 4).
+            "/api/v1/github/webhooks/{app_id}",
+            "/api/v1/orgs/{org_id}/github/apps",
+            "/api/v1/orgs/{org_id}/github/apps/manifest",
+            "/api/v1/github/apps/manifest/complete",
+            "/api/v1/github/apps/{app_id}",
+            "/api/v1/github/apps/{app_id}/credentials",
+            "/api/v1/github/apps/{app_id}/installations/sync",
+            "/api/v1/github/apps/{app_id}/deliveries",
+            "/api/v1/orgs/{org_id}/github/installations",
+            "/api/v1/github/installations/{installation_id}/repositories",
+            "/api/v1/github/installations/{installation_id}/repositories/sync",
+            "/api/v1/github/deliveries/{delivery_id}",
+            "/api/v1/github/deliveries/{delivery_id}/redeliver",
+            "/api/v1/environments/{environment_id}/github/preview-settings",
+            "/api/v1/environments/{environment_id}/github/previews",
         ] {
             assert!(spec["paths"].get(p).is_some(), "missing {p}");
         }

@@ -883,6 +883,55 @@ async fn docker_deployments_end_to_end() {
     assert!(servers.iter().all(|s| s.contains("1.29")), "{servers:?}");
     let res = expect(&api.get(&format!("/api/v1/resources/{rid}")).await, 200);
     assert_eq!(res["current_deployment_id"], d2_id.as_str());
+    // List rows carry the release summary: the serving release and the
+    // latest (failed) deployment.
+    let rows = expect(
+        &api.get(&format!("/api/v1/environments/{env_id}/resources"))
+            .await,
+        200,
+    );
+    let row = rows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rid.as_str())
+        .unwrap();
+    assert_eq!(
+        row["release"]["current"]["deployment_id"],
+        d2_id.as_str(),
+        "{row}"
+    );
+    assert!(
+        row["release"]["current"]["deployed_at"].is_string(),
+        "{row}"
+    );
+    assert_eq!(
+        row["release"]["latest"]["deployment_id"],
+        d3_id.as_str(),
+        "{row}"
+    );
+    assert_eq!(row["release"]["latest"]["state"], "failed", "{row}");
+    // Outcomes are audited (by Kubeify) and in the project activity.
+    let pid = project["project"]["id"].as_str().unwrap();
+    let act = expect(
+        &api.get(&format!("/api/v1/projects/{pid}/activity?limit=100"))
+            .await,
+        200,
+    );
+    let items = act["items"].as_array().unwrap();
+    let failed = items
+        .iter()
+        .find(|i| {
+            i["action"] == "deployment.failed" && i["metadata"]["deployment_id"] == d3_id.as_str()
+        })
+        .unwrap_or_else(|| panic!("{act}"));
+    assert_eq!(failed["actor"]["type"], "system");
+    assert_eq!(failed["metadata"]["error_code"], "health_check_failed");
+    assert!(
+        items.iter().any(|i| i["action"] == "deployment.succeeded"
+            && i["metadata"]["deployment_id"] == d2_id.as_str()),
+        "{act}"
+    );
     assert_eq!(
         containers(&format!("kubeify.resource={rid}")).len(),
         2,

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_deliveries WHERE id IN (\n               SELECT id FROM github_deliveries WHERE received_at < now() - make_interval(days => $1)\n               UNION\n               SELECT id FROM (\n                   SELECT id, row_number() OVER (PARTITION BY app_ref ORDER BY received_at DESC) AS n\n                   FROM github_deliveries) ranked\n               WHERE n > $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "161dc17a36eed4d19318cb1e558ef8ef9fb08d99c247017ef0702aa244a7a51e"
+}

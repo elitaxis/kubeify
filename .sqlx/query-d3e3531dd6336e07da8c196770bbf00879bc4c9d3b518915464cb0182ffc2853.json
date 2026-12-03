@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_commit_statuses WHERE updated_at < now() - interval '30 days'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "d3e3531dd6336e07da8c196770bbf00879bc4c9d3b518915464cb0182ffc2853"
+}

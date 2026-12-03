@@ -1,0 +1,460 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", project_id AS \"project_id: ProjectId\",\n                  environment_id AS \"environment_id: EnvironmentId\", resource_id AS \"resource_id: ResourceId\",\n                  number, trigger, state, required_approvals, approver_role_id, origin,\n                  rollback_to AS \"rollback_to: DeploymentId\", release_id AS \"release_id: DeploymentId\",\n                  source_deployment_id AS \"source_deployment_id: DeploymentId\", image, image_digest,\n                  config, config_hash, NULL::bytea AS \"secrets_ciphertext?\", replicas,\n                  base_deployment_id AS \"base_deployment_id: DeploymentId\", diff, override_freeze,\n                  reason, idempotency_key, requested_by AS \"requested_by: UserId\", requested_label,\n                  created_at, expires_at, decided_at, decided_by AS \"decided_by: UserId\",\n                  decided_label, decision_reason, deployment_id AS \"deployment_id: DeploymentId\",\n                  superseded_by, error_code, error_message\n           FROM deployment_requests\n           WHERE org_id = $1\n             AND ($2::uuid IS NULL OR project_id = $2)\n             AND ($3::uuid IS NULL OR environment_id = $3)\n             AND ($4::uuid IS NULL OR resource_id = $4)\n             AND (cardinality($5::text[]) = 0 OR state = ANY($5))\n           ORDER BY created_at DESC, id DESC\n           LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "number",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "required_approvals",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "required_approvals"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "approver_role_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "approver_role_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "origin",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "origin"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "rollback_to: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "rollback_to"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "release_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "release_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "source_deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "source_deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "image",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "image"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "config",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "config"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "config_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "config_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "secrets_ciphertext?",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "replicas",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "replicas"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "base_deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "base_deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "diff",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "diff"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "override_freeze",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "override_freeze"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "idempotency_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "idempotency_key"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "requested_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "requested_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "requested_label"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "decided_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "decided_at"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "decided_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "decided_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "decided_label"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "decision_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "decision_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "superseded_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "superseded_by"
+          }
+        }
+      },
+      {
+        "ordinal": 35,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 36,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_requests",
+            "name": "error_message"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      null,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "65975f36ca28676c80689683f73336f8f3cc4fce8744109b34e6daa87a68583f"
+}

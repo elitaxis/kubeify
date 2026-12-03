@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_commit_statuses (id, org_id, installation_ref, repository, sha, context,\n                                               resource_id, deployment_id, desired_state,\n                                               desired_description, target_url)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n           ON CONFLICT (installation_ref, repository, sha, context) DO UPDATE\n           SET deployment_id = COALESCE(EXCLUDED.deployment_id, github_commit_statuses.deployment_id),\n               resource_id = EXCLUDED.resource_id,\n               desired_state = EXCLUDED.desired_state,\n               desired_description = EXCLUDED.desired_description,\n               target_url = COALESCE(EXCLUDED.target_url, github_commit_statuses.target_url),\n               attempts = 0, next_attempt_at = now(), updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1b45bf9db65119ef67d5baeb5f1be4c3e8045bb1ffb6637370fe2bebd7051b1d"
+}

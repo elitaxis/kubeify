@@ -1,0 +1,453 @@
+"use client"
+
+import { Check, Lock } from "lucide-react"
+import type { Route } from "next"
+import Link from "next/link"
+import { useRouter } from "next/navigation"
+import { useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { TaskDialog } from "@/components/ui/dialog"
+import { DetailList } from "@/components/ui/detail-list"
+import { EmptyState } from "@/components/ui/empty-state"
+import { FormField, Segmented, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SidePanel } from "@/components/ui/side-panel"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { ConfigDiff, countChanges } from "@/features/resources/config-diff"
+import { deploymentHref, resourceHref, shortCommit, shortDigest } from "@/features/resources/model"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import type { DeployOrigin, DeploymentRequest, DeploymentRequestList } from "@/lib/api/types"
+import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import { formatDateTime, formatRelative } from "@/lib/format"
+import { useWorkspace } from "@/lib/workspace"
+import { approvalsHref, cannotDecideText, decisionError, githubCommitUrl, requestHref, requestStatus, timeLeft } from "./model"
+import styles from "./requests.module.css"
+
+export function originLabel(origin: DeployOrigin | null | undefined): string | null {
+  if (!origin) return null
+  if (origin.kind === "pull_request") return `PR #${origin.pull_request ?? "?"} from ${origin.branch}${origin.fork ? " (fork)" : ""}`
+  if (origin.kind === "push") return `push to ${origin.branch}`
+  return null
+}
+
+function requestTitle(request: DeploymentRequest): string {
+  return request.trigger === "rollback" ? `Roll back ${request.resource_name} in ${request.environment_name}` : `Deploy ${request.resource_name} to ${request.environment_name}`
+}
+
+function requester(request: DeploymentRequest): string {
+  if (!request.requested_by) return request.requested_label.startsWith("github:") ? `${request.requested_label.slice(7)} on GitHub` : "Kubeify"
+  return request.requested_label
+}
+
+// Commit (linked to GitHub when the request came from there) or the image it would run.
+function WhatRuns({ request }: { request: DeploymentRequest }) {
+  const commit = shortCommit(request.commit)
+  if (commit && request.origin?.provider === "github") {
+    return (
+      <a className="link mono" href={githubCommitUrl(request.origin.repository, request.origin.commit)} target="_blank" rel="noreferrer">
+        {request.origin.repository}@{commit}
+        <span className="visually-hidden"> (opens GitHub)</span>
+      </a>
+    )
+  }
+  if (commit) return <span className="mono">commit {commit}</span>
+  const image = shortDigest(request.image_digest) ?? request.image
+  return image ? <span className="mono">{image}</span> : null
+}
+
+function refreshRequests(request: DeploymentRequest) {
+  return invalidate(
+    `/deployment-requests/${request.id}`,
+    (key) => key.startsWith(`/orgs/${request.org_id}/deployment-requests`),
+    `/resources/${request.resource_id}`,
+    `/projects/${request.project_id}/activity`,
+  )
+}
+
+export interface RequestCardProps {
+  request: DeploymentRequest
+  // The one card a page exists for gets the primary Approve; in lists every card stays secondary.
+  emphasis?: boolean
+  // Lists link the title to the request page.
+  linked?: boolean
+  // h2 where the card sits right under the page title, h3 inside a section.
+  level?: 2 | 3
+}
+
+// A deployment request as one framed object: what, who, the diff, and who may decide.
+export function RequestCard({ request, emphasis = false, linked = true, level = 3 }: RequestCardProps) {
+  const Heading = level === 2 ? "h2" : "h3"
+  const now = useNow(30_000)
+  const [dialog, setDialog] = useState<"reject" | "cancel" | "diff" | null>(null)
+  const [approving, setApproving] = useState(false)
+  const status = requestStatus(request)
+  const pending = request.state === "pending"
+  const changes = countChanges(request.diff)
+  const origin = originLabel(request.origin)
+  const titleId = `request-${request.id}-title`
+  const policyId = `request-${request.id}-policy`
+  const denied = pending && !request.actions.can_decide ? cannotDecideText(request.actions.cannot_decide_reason) : undefined
+  const title = requestTitle(request)
+  const approvers = request.decisions.filter((item) => item.decision === "approve").map((item) => item.user_label.split("@")[0])
+
+  const approve = async () => {
+    setApproving(true)
+    try {
+      const result = await api.post<DeploymentRequest>(`/deployment-requests/${request.id}/approve`, {})
+      notify.success(
+        result.state === "dispatched" ? "Approved — the deploy started" : result.state === "approved" ? "Approved — it starts when it can" : `Approved (${result.approvals} of ${result.required_approvals})`,
+      )
+      await refreshRequests(request)
+    } catch (caught) {
+      notify.error("Couldn’t approve", { description: decisionError(caught) })
+    } finally {
+      setApproving(false)
+    }
+  }
+
+  return (
+    <article className={styles.card} aria-labelledby={titleId} data-state={request.state}>
+      <div className={styles.text}>
+        <Heading id={titleId} className={styles.title}>
+          {linked ? <Link href={requestHref(request.id)}>{title}</Link> : title}
+        </Heading>
+        <ul className={styles.facts} aria-label="Details">
+          <li>Requested by {requester(request)}</li>
+          <li>{formatRelative(request.created_at, now || undefined)}</li>
+          {origin ? <li>{origin}</li> : null}
+          <li>
+            <WhatRuns request={request} />
+          </li>
+          <li>
+            {request.approvals} of {request.required_approvals} {request.required_approvals === 1 ? "approval" : "approvals"}
+            {approvers.length ? ` (${approvers.join(", ")})` : ""}
+          </li>
+          {pending && now ? <li>{timeLeft(request.expires_at, now)}</li> : null}
+        </ul>
+        {request.reason ? <p className={styles.reason}>“{request.reason}”</p> : null}
+        {!pending ? (
+          <div>
+            <Status tone={status.tone} label={status.label} detail={request.decided_label ? `by ${request.decided_label}` : undefined} />
+            {request.decision_reason ? <p className={styles.comment}>{request.decision_reason}</p> : null}
+            {request.blocked_message && request.state !== "dispatched" ? <p className={styles.comment}>{request.blocked_message}</p> : null}
+          </div>
+        ) : null}
+      </div>
+      {pending && (request.actions.can_decide || request.actions.can_cancel) ? (
+        <div className={styles.actions}>
+          {request.actions.can_cancel && !request.actions.can_decide ? (
+            <Button variant="ghost" onClick={() => setDialog("cancel")}>
+              Cancel request
+            </Button>
+          ) : null}
+          {request.actions.can_decide ? (
+            <>
+              <Button variant="ghost" onClick={() => setDialog("reject")}>
+                Reject
+              </Button>
+              <Button variant={emphasis ? "primary" : "secondary"} disabled={approving} aria-busy={approving || undefined} onClick={() => void approve()}>
+                <Check aria-hidden="true" />
+                Approve
+              </Button>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+      <div className={styles.foot}>
+        <span id={policyId} className={styles.policy}>
+          <Lock aria-hidden="true" />
+          {denied ?? (pending ? "Protected environment: deploys wait for approval." : `Request #${request.number}`)}
+        </span>
+        {changes > 0 ? (
+          <button type="button" className={styles.linkButton} onClick={() => setDialog("diff")}>
+            {!request.base_deployment_id ? "First release: see its configuration" : changes === 1 ? "1 configuration change" : `${changes} configuration changes`}
+          </button>
+        ) : (
+          <span>No configuration changes</span>
+        )}
+        {request.actions.can_cancel && request.actions.can_decide && pending ? (
+          <button type="button" className={styles.linkButton} onClick={() => setDialog("cancel")}>
+            Cancel request
+          </button>
+        ) : null}
+        {request.deployment_id ? (
+          <Link href={deploymentHref(request.resource_id, request.deployment_id)} className="link">
+            Open the deploy
+          </Link>
+        ) : null}
+      </div>
+      <SidePanel open={dialog === "diff"} onOpenChange={(open) => setDialog(open ? "diff" : null)} title="Configuration changes" description={title}>
+        <ConfigDiff diff={request.diff} label={`Changes in request #${request.number}`} />
+      </SidePanel>
+      <DecisionDialogs request={request} dialog={dialog === "reject" || dialog === "cancel" ? dialog : null} onClose={() => setDialog(null)} />
+    </article>
+  )
+}
+
+function DecisionDialogs({ request, dialog, onClose }: { request: DeploymentRequest; dialog: "reject" | "cancel" | null; onClose: () => void }) {
+  const [comment, setComment] = useState("")
+  const [failure, setFailure] = useState<string | null>(null)
+  const close = (open: boolean) => {
+    if (open) return
+    setFailure(null)
+    onClose()
+  }
+  const run = async (path: string, body: object, done: string) => {
+    setFailure(null)
+    try {
+      await api.post(path, body)
+    } catch (caught) {
+      setFailure(decisionError(caught))
+      return false
+    }
+    notify.success(done)
+    setComment("")
+    await refreshRequests(request)
+  }
+  return (
+    <>
+      <TaskDialog
+        open={dialog === "reject"}
+        onOpenChange={close}
+        title={`Reject request #${request.number}?`}
+        description={`${requestTitle(request)}. The requester sees your reason; nothing is deployed.`}
+        submitLabel="Reject"
+        submitDisabled={!comment.trim()}
+        onSubmit={() => run(`/deployment-requests/${request.id}/reject`, { comment: comment.trim() }, "Rejected")}
+      >
+        <FormField label="Reason" description="Required.">
+          <TextInput value={comment} onValueChange={(value: string) => setComment(value)} maxLength={1000} required autoFocus />
+        </FormField>
+        {failure ? <Notice tone="danger" title={failure} live /> : null}
+      </TaskDialog>
+      <TaskDialog
+        open={dialog === "cancel"}
+        onOpenChange={close}
+        title={`Cancel request #${request.number}?`}
+        description="It stops waiting for approval and is never deployed. You can request a new deploy any time."
+        submitLabel="Cancel request"
+        onSubmit={() => run(`/deployment-requests/${request.id}/cancel`, comment.trim() ? { reason: comment.trim() } : {}, "Request cancelled")}
+      >
+        <FormField label="Reason (optional)">
+          <TextInput value={comment} onValueChange={(value: string) => setComment(value)} maxLength={1000} />
+        </FormField>
+        {failure ? <Notice tone="danger" title={failure} live /> : null}
+      </TaskDialog>
+    </>
+  )
+}
+
+export function actionableKey(orgId: string | undefined | null): string | null {
+  return orgId ? apiKey(`/orgs/${orgId}/deployment-requests`, { state: "pending", actionable: true, limit: 200 }) : null
+}
+
+// How many requests the signed-in person can decide now (the sidebar's count).
+export function useActionableCount(): number {
+  const { org } = useWorkspace()
+  const key = actionableKey(org?.id)
+  const list = useApi<DeploymentRequestList>(key)
+  usePolling(key, 60_000)
+  return list.data?.items.length ?? 0
+}
+
+export function ApprovalsInboxScreen() {
+  const { org } = useWorkspace()
+  const router = useRouter()
+  const [view, setView] = useState<"mine" | "open" | "recent">("mine")
+  const key = org
+    ? view === "mine"
+      ? actionableKey(org.id)
+      : apiKey(`/orgs/${org.id}/deployment-requests`, view === "open" ? { state: "pending,approved", limit: 100 } : { limit: 50 })
+    : null
+  const list = useApi<DeploymentRequestList>(key)
+  usePolling(key, 20_000)
+  const items = list.data?.items ?? []
+  return (
+    <>
+      <PageHeader title="Approvals" trail={[{ label: "Projects", href: "/projects" as Route }]} description="Deploys and rollbacks into protected environments wait here for approval." />
+      <div className={styles.stack}>
+        <Segmented
+          aria-label="Show"
+          value={view}
+          onValueChange={(value) => setView(value as typeof view)}
+          options={[
+            { value: "mine", label: "Needs your decision" },
+            { value: "open", label: "All open" },
+            { value: "recent", label: "Recent" },
+          ]}
+        />
+        {list.error && !list.data ? (
+          <LoadError error={list.error} onRetry={() => list.reload()} what="approvals" />
+        ) : !list.data ? (
+          <SkeletonLines lines={6} label="Loading approvals…" />
+        ) : items.length === 0 ? (
+          <EmptyState id="approvals-empty" title={view === "mine" ? "Nothing waits for you" : "No requests"} action={{ label: "Go to Projects", onAction: () => router.push("/projects" as Route) }}>
+            {view === "mine" ? "When someone deploys to a protected environment you can approve, the request shows up here." : "Deploys into protected environments create requests here."}
+          </EmptyState>
+        ) : (
+          <ul className={styles.list} aria-label="Deployment requests">
+            {items.map((request) => (
+              <li key={request.id}>
+                <RequestCard request={request} level={2} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
+  )
+}
+
+export function RequestScreen({ requestId }: { requestId: string }) {
+  const key = `/deployment-requests/${requestId}`
+  const detail = useApi<DeploymentRequest>(key)
+  const request = detail.data
+  usePolling(request && (request.state === "pending" || request.state === "approved") ? key : null, 15_000)
+  const project = useApi<{ project: { id: string; name: string } }>(request ? `/projects/${request.project_id}` : null)
+  const trail = [{ label: "Projects", href: "/projects" as Route }, { label: "Approvals", href: approvalsHref }]
+
+  if (!request) {
+    const missing = detail.error instanceof ApiError && detail.error.status === 404
+    return (
+      <>
+        <PageHeader title={missing ? "Request not found" : "Deployment request"} trail={trail} />
+        {missing ? (
+          <Notice title="This request doesn’t exist, or you can’t see its resource." />
+        ) : detail.error ? (
+          <LoadError error={detail.error} onRetry={() => detail.reload()} what="the request" />
+        ) : (
+          <SkeletonLines lines={6} label="Loading the request…" />
+        )}
+      </>
+    )
+  }
+  const status = requestStatus(request)
+  const origin = request.origin
+  return (
+    <>
+      <PageHeader
+        title={`Request #${request.number}`}
+        crumb={`#${request.number}`}
+        trail={trail}
+        status={<Status tone={status.tone} label={status.label} />}
+        meta={
+          <>
+            <span>
+              <Link href={resourceHref(request.resource_id)} className="link">
+                {request.resource_name}
+              </Link>{" "}
+              in {request.environment_name}
+            </span>
+            {project.data ? <span className="hide-narrow">{project.data.project.name}</span> : null}
+          </>
+        }
+      />
+      <div className={styles.stack}>
+        <RequestCard request={request} emphasis linked={false} level={2} />
+        <Section id="request-details" title="Details">
+          <DetailList
+            termWidth="10rem"
+            items={[
+              { term: "Trigger", value: request.trigger === "rollback" ? "Rollback" : "Deploy" },
+              { term: "Requested", value: `${formatDateTime(request.created_at)} by ${requester(request)}` },
+              ...(origin
+                ? [
+                    {
+                      term: "From GitHub",
+                      value: (
+                        <span>
+                          {originLabel(origin)} in{" "}
+                          <a className="link" href={`https://github.com/${origin.repository}`} target="_blank" rel="noreferrer">
+                            {origin.repository}
+                          </a>
+                          {origin.actor ? ` by ${origin.actor}` : ""}
+                        </span>
+                      ),
+                    },
+                  ]
+                : []),
+              { term: "Runs", value: <WhatRuns request={request} /> },
+              { term: "Replicas", value: String(request.replicas) },
+              ...(request.override_freeze ? [{ term: "Freeze", value: "Requested with a freeze override" }] : []),
+              { term: request.state === "pending" ? "Expires" : "Was open until", value: formatDateTime(request.expires_at) },
+              ...(request.superseded_by ? [{ term: "Replaced by", value: <Link href={requestHref(request.superseded_by)} className="link">the newer request</Link> }] : []),
+            ]}
+          />
+        </Section>
+        <Section id="request-decisions" title="Decisions" description={`${request.approvals} of ${request.required_approvals}`}>
+          {request.decisions.length === 0 ? (
+            <p className={styles.muted}>Nobody has decided yet.</p>
+          ) : (
+            <ul className={styles.decisions} aria-label="Decisions">
+              {request.decisions.map((decision) => (
+                <li key={`${decision.user_id}-${decision.created_at}`}>
+                  <Status tone={decision.decision === "approve" ? "success" : "danger"} label={decision.decision === "approve" ? "Approved" : "Rejected"} />
+                  <span>{decision.user_label}</span>
+                  <span className={styles.muted}>{formatRelative(decision.created_at)}</span>
+                  {decision.comment ? <span className={styles.comment}>“{decision.comment}”</span> : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+        {request.base_deployment_id ? (
+          <Section id="request-diff" title="Configuration changes" description="against the release serving when it was requested">
+            <ConfigDiff diff={request.diff} label={`Changes in request #${request.number}`} />
+          </Section>
+        ) : (
+          <Section id="request-diff" title="Configuration" description="the first release: nothing runs yet">
+            <details className={styles.disclosure}>
+              <summary>Show the full configuration</summary>
+              <ConfigDiff diff={request.diff} label={`Configuration of request #${request.number}`} />
+            </details>
+          </Section>
+        )}
+      </div>
+    </>
+  )
+}
+
+// Open requests of one resource, for its Overview and Deployments tabs ("Waiting for approval").
+export function ResourceRequests({ orgId, resourceId }: { orgId: string; resourceId: string }) {
+  const key = apiKey(`/orgs/${orgId}/deployment-requests`, { resource_id: resourceId, state: "pending,approved", limit: 10 })
+  const list = useApi<DeploymentRequestList>(key)
+  usePolling(key, 20_000)
+  const items = useMemo(() => list.data?.items ?? [], [list.data])
+  if (items.length === 0) return null
+  return (
+    <Section id="waiting-for-approval" title="Waiting for approval" description={String(items.length)}>
+      <ul className={styles.list} aria-label="Open deployment requests">
+        {items.map((request) => (
+          <li key={request.id}>
+            <RequestCard request={request} />
+          </li>
+        ))}
+      </ul>
+    </Section>
+  )
+}
+
+// Open requests of a project, above its Activity feed.
+export function ProjectRequests({ orgId, projectId }: { orgId: string; projectId: string }) {
+  const key = apiKey(`/orgs/${orgId}/deployment-requests`, { project_id: projectId, state: "pending", limit: 20 })
+  const list = useApi<DeploymentRequestList>(key)
+  usePolling(key, 30_000)
+  const items = list.data?.items ?? []
+  if (items.length === 0) return null
+  return (
+    <Section id="project-approvals" title="Waiting for approval" description={String(items.length)}>
+      <ul className={styles.list} aria-label="Deployment requests in this project">
+        {items.map((request) => (
+          <li key={request.id}>
+            <RequestCard request={request} />
+          </li>
+        ))}
+      </ul>
+    </Section>
+  )
+}

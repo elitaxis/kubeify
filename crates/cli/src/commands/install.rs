@@ -463,7 +463,7 @@ fn resolve_mesh(
             .to_string();
             if let Some(old) = previous.and_then(|p| p.mesh_cidr.as_deref())
                 && old != net
-                && previous.is_some_and(|p| p.mesh_address.is_some())
+                && previous.is_some_and(mesh_joined)
             {
                 return Err(Error::Conflict(format!(
                     "the mesh already uses {old}; the overlay CIDR cannot change once servers \
@@ -495,7 +495,7 @@ fn resolve_mesh(
     });
     if let (Some(new), Some(old)) = (args.mesh_port, previous_port)
         && new != old
-        && previous.is_some_and(|p| p.mesh_address.is_some())
+        && previous.is_some_and(mesh_joined)
     {
         return Err(Error::Conflict(format!(
             "the mesh already uses UDP port {old}; the WireGuard port cannot change once servers \
@@ -531,6 +531,23 @@ fn resolve_mesh(
         tailscale_login_server: login,
         tailscale_auth_key: args.tailscale_auth_key_file.is_some(),
     })
+}
+
+/// Whether this host was ever on the mesh (states from before
+/// `mesh_joined` only had the address).
+fn mesh_joined(p: &InstallState) -> bool {
+    p.mesh_joined || p.mesh_address.is_some()
+}
+
+/// The settings a host change starts from: the agent control route is
+/// public and the mesh entrypoint is not published until step 10 has
+/// verified, live, that this host's agent connects through the mesh
+/// endpoint. A remembered mesh address is never trusted on its own (the
+/// mesh may be down now); keeping it only serves the up-to-date check.
+fn unverified(settings: &Settings) -> Settings {
+    let mut s = settings.clone();
+    s.mesh.address = None;
+    s
 }
 
 /// Validates `--internal-subnet`: a private IPv4 CIDR between /16 and /28,
@@ -1104,11 +1121,31 @@ async fn install(
 
     let images =
         Images::from_manifest(&manifest, settings.registry.as_deref()).map_err(|e| e.in_step(s))?;
+    // `kept`: the stack as it should look with the remembered mesh address
+    // (only for the up-to-date check). A host change starts from the
+    // public control route (see `unverified`); step 10 moves it to the
+    // mesh once that is verified live.
     let cfg = settings.stack_config(&prefix, layout, &manifest.version, target.database.mode());
-    let desired = stack::build(&cfg, &images);
-    let plan = reconcile::plan(&engine, &desired)
+    let kept = stack::build(&cfg, &images);
+    let kept_plan = reconcile::plan(&engine, &kept)
         .await
         .map_err(|e| e.in_step(s))?;
+    let change_settings = unverified(&settings);
+    let (desired, plan) = if change_settings.mesh.address == settings.mesh.address {
+        (kept, kept_plan.clone())
+    } else {
+        let cfg = change_settings.stack_config(
+            &prefix,
+            layout,
+            &manifest.version,
+            target.database.mode(),
+        );
+        let desired = stack::build(&cfg, &images);
+        let plan = reconcile::plan(&engine, &desired)
+            .await
+            .map_err(|e| e.in_step(s))?;
+        (desired, plan)
+    };
     let traefik_name = names.container("traefik");
     let traefik_kept = plan
         .containers
@@ -1158,23 +1195,13 @@ async fn install(
         }
         Some(p) => format!("Upgrade Kubeify {} -> {}:", p.version, manifest.version),
     };
-    ui::out(&format!("\n{first_line}\n{plan}"));
-    ui::out(&plan_details(
-        &settings,
-        &target,
-        layout,
-        master_key,
-        issue_token,
-        root,
-    ));
-
     let up_to_date = is_up_to_date(
         previous.as_ref(),
         &UpToDate {
             settings: &settings,
             target: &target,
             version: &manifest.version,
-            plan_noop: plan.is_noop(),
+            plan_noop: kept_plan.is_noop(),
             cert_sans: &settings.cert_sans(host::hostname()),
             pending: master_key != Some(MasterKeyPlan::Keep)
                 || issue_token
@@ -1184,6 +1211,16 @@ async fn install(
             now,
         },
     );
+    let shown = if up_to_date { &kept_plan } else { &plan };
+    ui::out(&format!("\n{first_line}\n{shown}"));
+    ui::out(&plan_details(
+        &settings,
+        &target,
+        layout,
+        master_key,
+        issue_token,
+        root,
+    ));
     if args.dry_run {
         ui::out("Dry run: nothing was changed.");
         return Ok(ExitCode::SUCCESS);
@@ -1261,7 +1298,9 @@ async fn install(
         join_port: Some(settings.join_port),
         local_agent: previous.as_ref().and_then(|p| p.local_agent.clone()),
         mesh_cidr: (!settings.mesh.cidr.is_empty()).then(|| settings.mesh.cidr.clone()),
-        mesh_address: settings.mesh.address.clone(),
+        // Claimed again only once step 10 verified the mesh route live.
+        mesh_address: None,
+        mesh_joined: previous.as_ref().is_some_and(mesh_joined),
         tailscale_login_server: settings.mesh.tailscale_login_server.clone(),
         mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
@@ -1283,7 +1322,7 @@ async fn install(
         &writer,
         layout,
         &HostChange {
-            settings: &settings,
+            settings: &change_settings,
             database: &target.database,
             manifest_bytes: &manifest_bytes,
             signature: &signature,
@@ -1402,16 +1441,6 @@ fn skip_firewall(args: &InstallArgs) -> bool {
     args.no_firewall || args.firewall == FirewallMode::Skip
 }
 
-/// Where Traefik routes the agent control endpoint.
-fn agent_routing(settings: &Settings) -> traefik::AgentRouting {
-    match (&settings.mesh.address, settings.mesh.provider) {
-        (None, _) => traefik::AgentRouting::Public,
-        (Some(_), p) => traefik::AgentRouting::Mesh {
-            relay: p == Mesh::Wireguard,
-        },
-    }
-}
-
 async fn change_host(
     docker: &dyn DockerApi,
     writer: &FileWriter,
@@ -1448,7 +1477,9 @@ async fn change_host(
             st.tls.as_ref(),
             now,
             c.database,
-            agent_routing(c.settings),
+            // Public until step 10 verified the mesh route live (F1: a
+            // remembered mesh address may be down now).
+            traefik::AgentRouting::Public,
         )?;
         if let Some(key) = c.tailscale_auth_key {
             writer.write(
@@ -1522,6 +1553,9 @@ async fn change_host(
         .map_err(|e| Error::Invalid(format!("check task failed: {e}")).in_step(s))?
         .map_err(|e| e.in_step(s))?;
     ui::detail("the dashboard and API answer over HTTPS");
+    // Step 6 wrote the public control route (F1); the control plane
+    // reports what is actually routed (F5).
+    report_control_route(docker, c.prefix, ControlRoute::Public).await;
 
     let s = STEPS[8];
     ui::step(9, total, s);
@@ -1548,11 +1582,17 @@ async fn change_host(
     Ok(token)
 }
 
-/// Whether the mesh switch or the firewall question is still open.
+/// Whether the mesh switch or the firewall question is still open, or
+/// the recorded mesh route is not live any more (this host's agent no
+/// longer reports that mesh address without an error): then a re-run
+/// repairs it (public route until the mesh works again).
 fn network_pending(previous: Option<&InstallState>, root: bool, no_firewall: bool) -> bool {
     root && agent::systemd_available()
-        && previous
-            .is_some_and(|p| p.mesh_address.is_none() || (p.firewall.is_none() && !no_firewall))
+        && previous.is_some_and(|p| {
+            p.mesh_address.is_none()
+                || (p.firewall.is_none() && !no_firewall)
+                || agent::mesh_address(&AgentLayout::default()) != p.mesh_address
+        })
 }
 
 /// Public TCP ports of the control-plane host: Traefik's 80/443 (apps and
@@ -1594,7 +1634,6 @@ async fn mesh_and_firewall(
             ));
             let endpoint = format!("{ip}:{}", kubeify_core::mesh::MESH_CONTROL_PORT);
             let relay = c.settings.mesh.provider == Mesh::Wireguard;
-            let published = st.mesh_address.as_deref() == Some(ip.as_str());
             let mut sw = HostRouteSwitch {
                 docker,
                 writer,
@@ -1604,9 +1643,21 @@ async fn mesh_and_firewall(
                 ip: ip.clone(),
                 endpoint: endpoint.clone(),
             };
-            match switch_to_mesh(&mut sw, &ip, relay, published).await {
+            let switched = switch_to_mesh(&mut sw, &ip, relay).await;
+            report_control_route(
+                docker,
+                c.prefix,
+                if switched.is_ok() {
+                    ControlRoute::Mesh
+                } else {
+                    ControlRoute::Public
+                },
+            )
+            .await;
+            match switched {
                 Ok(()) => {
                     st.mesh_address = Some(ip.clone());
+                    st.mesh_joined = true;
                     state::save(writer, layout, st)?;
                     ui::detail(&format!(
                         "agents now reach the control plane over the mesh ({endpoint}); the \
@@ -1621,14 +1672,20 @@ async fn mesh_and_firewall(
                 }
             }
         }
-        Err(e) => ui::warn(&format!(
-            "{e}.\n\
+        Err(e) => {
+            // Never claim the mesh route: the public one is in place (step
+            // 6 wrote it; the mesh entrypoint is not published).
+            st.mesh_address = None;
+            state::save(writer, layout, st)?;
+            ui::warn(&format!(
+                "{e}.\n\
              SECURITY: until this host's mesh is up, the agent control endpoint stays PUBLIC: \
              control.kubeify.internal is passed through on the join port. It still requires a \
              node certificate (mTLS) and is limited to 20 connections per address, but decision \
              D7 wants it reachable only over the mesh. Fix the mesh (see the error above) and \
              re-run `kubeify install`; `kubeify status` shows this warning until then."
-        )),
+            ));
+        }
     }
     if c.no_firewall {
         ui::detail("host firewall: not managed (--firewall=skip); you manage it");
@@ -1659,23 +1716,26 @@ trait RouteSwitch {
 }
 
 /// Moves the agent control route to the mesh without ever leaving agents
-/// without a working route: the mesh entrypoint is published while the
-/// public route stays ([`traefik::AgentRouting::Transition`]); only once
-/// this host's agent is connected through the mesh endpoint is the public
-/// route removed. Any failure on the way restores
-/// [`traefik::AgentRouting::Public`] and withdraws the mesh entrypoint.
-/// `published`: the mesh entrypoint is already published on `address`.
-async fn switch_to_mesh(
-    sw: &mut impl RouteSwitch,
-    address: &str,
-    relay: bool,
-    published: bool,
-) -> Result<()> {
+/// without a working route: the control route is added to the mesh
+/// entrypoint while the public one stays
+/// ([`traefik::AgentRouting::Transition`]), then the mesh entrypoint is
+/// published on `address` (recreating Traefik, which starts with those
+/// routes loaded); only once this host's agent is connected through the
+/// mesh endpoint is the public route removed. Any failure on the way
+/// restores [`traefik::AgentRouting::Public`] and withdraws the mesh
+/// entrypoint. The host change always starts from the public route without
+/// the mesh entrypoint (`unverified`), so the switch always publishes it.
+///
+/// The order matters (verified on a real host): the `mesh` entrypoint is
+/// defined in Traefik's static configuration, so a route may reference it
+/// before it is published; writing the routes only after publishing would
+/// let the agent (restarted by `verify`) dial the mesh endpoint before
+/// Traefik's file watcher loaded the route, fall back to the public join
+/// address and stay there.
+async fn switch_to_mesh(sw: &mut impl RouteSwitch, address: &str, relay: bool) -> Result<()> {
     let r = async {
         sw.write_routes(traefik::AgentRouting::Transition { relay })?;
-        if !published {
-            sw.publish(Some(address)).await?;
-        }
+        sw.publish(Some(address)).await?;
         sw.verify().await?;
         sw.write_routes(traefik::AgentRouting::Mesh { relay })
     }
@@ -1889,6 +1949,59 @@ struct Rekeyed {
     reason: String,
 }
 
+/// Where Traefik routes the agent control endpoint (what
+/// [`report_control_route`] records).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlRoute {
+    /// On the public entrypoints (also while switching to the mesh).
+    Public,
+    /// Only on this host's mesh address.
+    Mesh,
+}
+
+impl ControlRoute {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Mesh => "mesh",
+        }
+    }
+}
+
+/// `kubeify-server agent control-route <route>` (best effort): the
+/// control plane reports this route as `control_endpoint_public` instead of
+/// guessing it from mesh reports.
+fn control_route_argv(route: ControlRoute) -> Vec<String> {
+    [
+        super::admin::SERVER_BIN,
+        "agent",
+        "control-route",
+        route.as_str(),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Records the control route in the control plane (best effort: the
+/// dashboard then falls back to the mesh reports).
+async fn report_control_route(docker: &dyn DockerApi, prefix: &str, route: ControlRoute) {
+    let name = stack::Names::new(prefix).container("server");
+    match docker.exec(&name, &control_route_argv(route)).await {
+        Ok(o) if o.exit_code == 0 => {
+            tracing::info!(route = route.as_str(), "reported the agent control route");
+        }
+        Ok(o) => ui::warn(&format!(
+            "could not record the agent control route ({}) in the control plane: {}",
+            route.as_str(),
+            o.stderr.trim()
+        )),
+        Err(e) => ui::warn(&format!(
+            "could not record the agent control route ({}) in the control plane: {e}",
+            route.as_str()
+        )),
+    }
+}
+
 /// This host left the tailnet when Kubeify was uninstalled with its data
 /// kept; the control plane still records its old tailnet address and
 /// would neither send the auth key again nor accept a new address. Re-key
@@ -2054,13 +2167,14 @@ mod tests {
     }
 
     /// The public control route is removed only after the mesh endpoint
-    /// works; any failure after the switch began restores it.
+    /// works; any failure after the switch began restores it. Traefik is
+    /// recreated (published) with the transition routes already written.
     #[tokio::test]
     async fn the_public_control_route_goes_only_after_the_mesh_endpoint_works() {
         use traefik::AgentRouting::{Mesh as M, Public, Transition};
         let ip = "10.213.128.1";
         let mut ok = FakeSwitch::default();
-        switch_to_mesh(&mut ok, ip, true, false).await.unwrap();
+        switch_to_mesh(&mut ok, ip, true).await.unwrap();
         assert_eq!(
             ok.steps,
             vec![
@@ -2070,23 +2184,12 @@ mod tests {
                 Step::Routes(M { relay: true }),
             ]
         );
-        // Already published (a re-run): verified again before removal.
-        let mut again = FakeSwitch::default();
-        switch_to_mesh(&mut again, ip, false, true).await.unwrap();
-        assert_eq!(
-            again.steps,
-            vec![
-                Step::Routes(Transition { relay: false }),
-                Step::Verify,
-                Step::Routes(M { relay: false }),
-            ]
-        );
         // The mesh endpoint does not work: public again, entrypoint gone.
         let mut bad = FakeSwitch {
             fail_verify: true,
             ..FakeSwitch::default()
         };
-        assert!(switch_to_mesh(&mut bad, ip, true, false).await.is_err());
+        assert!(switch_to_mesh(&mut bad, ip, true).await.is_err());
         assert_eq!(
             bad.steps,
             vec![
@@ -2098,15 +2201,76 @@ mod tests {
             ]
         );
         assert!(!bad.steps.contains(&Step::Routes(M { relay: true })));
-        // Publishing fails: same.
+        // Publishing fails: public again, entrypoint withdrawn.
         let mut broken = FakeSwitch {
             fail_publish: true,
             ..FakeSwitch::default()
         };
-        assert!(switch_to_mesh(&mut broken, ip, true, false).await.is_err());
-        assert_eq!(broken.steps.last(), Some(&Step::Publish(None)));
-        assert!(broken.steps.contains(&Step::Routes(Public)));
-        assert!(!broken.steps.contains(&Step::Verify));
+        assert!(switch_to_mesh(&mut broken, ip, true).await.is_err());
+        assert_eq!(
+            broken.steps,
+            vec![
+                Step::Routes(Transition { relay: true }),
+                Step::Publish(Some(ip.into())),
+                Step::Routes(Public),
+                Step::Publish(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_control_route_is_reported_to_the_server() {
+        assert_eq!(
+            control_route_argv(ControlRoute::Mesh),
+            [
+                "/usr/local/bin/kubeify-server",
+                "agent",
+                "control-route",
+                "mesh"
+            ]
+        );
+        assert_eq!(control_route_argv(ControlRoute::Public)[3], "public");
+    }
+
+    /// F1: a re-run (repair/upgrade) with a remembered mesh address — the
+    /// mesh may be down now — changes the host from the public control
+    /// route without the mesh entrypoint; nothing claims the mesh before
+    /// step 10 verified it live.
+    #[test]
+    fn a_rerun_starts_from_the_public_route_whatever_was_remembered() {
+        let mut a = args();
+        a.host = Some("203.0.113.7".into());
+        let mut prev = installed("1.0.0");
+        prev.mesh = Mesh::Wireguard;
+        prev.mesh_cidr = Some("10.213.128.0/17".into());
+        prev.mesh_address = Some("10.213.128.1".into());
+        let s = resolve(&a, Some(&prev), None, None).unwrap();
+        // Remembered (the up-to-date check compares against it) ...
+        assert_eq!(s.mesh.address.as_deref(), Some("10.213.128.1"));
+        // ... but the host change does not use it.
+        let change = unverified(&s);
+        assert!(change.mesh.address.is_none());
+        // (no address: the stack publishes no mesh entrypoint, see
+        // `stack::tests::mesh_endpoint_is_published_only_on_the_mesh_address`)
+        let t = target(&a, Some(&prev));
+        let layout = Layout::new(Path::new("/etc/kubeify"));
+        let version: Version = "1.0.0".parse().unwrap();
+        assert!(
+            change
+                .stack_config("kubeify", &layout, &version, t.database.mode())
+                .mesh
+                .address
+                .is_none()
+        );
+        // The CIDR and port stay fixed while the route is public again.
+        let mut public_again = prev.clone();
+        public_again.mesh_address = None;
+        public_again.mesh_joined = true;
+        a.mesh_cidr = Some("10.99.0.0/20".into());
+        assert!(resolve(&a, Some(&public_again), None, None).is_err());
+        a.mesh_cidr = None;
+        a.mesh_port = Some(51999);
+        assert!(resolve(&a, Some(&public_again), None, None).is_err());
     }
 
     fn args() -> InstallArgs {
@@ -2140,7 +2304,6 @@ mod tests {
         let s = resolve(&a, None, None, None).unwrap();
         assert_eq!(s.mesh.cidr, kubeify_core::mesh::DEFAULT_OVERLAY_CIDR);
         assert!(s.mesh.address.is_none());
-        assert_eq!(agent_routing(&s), traefik::AgentRouting::Public);
         // Overlaps the internal network.
         a.mesh_cidr = Some("10.213.37.0/26".into());
         assert!(resolve(&a, None, None, None).is_err());
@@ -2168,10 +2331,7 @@ mod tests {
         a.mesh_cidr = None;
         let s = resolve(&a, Some(&prev), None, None).unwrap();
         assert_eq!(s.mesh.address.as_deref(), Some("10.213.128.1"));
-        assert_eq!(
-            agent_routing(&s),
-            traefik::AgentRouting::Mesh { relay: true }
-        );
+        assert!(unverified(&s).mesh.address.is_none());
         a.mesh_cidr = Some("10.99.0.0/20".into());
         assert!(resolve(&a, Some(&prev), None, None).is_err());
         // The provider cannot change.
@@ -2212,6 +2372,7 @@ mod tests {
             local_agent: None,
             mesh_cidr: None,
             mesh_address: None,
+            mesh_joined: false,
             tailscale_login_server: None,
             mesh_port: None,
             firewall: None,

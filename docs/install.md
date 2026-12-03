@@ -283,8 +283,9 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
 
-Later phases route apps and the panel domain on 80/443. Agents never listen
-on any TCP port.
+Later phases route apps and the panel domain on 80/443; since Phase 4 the one
+HTTP path routed on 443 is the GitHub webhook receiver (see "Connecting
+GitHub"). Agents never listen on any TCP port.
 
 **Builds.** The installer does not change for builds: the agent starts the
 BuildKit daemon of the org (`kubeify-buildkitd-<org>`, one per org that builds there; idle ones stop after 15 minutes) on a build server and the registry on
@@ -362,6 +363,17 @@ mesh endpoint while keeping the public route, waits until this host's agent
 is connected through the mesh endpoint (the control plane advertises it
 only once that agent reports its mesh working), and only then removes the
 public route; if anything fails on the way, the public route comes back.
+A re-run (repair, upgrade) never trusts the mesh address it remembered:
+it starts from the public route without the mesh endpoint and switches
+again only after the same live check, so a mesh that went down keeps (or
+gets back) the public route and the install state stops claiming the
+mesh. A re-run is also triggered when the recorded mesh route is no
+longer live. `kubeify status` asks this host's agent live (the same check
+as `kubeify-agent self-check`: an assignment, an address and no error) and
+reports the install as degraded — with the reason — when the mesh is down,
+also after a successful switch. The installer records each route change in
+the control plane (`kubeify-server agent control-route`), which the API
+reports as `control_endpoint_public` / `control_route`.
 
 **Host firewall.** After the mesh step the installer shows the rule set the
 agent would apply and asks (`--yes` agrees, `--firewall=skip` skips):
@@ -438,6 +450,67 @@ now (see the D8 notes in `decisions.md`: Traefik serves this port before the
 server that holds the internal CA runs); agent traffic already uses the
 internal CA end to end. Once you set a panel domain, Traefik
 serves it on 443 with Let's Encrypt.
+
+## Connecting GitHub (Phase 4)
+
+GitHub must be able to reach Kubeify to deliver webhooks (pushes, pull
+requests, installations). That needs:
+
+1. **A public URL.** Set `server.public_base_url` (D8: the panel's URL,
+   e.g. `https://panel.example.com`); the GitHub App's webhook URL is
+   `<public_base_url>/api/v1/github/webhooks/<app id>` and the manifest flow
+   redirects the browser to `<public_base_url>/settings/integrations/github/callback`.
+   Starting the flow without it fails with `409`.
+2. **A route on 443.** The installer routes exactly one HTTP path on the
+   public `websecure` entrypoint (host port 443): `POST
+   /api/v1/github/webhooks/*`, rate limited by Traefik (20/s average, burst
+   100) and then by Kubeify per app; everything else on 443 stays agent
+   passthrough or `404`. The server verifies every delivery's HMAC
+   signature. On the bootstrap port (8443) the whole API is routed as
+   before.
+3. **A certificate GitHub trusts.** Until panel domains with Let's Encrypt
+   arrive (Phase 5), 443 presents the installer's self-signed bootstrap
+   certificate, which GitHub refuses. Either point the panel domain's DNS at
+   a TLS-terminating proxy you trust (forwarding to port 443 or 8443), or —
+   for testing only — turn off "SSL verification" in the app's webhook
+   settings on GitHub. Pushes made while GitHub could not deliver can be
+   re-sent from the app's "Advanced → Recent deliveries" page on GitHub;
+   deliveries Kubeify received can be reprocessed with `POST
+   /api/v1/github/deliveries/{id}/redeliver`.
+
+Webhook payloads larger than `server.body_limit` (2 MiB by default) are
+refused with `413`; raise it for very large pushes.
+
+### Manual end-to-end check (owner, with a real GitHub account)
+
+The automated tests use an in-process mock of GitHub's API. To check the
+real thing once:
+
+1. With `server.public_base_url` reachable from the internet over trusted
+   TLS (see above), open Settings → Integrations → GitHub and start
+   "Create GitHub App" (or `POST /api/v1/orgs/{org}/github/apps/manifest`
+   with `{"organization": "<your GitHub org>"}` and submit the returned
+   `manifest` to `post_url` in a browser form). Confirm on GitHub; you land
+   back on the dashboard and the app shows `active`.
+2. Install the app (`install_url`) on one test repository with a
+   `Dockerfile`. Within seconds `GET /api/v1/orgs/{org}/github/installations`
+   lists it and its repository.
+3. Create an app resource with `{"type": "dockerfile", "repository":
+   {"type": "github", "installation_id": "<id>", "repository":
+   "<owner>/<repo>", "ref": "main"}}` and deploy it once by hand: the commit
+   on GitHub shows a `kubeify/<project>/<env>/<resource>` status going
+   `pending` → `success`.
+4. Push a commit to `main`: a deploy starts by itself (deliveries list:
+   `processed`), and the status follows it. Push with `[skip deploy]` in
+   the message: no deploy.
+5. Enable previews on the environment (`PUT
+   /api/v1/environments/{id}/github/preview-settings` with `{"enabled":
+   true}`), open a pull request: environment `pr-<n>-<env>` appears, the
+   pull request gets one Kubeify comment with the URL, and new commits
+   update it. Merge or close it: the environment disappears and the comment
+   says so.
+6. In the app's settings on GitHub, "Recent deliveries": every delivery is
+   `200`/`202`. Redeliver one: Kubeify answers `200 duplicate`.
 
 ## Status, repair and upgrade
 

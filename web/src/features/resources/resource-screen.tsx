@@ -3,7 +3,6 @@
 import { FileText, Play, RotateCw, SquareTerminal, Undo2 } from "lucide-react"
 import type { Route } from "next"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
 import { createContext, use, useMemo, useState, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
 import { ActionMenu } from "@/components/ui/action-menu"
@@ -16,6 +15,7 @@ import { RESOURCE_TABS, ResourceTabs, tabsFrom } from "@/components/ui/resource-
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
+import { ReleaseDialog, RollbackDialog as ReleaseRollbackDialog } from "@/features/deploy-controls/trigger"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
@@ -23,7 +23,7 @@ import type { DatabaseView, Deployment, DeploymentList, DeployPreview, Environme
 import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { usePermissions, type Permissions } from "@/lib/workspace"
 import { ConfigDiff, countChanges } from "./config-diff"
-import { canRollBackTo, deploymentHref, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
+import { canRollBackTo, inFlight, kindLabel, resourceHref, resourceStatus, shortCommit, sourceSummary } from "./model"
 import styles from "./resources.module.css"
 
 export type ResourceTab = "overview" | "deployments" | "logs" | "terminal" | "environment" | "domains" | "settings"
@@ -250,18 +250,20 @@ function ResourceHeader({ topbarEnd }: { topbarEnd?: ReactNode }) {
 }
 
 // Deploy (or redeploy) with the dry run first: what changes against the running release (spec §10).
+// The deploy controls answer inside the dialog: a request in a protected environment, or the refusal's rule.
 export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { resource, deployments, preview } = useResource()
-  const router = useRouter()
+  const { resource, environment, perms, deployments, preview } = useResource()
   const current = deployments.find((item) => item.current)
   const changed = !current || Boolean(preview?.changed)
   const commit = preview?.diff && typeof preview.diff === "object" ? (preview.diff as Record<string, { before?: unknown; after?: unknown }>).commit : undefined
 
   return (
-    <TaskDialog
+    <ReleaseDialog
       open={open}
       onOpenChange={onOpenChange}
-      size="lg"
+      resource={resource}
+      environment={environment}
+      perms={perms}
       title={!current ? `Deploy ${resource.name}` : changed ? `Deploy changes to ${resource.name}` : `Redeploy ${resource.name}`}
       description={
         !current
@@ -271,13 +273,8 @@ export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             : `Nothing changed since #${current.number}. Redeploying starts it again from the same image.`
       }
       submitLabel={!current ? "Deploy" : changed ? "Deploy changes" : "Redeploy"}
-      onSubmit={async () => {
-        const path = changed ? "deploy" : "redeploy"
-        const deployment = await api.post<Deployment>(`/resources/${resource.id}/${path}`, { idempotency_key: crypto.randomUUID() })
-        notify.success(`Deploy #${deployment.number} started`)
-        await invalidate(`/resources/${resource.id}`)
-        router.push(deploymentHref(resource.id, deployment.id))
-      }}
+      action={{ path: changed ? "deploy" : "redeploy" }}
+      started={(deployment) => `Deploy #${deployment.number} started`}
     >
       {commit && typeof commit === "object" ? (
         <p className="mono">
@@ -286,28 +283,13 @@ export function DeployDialog({ open, onOpenChange }: { open: boolean; onOpenChan
       ) : null}
       {preview?.commit_error ? <Notice tone="warning" title="Couldn’t check the latest commit">{preview.commit_error}</Notice> : null}
       {current && changed && preview ? <ConfigDiff diff={preview.diff} label={`Changes since #${current.number}`} /> : null}
-    </TaskDialog>
+    </ReleaseDialog>
   )
 }
 
 function RollbackDialog({ target, open, onOpenChange }: { target: Deployment; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { resource } = useResource()
-  const router = useRouter()
-  return (
-    <ConfirmDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title={`Roll back ${resource.name} to #${target.number}?`}
-      description={`Uses the image and configuration of #${target.number} again; nothing is rebuilt. Variables changed since then go back to their values from that release.`}
-      confirmLabel={`Roll back to #${target.number}`}
-      onConfirm={async () => {
-        const deployment = await api.post<Deployment>(`/resources/${resource.id}/rollback`, { deployment_id: target.id, idempotency_key: crypto.randomUUID() })
-        notify.success(`Rolling back to #${target.number}`, { description: `Recorded as #${deployment.number}.` })
-        await invalidate(`/resources/${resource.id}`)
-        router.push(deploymentHref(resource.id, deployment.id))
-      }}
-    />
-  )
+  const { resource, environment, perms } = useResource()
+  return <ReleaseRollbackDialog target={target} open={open} onOpenChange={onOpenChange} resource={resource} environment={environment} perms={perms} />
 }
 
 function ScaleDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {

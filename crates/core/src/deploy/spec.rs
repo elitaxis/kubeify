@@ -11,8 +11,9 @@
 //! and [`Source::Git`] (BuildKit build of a Git repository),
 //! [`Source::Compose`] (a multi-service stack from a repository or inline).
 //! Repositories are reached over SSH with a Kubeify-generated deploy key or
-//! over HTTPS with an optional token; [`Repository::Github`] is the
-//! reserved slot for GitHub App repositories (Phase 4).
+//! over HTTPS with an optional token; [`Repository::Github`] is a
+//! repository of a GitHub App installation (Phase 4), cloned over HTTPS
+//! with a short-lived installation token.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -135,8 +136,60 @@ pub enum Repository {
         #[serde(rename = "ref", default = "default_ref")]
         git_ref: String,
     },
-    /// **Reserved** (Phase 4): a repository of a GitHub App installation.
-    Github(ReservedSource),
+    /// A repository of a GitHub App installation, cloned over HTTPS with a
+    /// short-lived installation token (no stored credentials).
+    Github(GithubRepository),
+}
+
+/// A repository of a GitHub App installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GithubRepository {
+    /// The Kubeify GitHub installation (`GET /orgs/{org_id}/github/installations`).
+    pub installation_id: uuid::Uuid,
+    /// `owner/name`.
+    pub repository: String,
+    /// GitHub's numeric repository ID. **Set by Kubeify** when the
+    /// resource is saved (any value sent is replaced).
+    #[serde(default)]
+    pub repository_id: Option<i64>,
+    /// Branch, tag or commit SHA (default `main`). Pushes to this branch
+    /// deploy automatically when `auto_deploy` is on.
+    #[serde(rename = "ref", default = "default_ref")]
+    pub git_ref: String,
+    /// HTTPS clone URL. **Set by Kubeify** from GitHub's repository data
+    /// when the resource is saved (any value sent is replaced).
+    #[serde(default)]
+    pub url: String,
+    /// Deploy on every push to `ref` (default on). Pushes whose head
+    /// commit message contains `[skip deploy]` or `[skip ci]` are skipped.
+    #[serde(default = "default_true")]
+    pub auto_deploy: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// The `owner/name` of a GitHub repository is well formed.
+#[must_use]
+pub fn valid_github_repository(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !owner.starts_with('-');
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    owner_ok && name_ok
 }
 
 fn default_ref() -> String {
@@ -237,16 +290,6 @@ pub const COMPOSE_FILE_NAMES: &[&str] = &[
     "docker-compose.yml",
 ];
 
-/// Fields of a source type that is not deployable yet (kept opaque until
-/// the phase that defines them).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct ReservedSource {
-    /// Source-specific settings (defined by a later phase).
-    #[serde(flatten)]
-    pub settings: BTreeMap<String, serde_json::Value>,
-}
-
 /// What a build needs from a source: the repository and the Dockerfile
 /// build (Dockerfile and Git sources; compose services build per service).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,14 +332,11 @@ impl Source {
     pub fn git(&self) -> Option<(&str, &str)> {
         match self {
             Self::Git(g) => Some((&g.url, &g.git_ref)),
-            Self::Dockerfile(DockerfileSource {
-                repository: Repository::Git { url, git_ref },
-                ..
-            })
+            Self::Dockerfile(DockerfileSource { repository, .. })
             | Self::Compose(ComposeSource {
-                repository: Some(Repository::Git { url, git_ref }),
+                repository: Some(repository),
                 ..
-            }) => Some((url, git_ref)),
+            }) => repository.git(),
             _ => None,
         }
     }
@@ -323,9 +363,61 @@ impl Source {
                     build_args: &d.build_args,
                     target: d.target.as_deref(),
                 }),
+                Repository::Github(g) if !g.url.is_empty() => Some(DockerfileBuild {
+                    url: &g.url,
+                    git_ref: &g.git_ref,
+                    dockerfile: &d.dockerfile,
+                    context: &d.context,
+                    build_args: &d.build_args,
+                    target: d.target.as_deref(),
+                }),
                 Repository::Github(_) => None,
             },
             _ => None,
+        }
+    }
+
+    /// The GitHub App repository of the source, if any.
+    #[must_use]
+    pub fn github(&self) -> Option<&GithubRepository> {
+        match self {
+            Self::Dockerfile(DockerfileSource {
+                repository: Repository::Github(g),
+                ..
+            })
+            | Self::Compose(ComposeSource {
+                repository: Some(Repository::Github(g)),
+                ..
+            }) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Mutable [`Self::github`].
+    pub fn github_mut(&mut self) -> Option<&mut GithubRepository> {
+        match self {
+            Self::Dockerfile(DockerfileSource {
+                repository: Repository::Github(g),
+                ..
+            })
+            | Self::Compose(ComposeSource {
+                repository: Some(Repository::Github(g)),
+                ..
+            }) => Some(g),
+            _ => None,
+        }
+    }
+}
+
+impl Repository {
+    /// The URL and ref fetched (`None` for a GitHub repository whose clone
+    /// URL Kubeify has not filled in yet).
+    #[must_use]
+    pub fn git(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Git { url, git_ref } => Some((url, git_ref)),
+            Self::Github(g) if !g.url.is_empty() => Some((&g.url, &g.git_ref)),
+            Self::Github(_) => None,
         }
     }
 }
@@ -657,7 +749,19 @@ pub struct ResourceSpec {
     /// Where and how builds run (sources other than `image`).
     #[serde(default)]
     pub build: BuildSettings,
+    /// Declared storage in MiB of the resource's own volumes (for a
+    /// `volume` resource: its size), counted against storage quotas.
+    /// Without it each owned volume counts [`DEFAULT_VOLUME_STORAGE_MB`].
+    /// Docker mode does not cap volume size on disk.
+    #[serde(default)]
+    pub storage_mb: Option<u32>,
 }
+
+/// Storage a volume counts against quotas when its resource declares no
+/// `storage_mb` (1 GiB).
+pub const DEFAULT_VOLUME_STORAGE_MB: u32 = 1024;
+/// Largest declarable storage (16 TiB).
+pub const MAX_STORAGE_MB: u32 = 16 * 1024 * 1024;
 
 const fn default_replicas() -> u32 {
     1
@@ -698,6 +802,7 @@ impl Default for ResourceSpec {
             host_network: false,
             host_mounts: Vec::new(),
             build: BuildSettings::default(),
+            storage_mb: None,
         }
     }
 }
@@ -885,6 +990,15 @@ impl ResourceSpec {
     pub fn validate(&self, kind: ResourceKind, prefix: &str) -> Vec<FieldError> {
         let mut p = Problems::new(prefix);
         self.check_source(kind, &mut p);
+        if let Some(m) = self.storage_mb
+            && !(1..=MAX_STORAGE_MB).contains(&m)
+        {
+            p.push(
+                "storage_mb",
+                "storage_out_of_range",
+                format!("between 1 and {MAX_STORAGE_MB} MiB"),
+            );
+        }
         if kind == ResourceKind::Volume {
             self.check_volume_kind(&mut p);
             return p.into_errors();
@@ -1283,11 +1397,29 @@ fn check_git(p: &mut Problems, prefix: &str, url: &str, git_ref: &str) {
 fn check_repository(p: &mut Problems, prefix: &str, r: &Repository) {
     match r {
         Repository::Git { url, git_ref } => check_git(p, prefix, url, git_ref),
-        Repository::Github(_) => p.push(
-            &format!("{prefix}/type"),
-            "source_not_supported",
-            "GitHub App repositories arrive with the GitHub integration; use a git URL for now",
-        ),
+        Repository::Github(g) => {
+            if !valid_github_repository(&g.repository) {
+                p.push(
+                    &format!("{prefix}/repository"),
+                    "github_repository_invalid",
+                    "a GitHub repository as owner/name",
+                );
+            }
+            if let Err(m) = check_git_ref(&g.git_ref) {
+                p.push(&format!("{prefix}/ref"), "git_ref_invalid", m);
+            }
+            if !g.url.is_empty() {
+                match GitUrl::parse(&g.url) {
+                    Ok(u) if u.transport == super::build::GitTransport::Https => {}
+                    Ok(_) => p.push(
+                        &format!("{prefix}/url"),
+                        "git_url_invalid",
+                        "GitHub repositories are cloned over https://",
+                    ),
+                    Err(e) => p.push(&format!("{prefix}/url"), e.code(), e.to_string()),
+                }
+            }
+        }
     }
 }
 
@@ -1418,6 +1550,34 @@ mod tests {
     }
 
     #[test]
+    fn github_repositories() {
+        assert!(valid_github_repository("octo-cat/hello.world_1"));
+        for bad in [
+            "", "a", "/b", "a/", "-a/b", "a/b/c", "a/..", "a b/c", "a/b c",
+        ] {
+            assert!(!valid_github_repository(bad), "{bad}");
+        }
+        let spec: ResourceSpec = serde_json::from_value(serde_json::json!({"source": {
+            "type": "dockerfile", "repository": {"type": "github",
+            "installation_id": "01890000-0000-7000-8000-000000000000", "repository": "a/b"}}}))
+        .unwrap();
+        let src = spec.source.as_ref().unwrap();
+        let g = src.github().unwrap();
+        assert!(g.auto_deploy);
+        assert_eq!(g.git_ref, "main");
+        // No clone URL yet: nothing to fetch.
+        assert!(src.git().is_none() && src.dockerfile_build().is_none());
+        assert!(spec.validate(ResourceKind::App, "spec").is_empty());
+        let mut filled = spec.clone();
+        filled.source.as_mut().unwrap().github_mut().unwrap().url =
+            "https://github.com/a/b.git".into();
+        let src = filled.source.as_ref().unwrap();
+        assert_eq!(src.git(), Some(("https://github.com/a/b.git", "main")));
+        assert_eq!(src.dockerfile_build().unwrap().dockerfile, "Dockerfile");
+        assert!(filled.validate(ResourceKind::App, "spec").is_empty());
+    }
+
+    #[test]
     fn unknown_fields_are_rejected() {
         let r: Result<ResourceSpec, _> = serde_json::from_value(serde_json::json!({"replica": 2}));
         assert!(r.is_err());
@@ -1433,9 +1593,17 @@ mod tests {
                 "",
             ),
             (
-                serde_json::json!({"source": {"type": "dockerfile", "repository": {"type": "github", "repo": "a/b"}}}),
-                "spec/source/repository/type",
-                "source_not_supported",
+                serde_json::json!({"source": {"type": "dockerfile", "repository": {"type": "github",
+                    "installation_id": "01890000-0000-7000-8000-000000000000", "repository": "a b"}}}),
+                "spec/source/repository/repository",
+                "github_repository_invalid",
+            ),
+            (
+                serde_json::json!({"source": {"type": "dockerfile", "repository": {"type": "github",
+                    "installation_id": "01890000-0000-7000-8000-000000000000", "repository": "a/b",
+                    "url": "git@github.com:a/b.git"}}}),
+                "spec/source/repository/url",
+                "git_url_invalid",
             ),
             (
                 serde_json::json!({"source": {"type": "git", "url": "http://example.com/r.git"}}),

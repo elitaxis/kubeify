@@ -9,7 +9,9 @@ export const phaseTwoShots = `${path.resolve(__dirname, "../../../../docs/screen
 export const phaseThreeShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-3")}/`
 mkdirSync(phaseOneShots, { recursive: true })
 mkdirSync(phaseTwoShots, { recursive: true })
+export const phaseFourShots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-4")}/`
 mkdirSync(phaseThreeShots, { recursive: true })
+mkdirSync(phaseFourShots, { recursive: true })
 
 export async function settledPage(page: Page) {
   await page.waitForFunction(() => document.readyState === "complete" && document.documentElement.hasAttribute("data-hydrated"))

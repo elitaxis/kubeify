@@ -35,8 +35,9 @@ pub const REGEX_SCAN_LIMIT: usize = 50_000;
 /// Longest search pattern.
 pub const MAX_PATTERN: usize = 256;
 
-/// One stored line.
+/// One stored line (OpenAPI: `ResourceLogLine`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ResourceLogLine)]
 pub struct LogLineView {
     /// Sequence (live-tail cursor).
     pub seq: i64,
@@ -75,8 +76,9 @@ impl From<db::StoredLogLine> for LogLineView {
     }
 }
 
-/// A page of lines, newest first.
+/// A page of lines, newest first (OpenAPI: `ResourceLogPage`).
 #[derive(Debug, Serialize, ToSchema)]
+#[schema(as = ResourceLogPage)]
 pub struct LogPage {
     /// Lines, newest first.
     pub items: Vec<LogLineView>,

@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import { ActionMenu } from "@/components/ui/action-menu"
 import { Copyable, Ref } from "@/components/ui/copyable"
 import { DataTable, type Column } from "@/components/ui/data-table"
@@ -37,6 +37,7 @@ import {
   shortDigest,
   triggerPast,
 } from "./model"
+import { ResourceRequests } from "@/features/deploy-controls/requests"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
@@ -52,6 +53,7 @@ export function OverviewTab() {
       containersError={resource.current_deployment_id && !connected ? new Error(AGENT_OFFLINE) : containers.error}
       containersLoading={containers.loading && !containers.data}
       reportedAt={containers.data?.reported_at}
+      approvals={resource.kind === "volume" ? null : <ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
     />
   )
 }
@@ -62,7 +64,10 @@ export function OverviewView({
   containersError,
   containersLoading = false,
   reportedAt,
+  approvals,
 }: {
+  // Open deployment requests ("Waiting for approval"); the gallery passes samples.
+  approvals?: ReactNode
   containers?: ContainerView[]
   containersError?: unknown
   containersLoading?: boolean
@@ -84,6 +89,7 @@ export function OverviewView({
   return (
     <div className={styles.split}>
       <div className={styles.stack}>
+        {approvals}
         {active ? <ActiveDeploy deployment={active} now={now} /> : null}
         <CurrentRelease deployment={current} now={now} />
         <Replicas containers={containers} error={containersError} loading={containersLoading} reportedAt={reportedAt} />
@@ -395,8 +401,10 @@ function PublicAccess({ database }: { database: DatabaseView }) {
     setPending(true)
     try {
       const result = await api.put<ExposureResult>(`/databases/${database.id}/exposure`, next ? { public: true, confirm: database.slug } : { public: false })
-      notify.success(next ? "Publishing the database" : "The database is private again", {
-        description: result.warning ?? "A short deploy applies it.",
+      // Protected environment: the change waits for approval as a deployment request.
+      const awaiting = !result.deployment_id && Boolean(result.deployment_request_id)
+      notify.success(awaiting ? "Waiting for approval" : next ? "Publishing the database" : "The database is private again", {
+        description: awaiting ? "The deploy that applies it starts once the request is approved." : (result.warning ?? "A short deploy applies it."),
       })
       await Promise.all([reload(), invalidate(`/resources/${database.id}/deployments`)])
     } finally {

@@ -143,6 +143,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `LabelsInput` | `forms.tsx` | `key=value` labels (server roles, placement) as tokens in a ui-sdk Token Input: space, comma or Enter finishes one, Backspace removes the last, a later `role=` replaces an earlier one, pasting `role=builder zone=ams` makes two. Uncontrolled (`defaultValue`, remount with `key` to reload); `onValueChange` gets every label, including one still being typed. |
 | `CodeField` | `forms.tsx` | A one-time code (TOTP): one native input drawn as six slots, so paste and autofill work; `onComplete` verifies as soon as the last digit is in. |
 | `CheckboxField`, `RadioField` | `forms.tsx` | A checkbox with a label and an optional description line (mono for permission names; `"indeterminate"` for a group's select-all); a few options, all visible, each with a line of explanation. |
+| `ComboInput` | `combobox.tsx` | A select you can type into, for long lists (GitHub repositories, time zones): ui-sdk Combobox with the same control and popup styles as `SelectInput`. Put it in a `FormField` (the field names it) or give it `aria-label`; options may carry a quieter `hint` line and `keywords`. |
 | `ConfirmDialog` | `dialog.tsx` | A yes/no question for actions that are easy to redo (rotating keys, signing out sessions). Anything that deletes uses `DestructiveConfirm`. |
 
 ### API changes in this redesign
@@ -179,6 +180,14 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 - Long settings tabs use one `Section layout="aside"` per concern, each with its own Save; saving never redeploys. The header turns "Redeploy" into "Deploy changes" with the count of changes, and the deploy dialog shows the dry-run diff (spec §10).
 - Live container data comes from the server's agent; when the server has no connection (`connected_since` is empty) screens say so instead of waiting for the request to time out.
 
+### API changes in Phase 4
+
+- New `ComboInput` (`combobox.tsx`).
+- `Workspace`: new `approvals` (`{ count, href }`); while requests wait for the signed-in person, the sidebar lists **Approvals** with the count under Projects. The inbox lives at `/projects/approvals` (Projects context, spec §12 keeps four top-level items) and in the command palette.
+- Deployment requests use `RequestCard` (`features/deploy-controls/requests.tsx`) rather than the kit `ApprovalCard`: it needs Cancel, the state after a decision, approvals so far and time left. Same frame, sunken policy footer and type; on phones Approve and Reject sit full width at the bottom of the card (44px), and the config diff opens in the `SidePanel`.
+- Deploy, redeploy and rollback go through `ReleaseDialog` (`features/deploy-controls/trigger.tsx`): a `201` shows "Waiting for approval" with a link to the request, and deploy-control refusals (`frozen`, `source_not_allowed`, `policy_violation`, `quota_exceeded`) appear inside the dialog naming the window, source, rule or limit, with the freeze override and emergency rollback only for people who hold those permissions.
+- `OverviewView`: new `approvals` slot ("Waiting for approval" cards).
+
 ## Building a new screen
 
 1. Start with `PageHeader`: the breadcrumb trail, the title, the status first in the meta line, two or three facts, and the one primary action (if the view has one). Sentence case.
@@ -196,4 +205,4 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 
 ## Screenshots
 
-`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` and the Phase 3 resource, deploy, variable, settings and server operations screens to `docs/screenshots/phase-3/` (populated states from the sample-data pages carry `sample` in the file name), and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.
+`pnpm test:e2e` writes the Phase 1 screens (setup, sign-in, projects, settings, instance, account; light and dark, 1440 and 390) to `docs/screenshots/phase-1/`, the Phase 2 server screens to `docs/screenshots/phase-2/` and the Phase 3 resource, deploy, variable, settings and server operations screens to `docs/screenshots/phase-3/` (populated states from the sample-data pages carry `sample` in the file name), the Phase 4 GitHub, deploy controls and approval screens to `docs/screenshots/phase-4/`, and the kit and shell to `docs/screenshots/ui/`: every page and gallery mock in light and dark at 1440 (`*-1440.png`) and 390 (`*-390.png`) wide, each kit section, the command palette, the type-the-name confirm, and the phone navigation. The option 01 references are in `docs/design-options/01-mono/shots/`.

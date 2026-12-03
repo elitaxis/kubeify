@@ -1,0 +1,155 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_installations (id, app_ref, org_id, installation_id, account_login,\n                                             account_type, repository_selection, suspended)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT (app_ref, installation_id) DO UPDATE\n           SET account_login = EXCLUDED.account_login, account_type = EXCLUDED.account_type,\n               repository_selection = EXCLUDED.repository_selection,\n               suspended = EXCLUDED.suspended, updated_at = now()\n           RETURNING id, app_ref, org_id AS \"org_id: OrgId\", installation_id, account_login,\n                     account_type, repository_selection, suspended, repositories_synced_at,\n                     created_at, updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "app_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "app_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "account_login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "account_login"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "account_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "account_type"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "repository_selection",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "repository_selection"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "suspended",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "suspended"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "repositories_synced_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "repositories_synced_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_installations",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "5e11c2d4594db0ad6f1e4237ce3eb8101935d2447b8bbd6e451ce2db87687728"
+}

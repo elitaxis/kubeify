@@ -1,0 +1,278 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id, p.org_id AS \"org_id: OrgId\", p.project_id AS \"project_id: ProjectId\",\n                  p.template_environment_id AS \"template_environment_id: EnvironmentId\",\n                  p.environment_id AS \"environment_id: EnvironmentId\", p.installation_ref,\n                  p.repository_id, p.repository, p.pull_request, p.head_sha, p.head_ref, p.fork,\n                  p.secrets_included, p.state, p.note, p.comment_id, p.comment_hash, p.url,\n                  p.last_event_at, p.created_at, p.updated_at, p.closed_at\n           FROM github_previews p\n           LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id\n           WHERE p.state = 'active'\n             AND p.last_event_at < now() - make_interval(hours => COALESCE(s.ttl_hours, 72))\n           LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "template_environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "template_environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "installation_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "pull_request",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "pull_request"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "head_sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "head_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "head_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "head_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "fork",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "fork"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "secrets_included",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "secrets_included"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "note",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "note"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "comment_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "comment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "comment_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "comment_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "last_event_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "last_event_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "closed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "closed_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "642067d49c28159bcb4012ca19cff020c6f984b68325a5cf1fe4c539740b907d"
+}

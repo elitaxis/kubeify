@@ -903,6 +903,32 @@ async fn operations_end_to_end() {
             .iter()
             .any(|c| c["role"] == "edge" || c["role"] == "probe")
     );
+    // Org-level server readers who manage no pool see only replicas of
+    // resources they can see: never Kubeify's own helpers.
+    let role = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/roles"),
+            json!({"name": "Server Reader", "permissions": ["org:read", "server:read"]}),
+        )
+        .await,
+        201,
+    );
+    let reader = common::user(&ctx._db, "server-reader@example.com").await;
+    expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/members"),
+            json!({"user_id": reader.id, "role_id": role["id"]}),
+        )
+        .await,
+        201,
+    );
+    let seen = expect(
+        &Api::new(&ctx.s, Some(&reader))
+            .get(&format!("/api/v1/servers/{server_id}/containers"))
+            .await,
+        200,
+    );
+    assert_eq!(seen["items"], json!([]), "{seen}");
     let r = expect(
         &api.post(
             &format!("/api/v1/resources/{app_id}/containers/{replica}/actions"),
@@ -969,6 +995,41 @@ async fn operations_end_to_end() {
         },
     )
     .await;
+    // Removing the only serving replica takes it out of the edge: no route
+    // to a container that is gone (the next deploy brings it back).
+    let listed = expect(
+        &api.get(&format!("/api/v1/servers/{server_id}/containers"))
+            .await,
+        200,
+    );
+    let pg_replica = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["resource_id"] == pg_id.as_str() && c["role"] == "replica")
+        .unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let routes_file = ctx
+        ._dir
+        .path()
+        .join("var/edge/routes")
+        .join(format!("{pg_id}.json"));
+    let backends = |f: &Path| -> Vec<String> {
+        let v: Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+        serde_json::from_value(v["backends"].clone()).unwrap()
+    };
+    assert_eq!(backends(&routes_file), vec![pg_replica.clone()]);
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{pg_id}/containers/{pg_replica}/actions"),
+            json!({"action": "remove", "confirm": pg_replica}),
+        )
+        .await,
+        200,
+    );
+    assert!(backends(&routes_file).is_empty(), "edge emptied");
     let revealed = expect(
         &api.post(
             &format!("/api/v1/databases/{pg_id}/connection/reveal"),

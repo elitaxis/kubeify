@@ -1080,6 +1080,39 @@ async fn control_endpoint_needs_a_reported_working_mesh() {
             "{e}: {mesh_errors:?}"
         );
     }
+
+    // F5: once the installer reported the route it changed, that is the
+    // answer (here: the mesh reports an error, but the route the installer
+    // verified and put in place is mesh-only), in the per-server views too.
+    assert_eq!(st["control_route"], Value::Null, "{st}");
+    kubeify_db::activity::set_control_route(&db.pool, "mesh")
+        .await
+        .unwrap();
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], false, "{st}");
+    assert_eq!(st["control_route"], "mesh", "{st}");
+    assert!(st["control_route_reported_at"].is_string(), "{st}");
+    for path in ["mesh", "firewall"] {
+        let v = expect(
+            &api.get(&format!("/api/v1/servers/{}/{path}", a.id)).await,
+            200,
+        );
+        assert_eq!(v["control_endpoint_public"], false, "{path}: {v}");
+    }
+    // The installer restored the public route (mesh not verified).
+    kubeify_db::activity::set_control_route(&db.pool, "public")
+        .await
+        .unwrap();
+    hub(&s)
+        .record_mesh_status(a.id, &report(&format!("{addr}/17"), ""))
+        .await;
+    let st = expect(&api.get("/api/v1/mesh").await, 200);
+    assert_eq!(st["control_endpoint_public"], true, "{st}");
+    let v = expect(
+        &api.get(&format!("/api/v1/servers/{}/mesh", a.id)).await,
+        200,
+    );
+    assert_eq!(v["control_endpoint_public"], true, "{v}");
     s.shutdown().await;
 }
 

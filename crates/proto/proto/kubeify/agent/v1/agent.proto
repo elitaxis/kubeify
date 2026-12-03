@@ -869,6 +869,9 @@ message DockerContainerAction {
   // start, stop, restart, remove.
   string action = 3;
   uint32 stop_grace_seconds = 4;
+  // For remove: the edge router (the replica leaves the resource's
+  // routes first). Absent from older control planes: routes unchanged.
+  EdgeSettings edge = 5;
 }
 
 // File operations in a named volume, executed in a short-lived helper

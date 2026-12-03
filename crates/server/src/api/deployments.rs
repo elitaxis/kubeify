@@ -22,6 +22,7 @@ use tokio::sync::broadcast::error::RecvError;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use super::deploy_controls::DeploymentRequestView;
 use super::resources::{load_authorized, load_resource, resource_target};
 use crate::actor::Caller;
 use crate::audit::{AuditEntry, AuditExempt, Mutation};
@@ -96,6 +97,10 @@ pub struct DeploymentView {
     pub replicas: i32,
     /// Whether this is the resource's current release.
     pub current: bool,
+    /// Whether a rollback to it is possible now: a successful release that
+    /// is not the current one and whose images are still kept on the
+    /// server or in the registry (`keep_images`).
+    pub rollback_available: bool,
     /// Error code (failures).
     pub error_code: Option<String>,
     /// Error message (failures).
@@ -159,6 +164,7 @@ fn view(
         config_hash: d.config_hash.clone(),
         replicas: d.replicas,
         current: current == Some(d.id),
+        rollback_available: false,
         error_code: d.error_code.clone(),
         error_message: d.error_message.clone(),
         kept_previous: d.kept_previous,
@@ -184,6 +190,14 @@ pub struct TriggerRequest {
     /// created instead of starting another.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Why: required with `override_freeze`; shown to approvers of a
+    /// protected environment (at most 1000 characters).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Deploy despite an active freeze window (`deploy:override_freeze`;
+    /// audited with the reason).
+    #[serde(default)]
+    pub override_freeze: bool,
 }
 
 /// An optional JSON body (empty = defaults).
@@ -229,10 +243,26 @@ async fn trigger(
     let env = tenancy::get_environment(&state.pool, r.environment_id)
         .await?
         .ok_or_else(|| not_found("environment", r.environment_id))?;
-    let (d, created) = ops::start(state, caller, &r, &project, &env, req).await?;
-    let fresh = db::get_resource(&state.pool, r.id).await?;
-    let current = fresh.and_then(|x| x.current_deployment_id);
-    let mut resp = (StatusCode::ACCEPTED, Json(view(&d, current)?)).into_response();
+    let outcome = ops::start(state, caller, &r, &project, &env, req).await?;
+    let created = outcome.created();
+    let mut resp = match outcome {
+        ops::Outcome::Queued { deployment, .. } => {
+            let fresh = db::get_resource(&state.pool, r.id).await?;
+            let current = fresh.and_then(|x| x.current_deployment_id);
+            (StatusCode::ACCEPTED, Json(view(&deployment, current)?)).into_response()
+        }
+        // Protected environment: the request waits for approval.
+        ops::Outcome::AwaitingApproval { request, .. } => {
+            let v = super::deploy_controls::request_view(state, caller, &request).await?;
+            let location = format!("/api/v1/deployment-requests/{}", request.id);
+            (
+                StatusCode::CREATED,
+                [(http::header::LOCATION, location)],
+                Json(v),
+            )
+                .into_response()
+        }
+    };
     if !created {
         // An idempotent replay writes nothing.
         resp.extensions_mut().insert(AuditExempt);
@@ -249,8 +279,10 @@ macro_rules! trigger_endpoint {
             request_body = TriggerRequest,
             responses(
                 (status = 202, description = "Queued (or the deployment an idempotency key already created).", body = DeploymentView),
+                (status = 201, description = "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.", body = DeploymentRequestView),
                 (status = 403, description = $perm_doc, body = Problem, content_type = "application/problem+json"),
                 (status = 409, description = "A deployment is in progress, or nothing to act on.", body = Problem, content_type = "application/problem+json"),
+                (status = 412, description = "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).", body = Problem, content_type = "application/problem+json"),
                 (status = 422, description = "Invalid configuration (e.g. a variable reference cycle).", body = Problem, content_type = "application/problem+json"),
             ),
         )]
@@ -267,10 +299,10 @@ macro_rules! trigger_endpoint {
                 resource_id,
                 $perm,
                 Request {
-                    trigger: $trig,
                     idempotency_key: req.idempotency_key,
-                    rollback_to: None,
-                    replicas: None,
+                    reason: req.reason,
+                    override_freeze: req.override_freeze,
+                    ..Request::new($trig)
                 },
             )
             .await
@@ -284,7 +316,7 @@ trigger_endpoint!(
     "deployResource",
     Permission::DeployCreate,
     Trigger::Deploy,
-    "Missing deploy:create, or blocked by the runtime policy (`policy_violation` names the rule).",
+    "Missing deploy:create, or refused by a deploy control: `reason` is `policy_violation` (with `rule`), `source_not_allowed` (with `source`) or `quota_exceeded` (with `quota`).",
     "Deploys the current configuration (`deploy:create`): variables are resolved and the image tag is pinned to a digest; the rollout is health-gated and zero-downtime."
 );
 trigger_endpoint!(
@@ -333,6 +365,16 @@ pub struct RollbackRequest {
     /// Idempotency key.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Why (required with `emergency` or `override_freeze`).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Roll back despite an active freeze window (`deploy:override_freeze`).
+    #[serde(default)]
+    pub override_freeze: bool,
+    /// Emergency rollback (`deploy:emergency_rollback`): no approval in a
+    /// protected environment and no freeze check; audited with the reason.
+    #[serde(default)]
+    pub emergency: bool,
 }
 
 /// Rolls back to a previous successful release (`deploy:rollback`): its
@@ -344,9 +386,11 @@ pub struct RollbackRequest {
     request_body = RollbackRequest,
     responses(
         (status = 202, description = "Queued.", body = DeploymentView),
-        (status = 403, description = "Missing deploy:rollback.", body = Problem, content_type = "application/problem+json"),
+        (status = 201, description = "Protected environment: a deployment request now waits for approval.", body = DeploymentRequestView),
+        (status = 403, description = "Missing deploy:rollback, or refused by a deploy control (`reason`).", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "A freeze window is active (`reason: frozen`).", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such deployment of this resource.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Not a successful release, or a deployment is in progress.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Not a successful release, outside the rollback window (its images were removed: see `rollback_available`), or a deployment is in progress.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn rollback_resource(
@@ -361,10 +405,12 @@ pub async fn rollback_resource(
         resource_id,
         Permission::DeployRollback,
         Request {
-            trigger: Trigger::Rollback,
             idempotency_key: req.idempotency_key,
             rollback_to: Some(DeploymentId::from_uuid(req.deployment_id)),
-            replicas: None,
+            reason: req.reason,
+            override_freeze: req.override_freeze,
+            emergency: req.emergency,
+            ..Request::new(Trigger::Rollback)
         },
     )
     .await
@@ -399,7 +445,7 @@ pub struct ScaleResponse {
     request_body = ScaleRequest,
     responses(
         (status = 202, description = "Queued (or stored for the next deploy).", body = ScaleResponse),
-        (status = 403, description = "Missing resource:operate.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing resource:operate, or a quota would be exceeded (`reason: quota_exceeded`, `quota`).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "A deployment is in progress.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid replica count.", body = Problem, content_type = "application/problem+json"),
     ),
@@ -439,6 +485,7 @@ pub async fn scale_resource(
         let value =
             serde_json::to_value(&spec).map_err(|e| ApiError::from(CoreError::internal(e)))?;
         let mut m = Mutation::begin(&state.pool, &caller).await?;
+        crate::deploy::controls::quota::enforce(m.conn(), &r, &spec, false).await?;
         db::set_spec(m.conn(), r.id, &value).await?;
         m.commit(AuditEntry::new("resource.scale", resource_audit(&r)).diff(
             Some(&serde_json::json!({"replicas": before})),
@@ -461,25 +508,29 @@ pub async fn scale_resource(
     let env = tenancy::get_environment(&state.pool, r.environment_id)
         .await?
         .ok_or_else(|| not_found("environment", r.environment_id))?;
-    let (d, created) = ops::start(
+    let outcome = ops::start(
         &state,
         &caller,
         &r,
         &project,
         &env,
         Request {
-            trigger: Trigger::Scale,
             idempotency_key: req.idempotency_key,
-            rollback_to: None,
             replicas: Some(req.replicas),
+            ..Request::new(Trigger::Scale)
         },
     )
     .await?;
+    let created = outcome.created();
+    let deployment = match outcome.deployment() {
+        Some(d) => Some(view(d, r.current_deployment_id)?),
+        None => None,
+    };
     let mut resp = (
         StatusCode::ACCEPTED,
         Json(ScaleResponse {
             replicas: req.replicas,
-            deployment: Some(view(&d, r.current_deployment_id)?),
+            deployment,
         }),
     )
         .into_response();
@@ -540,7 +591,7 @@ pub async fn preview_deploy(
         .ok_or_else(|| not_found("environment", r.environment_id))?;
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    let snap = snapshot::build(&state, &r, &spec, &project, &env).await?;
+    let snap = snapshot::build(&state, &r, &spec, &project, &env, &caller.actor).await?;
     let mut after = snap.config;
     // Git sources: the commit a deploy would build now.
     let mut commit_error = None;
@@ -583,6 +634,20 @@ pub async fn preview_deploy(
         }
     }
     let mut diff = snapshot::diff(&before, &after);
+    // An inline compose file: what changes per service (a repository
+    // file is read when the build runs).
+    if let Some(services) = &snap.compose_services {
+        let previous: Vec<Value> = current
+            .as_ref()
+            .and_then(|d| d.config["compose"]["services"].as_array().cloned())
+            .unwrap_or_default();
+        let changes = snapshot::compose_diff(&previous, services);
+        if !changes.is_empty()
+            && let Some(o) = diff.as_object_mut()
+        {
+            o.insert("compose".into(), Value::Array(changes));
+        }
+    }
     let can_read_env =
         authz::authorize(&caller.actor, Permission::EnvRead, &resource_target(&r)).is_ok();
     if !can_read_env {
@@ -599,7 +664,7 @@ pub async fn preview_deploy(
     }))
 }
 
-fn strip_values(diff: &mut Value) {
+pub(crate) fn strip_values(diff: &mut Value) {
     if let Some(vars) = diff.get_mut("variables").and_then(Value::as_array_mut) {
         for v in vars {
             if let Some(o) = v.as_object_mut() {
@@ -658,10 +723,15 @@ pub async fn list_deployments(
     let next_before = (rows.len() as i64 == limit)
         .then(|| rows.last().map(|d| d.number))
         .flatten();
+    let available = crate::deploy::retention::rollback_available(&state, &r).await?;
     let items = rows
         .iter()
-        .map(|d| view(d, r.current_deployment_id))
-        .collect::<Result<_, _>>()?;
+        .map(|d| {
+            let mut v = view(d, r.current_deployment_id)?;
+            v.rollback_available = !v.current && available.contains(&d.id);
+            Ok(v)
+        })
+        .collect::<Result<_, ApiError>>()?;
     Ok(Json(DeploymentList { items, next_before }))
 }
 
@@ -715,10 +785,12 @@ pub async fn get_deployment(
             }
         }
     }
-    Ok(Json(DeploymentDetail {
-        deployment: view(&d, r.current_deployment_id)?,
-        config,
-    }))
+    let mut deployment = view(&d, r.current_deployment_id)?;
+    deployment.rollback_available = !deployment.current
+        && crate::deploy::retention::rollback_available(&state, &r)
+            .await?
+            .contains(&d.id);
+    Ok(Json(DeploymentDetail { deployment, config }))
 }
 
 /// Diff target.
@@ -797,8 +869,9 @@ pub struct LogQuery {
     pub limit: Option<i64>,
 }
 
-/// A log line.
+/// A deployment log line (OpenAPI: `DeploymentLogLine`).
 #[derive(Debug, Serialize, ToSchema)]
+#[schema(as = DeploymentLogLine)]
 pub struct LogLineView {
     /// Sequence number.
     pub seq: i32,
@@ -811,8 +884,9 @@ pub struct LogLineView {
     pub at: OffsetDateTime,
 }
 
-/// Deployment log lines.
+/// Deployment log lines (OpenAPI: `DeploymentLogPage`).
 #[derive(Debug, Serialize, ToSchema)]
+#[schema(as = DeploymentLogPage)]
 pub struct LogPage {
     /// Lines.
     pub items: Vec<LogLineView>,

@@ -27,6 +27,8 @@ export interface Workspace {
   onSelectOrg?: (id: string) => void
   projects: readonly WorkspaceProject[]
   serverCount?: number
+  // Deployment requests the person can decide now; listed under Projects while any wait.
+  approvals?: { count: number; href: Route }
   account: { name: string; email: string; initials: string }
   // Turns the account into a menu (Account, Sign out).
   onSignOut?: () => void

@@ -5,14 +5,25 @@
 //! internal network only through an explicit allowlist
 //! (`deploy.allowed_internal_hosts`).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+
+/// Fixed cloud platform addresses outside the link-local range that serve
+/// instance metadata or credentials:
+/// - `168.63.129.16`: Azure's WireServer (host agent, metadata, DNS);
+/// - `100.100.100.200`: Alibaba Cloud's instance metadata service.
+pub const PLATFORM_ADDRESSES: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(168, 63, 129, 16),
+    Ipv4Addr::new(100, 100, 100, 200),
+];
 
 /// Why an address is refused (`None`: allowed).
 #[must_use]
 pub fn fixed_reason(ip: IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(a) => {
-            if a.is_loopback() {
+            if PLATFORM_ADDRESSES.contains(&a) {
+                Some("a cloud platform (metadata) address")
+            } else if a.is_loopback() {
                 Some("a loopback address")
             } else if a.is_unspecified() || a.is_broadcast() || a.is_multicast() {
                 Some("a non-unicast address")
@@ -142,10 +153,24 @@ mod tests {
             "fd00:ec2::254",
             "::ffff:127.0.0.1",
             "224.0.0.1",
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+            "100.100.100.200",
         ] {
             assert!(fixed_reason(ip(bad)).is_some(), "{bad}");
         }
-        for ok in ["10.0.0.5", "192.168.1.10", "8.8.8.8", "2a01:4f8::1"] {
+        assert_eq!(
+            fixed_reason(ip("168.63.129.16")),
+            Some("a cloud platform (metadata) address")
+        );
+        for ok in [
+            "10.0.0.5",
+            "192.168.1.10",
+            "8.8.8.8",
+            "2a01:4f8::1",
+            "168.63.129.17",
+            "100.100.100.100",
+        ] {
             assert!(fixed_reason(ip(ok)).is_none(), "{ok}");
         }
     }

@@ -30,6 +30,31 @@ mod ops;
 pub const MAX_SLEEP: Duration = Duration::from_secs(600);
 /// How long idempotent results are remembered.
 pub const REMEMBER_RESULTS: Duration = Duration::from_secs(3600);
+/// Pause between firewall refresh attempts before containers start
+/// (attempt `n` waits `n` times this).
+const FIREWALL_RETRY: Duration = Duration::from_millis(500);
+
+/// Refreshes the host firewall for new Docker networks, trying three
+/// times; the last error otherwise.
+async fn refresh_for_networks(
+    fw: &crate::firewall::Manager,
+    pause: Duration,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=3u32 {
+        match fw.refresh().await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %e, attempt, "cannot update the firewall for new networks");
+                last = e.to_string();
+            }
+        }
+        if attempt < 3 {
+            tokio::time::sleep(pause * attempt).await;
+        }
+    }
+    Err(last)
+}
 
 type Sink = mpsc::Sender<pb::Envelope>;
 
@@ -471,11 +496,17 @@ impl Executor {
         );
         // New workload or build networks: the firewall classifies their
         // bridges (workloads never reach the mesh) before containers start.
+        // Fail closed: no container joins a network the firewall has not
+        // classified.
         if let (Some(rt), Some(fw)) = (&self.docker, &self.firewall)
             && crate::docker::prepare_networks(rt, &kind).await
-            && let Err(e) = fw.refresh().await
+            && let Err(e) = refresh_for_networks(fw, FIREWALL_RETRY).await
         {
-            tracing::warn!(error = %e, "cannot update the firewall for new networks");
+            return result(
+                pb::command_result::Status::Failed,
+                &format!("cannot update the host firewall for the new network: {e}"),
+                "firewall_refresh_failed",
+            );
         }
         let r = self.run_docker(request_id, kind, cancel).await;
         if changes_ports
@@ -670,6 +701,50 @@ mod tests {
             docker_socket: "/nonexistent".into(),
             root: "/".into(),
         }
+    }
+
+    /// A firewall refresh that keeps failing before containers start fails
+    /// the command (closed), after retries; one that recovers passes.
+    #[tokio::test]
+    async fn firewall_refresh_before_containers_fails_closed() {
+        use crate::config::Paths;
+        use crate::firewall::{FakeExec, Manager, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            sshd_t: Some("port 22\n".into()),
+            ..FakeExec::default()
+        });
+        exec.fail.lock().unwrap().push("nft".into());
+        let fw = Manager::new(
+            &paths,
+            exec.clone(),
+            Settings {
+                managed: true,
+                public_tcp: vec![80, 443],
+                ..Settings::default()
+            },
+        );
+        let e = refresh_for_networks(&fw, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert!(e.contains("simulated failure"), "{e}");
+        let attempts = exec
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("nft -f"))
+            .count();
+        assert!(attempts >= 3, "retried: {:?}", exec.log.lock().unwrap());
+        exec.fail.lock().unwrap().clear();
+        refresh_for_networks(&fw, Duration::from_millis(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

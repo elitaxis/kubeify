@@ -402,6 +402,12 @@ struct Applied {
     /// (restored on revert).
     #[serde(default)]
     ufw_default_before: Option<String>,
+    /// The firewall settings (`agent.toml`) from before an unconfirmed
+    /// apply: its revert puts them back, so the service does not re-apply
+    /// the rolled-back change (and an apply that made the firewall managed
+    /// leaves it unmanaged again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_settings: Option<Settings>,
 }
 
 /// What SSH detection found, by source.
@@ -898,6 +904,10 @@ impl Manager {
         let _g = self.lock.lock().await;
         let mut st = self.load();
         st.desired_mesh = Some(plan.policy.mesh.clone());
+        if revert_after.is_none() && st.pending.is_none() {
+            // A confirmed apply: no revert puts settings back.
+            st.previous_settings = None;
+        }
         if revert_after.is_some() {
             // What the revert timer restores: the last confirmed state.
             st.previous = if st.pending.is_some() {
@@ -1211,6 +1221,7 @@ impl Manager {
         let mut st = self.load();
         let had = st.pending.take().is_some();
         st.previous = None;
+        st.previous_settings = None;
         self.save(&st)?;
         let _ = self
             .exec
@@ -1244,9 +1255,11 @@ impl Manager {
             _ => {}
         }
         let previous = st.previous.take();
+        let previous_settings = st.previous_settings.take();
         let Some(prev) = previous.filter(|p| p.backend.is_some() && p.policy.is_some()) else {
             self.undo(&mut st).await?;
             self.save(&Applied::default())?;
+            self.restore_settings(previous_settings.as_ref(), false)?;
             return Ok(Reverted::Removed);
         };
         let (Some(backend), Some(mut policy)) = (prev.backend, prev.policy.clone()) else {
@@ -1256,6 +1269,11 @@ impl Manager {
             policy.mesh = cur.mesh.clone();
             policy.ssh_ports.extend(cur.ssh_ports.iter().copied());
             policy.bridges.extend(cur.bridges.iter().cloned());
+        }
+        // The newest mesh inputs (a mesh change while the apply was
+        // pending was only recorded, see `update_mesh`).
+        if let Some(m) = &st.desired_mesh {
+            policy.mesh = m.clone();
         }
         let policy = policy.normalized();
         if st.backend.is_some_and(|b| b != backend) {
@@ -1270,6 +1288,10 @@ impl Manager {
         };
         let r = self.apply_rules(&plan, &mut st).await;
         st.pending = None;
+        // The rolled-back apply is no longer wanted: the restored policy's
+        // inputs and settings are (the service's refresh follows them).
+        st.desired_mesh = Some(plan.policy.mesh.clone());
+        self.restore_settings(previous_settings.as_ref(), true)?;
         if let Err(e) = r {
             st.last_error = Some(e.to_string());
             st.last_error_at = Some(now_unix());
@@ -1334,7 +1356,22 @@ impl Manager {
 
     /// Re-applies after a mesh change when the firewall is managed and the
     /// rules differ.
+    /// While an unconfirmed apply is pending nothing is applied: the
+    /// mesh inputs are only recorded (its confirmation or revert decides,
+    /// and the next refresh after that uses them). Re-applying here would
+    /// make the unconfirmed change permanent without its revert timer.
     pub async fn update_mesh(&self, mesh: &MeshInputs) -> Result<bool, FirewallError> {
+        {
+            let _g = self.lock.lock().await;
+            let mut st = self.load();
+            if st.pending.is_some() {
+                if st.desired_mesh.as_ref() != Some(mesh) {
+                    st.desired_mesh = Some(mesh.clone());
+                    self.save(&st)?;
+                }
+                return Ok(false);
+            }
+        }
         if !self.settings().await.managed {
             return Ok(false);
         }
@@ -1389,6 +1426,14 @@ impl Manager {
         let Ok(mut c) = crate::config::AgentConfig::load(&self.paths) else {
             return Ok(());
         };
+        // Before an unconfirmed apply (revert timer): remember the settings
+        // it replaces unless an earlier unconfirmed apply already did (the
+        // revert goes back to the last confirmed state).
+        let mut st = self.load();
+        if st.pending.is_none() {
+            st.previous_settings = Some(c.firewall.clone());
+            self.save(&st)?;
+        }
         let mut confirmed = c.firewall.confirmed_ssh_ports.clone();
         confirmed.extend(settings.confirmed_ssh_ports.iter().copied());
         confirmed.sort_unstable();
@@ -1398,6 +1443,44 @@ impl Manager {
             ..settings.clone()
         };
         c.save(&self.paths)?;
+        Ok(())
+    }
+
+    /// Puts back the settings from before a reverted unconfirmed apply
+    /// (`None`: from before this was recorded — then only "managed" is
+    /// cleared when nothing remains applied). Confirmed SSH ports are kept.
+    fn restore_settings(
+        &self,
+        previous: Option<&Settings>,
+        still_applied: bool,
+    ) -> Result<(), FirewallError> {
+        let Ok(mut c) = crate::config::AgentConfig::load(&self.paths) else {
+            return Ok(());
+        };
+        let next = match previous {
+            Some(p) => {
+                let mut confirmed = c.firewall.confirmed_ssh_ports.clone();
+                confirmed.extend(p.confirmed_ssh_ports.iter().copied());
+                confirmed.sort_unstable();
+                confirmed.dedup();
+                Settings {
+                    confirmed_ssh_ports: confirmed,
+                    ..p.clone()
+                }
+            }
+            None if !still_applied => Settings {
+                managed: false,
+                ..c.firewall.clone()
+            },
+            None => return Ok(()),
+        };
+        if next != c.firewall {
+            c.firewall = next.clone();
+            c.save(&self.paths)?;
+        }
+        if let Ok(mut s) = self.settings.try_lock() {
+            *s = next;
+        }
         Ok(())
     }
 
@@ -1707,19 +1790,23 @@ mod tests {
         assert!(st.managed && !st.drift, "{st:?}");
         assert_eq!(st.backend, "nftables");
 
-        // Same mesh: nothing to do. New peer: re-applied.
+        // Same mesh: nothing to do. A new peer while the apply is still
+        // unconfirmed is only recorded (the confirmation or revert
+        // decides; the next refresh after it uses it).
         assert!(!m.update_mesh(&mesh()).await.unwrap());
         let mut more = mesh();
         more.wg_sources.push("203.0.113.6".parse().unwrap());
-        assert!(m.update_mesh(&more).await.unwrap());
+        assert!(!m.update_mesh(&more).await.unwrap());
         assert!(
-            exec.table
+            !exec
+                .table
                 .lock()
                 .unwrap()
                 .clone()
                 .unwrap()
                 .contains("203.0.113.6")
         );
+        assert_eq!(m.last_mesh(), Some(more.clone()));
 
         // Someone edits the table: drift.
         *exec.table.lock().unwrap() = Some("table inet kubeify {\n}\n".into());
@@ -1756,7 +1843,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // A peer joins while the apply is pending: recorded, applied by
+        // the first refresh after the confirmation.
+        let mut more = mesh();
+        more.wg_sources.push("203.0.113.8".parse().unwrap());
+        assert!(!m.update_mesh(&more).await.unwrap());
         assert!(m.confirm().await.unwrap());
+        assert!(m.refresh().await.unwrap());
+        assert!(
+            exec.table
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
+                .contains("203.0.113.8")
+        );
         assert_eq!(
             m.revert(RevertMode::Token(&t)).await.unwrap(),
             Reverted::Nothing,
@@ -2256,6 +2357,138 @@ mod tests {
         // Revert restores the previous default.
         m.revert(RevertMode::All).await.unwrap();
         assert_eq!(exec.ufw_default.lock().unwrap().as_deref(), Some("allow"));
+    }
+
+    fn applies(exec: &FakeExec) -> usize {
+        exec.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("nft -f -"))
+            .count()
+    }
+
+    /// An unconfirmed first apply (installer, revert timer armed) fails:
+    /// the service does not retry it while it is pending, and after the
+    /// revert timer rolled it back the firewall is unmanaged again and
+    /// nothing re-applies it.
+    #[tokio::test]
+    async fn a_failed_unconfirmed_first_apply_is_not_retried_after_its_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let mut cfg = crate::config::AgentConfig::load(&{
+            agent_toml(&p);
+            p.clone()
+        })
+        .unwrap();
+        cfg.firewall = Settings::default();
+        cfg.save(&p).unwrap();
+
+        let cli_exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        cli_exec.fail.lock().unwrap().push("nft -f -".into());
+        let cli = Manager::new(&p, cli_exec, Settings::default());
+        cli.set_settings(settings()).await;
+        let plan = cli.plan(&mesh()).await.unwrap();
+        cli.persist_settings(&settings()).unwrap();
+        assert!(
+            cli.apply(&plan, Some(Duration::from_secs(120)))
+                .await
+                .is_err()
+        );
+
+        let svc_exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let svc = Manager::new(&p, svc_exec.clone(), Settings::default());
+        assert!(svc.settings().await.managed);
+        // Pending: neither a refresh nor a mesh change applies anything.
+        assert!(!svc.refresh().await.unwrap());
+        let mut more = mesh();
+        more.wg_sources.push("203.0.113.66".parse().unwrap());
+        assert!(!svc.update_mesh(&more).await.unwrap());
+        assert_eq!(applies(&svc_exec), 0);
+
+        // The revert timer (another process) rolls it back.
+        let timer = Manager::new(
+            &p,
+            Arc::new(FakeExec {
+                programs: vec!["nft".into()],
+                ..FakeExec::default()
+            }),
+            Settings::default(),
+        );
+        assert_eq!(
+            timer.revert(RevertMode::Pending).await.unwrap(),
+            Reverted::Removed
+        );
+        assert!(
+            !crate::config::AgentConfig::load(&p)
+                .unwrap()
+                .firewall
+                .managed
+        );
+        assert!(!svc.refresh().await.unwrap());
+        assert!(!svc.update_mesh(&mesh()).await.unwrap());
+        assert_eq!(
+            applies(&svc_exec),
+            0,
+            "nothing re-applied the reverted change"
+        );
+    }
+
+    /// A managed host: an unconfirmed apply opening another port fails,
+    /// its revert restores the confirmed policy and settings, and the
+    /// service keeps that policy (the extra port never comes back).
+    #[tokio::test]
+    async fn a_reverted_unconfirmed_change_is_not_reapplied() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        agent_toml(&p);
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, exec.clone(), Settings::default());
+        assert!(m.update_mesh(&mesh()).await.unwrap());
+        assert!(!table(&exec).contains("9999"));
+
+        // `firewall apply --public-tcp 80,443,8443,9999 --confirm-within`.
+        let cli = Manager::new(&p, exec.clone(), Settings::default());
+        let wider = Settings {
+            public_tcp: vec![80, 443, 8443, 9999],
+            ..settings()
+        };
+        cli.set_settings(wider.clone()).await;
+        let plan = cli.plan(&mesh()).await.unwrap();
+        cli.persist_settings(&wider).unwrap();
+        exec.fail.lock().unwrap().push("nft -f -".into());
+        assert!(
+            cli.apply(&plan, Some(Duration::from_secs(120)))
+                .await
+                .is_err()
+        );
+        exec.fail.lock().unwrap().clear();
+
+        let svc = Manager::new(&p, exec.clone(), Settings::default());
+        let before = applies(&exec);
+        assert!(!svc.refresh().await.unwrap(), "pending: not retried");
+        assert_eq!(applies(&exec), before);
+
+        assert_eq!(
+            svc.revert(RevertMode::Pending).await.unwrap(),
+            Reverted::Restored
+        );
+        let cfg = crate::config::AgentConfig::load(&p).unwrap();
+        assert!(cfg.firewall.managed);
+        assert_eq!(cfg.firewall.public_tcp, vec![80, 443, 8443]);
+        assert_eq!(svc.last_mesh(), Some(mesh()));
+        svc.refresh().await.unwrap();
+        assert!(!table(&exec).contains("9999"), "{}", table(&exec));
+        assert!(!svc.refresh().await.unwrap(), "stable");
     }
 
     /// `kubeify-agent firewall apply` persists "managed" and the mesh

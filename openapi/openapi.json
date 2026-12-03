@@ -1098,7 +1098,7 @@
         "tags": [
           "databases"
         ],
-        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port.",
+        "summary": "Publishes the database on its server's public address (or takes it off\nagain) — `resource:update` and `deploy:create`; audited. Off by default.\nPublishing needs the slug in `confirm` and answers with a warning. The\nchange redeploys the database (it restarts: stop, then start) and the\nhost firewall follows the published port. A refused deploy (one in\nflight, a freeze window, policy, quota) leaves the exposure unchanged;\nin a protected environment the change is stored with the deployment\nrequest that applies it.",
         "operationId": "setDatabaseExposure",
         "parameters": [
           {
@@ -1153,8 +1153,290 @@
               }
             }
           },
+          "412": {
+            "description": "Refused by a deploy control (`reason`: `frozen`, …); nothing changed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Missing confirmation.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployment-requests/{request_id}": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "A deployment request with its diff and decisions (`resource:read`).",
+        "operationId": "getDeploymentRequest",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "Deployment request ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployment-requests/{request_id}/approve": {
+      "post": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Approves a request (`deploy:approve` and the environment's approver\nrole; never one's own). With enough distinct approvals it starts at\nonce, or waits while a freeze window is active or another deployment\nruns. Audited.",
+        "operationId": "approveDeploymentRequest",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "Deployment request ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded (state shows whether it is approved or dispatched).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an eligible approver (`reason`: `self_approval`, `approval_permission_required`, `approver_role_required`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not pending, expired, or already decided by the caller (`reason`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployment-requests/{request_id}/cancel": {
+      "post": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Cancels an open request (its requester, or `deploy:cancel`). Audited.",
+        "operationId": "cancelDeploymentRequest",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "Deployment request ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Cancelled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the requester and missing deploy:cancel.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No longer open.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployment-requests/{request_id}/reject": {
+      "post": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Rejects a request with a reason (any eligible approver; ends it).\nAudited.",
+        "operationId": "rejectDeploymentRequest",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "Deployment request ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Rejected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an eligible approver (`reason`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not pending, or expired (`reason`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A reason is required.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1406,7 +1688,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/LogPage"
+                  "$ref": "#/components/schemas/DeploymentLogPage"
                 }
               }
             }
@@ -1659,6 +1941,110 @@
         }
       }
     },
+    "/api/v1/environments/{environment_id}/allowed-sources": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "An environment's allowed sources (`project:read`).",
+        "operationId": "getAllowedSources",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The rules.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedSources"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Replaces an environment's allowed sources (`settings:manage`; audited).\nEnforced for every trigger at the deploy entry point.",
+        "operationId": "setAllowedSources",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllowedSources"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedSources"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid pattern.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/environments/{environment_id}/build-settings": {
       "get": {
         "tags": [
@@ -1889,6 +2275,475 @@
           },
           "422": {
             "description": "Invalid input (unknown version, ...).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/freeze-windows": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Freeze windows and the current freeze status (`project:read`).",
+        "operationId": "listFreezeWindows",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Windows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeWindowList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Adds a freeze window (`settings:manage`; audited).",
+        "operationId": "createFreezeWindow",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFreezeWindow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeWindowView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/github/preview-settings": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "An environment's pull request preview settings.",
+        "operationId": "getPreviewSettings",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings (defaults when never set).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSettingsView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Sets an environment's pull request preview settings\n(`environment:update`; `env:read_secret` to include secrets).",
+        "operationId": "setPreviewSettings",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSettingsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing environment:update (or env:read_secret).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment is itself a preview.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/github/previews": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Lists the pull request previews of a template environment.",
+        "operationId": "listPreviews",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Template environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Previews.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/protection": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "An environment's protection and approval settings (`project:read`).",
+        "operationId": "getEnvironmentProtection",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Changes protection and approval settings (`settings:manage`; audited).",
+        "operationId": "setEnvironmentProtection",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (e.g. a role without deploy:approve).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/environments/{environment_id}/quota": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "An environment's quota and usage (`project:read`).",
+        "operationId": "getEnvironmentQuota",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Limits and usage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such environment (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Sets an environment's quota (`settings:manage`; all `null` removes\nit). Audited.",
+        "operationId": "setEnvironmentQuota",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "path",
+            "description": "Environment ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaLimitsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Negative limit.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2362,6 +3217,772 @@
           },
           "422": {
             "description": "Invalid document or a reference cycle.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/freeze-windows/{freeze_window_id}": {
+      "delete": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Deletes a freeze window (`settings:manage`; audited).",
+        "operationId": "deleteFreezeWindow",
+        "parameters": [
+          {
+            "name": "freeze_window_id",
+            "in": "path",
+            "description": "Freeze window ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such window.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Changes a freeze window (`settings:manage`; audited).",
+        "operationId": "updateFreezeWindow",
+        "parameters": [
+          {
+            "name": "freeze_window_id",
+            "in": "path",
+            "description": "Freeze window ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateFreezeWindow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeWindowView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such window.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/manifest/complete": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Completes the manifest flow (`provider:manage` on the pending app's\norg): exchanges `code` for the app's credentials and stores them\nencrypted.",
+        "operationId": "completeGithubManifest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteManifestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The registered app; install it next (`install_url`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or expired state.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub refused the code or is unreachable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/{app_id}": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Fetches a GitHub App (members).",
+        "operationId": "getGithubApp",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The app.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Removes an app registration (`provider:manage`; type the app's slug,\nor its name while pending). Its installations, deliveries, previews\nand statuses go with it; resources built from its repositories stop\ndeploying. Uninstall or delete the app on GitHub separately.",
+        "operationId": "deleteGithubApp",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/{app_id}/credentials": {
+      "put": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Replaces an app's private key and/or webhook secret\n(`provider:manage`), e.g. after rotating them on GitHub.",
+        "operationId": "rotateGithubAppCredentials",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateCredentialsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid key or secret.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/{app_id}/deliveries": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Lists an app's recent webhook deliveries (`provider:manage`; kept 14\ndays, at most 2000 per app).",
+        "operationId": "listGithubDeliveries",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only deliveries received before this RFC 3339 time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deliveries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubDeliveryList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/apps/{app_id}/installations/sync": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Fetches the app's installations from GitHub and refreshes their\nrepositories (`provider:manage`) — for when webhooks were missed.",
+        "operationId": "syncGithubInstallations",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The app's installations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubInstallationList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub is unreachable or refused.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/deliveries/{delivery_id}": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Fetches one delivery with its payload (`provider:manage`).",
+        "operationId": "getGithubDelivery",
+        "parameters": [
+          {
+            "name": "delivery_id",
+            "in": "path",
+            "description": "Kubeify delivery ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The delivery.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubDeliveryView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such delivery (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/deliveries/{delivery_id}/redeliver": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Processes a recorded delivery again (`provider:manage`), e.g. after a\nfailure was fixed. Deploys are deduplicated per commit, so a delivery\nthat already deployed does not deploy twice.",
+        "operationId": "redeliverGithubDelivery",
+        "parameters": [
+          {
+            "name": "delivery_id",
+            "in": "path",
+            "description": "Kubeify delivery ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubDeliveryView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/installations/{installation_id}/repositories": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Lists the repositories an installation can access (members).",
+        "operationId": "listGithubRepositories",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "description": "Kubeify installation ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Repositories.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRepositoryList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such installation (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/installations/{installation_id}/repositories/sync": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Refreshes an installation's repository list from GitHub (members with\n`resource:create` anywhere in the org would need it to pick a new\nrepository; requires `provider:manage` or is done implicitly when a\nresource names an unknown repository).",
+        "operationId": "syncGithubRepositories",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "description": "Kubeify installation ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Repositories.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRepositoryList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub is unreachable or refused.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/webhooks/{app_id}": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Receives a GitHub webhook delivery. **Public** (called by GitHub):\nauthenticated by the `X-Hub-Signature-256` HMAC of the body with the\napp's webhook secret. Deliveries are deduplicated by\n`X-GitHub-Delivery` and processed asynchronously.",
+        "operationId": "receiveGithubWebhook",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "description": "Kubeify GitHub App ID (from the app's webhook URL)",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "description": "Event name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Delivery",
+            "in": "header",
+            "description": "Delivery GUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "description": "`sha256=` HMAC of the body",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The event payload (raw body).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Already received (replay) or `ping`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAck"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Queued for processing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAck"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid signature.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such app.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed headers or payload.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many deliveries for this app.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5864,6 +7485,117 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/deployment-requests": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Deployment requests of an org the caller can see (`resource:read` on\neach resource). `actionable=true` lists what waits for the caller\n(the approvals inbox, e.g. on mobile).",
+        "operationId": "listDeploymentRequests",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "description": "Environment.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "Resource.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Comma-separated states (`pending,approved`); default all.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actionable",
+            "in": "query",
+            "description": "Only requests the caller can approve or reject now.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many (1–200, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Requests.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such organization (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid filter.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/git-host-keys": {
       "get": {
         "tags": [
@@ -5959,6 +7691,246 @@
           },
           "422": {
             "description": "Confirmation does not match.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/github/apps": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Lists an org's GitHub Apps (members).",
+        "operationId": "listGithubApps",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Apps.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Registers an existing GitHub App by its ID, private key and webhook\nsecret (`provider:manage`), e.g. one created by hand on GitHub\nEnterprise Server. The credentials are checked against GitHub\n(`GET /app`) and stored encrypted. Set the app's webhook URL on GitHub\nto `webhook_url` from the answer.",
+        "operationId": "importGithubApp",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportAppRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAppView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already registered.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub refused the credentials or is unreachable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/github/apps/manifest": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Starts registering a GitHub App with the manifest flow\n(`provider:manage`). Needs `server.public_base_url`: GitHub must reach\nthe webhook URL. The dashboard POSTs `manifest` to `post_url`; GitHub\ncreates the app and redirects to\n`<public_base_url>/settings/integrations/github/callback?code=…&state=…`,\nwhich completes the flow with `POST /github/apps/manifest/complete`.",
+        "operationId": "startGithubManifest",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartManifestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Pending app and manifest.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManifestFlow"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing provider:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "server.public_base_url is not set.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{org_id}/github/installations": {
+      "get": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Lists the org's installations (members).",
+        "operationId": "listGithubInstallations",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Org ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Installations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubInstallationList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such org (or no access).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6538,6 +8510,100 @@
         }
       }
     },
+    "/api/v1/orgs/{org_id}/runtime-policy": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "An org's runtime policy (every rule toggleable).",
+        "operationId": "getOrgRuntimePolicy",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The policy (the built-in one until changed).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimePolicy"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such organization (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Replaces an org's runtime policy (`settings:manage` at the org;\naudited). Applies before any workload starts: deploys, compose\nservices, hooks and cron runs.",
+        "operationId": "setOrgRuntimePolicy",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Organization ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimePolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimePolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/orgs/{org_id}/terminal-sessions": {
       "get": {
         "tags": [
@@ -6930,6 +8996,88 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/activity": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "A project's activity (`project:read`; events in environments the\ncaller cannot read are left out).",
+        "operationId": "projectActivity",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (1–100, default 40).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "description": "Only this environment.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Activity, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid paging.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/environments": {
       "get": {
         "tags": [
@@ -7053,6 +9201,110 @@
         }
       }
     },
+    "/api/v1/projects/{project_id}/quota": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "A project's quota and usage (`project:read`).",
+        "operationId": "getProjectQuota",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Limits and usage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Sets a project's quota (`settings:manage`; all limits `null` removes\nit). Existing usage above a new limit is kept; further growth is\nrefused. Audited.",
+        "operationId": "setProjectQuota",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaLimitsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Negative limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project_id}/restore": {
       "post": {
         "tags": [
@@ -7095,6 +9347,100 @@
           },
           "409": {
             "description": "Its slug was reused meanwhile.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project_id}/runtime-policy": {
+      "get": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "A project's runtime policy (`project:read`).",
+        "operationId": "getProjectRuntimePolicy",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPolicyView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project (or no access).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "deploy-controls"
+        ],
+        "summary": "Replaces a project's overrides (`settings:manage` on the project;\nloosening a rule the org turns on needs `settings:manage` at the org).\nAudited.",
+        "operationId": "setProjectRuntimePolicy",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyOverrides"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPolicyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing settings:manage (at the org when loosening).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7607,6 +9953,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued (or the deployment an idempotency key already created).",
             "content": {
@@ -7618,7 +9974,7 @@
             }
           },
           "403": {
-            "description": "Missing deploy:create, or blocked by the runtime policy (`policy_violation` names the rule).",
+            "description": "Missing deploy:create, or refused by a deploy control: `reason` is `policy_violation` (with `rule`), `source_not_allowed` (with `source`) or `quota_exceeded` (with `quota`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7629,6 +9985,16 @@
           },
           "409": {
             "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8295,7 +10661,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/LogPage"
+                  "$ref": "#/components/schemas/ResourceLogPage"
                 }
               }
             }
@@ -8521,6 +10887,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued (or the deployment an idempotency key already created).",
             "content": {
@@ -8543,6 +10919,16 @@
           },
           "409": {
             "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8698,6 +11084,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued (or the deployment an idempotency key already created).",
             "content": {
@@ -8720,6 +11116,16 @@
           },
           "409": {
             "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8824,6 +11230,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued.",
             "content": {
@@ -8835,7 +11251,7 @@
             }
           },
           "403": {
-            "description": "Missing deploy:rollback.",
+            "description": "Missing deploy:rollback, or refused by a deploy control (`reason`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8855,7 +11271,17 @@
             }
           },
           "409": {
-            "description": "Not a successful release, or a deployment is in progress.",
+            "description": "Not a successful release, outside the rollback window (its images were removed: see `rollback_available`), or a deployment is in progress.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8908,7 +11334,7 @@
             }
           },
           "403": {
-            "description": "Missing resource:operate.",
+            "description": "Missing resource:operate, or a quota would be exceeded (`reason: quota_exceeded`, `quota`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8970,6 +11396,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued (or the deployment an idempotency key already created).",
             "content": {
@@ -8992,6 +11428,16 @@
           },
           "409": {
             "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9043,6 +11489,16 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentRequestView"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Queued (or the deployment an idempotency key already created).",
             "content": {
@@ -9065,6 +11521,16 @@
           },
           "409": {
             "description": "A deployment is in progress, or nothing to act on.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -12016,6 +14482,120 @@
           }
         }
       },
+      "ActivityActor": {
+        "type": "object",
+        "description": "Who did it.",
+        "required": [
+          "type",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Email of the user (or `system`)."
+          },
+          "type": {
+            "type": "string",
+            "description": "`user`, `api_token` or `system` (Kubeify itself)."
+          }
+        }
+      },
+      "ActivityItem": {
+        "type": "object",
+        "description": "One activity item.",
+        "required": [
+          "id",
+          "occurred_at",
+          "action",
+          "actor",
+          "target",
+          "metadata"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action (`deployment.deploy`, `deployment.succeeded`,\n`deployment.failed`, `deployment.rollback`, `resource.create`,\n`variable.update`, ...)."
+          },
+          "actor": {
+            "$ref": "#/components/schemas/ActivityActor",
+            "description": "Who."
+          },
+          "environment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID (the audit event's)."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "A few non-secret details (`number`, `trigger`, `error_code`,\n`kept_previous`, ...)."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "target": {
+            "$ref": "#/components/schemas/ActivityTarget",
+            "description": "What."
+          }
+        }
+      },
+      "ActivityPage": {
+        "type": "object",
+        "description": "A page of activity, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActivityItem"
+            },
+            "description": "Items."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for older items; null on the last page."
+          }
+        }
+      },
+      "ActivityTarget": {
+        "type": "object",
+        "description": "What it was done to.",
+        "required": [
+          "type",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ID."
+          },
+          "label": {
+            "type": "string",
+            "description": "Name at the time."
+          },
+          "type": {
+            "type": "string",
+            "description": "`resource`, `environment`, `project`, `variable`, ..."
+          }
+        }
+      },
       "AddMemberRequest": {
         "type": "object",
         "description": "Give an existing user a role.",
@@ -12058,6 +14638,39 @@
             ],
             "format": "uuid",
             "description": "The user, by ID..."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AllowedSources": {
+        "type": "object",
+        "description": "Allowed sources of an environment.",
+        "properties": {
+          "allow_fork_pull_requests": {
+            "type": "boolean",
+            "description": "Pull requests from forks may deploy (preview deployments)."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Image repository globs (`ghcr.io/acme/*`, `nginx`, `managed`)."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryRule"
+            },
+            "description": "Repository rules (`github.com/acme/*`, `acme/api`; branch globs)."
+          },
+          "restrict_images": {
+            "type": "boolean",
+            "description": "Only listed images may deploy (image sources)."
+          },
+          "restrict_repositories": {
+            "type": "boolean",
+            "description": "Only builds from listed repositories/branches may deploy."
           }
         },
         "additionalProperties": false
@@ -12131,6 +14744,41 @@
           "status": {
             "type": "string",
             "description": "`active`, `expired` or `revoked`."
+          }
+        }
+      },
+      "ApprovalView": {
+        "type": "object",
+        "description": "One approver's decision.",
+        "required": [
+          "user_id",
+          "user_label",
+          "decision",
+          "comment",
+          "created_at"
+        ],
+        "properties": {
+          "comment": {
+            "type": "string",
+            "description": "Comment (the reason of a rejection)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "decision": {
+            "type": "string",
+            "description": "`approve` or `reject`."
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "User."
+          },
+          "user_label": {
+            "type": "string",
+            "description": "User (email at the time)."
           }
         }
       },
@@ -12517,6 +15165,17 @@
           }
         }
       },
+      "CancelRequest": {
+        "type": "object",
+        "description": "Cancel a request.",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why (optional)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CancelResponse": {
         "type": "object",
         "description": "Response of `POST /jobs/{id}/cancel`.",
@@ -12716,6 +15375,25 @@
               "null"
             ],
             "description": "Display-name claim (default `name`, then `preferred_username`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompleteManifestRequest": {
+        "type": "object",
+        "description": "Completes the manifest flow.",
+        "required": [
+          "state",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`code` from the redirect (valid one hour, once)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`state` from the redirect."
           }
         },
         "additionalProperties": false
@@ -13254,7 +15932,7 @@
           },
           "protected": {
             "type": "boolean",
-            "description": "Protected (deploys need approval from Phase 4). Requires\n`settings:manage`."
+            "description": "Protected (deploys and rollbacks need approval). Requires\n`settings:manage`."
           },
           "slug": {
             "type": [
@@ -13262,6 +15940,33 @@
               "null"
             ],
             "description": "Slug; derived from the name when omitted."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateFreezeWindow": {
+        "type": "object",
+        "description": "Create a freeze window.",
+        "required": [
+          "name",
+          "schedule"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Enabled (default true)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name (1–100 characters)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why (at most 500 characters; shown in refusals)."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/FreezeSchedule",
+            "description": "Schedule."
           }
         },
         "additionalProperties": false
@@ -14062,6 +16767,48 @@
           }
         }
       },
+      "CurrentReleaseView": {
+        "type": "object",
+        "description": "The current release of a resource.",
+        "required": [
+          "deployment_id",
+          "number"
+        ],
+        "properties": {
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit (Git sources)."
+          },
+          "deployed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it finished deploying."
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Deployment ID of the release."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image (pinned digest when resolved, else as configured)."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its number (per resource)."
+          }
+        }
+      },
       "DatabaseList": {
         "type": "object",
         "description": "Databases of an environment.",
@@ -14159,6 +16906,17 @@
           }
         }
       },
+      "DecisionRequest": {
+        "type": "object",
+        "description": "A decision's comment.",
+        "properties": {
+          "comment": {
+            "type": "string",
+            "description": "Comment (required to reject; at most 1000 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
       "DefaultOrgRequest": {
         "type": "object",
         "description": "Choose the default organization.",
@@ -14253,6 +17011,74 @@
           }
         }
       },
+      "DeployOrigin": {
+        "type": "object",
+        "description": "The source event behind a deployment request (`None` on a request\nmeans [`OriginKind::Manual`]).",
+        "required": [
+          "kind",
+          "provider",
+          "repository",
+          "branch",
+          "commit"
+        ],
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider account that caused the event (GitHub login)."
+          },
+          "base_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pull requests: the branch the pull request targets."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The pushed branch; for pull requests the head branch name."
+          },
+          "commit": {
+            "type": "string",
+            "description": "Full 40-character commit SHA the build is pinned to."
+          },
+          "fork": {
+            "type": "boolean",
+            "description": "Pull requests: the head repository is a fork of the base repository\n(untrusted code; never receives secrets)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OriginKind",
+            "description": "What happened."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Source provider (`github`)."
+          },
+          "pull_request": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Pull request number.",
+            "minimum": 0
+          },
+          "repository": {
+            "type": "string",
+            "description": "The (base) repository, `owner/name`."
+          },
+          "repository_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The provider's numeric repository ID (stable across renames)."
+          }
+        }
+      },
       "DeployPreview": {
         "type": "object",
         "description": "What a deploy would change.",
@@ -14306,6 +17132,7 @@
           "config_hash",
           "replicas",
           "current",
+          "rollback_available",
           "kept_previous",
           "requested_label",
           "created_at"
@@ -14447,6 +17274,10 @@
           "result": {
             "description": "Rollout details (containers, steps)."
           },
+          "rollback_available": {
+            "type": "boolean",
+            "description": "Whether a rollback to it is possible now: a successful release that\nis not the current one and whose images are still kept on the\nserver or in the registry (`keep_images`)."
+          },
           "server_id": {
             "type": "string",
             "format": "uuid",
@@ -14559,6 +17390,326 @@
           }
         }
       },
+      "DeploymentLogLine": {
+        "type": "object",
+        "description": "A deployment log line (OpenAPI: `DeploymentLogLine`).",
+        "required": [
+          "seq",
+          "stream",
+          "line",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When."
+          },
+          "line": {
+            "type": "string",
+            "description": "Text (secret values masked by the agent)."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sequence number."
+          },
+          "stream": {
+            "type": "string",
+            "description": "`system`, `stdout`, `stderr`."
+          }
+        }
+      },
+      "DeploymentLogPage": {
+        "type": "object",
+        "description": "Deployment log lines (OpenAPI: `DeploymentLogPage`).",
+        "required": [
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentLogLine"
+            },
+            "description": "Lines."
+          },
+          "next_after": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pass as `after` for more."
+          }
+        }
+      },
+      "DeploymentRequestList": {
+        "type": "object",
+        "description": "Deployment requests.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentRequestView"
+            },
+            "description": "Requests, newest first."
+          }
+        }
+      },
+      "DeploymentRequestView": {
+        "type": "object",
+        "description": "A deployment request (a deploy or rollback into a protected\nenvironment waiting for, or decided by, approvers).",
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "environment_id",
+          "environment_name",
+          "resource_id",
+          "resource_name",
+          "resource_slug",
+          "number",
+          "trigger",
+          "state",
+          "required_approvals",
+          "approvals",
+          "decisions",
+          "config_hash",
+          "replicas",
+          "diff",
+          "override_freeze",
+          "reason",
+          "requested_label",
+          "created_at",
+          "expires_at",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "$ref": "#/components/schemas/RequestActions",
+            "description": "What the caller may do."
+          },
+          "approvals": {
+            "type": "integer",
+            "description": "Distinct approvals so far.",
+            "minimum": 0
+          },
+          "approver_role_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Approver role (`null`: anyone with `deploy:approve`)."
+          },
+          "base_deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The release serving when the request was made."
+          },
+          "blocked_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why an approved request waits (`frozen`, `deployment_in_progress`)\nor failed to start."
+          },
+          "blocked_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Explanation of `blocked_code`."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Commit that will be built (Git sources; pinned when requested)."
+          },
+          "config_hash": {
+            "type": "string",
+            "description": "Configuration hash of the snapshot."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Requested."
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Decided."
+          },
+          "decided_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Decided by."
+          },
+          "decision_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reason of a rejection or cancellation."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalView"
+            },
+            "description": "Decisions, oldest first."
+          },
+          "deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The deployment it started."
+          },
+          "diff": {
+            "description": "Configuration diff against it (variable values only with\n`env:read`; secret values never)."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "environment_name": {
+            "type": "string",
+            "description": "Environment name."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Expires (open requests)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image (as configured, or the release's pinned digest)."
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pinned digest (rollbacks)."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Per-resource number."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org."
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeployOrigin",
+                "description": "GitHub push/pull request that caused it (`null`: manual)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "override_freeze": {
+            "type": "boolean",
+            "description": "Requested with a freeze override."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Requester's note."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replicas."
+          },
+          "requested_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Requester (`null`: Kubeify, e.g. a GitHub push)."
+          },
+          "requested_label": {
+            "type": "string",
+            "description": "Requester label (email, or `github:<login>`)."
+          },
+          "required_approvals": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Approvals needed."
+          },
+          "resource_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Resource."
+          },
+          "resource_name": {
+            "type": "string",
+            "description": "Resource name."
+          },
+          "resource_slug": {
+            "type": "string",
+            "description": "Resource slug."
+          },
+          "rollback_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Rollback target."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `approved` (waiting to start), `dispatched`, `rejected`,\n`expired`, `superseded`, `cancelled`, `failed`."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The request that superseded it."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "`deploy` or `rollback`."
+          }
+        }
+      },
       "DeploymentState": {
         "type": "string",
         "description": "Lifecycle state of a deployment.",
@@ -14571,6 +17722,84 @@
           "failed",
           "cancelled"
         ]
+      },
+      "DeploymentStreamMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The deployment as it is now (first message, and after changes).",
+            "required": [
+              "deployment",
+              "type"
+            ],
+            "properties": {
+              "deployment": {
+                "$ref": "#/components/schemas/Deployment",
+                "description": "The deployment."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "snapshot"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "New log lines.",
+            "required": [
+              "lines",
+              "type"
+            ],
+            "properties": {
+              "lines": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DeploymentLogLine"
+                },
+                "description": "Lines."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "logs"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Job progress (percent, message).",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Message."
+              },
+              "percent": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "Percent."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "progress"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A message on a deployment's event stream."
       },
       "DockerFactsView": {
         "type": "object",
@@ -14778,7 +18007,7 @@
           },
           "protected": {
             "type": "boolean",
-            "description": "Deploys need approval (enforced from Phase 4)."
+            "description": "Deploys and rollbacks need approval (settings: `GET /environments/{id}/protection`)."
           },
           "purge_after": {
             "type": [
@@ -14908,8 +18137,7 @@
         "type": "object",
         "description": "Result of an exposure change.",
         "required": [
-          "database",
-          "deployment_id"
+          "database"
         ],
         "properties": {
           "database": {
@@ -14917,9 +18145,20 @@
             "description": "The database."
           },
           "deployment_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "uuid",
-            "description": "The deployment applying it."
+            "description": "The deployment applying it (absent in a protected environment: see\n`deployment_request_id`)."
+          },
+          "deployment_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Protected environment: the deployment request waiting for approval."
           },
           "warning": {
             "type": [
@@ -15242,6 +18481,214 @@
         },
         "additionalProperties": false
       },
+      "FreezeSchedule": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A single period.",
+            "required": [
+              "starts_at",
+              "ends_at",
+              "kind"
+            ],
+            "properties": {
+              "ends_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "End, exclusive (RFC 3339)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "one_off"
+                ]
+              },
+              "starts_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Start (RFC 3339)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Every listed weekday, from a local time, for a duration.",
+            "required": [
+              "timezone",
+              "weekdays",
+              "start_time",
+              "duration_minutes",
+              "kind"
+            ],
+            "properties": {
+              "duration_minutes": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Length of each occurrence in minutes (1–10080); may run past\nmidnight and over several days.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "recurring"
+                ]
+              },
+              "start_time": {
+                "type": "string",
+                "description": "Local start time, `HH:MM` (24-hour)."
+              },
+              "timezone": {
+                "type": "string",
+                "description": "IANA time zone, e.g. `Europe/Berlin`."
+              },
+              "weekdays": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Weekday"
+                },
+                "description": "Days an occurrence starts on."
+              }
+            }
+          }
+        ],
+        "description": "When a freeze window applies."
+      },
+      "FreezeStatus": {
+        "type": "object",
+        "description": "The freeze in force now.",
+        "required": [
+          "window_id",
+          "name",
+          "reason",
+          "frozen_until"
+        ],
+        "properties": {
+          "frozen_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When no window is active any more (chained windows included)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Its reason."
+          },
+          "window_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The active window (the one ending last)."
+          }
+        }
+      },
+      "FreezeWindowList": {
+        "type": "object",
+        "description": "Freeze windows of an environment and the freeze in force.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "frozen": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FreezeStatus",
+                "description": "Active freeze (`null`: deploys are not frozen)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FreezeWindowView"
+            },
+            "description": "Windows, oldest first."
+          }
+        }
+      },
+      "FreezeWindowView": {
+        "type": "object",
+        "description": "A freeze window.",
+        "required": [
+          "id",
+          "environment_id",
+          "name",
+          "reason",
+          "enabled",
+          "active",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Active now."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Created."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Enabled."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "next_ends_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "End of the next occurrence."
+          },
+          "next_starts_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The next occurrence (start, end) after now, if within 8 days (or\na future one-off window)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why (shown in refusals)."
+          },
+          "schedule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FreezeSchedule",
+                "description": "Schedule."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Updated."
+          }
+        }
+      },
       "GitCheckView": {
         "type": "object",
         "description": "Result of a connection check.",
@@ -15437,6 +18884,366 @@
           "ssh",
           "https"
         ]
+      },
+      "GithubAppList": {
+        "type": "object",
+        "description": "Apps of an org.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubAppView"
+            },
+            "description": "Apps."
+          }
+        }
+      },
+      "GithubAppView": {
+        "type": "object",
+        "description": "A registered GitHub App (no secrets).",
+        "required": [
+          "id",
+          "org_id",
+          "state",
+          "name",
+          "web_url",
+          "api_url",
+          "created_at"
+        ],
+        "properties": {
+          "api_url": {
+            "type": "string",
+            "description": "REST API URL."
+          },
+          "app_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "GitHub's app ID."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "html_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app's settings page on GitHub."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Kubeify ID."
+          },
+          "install_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Page that installs the app on accounts and repositories."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name."
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Org."
+          },
+          "owner_login": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub account the app belongs to."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Slug."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending` (manifest flow running) or `active`."
+          },
+          "web_url": {
+            "type": "string",
+            "description": "GitHub (or GitHub Enterprise Server) URL."
+          },
+          "webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where GitHub delivers webhooks (needs `server.public_base_url`)."
+          }
+        }
+      },
+      "GithubDeliveryList": {
+        "type": "object",
+        "description": "Deliveries.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubDeliveryView"
+            },
+            "description": "Newest first."
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `before` for the next page."
+          }
+        }
+      },
+      "GithubDeliveryView": {
+        "type": "object",
+        "description": "A webhook delivery.",
+        "required": [
+          "id",
+          "delivery_id",
+          "event",
+          "state",
+          "result",
+          "attempts",
+          "received_at"
+        ],
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Action."
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Processing attempts."
+          },
+          "delivery_id": {
+            "type": "string",
+            "description": "`X-GitHub-Delivery`."
+          },
+          "event": {
+            "type": "string",
+            "description": "Event."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Kubeify ID."
+          },
+          "payload": {
+            "description": "The payload (only when fetching one delivery)."
+          },
+          "processed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Processed."
+          },
+          "received_at": {
+            "type": "string",
+            "description": "Received."
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repository."
+          },
+          "result": {
+            "type": "string",
+            "description": "What processing did."
+          },
+          "state": {
+            "type": "string",
+            "description": "`queued`, `processed`, `ignored` or `failed`."
+          }
+        }
+      },
+      "GithubInstallationList": {
+        "type": "object",
+        "description": "Installations.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubInstallationView"
+            },
+            "description": "Installations."
+          }
+        }
+      },
+      "GithubInstallationView": {
+        "type": "object",
+        "description": "An installation of an app.",
+        "required": [
+          "id",
+          "app_id",
+          "installation_id",
+          "account_login",
+          "account_type",
+          "repository_selection",
+          "suspended"
+        ],
+        "properties": {
+          "account_login": {
+            "type": "string",
+            "description": "Account login."
+          },
+          "account_type": {
+            "type": "string",
+            "description": "`User` or `Organization`."
+          },
+          "app_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "App (Kubeify ID)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Kubeify ID (used in resource sources as `installation_id`)."
+          },
+          "installation_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "GitHub's installation ID."
+          },
+          "repositories_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last repository listing."
+          },
+          "repository_selection": {
+            "type": "string",
+            "description": "`all` or `selected`."
+          },
+          "suspended": {
+            "type": "boolean",
+            "description": "Suspended on GitHub."
+          }
+        }
+      },
+      "GithubRepository": {
+        "type": "object",
+        "description": "A repository of a GitHub App installation.",
+        "required": [
+          "installation_id",
+          "repository"
+        ],
+        "properties": {
+          "auto_deploy": {
+            "type": "boolean",
+            "description": "Deploy on every push to `ref` (default on). Pushes whose head\ncommit message contains `[skip deploy]` or `[skip ci]` are skipped."
+          },
+          "installation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Kubeify GitHub installation (`GET /orgs/{org_id}/github/installations`)."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit SHA (default `main`). Pushes to this branch\ndeploy automatically when `auto_deploy` is on."
+          },
+          "repository": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "repository_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "GitHub's numeric repository ID. **Set by Kubeify** when the\nresource is saved (any value sent is replaced)."
+          },
+          "url": {
+            "type": "string",
+            "description": "HTTPS clone URL. **Set by Kubeify** from GitHub's repository data\nwhen the resource is saved (any value sent is replaced)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GithubRepositoryList": {
+        "type": "object",
+        "description": "Repositories.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubRepositoryView"
+            },
+            "description": "Repositories."
+          }
+        }
+      },
+      "GithubRepositoryView": {
+        "type": "object",
+        "description": "A repository an installation can access.",
+        "required": [
+          "repository_id",
+          "full_name",
+          "private",
+          "default_branch",
+          "html_url",
+          "archived"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "Archived."
+          },
+          "default_branch": {
+            "type": "string",
+            "description": "Default branch."
+          },
+          "full_name": {
+            "type": "string",
+            "description": "`owner/name` (use as `repository` in a resource source)."
+          },
+          "html_url": {
+            "type": "string",
+            "description": "Web page."
+          },
+          "private": {
+            "type": "boolean",
+            "description": "Private."
+          },
+          "repository_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "GitHub's repository ID."
+          }
+        }
       },
       "GroupList": {
         "type": "object",
@@ -15812,6 +19619,45 @@
             "description": "Provider name."
           }
         }
+      },
+      "ImportAppRequest": {
+        "type": "object",
+        "description": "Registers an existing GitHub App.",
+        "required": [
+          "app_id",
+          "private_key",
+          "webhook_secret"
+        ],
+        "properties": {
+          "api_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "API URL (default derived from `web_url`)."
+          },
+          "app_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "GitHub's app ID."
+          },
+          "private_key": {
+            "type": "string",
+            "description": "The app's private key (PEM)."
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub Enterprise Server URL (default github.com)."
+          },
+          "webhook_secret": {
+            "type": "string",
+            "description": "The app's webhook secret."
+          }
+        },
+        "additionalProperties": false
       },
       "ImportRequest": {
         "type": "object",
@@ -16316,6 +20162,52 @@
           "revoked"
         ]
       },
+      "LatestDeploymentView": {
+        "type": "object",
+        "description": "The latest deployment of a resource (any trigger).",
+        "required": [
+          "deployment_id",
+          "number",
+          "trigger",
+          "state"
+        ],
+        "properties": {
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Requested."
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Deployment ID."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Finished."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its number."
+          },
+          "state": {
+            "type": "string",
+            "description": "`queued`, `building`, `pushing`, `deploying`, `succeeded`, `failed`,\n`cancelled`."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What started it."
+          }
+        }
+      },
       "Level": {
         "type": "string",
         "description": "Log levels (stored as `SMALLINT`).",
@@ -16372,58 +20264,6 @@
           }
         }
       },
-      "LogLineView": {
-        "type": "object",
-        "description": "A log line.",
-        "required": [
-          "seq",
-          "stream",
-          "line",
-          "at"
-        ],
-        "properties": {
-          "at": {
-            "type": "string",
-            "format": "date-time",
-            "description": "When."
-          },
-          "line": {
-            "type": "string",
-            "description": "Text (secret values masked by the agent)."
-          },
-          "seq": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Sequence number."
-          },
-          "stream": {
-            "type": "string",
-            "description": "`system`, `stdout`, `stderr`."
-          }
-        }
-      },
-      "LogPage": {
-        "type": "object",
-        "description": "Deployment log lines.",
-        "required": [
-          "items",
-          "next_after"
-        ],
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LogLineView"
-            },
-            "description": "Lines."
-          },
-          "next_after": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Pass as `after` for more."
-          }
-        }
-      },
       "LogSettings": {
         "type": "object",
         "description": "Log limits of a resource.",
@@ -16446,6 +20286,56 @@
           }
         },
         "additionalProperties": false
+      },
+      "LogStreamMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "New lines (oldest first). The first message carries the last\n`tail` lines.",
+            "required": [
+              "lines",
+              "type"
+            ],
+            "properties": {
+              "lines": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ResourceLogLine"
+                },
+                "description": "Lines."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "lines"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The server could not keep up; some lines were skipped (search the\nhistory to fill the gap).",
+            "required": [
+              "skipped",
+              "type"
+            ],
+            "properties": {
+              "skipped": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Lines skipped.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "gap"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Messages on the live-tail stream."
       },
       "LogUsage": {
         "type": "object",
@@ -16686,6 +20576,38 @@
             ],
             "format": "date-time",
             "description": "Certificate expiry (internal CA; renewed 30 days ahead)."
+          }
+        }
+      },
+      "ManifestFlow": {
+        "type": "object",
+        "description": "What the dashboard needs to send the browser to GitHub.",
+        "required": [
+          "app",
+          "post_url",
+          "manifest",
+          "state",
+          "expires_at"
+        ],
+        "properties": {
+          "app": {
+            "$ref": "#/components/schemas/GithubAppView",
+            "description": "The pending app."
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "Expires."
+          },
+          "manifest": {
+            "description": "The manifest."
+          },
+          "post_url": {
+            "type": "string",
+            "description": "POST a form with one field, `manifest` (the JSON below as a string),\nto this URL in the browser."
+          },
+          "state": {
+            "type": "string",
+            "description": "One-time state (also in `post_url`); GitHub returns it to the\nredirect page with `code`. Valid for one hour."
           }
         }
       },
@@ -16950,7 +20872,7 @@
           },
           "control_endpoint_public": {
             "type": "boolean",
-            "description": "The control endpoint is still public: agents reach it through the\njoin address on 443 because no control-plane host's agent has\nreported its mesh working yet (an allocated but never-applied\naddress does not count), or there is no mesh. A bootstrap fallback\nuntil the mesh is up (`docs/decisions.md`, D7 note)."
+            "description": "The agent control endpoint (`control.kubeify.internal`) is routed\non the public entrypoints (the join address and the bootstrap\nport). This is the route `kubeify install` last put in place and\nreported (`control_route`): the installer keeps the public route\nuntil it has verified, live, that the control-plane host's agent\nconnects through the mesh endpoint, and restores it on any failure.\nWhen no route was ever reported (installs from before this was\nrecorded, dev setups) it falls back to: no control-plane host's\nagent reports its mesh working (an allocated but never-applied\naddress does not count), or there is no mesh. A bootstrap fallback\nuntil the mesh is up (`docs/decisions.md`, D7 note). `false` with a\nmesh that is down means agents cannot reach the control endpoint\nat all (the route is mesh-only); re-run `kubeify install` there."
           },
           "control_endpoints": {
             "type": "array",
@@ -16958,6 +20880,21 @@
               "type": "string"
             },
             "description": "Control endpoints agents use (mesh addresses of control-plane nodes)."
+          },
+          "control_route": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The route `kubeify install` last reported (`public` or `mesh`;\n`null`: never reported)."
+          },
+          "control_route_reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was reported."
           },
           "listen_port": {
             "type": "integer",
@@ -17436,6 +21373,15 @@
           }
         }
       },
+      "OriginKind": {
+        "type": "string",
+        "description": "What triggered a deployment request.",
+        "enum": [
+          "manual",
+          "push",
+          "pull_request"
+        ]
+      },
       "OsFacts": {
         "type": "object",
         "description": "Operating system.",
@@ -17739,6 +21685,55 @@
         },
         "additionalProperties": false
       },
+      "PolicyOverrides": {
+        "type": "object",
+        "description": "Project overrides of the org's runtime policy (`null` = inherit).",
+        "properties": {
+          "block_docker_socket_mounts": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Block container runtime socket mounts."
+          },
+          "block_host_network": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Block the host network."
+          },
+          "block_host_path_mounts": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Block host path mounts."
+          },
+          "block_privileged": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Block privileged containers."
+          },
+          "block_root_user": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Require an explicit non-root user."
+          },
+          "require_pinned_digest": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Require images pinned by digest."
+          }
+        },
+        "additionalProperties": false
+      },
       "PortConfig": {
         "type": "object",
         "description": "A port the container listens on.",
@@ -17815,6 +21810,134 @@
           "protocol": {
             "type": "string",
             "description": "`tcp` or `udp`."
+          }
+        }
+      },
+      "PreviewList": {
+        "type": "object",
+        "description": "Previews.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreviewView"
+            },
+            "description": "Newest first."
+          }
+        }
+      },
+      "PreviewSettingsView": {
+        "type": "object",
+        "description": "Pull request preview settings of a template environment.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Create a preview environment per pull request."
+          },
+          "fork_previews": {
+            "type": "boolean",
+            "description": "Preview pull requests from forks too (their code runs on your\nservers; they never get secrets)."
+          },
+          "include_secrets": {
+            "type": "boolean",
+            "description": "Copy secret values into previews of same-repository pull requests\n(previews of forks never get secrets). Turning it on needs\n`env:read_secret`."
+          },
+          "max_previews": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most concurrent previews of this environment (1–50, default 5)."
+          },
+          "ttl_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Remove a preview after this many hours without new commits (1–720,\ndefault 72)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreviewView": {
+        "type": "object",
+        "description": "A pull request preview.",
+        "required": [
+          "id",
+          "repository",
+          "pull_request",
+          "head_sha",
+          "head_ref",
+          "fork",
+          "secrets_included",
+          "state",
+          "note",
+          "last_event_at",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Created."
+          },
+          "environment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The preview environment (while it exists)."
+          },
+          "fork": {
+            "type": "boolean",
+            "description": "From a fork."
+          },
+          "head_ref": {
+            "type": "string",
+            "description": "Head branch."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "Head commit."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "last_event_at": {
+            "type": "string",
+            "description": "Last event."
+          },
+          "note": {
+            "type": "string",
+            "description": "Details."
+          },
+          "pull_request": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pull request number."
+          },
+          "repository": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "secrets_included": {
+            "type": "boolean",
+            "description": "Secret values were copied."
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `closed`, `expired` or `skipped`."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Preview domain URL (arrives with preview domains)."
           }
         }
       },
@@ -18055,6 +22178,134 @@
               "$ref": "#/components/schemas/Project"
             },
             "description": "Projects visible to the caller."
+          }
+        }
+      },
+      "ProjectPolicyView": {
+        "type": "object",
+        "description": "A project's runtime policy: overrides, the org policy and the result.",
+        "required": [
+          "overrides",
+          "org",
+          "effective",
+          "loosened"
+        ],
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/RuntimePolicy",
+            "description": "What applies to the project's workloads (databases are exempt from\n`block_root_user` and `require_pinned_digest`)."
+          },
+          "loosened": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Rules the overrides loosen relative to the org."
+          },
+          "org": {
+            "$ref": "#/components/schemas/RuntimePolicy",
+            "description": "The org policy."
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/PolicyOverrides",
+            "description": "Overrides (`null` = inherit the org's toggle)."
+          }
+        }
+      },
+      "ProtectionRequest": {
+        "type": "object",
+        "description": "Change protection settings (omitted fields unchanged).",
+        "properties": {
+          "approver_role_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Approver role (`null` clears it: anyone with `deploy:approve`). The\nrole must include `deploy:approve`."
+          },
+          "protected": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Deploys and rollbacks need approval."
+          },
+          "request_ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seconds a request stays open (300–2592000)."
+          },
+          "required_approvals": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Distinct approvals needed (1–10)."
+          },
+          "supersede_pending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A new request supersedes older open ones of the same resource."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProtectionView": {
+        "type": "object",
+        "description": "Protection and approval settings of an environment.",
+        "required": [
+          "environment_id",
+          "protected",
+          "required_approvals",
+          "approver_role_missing",
+          "request_ttl_seconds",
+          "supersede_pending"
+        ],
+        "properties": {
+          "approver_role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoleSummary",
+                "description": "Approvers must hold this role (or, for a built-in role, a more\nprivileged built-in one); `null`: anyone with `deploy:approve`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approver_role_missing": {
+            "type": "boolean",
+            "description": "The configured approver role no longer exists: nobody can approve\nuntil the setting is changed."
+          },
+          "environment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Environment."
+          },
+          "protected": {
+            "type": "boolean",
+            "description": "Deploys and rollbacks need approval."
+          },
+          "request_ttl_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds a request stays open (300–2592000, default 86400)."
+          },
+          "required_approvals": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct approvals needed (1–10)."
+          },
+          "supersede_pending": {
+            "type": "boolean",
+            "description": "A new request supersedes older open ones of the same resource."
           }
         }
       },
@@ -18301,6 +22552,76 @@
           }
         }
       },
+      "QuotaLimitsView": {
+        "type": "object",
+        "description": "Quota limits (`null` = unlimited).",
+        "properties": {
+          "max_cpu_millicores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "CPU limits × replicas, in millicores."
+          },
+          "max_memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Memory limits × replicas, in MiB."
+          },
+          "max_replicas": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Replicas of running workloads."
+          },
+          "max_resources": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Resources (every kind)."
+          },
+          "max_storage_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Declared storage, in MiB."
+          }
+        },
+        "additionalProperties": false
+      },
+      "QuotaView": {
+        "type": "object",
+        "description": "A quota with current usage.",
+        "required": [
+          "scope",
+          "limits",
+          "usage"
+        ],
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/QuotaLimitsView",
+            "description": "Limits."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`project` or `environment`."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage",
+            "description": "Current usage."
+          }
+        }
+      },
       "ReadyChecks": {
         "type": "object",
         "description": "Readiness checks.",
@@ -18508,6 +22829,34 @@
           }
         }
       },
+      "ReleaseSummaryView": {
+        "type": "object",
+        "description": "Release summary of a resource.",
+        "properties": {
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CurrentReleaseView",
+                "description": "The release serving now (`null`: none succeeded yet)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LatestDeploymentView",
+                "description": "The latest deployment (in progress, failed or the current one)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "RenameRequest": {
         "type": "object",
         "description": "Rename a passkey.",
@@ -18551,8 +22900,8 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ReservedSource",
-                "description": "**Reserved** (Phase 4): a repository of a GitHub App installation."
+                "$ref": "#/components/schemas/GithubRepository",
+                "description": "A repository of a GitHub App installation, cloned over HTTPS with a\nshort-lived installation token (no stored credentials)."
               },
               {
                 "type": "object",
@@ -18569,10 +22918,31 @@
                 }
               }
             ],
-            "description": "**Reserved** (Phase 4): a repository of a GitHub App installation."
+            "description": "A repository of a GitHub App installation, cloned over HTTPS with a\nshort-lived installation token (no stored credentials)."
           }
         ],
         "description": "A repository the build service fetches."
+      },
+      "RepositoryRule": {
+        "type": "object",
+        "description": "A repository rule.",
+        "required": [
+          "repository"
+        ],
+        "properties": {
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Branch patterns (empty = any branch), e.g. `main`, `release/*`."
+          },
+          "repository": {
+            "type": "string",
+            "description": "Repository pattern, e.g. `github.com/acme/*` or `acme/api`."
+          }
+        },
+        "additionalProperties": false
       },
       "RepositoryView": {
         "type": "object",
@@ -18609,6 +22979,31 @@
           }
         }
       },
+      "RequestActions": {
+        "type": "object",
+        "description": "What the caller may do with a request.",
+        "required": [
+          "can_decide",
+          "can_cancel"
+        ],
+        "properties": {
+          "can_cancel": {
+            "type": "boolean",
+            "description": "May cancel (the requester, or `deploy:cancel`)."
+          },
+          "can_decide": {
+            "type": "boolean",
+            "description": "May approve or reject now."
+          },
+          "cannot_decide_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not (`self_approval`, `approval_permission_required`,\n`approver_role_required`, `request_not_pending`, `already_decided`)."
+          }
+        }
+      },
       "ResendInput": {
         "type": "object",
         "description": "Resend input.",
@@ -18623,13 +23018,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "ReservedSource": {
-        "type": "object",
-        "description": "Fields of a source type that is not deployable yet (kept opaque until\nthe phase that defines them).",
-        "additionalProperties": {
-          "description": "Source-specific settings (defined by a later phase)."
-        }
       },
       "ResetPasswordRequest": {
         "type": "object",
@@ -18854,6 +23242,17 @@
               }
             ]
           },
+          "release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseSummaryView",
+                "description": "The current release (number, commit, when it was deployed) and the\nlatest deployment of any kind (`null` before the first deploy), so\nlists need no extra calls."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "server_id": {
             "type": [
               "string",
@@ -18920,6 +23319,100 @@
               "$ref": "#/components/schemas/Resource"
             },
             "description": "Resources visible to the caller."
+          }
+        }
+      },
+      "ResourceLogLine": {
+        "type": "object",
+        "description": "One stored line (OpenAPI: `ResourceLogLine`).",
+        "required": [
+          "seq",
+          "at",
+          "container",
+          "replica",
+          "role",
+          "stream",
+          "level",
+          "line"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the container wrote it."
+          },
+          "container": {
+            "type": "string",
+            "description": "Container."
+          },
+          "deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Release."
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level",
+            "description": "Level heuristic."
+          },
+          "line": {
+            "type": "string",
+            "description": "The line (secret values replaced by `[redacted]`)."
+          },
+          "replica": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replica index."
+          },
+          "role": {
+            "type": "string",
+            "description": "`replica`, `hook` or `job`."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sequence (live-tail cursor)."
+          },
+          "stream": {
+            "type": "string",
+            "description": "`stdout` or `stderr`."
+          }
+        }
+      },
+      "ResourceLogPage": {
+        "type": "object",
+        "description": "A page of lines, newest first (OpenAPI: `ResourceLogPage`).",
+        "required": [
+          "items",
+          "scanned",
+          "scan_limited"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourceLogLine"
+            },
+            "description": "Lines, newest first."
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `before` for the next (older) page."
+          },
+          "scan_limited": {
+            "type": "boolean",
+            "description": "A regex search stopped after examining its limit of rows before\nfilling the page; continue with `next_before`."
+          },
+          "scanned": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows examined (regex search).",
+            "minimum": 0
           }
         }
       },
@@ -19068,6 +23561,15 @@
             "type": "integer",
             "format": "int32",
             "description": "Seconds a replica gets to stop gracefully (1–300, default 10).",
+            "minimum": 0
+          },
+          "storage_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Declared storage in MiB of the resource's own volumes (for a\n`volume` resource: its size), counted against storage quotas.\nWithout it each owned volume counts [`DEFAULT_VOLUME_STORAGE_MB`].\nDocker mode does not cap volume size on disk.",
             "minimum": 0
           },
           "user": {
@@ -19349,6 +23851,35 @@
         },
         "additionalProperties": false
       },
+      "RoleSummary": {
+        "type": "object",
+        "description": "A role, briefly.",
+        "required": [
+          "id",
+          "key",
+          "name",
+          "builtin"
+        ],
+        "properties": {
+          "builtin": {
+            "type": "boolean",
+            "description": "Built-in."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "ID."
+          },
+          "key": {
+            "type": "string",
+            "description": "Key (`maintainer`, or a custom role's slug)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          }
+        }
+      },
       "RollbackRequest": {
         "type": "object",
         "description": "Roll back to a release.",
@@ -19361,12 +23892,48 @@
             "format": "uuid",
             "description": "A previous successful deploy/redeploy/rollback of this resource."
           },
+          "emergency": {
+            "type": "boolean",
+            "description": "Emergency rollback (`deploy:emergency_rollback`): no approval in a\nprotected environment and no freeze check; audited with the reason."
+          },
           "idempotency_key": {
             "type": [
               "string",
               "null"
             ],
             "description": "Idempotency key."
+          },
+          "override_freeze": {
+            "type": "boolean",
+            "description": "Roll back despite an active freeze window (`deploy:override_freeze`)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why (required with `emergency` or `override_freeze`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RotateCredentialsRequest": {
+        "type": "object",
+        "description": "New credentials for an app (each optional).",
+        "properties": {
+          "private_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new private key (PEM), after generating one on GitHub."
+          },
+          "webhook_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new webhook secret, after changing it on GitHub."
           }
         },
         "additionalProperties": false
@@ -19436,6 +24003,44 @@
           "requested": {
             "type": "boolean",
             "description": "The rotation starts at the next leader tick (within ~15 s)."
+          }
+        }
+      },
+      "RuntimePolicy": {
+        "type": "object",
+        "description": "The effective runtime policy for one workload.",
+        "required": [
+          "block_privileged",
+          "block_host_network",
+          "block_host_path_mounts",
+          "block_docker_socket_mounts",
+          "block_root_user",
+          "require_pinned_digest"
+        ],
+        "properties": {
+          "block_docker_socket_mounts": {
+            "type": "boolean",
+            "description": "Block mounts that expose a container runtime socket (always checked\nseparately from host paths, so allowing host paths does not allow\nthe Docker socket)."
+          },
+          "block_host_network": {
+            "type": "boolean",
+            "description": "Block `host_network: true`."
+          },
+          "block_host_path_mounts": {
+            "type": "boolean",
+            "description": "Block host path mounts."
+          },
+          "block_privileged": {
+            "type": "boolean",
+            "description": "Block `privileged: true`."
+          },
+          "block_root_user": {
+            "type": "boolean",
+            "description": "Block workloads that run as root: an explicit non-root `user` is\nrequired (the image's default user is not inspected; off by\ndefault)."
+          },
+          "require_pinned_digest": {
+            "type": "boolean",
+            "description": "Block images that are not pinned by digest *in the configuration*\n(deploys always pin the digest they resolved; off by default)."
           }
         }
       },
@@ -19804,7 +24409,7 @@
             "items": {
               "$ref": "#/components/schemas/ServerContainerView"
             },
-            "description": "Containers (resources the caller cannot see are omitted unless the\ncaller manages the server pool)."
+            "description": "Containers (unless the caller manages the server pool: only those\nof resources the caller can see; Kubeify's helpers and unlabeled\ncontainers are omitted)."
           },
           "sampled_at": {
             "type": "string",
@@ -20663,6 +25268,41 @@
           }
         }
       },
+      "StartManifestRequest": {
+        "type": "object",
+        "description": "Starts the manifest flow.",
+        "properties": {
+          "api_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub Enterprise Server API URL (default `<web_url>/api/v3`)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "App name on GitHub (unique on GitHub; default `Kubeify (<org slug>)`)."
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub organization to create the app under (default: the signed-in\nGitHub user's account)."
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub Enterprise Server URL (default github.com)."
+          }
+        },
+        "additionalProperties": false
+      },
       "StatusReply": {
         "type": "object",
         "description": "Status reply.",
@@ -20703,6 +25343,166 @@
             "description": "ACL tags nodes advertise."
           }
         }
+      },
+      "TerminalClientMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The terminal was resized.",
+            "required": [
+              "cols",
+              "rows",
+              "type"
+            ],
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Columns.",
+                "minimum": 0
+              },
+              "rows": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Rows.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "resize"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Input as text (alternative to binary frames).",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "string",
+                "description": "UTF-8 text."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "input"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "End the session.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "close"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Control messages from the browser (text frames). Keystrokes go as\nbinary frames. OpenAPI: `TerminalClientMessage`."
+      },
+      "TerminalServerMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The session is open.",
+            "required": [
+              "session_id",
+              "recorded",
+              "idle_timeout_seconds",
+              "max_session_seconds",
+              "type"
+            ],
+            "properties": {
+              "idle_timeout_seconds": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Closes after this many seconds without input.",
+                "minimum": 0
+              },
+              "max_session_seconds": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Longest session in seconds.",
+                "minimum": 0
+              },
+              "recorded": {
+                "type": "boolean",
+                "description": "Whether it is recorded."
+              },
+              "session_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Session (audit, recording)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "opened"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The process ended.",
+            "required": [
+              "exit_code",
+              "reason",
+              "type"
+            ],
+            "properties": {
+              "exit_code": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Exit status (-1 unknown)."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "closed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Something failed.",
+            "required": [
+              "message",
+              "type"
+            ],
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "What."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "error"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Events to the browser (text frames). Output goes as binary frames.\nOpenAPI: `TerminalServerMessage`."
       },
       "TerminalSessionView": {
         "type": "object",
@@ -20945,6 +25745,17 @@
               "null"
             ],
             "description": "Repeating a request with the same key returns the deployment it\ncreated instead of starting another."
+          },
+          "override_freeze": {
+            "type": "boolean",
+            "description": "Deploy despite an active freeze window (`deploy:override_freeze`;\naudited with the reason)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why: required with `override_freeze`; shown to approvers of a\nprotected environment (at most 1000 characters)."
           }
         },
         "additionalProperties": false
@@ -21050,6 +25861,45 @@
               "null"
             ],
             "description": "Slug."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateFreezeWindow": {
+        "type": "object",
+        "description": "Change a freeze window (omitted fields unchanged).",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Enabled."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reason."
+          },
+          "schedule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FreezeSchedule",
+                "description": "Schedule."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -21409,6 +26259,44 @@
         },
         "additionalProperties": false
       },
+      "Usage": {
+        "type": "object",
+        "description": "Usage in every dimension.",
+        "required": [
+          "resources",
+          "replicas",
+          "cpu_millicores",
+          "memory_mb",
+          "storage_mb"
+        ],
+        "properties": {
+          "cpu_millicores": {
+            "type": "integer",
+            "format": "int64",
+            "description": "CPU in millicores."
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Memory in MiB."
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Replicas."
+          },
+          "resources": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Resources."
+          },
+          "storage_mb": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Storage in MiB."
+          }
+        }
+      },
       "VarSource": {
         "oneOf": [
           {
@@ -21745,7 +26633,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Problems resolution reports now (e.g. references to variables that\ndo not exist yet); a deploy fails until they are fixed."
+            "description": "Problems resolution reports now (e.g. references to variables that\ndo not exist yet; a deploy fails until they are fixed), and secret\nvalues too short (under 4 bytes) to be masked in logs."
           }
         }
       },
@@ -21849,6 +26737,40 @@
             "description": "Name to use in the file API (the volume's name in the spec, or the\nvolume resource's slug)."
           }
         }
+      },
+      "WebhookAck": {
+        "type": "object",
+        "description": "What the webhook endpoint answers.",
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "delivery_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The recorded delivery (when queued)."
+          },
+          "result": {
+            "type": "string",
+            "description": "`queued`, `duplicate` or `pong`."
+          }
+        }
+      },
+      "Weekday": {
+        "type": "string",
+        "description": "A day of the week.",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ]
       }
     }
   },
@@ -21920,6 +26842,10 @@
     {
       "name": "cron",
       "description": "Scheduled jobs of apps (authenticated): cron schedules with time zones, concurrency and missed-run policies, run now, run history with exit status, duration and output."
+    },
+    {
+      "name": "github",
+      "description": "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."
     },
     {
       "name": "jobs",

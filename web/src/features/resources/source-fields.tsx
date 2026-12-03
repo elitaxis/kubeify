@@ -7,10 +7,11 @@ import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
 import type { ComposeService, ComposeValidation, ResourceSource } from "@/lib/api/types"
+import { GithubRepositoryPicker, type GithubSourceValue } from "@/features/github/github-source"
 import { errorAt, type FieldErrors } from "./spec-fields"
 import styles from "./resources.module.css"
 
-export type SourceType = "image" | "dockerfile" | "compose"
+export type SourceType = "image" | "dockerfile" | "compose" | "github"
 
 export interface SourceDraft {
   type: SourceType
@@ -24,6 +25,9 @@ export interface SourceDraft {
   composeFrom: "inline" | "repository"
   composePath: string
   composeInline: string
+  // GitHub App sources build with a Dockerfile or a compose file from the repository.
+  githubBuild: "dockerfile" | "compose"
+  github: GithubSourceValue
 }
 
 export const emptySource: SourceDraft = {
@@ -38,11 +42,30 @@ export const emptySource: SourceDraft = {
   composeFrom: "inline",
   composePath: "",
   composeInline: "",
+  githubBuild: "dockerfile",
+  github: { installationId: "", repository: "", ref: "main", autoDeploy: true },
 }
 
 export function draftFromSource(source: ResourceSource | null | undefined): SourceDraft {
   if (!source) return emptySource
   if (source.type === "image") return { ...emptySource, type: "image", image: source.image }
+  if ((source.type === "dockerfile" || source.type === "compose") && source.repository?.type === "github") {
+    const repo = source.repository
+    const github = { installationId: repo.installation_id, repository: repo.repository, ref: repo.ref ?? "main", autoDeploy: repo.auto_deploy ?? true }
+    if (source.type === "compose") return { ...emptySource, type: "github", githubBuild: "compose", composeFrom: "repository", composePath: source.path ?? "", github }
+    return {
+      ...emptySource,
+      type: "github",
+      githubBuild: "dockerfile",
+      github,
+      dockerfile: source.dockerfile ?? "Dockerfile",
+      context: source.context ?? ".",
+      target: source.target ?? "",
+      buildArgs: Object.entries(source.build_args ?? {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join("\n"),
+    }
+  }
   if (source.type === "compose") {
     const repo = source.repository?.type === "git" ? source.repository : null
     return {
@@ -80,6 +103,24 @@ function parseArgs(text: string): Record<string, string> {
 }
 
 export function sourceFromDraft(draft: SourceDraft): ResourceSource {
+  if (draft.type === "github") {
+    const repository = {
+      type: "github" as const,
+      installation_id: draft.github.installationId,
+      repository: draft.github.repository.trim(),
+      ref: draft.github.ref.trim() || "main",
+      auto_deploy: draft.github.autoDeploy,
+    }
+    if (draft.githubBuild === "compose") return { type: "compose", repository, path: draft.composePath.trim() || null }
+    return {
+      type: "dockerfile",
+      repository,
+      dockerfile: draft.dockerfile.trim() || "Dockerfile",
+      context: draft.context.trim() || ".",
+      target: draft.target.trim() || null,
+      build_args: parseArgs(draft.buildArgs),
+    }
+  }
   const repository = { type: "git" as const, url: draft.url.trim(), ref: draft.ref.trim() || "main" }
   if (draft.type === "image") return { type: "image", image: draft.image.trim() }
   if (draft.type === "compose") {
@@ -124,12 +165,32 @@ export function SourceEditor({
               { value: "image", label: "Image" },
               { value: "dockerfile", label: "Git + Dockerfile" },
               { value: "compose", label: "Compose" },
-              { value: "github", label: "GitHub", disabled: true },
+              { value: "github", label: "GitHub" },
             ]}
           />
-          <p className={styles.note}>GitHub with push-to-deploy and previews arrives in Phase 4.</p>
         </div>
       )}
+      {value.type === "github" ? (
+        <>
+          <GithubRepositoryPicker value={value.github} onChange={(patch) => set({ github: { ...value.github, ...patch } })} errorAt={repoErrors} />
+          <FormField label="Build with">
+            <Segmented
+              aria-label="Build with"
+              value={value.githubBuild}
+              onValueChange={(next) => set({ githubBuild: next as SourceDraft["githubBuild"] })}
+              options={[
+                { value: "dockerfile", label: "Dockerfile" },
+                { value: "compose", label: "Compose file" },
+              ]}
+            />
+          </FormField>
+          {value.githubBuild === "compose" ? (
+            <FormField label="Path in the repository" description="Empty: compose.yaml, compose.yml or docker-compose.y(a)ml, the first that exists." error={errorAt(errors, "source/path")}>
+              <TextInput mono value={value.composePath} onValueChange={(next: string) => set({ composePath: next })} spellCheck={false} placeholder="deploy/compose.yaml" />
+            </FormField>
+          ) : null}
+        </>
+      ) : null}
       {value.type === "image" ? (
         <FormField label="Image" description="Any registry. Pin a digest to deploy exactly that build." error={errorAt(errors, "source/image")}>
           <TextInput mono value={value.image} onValueChange={(next: string) => set({ image: next })} placeholder="ghcr.io/acme/api:1.4" spellCheck={false} autoCapitalize="off" name="image" />
@@ -145,7 +206,7 @@ export function SourceEditor({
           </FormField>
         </div>
       ) : null}
-      {value.type === "dockerfile" ? (
+      {value.type === "dockerfile" || (value.type === "github" && value.githubBuild === "dockerfile") ? (
         <>
           <div className={styles.formRow}>
             <FormField label="Dockerfile" error={errorAt(errors, "source/dockerfile")}>

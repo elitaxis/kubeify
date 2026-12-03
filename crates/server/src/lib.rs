@@ -45,6 +45,7 @@ pub mod config;
 pub mod deploy;
 pub mod error;
 pub mod events;
+pub mod github;
 pub mod healthcheck;
 pub mod http;
 pub mod jobs;

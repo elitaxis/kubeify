@@ -1,0 +1,696 @@
+//! Deploy controls end to end (spec §4): a real kubeify-server (Postgres,
+//! agent listeners), the real agent library over mTLS and the local Docker
+//! Engine for the deploy that runs after approval.
+//!
+//! Covers: protected environment → request → a second user approves →
+//! deploys; the requester cannot approve; rejection; supersede and cancel;
+//! freeze refusal and override; allowed-source refusal; unpinned-digest
+//! and run-as-root refusals (org policy and project override, loosening
+//! needs the org); quota exceeded on scale and on create; usage; audit.
+//!
+//! Everything it creates carries the test's environment label and is
+//! removed afterwards; the per-host `kubeify-edge`/`kubeify-probe` helpers
+//! are removed only when this test started them. Images come from
+//! `mirror.gcr.io`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::print_stderr)]
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kubeify_agent::config::{AgentConfig, Paths};
+use kubeify_agent::control::{self, Exit, Timing};
+use kubeify_agent::mesh::NoMesh;
+use kubeify_core::authz::BuiltinRole;
+use kubeify_db::testing::TestDatabase;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use common::{Api, expect};
+
+const NGINX: &str = "mirror.gcr.io/library/nginx:1.29-alpine";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn timing() -> Timing {
+    Timing {
+        initial_backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(500),
+        connect_timeout: Duration::from_secs(5),
+        renew_check: Duration::from_secs(3600),
+        suspended_backoff: Duration::from_millis(200),
+    }
+}
+
+fn paths(dir: &Path) -> Paths {
+    Paths {
+        config_dir: dir.join("etc"),
+        state_dir: dir.join("var"),
+    }
+}
+
+async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !f().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn docker(args: &[&str]) -> String {
+    let out = Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker CLI");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn exists(container: &str) -> bool {
+    !docker(&["ps", "-a", "-q", "--filter", &format!("name=^{container}$")]).is_empty()
+}
+
+/// Removes what the test created (by environment label), and the helpers
+/// it started.
+struct Cleanup {
+    env: String,
+    helpers: Vec<&'static str>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let label = format!("label=kubeify.environment={}", self.env);
+        for c in docker(&["ps", "-a", "-q", "--filter", &label]).lines() {
+            if !c.is_empty() {
+                docker(&["rm", "-f", c]);
+            }
+        }
+        for v in docker(&["volume", "ls", "-q", "--filter", &label]).lines() {
+            if !v.is_empty() {
+                docker(&["volume", "rm", "-f", v]);
+            }
+        }
+        docker(&[
+            "network",
+            "rm",
+            &format!("kubeify-env-{}", self.env.replace('-', "")),
+        ]);
+        for h in &self.helpers {
+            docker(&["rm", "-f", h]);
+        }
+    }
+}
+
+async fn wait_deployment(api: &Api, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let d = expect(&api.get(&format!("/api/v1/deployments/{id}")).await, 200);
+        let state = d["deployment"]["state"].as_str().unwrap().to_owned();
+        if ["succeeded", "failed", "cancelled"].contains(&state.as_str()) {
+            return d["deployment"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deployment {id} stuck in {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn member(api: &Api, org: &str, user: uuid::Uuid, role: BuiltinRole, project: Option<&str>) {
+    let mut body = json!({"user_id": user, "role_id": role.id().to_string()});
+    if let Some(p) = project {
+        body["project_id"] = json!(p);
+    }
+    expect(
+        &api.post(&format!("/api/v1/orgs/{org}/members"), body).await,
+        201,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn deploy_controls_end_to_end() {
+    if Command::new("docker").arg("version").output().is_err() {
+        eprintln!("docker CLI unavailable; skipping");
+        return;
+    }
+    let helpers: Vec<&'static str> = ["kubeify-edge", "kubeify-probe"]
+        .into_iter()
+        .filter(|h| !exists(h))
+        .collect();
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let org = org.to_string();
+    let (enroll, ctl) = (free_port(), free_port());
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            (
+                "KUBEIFY_AGENT_ENROLL_LISTEN",
+                &format!("127.0.0.1:{enroll}"),
+            ),
+            ("KUBEIFY_AGENT_CONTROL_LISTEN", &format!("127.0.0.1:{ctl}")),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
+            (
+                "KUBEIFY_AGENT_CONTROL_ENDPOINTS",
+                &format!("127.0.0.1:{ctl}"),
+            ),
+            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+            ("KUBEIFY_DEPLOY_STATUS_INTERVAL", "2s"),
+            ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1s"),
+        ],
+    )
+    .await;
+    let o = Api::new(&s, Some(&owner));
+
+    // People: a deployer (deploy:create, no approval rights), an approver
+    // (Maintainer), and a project-scoped admin.
+    let deployer_u = common::user(&db, "deployer@example.com").await;
+    let approver_u = common::user(&db, "approver@example.com").await;
+    let padmin_u = common::user(&db, "padmin@example.com").await;
+    member(
+        &o,
+        &org,
+        deployer_u.id.as_uuid(),
+        BuiltinRole::Deployer,
+        None,
+    )
+    .await;
+    member(
+        &o,
+        &org,
+        approver_u.id.as_uuid(),
+        BuiltinRole::Maintainer,
+        None,
+    )
+    .await;
+    let deployer = Api::new(&s, Some(&deployer_u));
+    let approver = Api::new(&s, Some(&approver_u));
+    let padmin = Api::new(&s, Some(&padmin_u));
+
+    // A server: the in-process agent.
+    let token = expect(&o.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id = enrolled.server_id.clone();
+    assert!(!AgentConfig::load(&p).unwrap().docker_socket.is_empty());
+    let stop = CancellationToken::new();
+    let agent: tokio::task::JoinHandle<Result<Exit, kubeify_agent::AgentError>> = tokio::spawn(
+        control::run(p.clone(), Arc::new(NoMesh), None, timing(), stop.clone()),
+    );
+    wait_for(
+        "server online with Docker",
+        Duration::from_secs(60),
+        || async {
+            let v = expect(&o.get(&format!("/api/v1/servers/{server_id}")).await, 200);
+            v["status"] == "online" && v["facts"]["docker"]["state"] == "running"
+        },
+    )
+    .await;
+
+    let project = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Controls", "environments": ["production"]}),
+        )
+        .await,
+        201,
+    );
+    let pid = project["project"]["id"].as_str().unwrap().to_owned();
+    let env = project["environments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    member(
+        &o,
+        &org,
+        padmin_u.id.as_uuid(),
+        BuiltinRole::Admin,
+        Some(&pid),
+    )
+    .await;
+    let _cleanup = Cleanup {
+        env: env.clone(),
+        helpers,
+    };
+    let suffix: String = format!("{:x}", free_port()).chars().take(4).collect();
+
+    // --- Protection settings --------------------------------------------------
+    let protection = format!("/api/v1/environments/{env}/protection");
+    expect(
+        &deployer.put(&protection, json!({"protected": true})).await,
+        403,
+    );
+    let bad = expect(
+        &o.put(
+            &protection,
+            json!({"approver_role_id": BuiltinRole::Deployer.id().to_string()}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(bad["errors"][0]["code"], "role_cannot_approve");
+    let prot = expect(
+        &o.put(
+            &protection,
+            json!({"protected": true, "required_approvals": 1,
+                   "approver_role_id": BuiltinRole::Maintainer.id().to_string()}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(prot["protected"], true);
+    assert_eq!(prot["approver_role"]["key"], "maintainer");
+    let view = expect(&deployer.get(&protection).await, 200);
+    assert_eq!(view["request_ttl_seconds"], 86400);
+
+    let app = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "Api", "slug": format!("api{suffix}"), "kind": "app",
+                   "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "image", "image": NGINX},
+                            "limits": {"memory_mb": 64}}}),
+        )
+        .await,
+        201,
+    );
+    let rid = app["id"].as_str().unwrap().to_owned();
+    let deploy = format!("/api/v1/resources/{rid}/deploy");
+
+    // --- Request → self-approval refused → second user approves → deploys ---
+    let req = expect(
+        &deployer
+            .post(
+                &deploy,
+                json!({"reason": "ship 1.29", "idempotency_key": "k1"}),
+            )
+            .await,
+        201,
+    );
+    let req_id = req["id"].as_str().unwrap().to_owned();
+    assert_eq!(req["state"], "pending");
+    assert_eq!(req["trigger"], "deploy");
+    assert_eq!(req["reason"], "ship 1.29");
+    assert_eq!(req["actions"]["can_decide"], false);
+    assert_eq!(req["actions"]["cannot_decide_reason"], "self_approval");
+    assert!(req["diff"].is_object(), "{req}");
+    // Replaying the key returns the same request.
+    let again = expect(
+        &deployer
+            .post(&deploy, json!({"idempotency_key": "k1"}))
+            .await,
+        201,
+    );
+    assert_eq!(again["id"], req_id.as_str());
+    let self_ok = expect(
+        &deployer
+            .post(
+                &format!("/api/v1/deployment-requests/{req_id}/approve"),
+                json!({}),
+            )
+            .await,
+        403,
+    );
+    assert_eq!(self_ok["reason"], "self_approval");
+    // The approvals inbox (mobile): actionable for the approver only.
+    let inbox = expect(
+        &approver
+            .get(&format!(
+                "/api/v1/orgs/{org}/deployment-requests?actionable=true"
+            ))
+            .await,
+        200,
+    );
+    assert!(
+        inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == req_id.as_str())
+    );
+    let none = expect(
+        &deployer
+            .get(&format!(
+                "/api/v1/orgs/{org}/deployment-requests?actionable=true"
+            ))
+            .await,
+        200,
+    );
+    assert!(none["items"].as_array().unwrap().is_empty(), "{none}");
+    let approved = expect(
+        &approver
+            .post(
+                &format!("/api/v1/deployment-requests/{req_id}/approve"),
+                json!({"comment": "lgtm"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(approved["state"], "dispatched", "{approved}");
+    assert_eq!(approved["approvals"], 1);
+    assert_eq!(approved["decisions"][0]["comment"], "lgtm");
+    let dep_id = approved["deployment_id"].as_str().unwrap().to_owned();
+    let d = wait_deployment(&o, &dep_id).await;
+    assert_eq!(d["state"], "succeeded", "{d}");
+    // Deciding again is refused.
+    let twice = expect(
+        &approver
+            .post(
+                &format!("/api/v1/deployment-requests/{req_id}/approve"),
+                json!({}),
+            )
+            .await,
+        409,
+    );
+    assert_eq!(twice["reason"], "request_not_pending");
+
+    // --- Reject ----------------------------------------------------------------
+    let r2 = expect(&deployer.post(&deploy, json!({})).await, 201);
+    let r2_id = r2["id"].as_str().unwrap().to_owned();
+    expect(
+        &approver
+            .post(
+                &format!("/api/v1/deployment-requests/{r2_id}/reject"),
+                json!({}),
+            )
+            .await,
+        422,
+    );
+    let rejected = expect(
+        &approver
+            .post(
+                &format!("/api/v1/deployment-requests/{r2_id}/reject"),
+                json!({"comment": "not during the sale"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(rejected["state"], "rejected");
+    assert_eq!(rejected["decision_reason"], "not during the sale");
+
+    // --- Supersede and cancel ----------------------------------------------------
+    let a = expect(&deployer.post(&deploy, json!({})).await, 201);
+    let b = expect(&deployer.post(&deploy, json!({})).await, 201);
+    let a = expect(
+        &o.get(&format!(
+            "/api/v1/deployment-requests/{}",
+            a["id"].as_str().unwrap()
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(a["state"], "superseded");
+    assert_eq!(a["superseded_by"], b["id"]);
+    let b_id = b["id"].as_str().unwrap();
+    // Another deployer-role user could not cancel; the requester can.
+    let cancelled = expect(
+        &deployer
+            .post(
+                &format!("/api/v1/deployment-requests/{b_id}/cancel"),
+                json!({}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(cancelled["state"], "cancelled");
+
+    // --- Freeze windows ------------------------------------------------------------
+    let now = time::OffsetDateTime::now_utc();
+    let fmt = |t: time::OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let windows = format!("/api/v1/environments/{env}/freeze-windows");
+    expect(
+        &o.post(
+            &windows,
+            json!({"name": "x", "schedule": {"kind": "recurring", "timezone": "Mars/Base",
+                   "weekdays": [], "start_time": "25:00", "duration_minutes": 0}}),
+        )
+        .await,
+        422,
+    );
+    let w = expect(
+        &o.post(
+            &windows,
+            json!({"name": "Holiday freeze", "reason": "peak traffic",
+                   "schedule": {"kind": "one_off", "starts_at": fmt(now - time::Duration::hours(1)),
+                                "ends_at": fmt(now + time::Duration::hours(2))}}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(w["active"], true);
+    let list = expect(&deployer.get(&windows).await, 200);
+    assert_eq!(list["frozen"]["name"], "Holiday freeze");
+    let frozen = expect(&deployer.post(&deploy, json!({})).await, 412);
+    assert_eq!(frozen["reason"], "frozen");
+    assert_eq!(frozen["freeze_window"]["name"], "Holiday freeze");
+    assert!(frozen["frozen_until"].as_str().is_some(), "{frozen}");
+    assert!(
+        frozen["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Holiday freeze")
+    );
+    // Override: needs deploy:override_freeze and a reason.
+    expect(
+        &deployer
+            .post(
+                &deploy,
+                json!({"override_freeze": true, "reason": "hotfix"}),
+            )
+            .await,
+        403,
+    );
+    expect(
+        &o.post(&deploy, json!({"override_freeze": true})).await,
+        422,
+    );
+    let over = expect(
+        &o.post(
+            &deploy,
+            json!({"override_freeze": true, "reason": "security hotfix"}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(over["override_freeze"], true);
+    expect(
+        &o.post(
+            &format!(
+                "/api/v1/deployment-requests/{}/cancel",
+                over["id"].as_str().unwrap()
+            ),
+            json!({"reason": "test"}),
+        )
+        .await,
+        200,
+    );
+    // Restart operates the running release: not frozen, no approval.
+    let restart = expect(
+        &o.post(&format!("/api/v1/resources/{rid}/restart"), json!({}))
+            .await,
+        202,
+    );
+    let restarted = wait_deployment(&o, restart["id"].as_str().unwrap()).await;
+    assert_eq!(restarted["state"], "succeeded", "{restarted}");
+    expect(
+        &o.delete(
+            &format!("/api/v1/freeze-windows/{}", w["id"].as_str().unwrap()),
+            None,
+        )
+        .await,
+        204,
+    );
+
+    // --- Allowed sources -----------------------------------------------------------
+    let sources = format!("/api/v1/environments/{env}/allowed-sources");
+    expect(
+        &o.put(
+            &sources,
+            json!({"restrict_images": true, "images": ["nginx@sha256:x"]}),
+        )
+        .await,
+        422,
+    );
+    expect(
+        &o.put(
+            &sources,
+            json!({"restrict_images": true, "images": ["ghcr.io/acme/*"]}),
+        )
+        .await,
+        200,
+    );
+    let refused = expect(&deployer.post(&deploy, json!({})).await, 403);
+    assert_eq!(refused["reason"], "source_not_allowed", "{refused}");
+    assert_eq!(refused["source"]["kind"], "image");
+    assert_eq!(refused["source"]["value"], "mirror.gcr.io/library/nginx");
+    expect(
+        &o.put(
+            &sources,
+            json!({"restrict_images": true, "images": ["mirror.gcr.io/library/*"]}),
+        )
+        .await,
+        200,
+    );
+    let ok = expect(&deployer.post(&deploy, json!({})).await, 201);
+    expect(
+        &deployer
+            .post(
+                &format!(
+                    "/api/v1/deployment-requests/{}/cancel",
+                    ok["id"].as_str().unwrap()
+                ),
+                json!({}),
+            )
+            .await,
+        200,
+    );
+
+    // --- Runtime policies ---------------------------------------------------------------
+    let org_policy = format!("/api/v1/orgs/{org}/runtime-policy");
+    let base = expect(&deployer.get(&org_policy).await, 200);
+    assert_eq!(base["block_privileged"], true);
+    assert_eq!(base["require_pinned_digest"], false);
+    let mut strict = base.clone();
+    strict["require_pinned_digest"] = json!(true);
+    expect(&approver.put(&org_policy, strict.clone()).await, 403);
+    expect(&o.put(&org_policy, strict).await, 200);
+    let unpinned = expect(&deployer.post(&deploy, json!({})).await, 403);
+    assert_eq!(unpinned["reason"], "policy_violation");
+    assert_eq!(unpinned["rule"], "require_pinned_digest");
+    expect(&o.put(&org_policy, base.clone()).await, 200);
+    // Project override, stricter: run as root (no explicit user) refused.
+    let project_policy = format!("/api/v1/projects/{pid}/runtime-policy");
+    let pp = expect(
+        &padmin
+            .put(&project_policy, json!({"block_root_user": true}))
+            .await,
+        200,
+    );
+    assert_eq!(pp["effective"]["block_root_user"], true);
+    let root = expect(&deployer.post(&deploy, json!({})).await, 403);
+    assert_eq!(root["rule"], "block_root_user", "{root}");
+    // Loosening an org rule needs settings:manage at the org.
+    let loosen = json!({"block_root_user": true, "block_privileged": false});
+    expect(&padmin.put(&project_policy, loosen.clone()).await, 403);
+    let pp = expect(&o.put(&project_policy, loosen).await, 200);
+    assert_eq!(pp["loosened"], json!(["block_privileged"]));
+    expect(&o.put(&project_policy, json!({})).await, 200);
+
+    // --- Quotas ------------------------------------------------------------------------
+    let env_quota = format!("/api/v1/environments/{env}/quota");
+    let q = expect(
+        &o.put(
+            &env_quota,
+            json!({"max_replicas": 1, "max_memory_mb": 1024}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(q["usage"]["replicas"], 1);
+    assert_eq!(q["usage"]["memory_mb"], 64);
+    let scale = expect(
+        &o.post(
+            &format!("/api/v1/resources/{rid}/scale"),
+            json!({"replicas": 3}),
+        )
+        .await,
+        403,
+    );
+    assert_eq!(scale["reason"], "quota_exceeded", "{scale}");
+    assert_eq!(scale["quota"]["dimension"], "replicas");
+    assert_eq!(scale["quota"]["limit"], 1);
+    assert_eq!(scale["quota"]["used"], 3);
+    let project_quota = format!("/api/v1/projects/{pid}/quota");
+    expect(
+        &o.put(&project_quota, json!({"max_resources": 1})).await,
+        200,
+    );
+    let more = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "Two", "slug": format!("two{suffix}"), "kind": "app",
+                   "placement": {"server_id": server_id},
+                   "spec": {"source": {"type": "image", "image": NGINX}}}),
+        )
+        .await,
+        403,
+    );
+    assert_eq!(more["quota"]["dimension"], "resources");
+    assert_eq!(more["quota"]["scope"], "project");
+    let usage = expect(&deployer.get(&project_quota).await, 200);
+    assert_eq!(usage["usage"]["resources"], 1);
+    assert_eq!(usage["limits"]["max_resources"], 1);
+
+    // --- Emergency rollback needs its permission ----------------------------------------
+    let rb = expect(
+        &deployer
+            .post(
+                &format!("/api/v1/resources/{rid}/rollback"),
+                json!({"deployment_id": dep_id, "emergency": true, "reason": "outage"}),
+            )
+            .await,
+        403,
+    );
+    assert_eq!(rb["code"], "permission_denied");
+
+    // --- Audit trail ---------------------------------------------------------------------
+    let audit = expect(
+        &o.get(&format!(
+            "/api/v1/orgs/{org}/audit?target_type=deployment_request&limit=100"
+        ))
+        .await,
+        200,
+    );
+    let actions: Vec<String> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap().to_owned())
+        .collect();
+    for a in [
+        "deployment_request.create",
+        "deployment_request.approve",
+        "deployment_request.approved",
+        "deployment_request.reject",
+        "deployment_request.supersede",
+        "deployment_request.cancel",
+    ] {
+        assert!(
+            actions.iter().any(|x| x == a),
+            "{a} missing from {actions:?}"
+        );
+    }
+
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
+}

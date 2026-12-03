@@ -308,11 +308,27 @@ pub fn left_tailnet(layout: &AgentLayout) -> bool {
     layout.config_dir.join("tailscale-left").exists()
 }
 
-/// The agent's mesh address (`10.213.128.1`), once its interface is up.
+/// The agent's mesh address (`10.213.128.1`) while its mesh is up: an
+/// address reported together with an error (the assignment exists, but
+/// the interface or tailnet is not working) does not count — the same
+/// rule as `kubeify-agent self-check`.
 #[must_use]
 pub fn mesh_address(layout: &AgentLayout) -> Option<String> {
     let out = run_agent(layout, &["mesh", "status", "--json"]).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    live_mesh_address(&out)
+}
+
+/// The live mesh address in `mesh status --json` output (see
+/// [`mesh_address`]).
+#[must_use]
+pub fn live_mesh_address(out: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+    if v.get("error")
+        .and_then(|e| e.as_str())
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        return None;
+    }
     let addr = v.get("overlay_address")?.as_str()?;
     let ip = addr.split('/').next()?;
     ip.parse::<std::net::Ipv4Addr>().ok().map(|i| i.to_string())
@@ -699,6 +715,27 @@ mod tests {
         };
         assert!(d.firewall_restored, "{d:?}");
         assert_eq!(d.mesh_error.as_deref(), Some("wg busy"));
+    }
+
+    /// An assigned address with a mesh error is not a live mesh.
+    #[test]
+    fn a_mesh_with_an_error_has_no_live_address() {
+        assert_eq!(
+            live_mesh_address(r#"{"overlay_address":"10.213.128.1/17","error":""}"#).as_deref(),
+            Some("10.213.128.1")
+        );
+        assert_eq!(
+            live_mesh_address(r#"{"overlay_address":"100.64.0.3/32"}"#).as_deref(),
+            Some("100.64.0.3")
+        );
+        assert!(
+            live_mesh_address(
+                r#"{"overlay_address":"10.213.128.1/17","error":"Cannot find device \"kubeify0\""}"#
+            )
+            .is_none()
+        );
+        assert!(live_mesh_address(r#"{"overlay_address":"","error":""}"#).is_none());
+        assert!(live_mesh_address("no mesh on this server").is_none());
     }
 
     #[test]

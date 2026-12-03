@@ -199,7 +199,10 @@ pub fn source_summary(spec: &ResourceSpec) -> Value {
     use kubeify_core::deploy::spec::Repository;
     let repo = |r: &Repository| match r {
         Repository::Git { url, git_ref } => json!({"type": "git", "url": url, "ref": git_ref}),
-        Repository::Github(_) => json!({"type": "github"}),
+        Repository::Github(g) => json!({
+            "type": "github", "installation_id": g.installation_id, "repository": g.repository,
+            "repository_id": g.repository_id, "url": g.url, "ref": g.git_ref,
+        }),
     };
     match &spec.source {
         None => Value::Null,
@@ -232,6 +235,10 @@ pub struct Snapshot {
     pub config_hash: String,
     /// Encrypted [`SecretBundle`].
     pub secrets: Vec<u8>,
+    /// An inline compose file's services as parsed now (name, image,
+    /// spec, variable names; for previews). `None` for other sources and
+    /// repository compose files (read when the build runs).
+    pub compose_services: Option<Vec<Value>>,
 }
 
 /// SHA-256 of a JSON value (objects are key-sorted).
@@ -312,6 +319,7 @@ pub async fn load_scope(
             build: v.build,
             runtime: v.runtime,
             revision: v.revision,
+            author: v.updated_by.map(|u| u.as_uuid()),
         };
         if v.environment_id == Some(env.id) {
             scope.environment.push(def);
@@ -344,6 +352,82 @@ pub async fn load_scope(
     Ok(LoadedScope { scope, resources })
 }
 
+/// What `actor` may read of each live resource's variables.
+fn access_of(
+    actor: &kubeify_core::authz::Actor,
+    resources: &[Resource],
+) -> BTreeMap<String, vars::RefAccess> {
+    use kubeify_core::authz::{Permission, authorize};
+    resources
+        .iter()
+        .map(|r| {
+            let t = crate::api::resources::resource_target(r);
+            (
+                r.slug.clone(),
+                vars::RefAccess {
+                    read: authorize(actor, Permission::EnvRead, &t).is_ok(),
+                    read_secret: authorize(actor, Permission::EnvReadSecret, &t).is_ok(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Puts the access checks for `${{ RESOURCE.NAME }}` references into a
+/// loaded scope: each definition that references another resource resolves
+/// with its author's access (an active user's current grants) or the
+/// initiator's (`None` or the system actor: authors only, e.g. GitHub
+/// pushes).
+pub async fn apply_ref_policy(
+    state: &AppState,
+    loaded: &mut LoadedScope,
+    initiator: Option<&kubeify_core::authz::Actor>,
+) -> Result<(), ApiError> {
+    use kubeify_core::authz::{Actor, Identity, Principal};
+    let scope = &loaded.scope;
+    let refs_other = |d: &VarDef| {
+        vars::references(&d.value)
+            .unwrap_or_default()
+            .iter()
+            .any(|r| matches!(r, vars::Reference::Resource { .. }))
+    };
+    let mut authors: BTreeSet<uuid::Uuid> = BTreeSet::new();
+    let defs = scope
+        .environment
+        .iter()
+        .chain(scope.groups.values().flatten())
+        .chain(scope.resources.values().flat_map(|r| r.own.iter()));
+    for d in defs {
+        if let Some(a) = d.author
+            && refs_other(d)
+        {
+            authors.insert(a);
+        }
+    }
+    let mut policy = vars::RefPolicy::default();
+    if let Some(actor) = initiator
+        && matches!(actor.principal(), Principal::Identity(_))
+    {
+        policy.initiator = access_of(actor, &loaded.resources);
+    }
+    for a in authors {
+        let id = kubeify_core::UserId::from_uuid(a);
+        let Some(user) = kubeify_db::tenancy::get_user(&state.pool, id).await? else {
+            continue;
+        };
+        if user.status != kubeify_db::tenancy::UserStatus::Active {
+            continue;
+        }
+        let grants = kubeify_db::tenancy::load_grants(&state.pool, id).await?;
+        let actor = Actor::new(Identity::User { user_id: id }, user.instance_admin, grants);
+        for (slug, access) in access_of(&actor, &loaded.resources) {
+            policy.authors.insert((a, slug), access);
+        }
+    }
+    loaded.scope.ref_policy = Some(policy);
+    Ok(())
+}
+
 /// Maps resolution errors to field errors (`variables/<NAME>`).
 #[must_use]
 pub fn resolve_errors(errors: &[vars::ResolveError]) -> Vec<FieldError> {
@@ -369,8 +453,10 @@ pub async fn build(
     spec: &ResourceSpec,
     project: &Project,
     env: &Environment,
+    initiator: &kubeify_core::authz::Actor,
 ) -> Result<Snapshot, ApiError> {
-    let loaded = load_scope(state, project, env).await?;
+    let mut loaded = load_scope(state, project, env).await?;
+    apply_ref_policy(state, &mut loaded, Some(initiator)).await?;
     let resolved = resolve(&loaded.scope, &resource.slug)?;
     let mut bundle = SecretBundle::default();
     let mut variables = Vec::new();
@@ -405,6 +491,7 @@ pub async fn build(
     }
     // An inline compose file is checked now (a repository file once the
     // build stage has read it).
+    let mut compose_services = None;
     if let Some(Source::Compose(c)) = &spec.source
         && let Some(text) = &c.inline
     {
@@ -427,7 +514,7 @@ pub async fn build(
             resource.environment_id,
         )
         .await?;
-        if let Err(errors) = kubeify_core::deploy::compose::parse(
+        match kubeify_core::deploy::compose::parse(
             text,
             &kubeify_core::deploy::compose::ParseContext {
                 base_dir: String::new(),
@@ -436,7 +523,26 @@ pub async fn build(
                 policy,
             },
         ) {
-            return Err(unprocessable(errors));
+            Ok(stack) => {
+                compose_services = Some(
+                    stack
+                        .services
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "name": s.name,
+                                "image": s.image,
+                                "built": s.build.is_some(),
+                                "spec": s.spec,
+                                "environment": s.environment.iter()
+                                    .map(|e| json!({"name": e.name, "secret": e.secret}))
+                                    .collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Err(errors) => return Err(unprocessable(errors)),
         }
     }
     // Files.
@@ -549,7 +655,88 @@ pub async fn build(
         config,
         config_hash,
         secrets,
+        compose_services,
     })
+}
+
+/// What a preview compares of one compose service: its image (by
+/// repository: a release stores the pinned digest of a tag), published
+/// ports, variable names, volumes, command and entrypoint.
+fn service_summary(s: &Value) -> serde_json::Map<String, Value> {
+    let image = s["image"].as_str().map_or(Value::Null, |i| {
+        let unpinned = i.split('@').next().unwrap_or(i);
+        Value::String(unpinned.to_owned())
+    });
+    let mut env: Vec<&str> = s["environment"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    env.sort_unstable();
+    let mut m = serde_json::Map::new();
+    m.insert("image".into(), image);
+    m.insert("ports".into(), s["spec"]["ports"].clone());
+    m.insert("env".into(), json!(env));
+    m.insert("volumes".into(), s["spec"]["volumes"].clone());
+    m.insert("command".into(), s["spec"]["command"].clone());
+    m.insert("entrypoint".into(), s["spec"]["entrypoint"].clone());
+    m
+}
+
+/// Per-service changes between two compose service lists (as stored in a
+/// release's `compose.services` or [`Snapshot::compose_services`]):
+/// `[{name, change: added|removed|changed, fields: {field: {before, after}}}]`.
+/// A pinned image counts as unchanged when its repository is the same
+/// (`repo@sha256:…` against `repo:tag`, the tag is resolved at deploy).
+#[must_use]
+pub fn compose_diff(before: &[Value], after: &[Value]) -> Vec<Value> {
+    let index = |v: &[Value]| -> BTreeMap<String, serde_json::Map<String, Value>> {
+        v.iter()
+            .filter_map(|s| Some((s["name"].as_str()?.to_owned(), service_summary(s))))
+            .collect()
+    };
+    let strip_tag = |v: &Value| -> Value {
+        v.as_str().map_or(Value::Null, |i| {
+            // `host:port/repo:tag` → `host:port/repo`.
+            let (head, last) = i.rsplit_once('/').unwrap_or(("", i));
+            let name = last.split(':').next().unwrap_or(last);
+            Value::String(if head.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{head}/{name}")
+            })
+        })
+    };
+    let (b, a) = (index(before), index(after));
+    let mut out = Vec::new();
+    for name in b.keys().chain(a.keys()).collect::<BTreeSet<_>>() {
+        match (b.get(name), a.get(name)) {
+            (None, Some(x)) => {
+                out.push(json!({"name": name, "change": "added", "fields": x}));
+            }
+            (Some(_), None) => out.push(json!({"name": name, "change": "removed"})),
+            (Some(x), Some(y)) => {
+                let mut fields = serde_json::Map::new();
+                for (k, before_v) in x {
+                    let after_v = &y[k];
+                    let same = if k == "image" {
+                        strip_tag(before_v) == strip_tag(after_v)
+                    } else {
+                        before_v == after_v
+                    };
+                    if !same {
+                        fields.insert(k.clone(), json!({"before": before_v, "after": after_v}));
+                    }
+                }
+                if !fields.is_empty() {
+                    out.push(json!({"name": name, "change": "changed", "fields": fields}));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    out
 }
 
 /// Decrypts a deployment's secret bundle.
@@ -703,6 +890,57 @@ mod tests {
         );
         assert_eq!(hash_config(&before), hash_config(&before.clone()));
         assert_ne!(hash_config(&before), hash_config(&after));
+    }
+
+    #[test]
+    fn compose_diffs_per_service() {
+        let svc = |name: &str, image: &str, port: u16, env: &[&str], cmd: &[&str]| {
+            json!({"name": name, "image": image,
+                   "spec": {"ports": [{"container_port": port}], "volumes": [], "command": cmd},
+                   "environment": env.iter().map(|e| json!({"name": e, "secret": false})).collect::<Vec<_>>()})
+        };
+        let before = vec![
+            svc("web", "ghcr.io/acme/web@sha256:aaaa", 80, &["A"], &[]),
+            svc("old", "redis@sha256:bbbb", 6379, &[], &[]),
+            svc(
+                "same",
+                "mirror.gcr.io/library/busybox@sha256:cccc",
+                1,
+                &[],
+                &["sleep"],
+            ),
+        ];
+        let after = vec![
+            svc("web", "ghcr.io/acme/web:2", 8080, &["A", "B"], &["serve"]),
+            svc("new", "postgres:17", 5432, &["PW"], &[]),
+            svc(
+                "same",
+                "mirror.gcr.io/library/busybox:1.37",
+                1,
+                &[],
+                &["sleep"],
+            ),
+        ];
+        let d = compose_diff(&before, &after);
+        let by = |n: &str| d.iter().find(|x| x["name"] == n).cloned();
+        let web = by("web").unwrap();
+        assert_eq!(web["change"], "changed");
+        assert!(
+            web["fields"].get("image").is_none(),
+            "same repository: {web}"
+        );
+        assert_eq!(web["fields"]["env"]["after"], json!(["A", "B"]));
+        assert_eq!(web["fields"]["ports"]["after"][0]["container_port"], 8080);
+        assert_eq!(web["fields"]["command"]["after"], json!(["serve"]));
+        assert_eq!(by("old").unwrap()["change"], "removed");
+        assert_eq!(by("new").unwrap()["change"], "added");
+        assert_eq!(by("new").unwrap()["fields"]["image"], "postgres:17");
+        assert!(by("same").is_none(), "{d:?}");
+        let moved = compose_diff(
+            &before[..1],
+            &[svc("web", "ghcr.io/other/web:2", 80, &["A"], &[])],
+        );
+        assert_eq!(moved[0]["fields"]["image"]["after"], "ghcr.io/other/web:2");
     }
 
     #[test]

@@ -130,8 +130,9 @@ pub struct ServerContainerView {
 /// Containers of a server.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ServerContainers {
-    /// Containers (resources the caller cannot see are omitted unless the
-    /// caller manages the server pool).
+    /// Containers (unless the caller manages the server pool: only those
+    /// of resources the caller can see; Kubeify's helpers and unlabeled
+    /// containers are omitted).
     pub items: Vec<ServerContainerView>,
     /// Sampled at.
     #[serde(with = "time::serde::rfc3339")]
@@ -192,7 +193,9 @@ pub async fn list_server_containers(
         let visible = resource.as_ref().filter(|r| {
             authz::authorize(&caller.actor, Permission::ResourceRead, &resource_target(r)).is_ok()
         });
-        if resource.is_some() && visible.is_none() && !pool_admin {
+        // Pool admins see everything (helpers and unlabeled containers
+        // too); everyone else only containers of resources they can see.
+        if visible.is_none() && !pool_admin {
             continue;
         }
         items.push(ServerContainerView {
@@ -292,6 +295,7 @@ pub async fn container_action(
             container: container.clone(),
             action: req.action.clone(),
             stop_grace_seconds: grace,
+            edge: Some(crate::deploy::edge_settings(&state.config.deploy)),
         })),
         Duration::from_secs(u64::from(grace) + 60),
         &caller,

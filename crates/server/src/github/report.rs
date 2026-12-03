@@ -1,0 +1,246 @@
+//! The GitHub reporter (one loop per control-plane instance; rows are
+//! claimed with `FOR UPDATE SKIP LOCKED`, so instances never double-post):
+//!
+//! - **commit statuses**: deployments of GitHub-sourced resources (pushes,
+//!   previews and manual deploys) are tracked per commit and context
+//!   `kubeify/<project>/<environment>/<resource>`; `pending` while queued,
+//!   building or deploying (or awaiting approval), then `success`,
+//!   `failure` (the deploy failed) or `error` (cancelled or refused), with
+//!   a link to the deployment in the dashboard. Failed reports back off
+//!   exponentially (at most 10 attempts).
+//! - **preview comments**: one comment per pull request and template,
+//!   created once and edited in place when the preview changes.
+//! - **housekeeping** (every minute): previews past their TTL are torn
+//!   down; deliveries older than 14 days (or beyond 2000 per app),
+//!   statuses older than 30 days and abandoned manifest flows are removed.
+
+use std::time::{Duration, Instant};
+
+use kubeify_core::Error as CoreError;
+use kubeify_db::DbError;
+use kubeify_db::github::{self as gdb, StatusWrite};
+use kubeify_db::tenancy;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use super::{client, preview, trigger};
+use crate::state::AppState;
+
+/// How often the reporter runs.
+pub const INTERVAL: Duration = Duration::from_secs(2);
+
+/// Runs until `stop`.
+pub async fn run(state: AppState, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_housekeeping: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        if let Err(e) = once(&state).await {
+            tracing::debug!(error = %e, "GitHub reporting failed");
+        }
+        if last_housekeeping.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            last_housekeeping = Some(Instant::now());
+            if let Err(e) = housekeeping(&state).await {
+                tracing::warn!(error = %e, "GitHub housekeeping failed");
+            }
+        }
+    }
+}
+
+/// One reporting pass (also called by tests).
+pub async fn once(state: &AppState) -> Result<(), CoreError> {
+    discover(state).await?;
+    gdb::sync_status_states(&state.pool).await?;
+    report_statuses(state).await?;
+    comments(state).await?;
+    Ok(())
+}
+
+/// Housekeeping (also called by tests).
+pub async fn housekeeping(state: &AppState) -> Result<(), CoreError> {
+    let expired = preview::expire(state).await?;
+    if expired > 0 {
+        tracing::info!(count = expired, "removed expired pull request previews");
+    }
+    gdb::prune_deliveries(&state.pool, 14, 2000).await?;
+    gdb::prune_statuses(&state.pool).await?;
+    gdb::purge_expired_pending(&state.pool).await?;
+    Ok(())
+}
+
+/// Starts tracking deployments of GitHub-sourced resources that no status
+/// row points at yet (manual deploys; approved requests).
+async fn discover(state: &AppState) -> Result<(), CoreError> {
+    for d in gdb::untracked_deployments(&state.pool).await? {
+        let src = &d.config["source"]["repository"];
+        let Ok(installation) = serde_json::from_value::<uuid::Uuid>(src["installation_id"].clone())
+        else {
+            continue;
+        };
+        let Some(repository) = src["repository"].as_str() else {
+            continue;
+        };
+        let sha = d
+            .config
+            .pointer("/origin/commit")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| d.commit_sha.clone());
+        let Some(sha) = sha.filter(|s| kubeify_core::deploy::build::is_commit_sha(s)) else {
+            continue;
+        };
+        let Some(r) = kubeify_db::deploy::get_resource(&state.pool, d.resource_id).await? else {
+            continue;
+        };
+        if gdb::get_installation(&state.pool, installation)
+            .await?
+            .is_none_or(|i| i.org_id != d.org_id)
+        {
+            continue;
+        }
+        let (Some(p), Some(e)) = (
+            tenancy::get_project(&state.pool, r.project_id).await?,
+            tenancy::get_environment(&state.pool, r.environment_id).await?,
+        ) else {
+            continue;
+        };
+        let url = trigger::target_url(state, r.id, Some(d.id));
+        gdb::upsert_status(
+            &state.pool,
+            &StatusWrite {
+                org_id: d.org_id,
+                installation_ref: installation,
+                repository,
+                sha: &sha,
+                context: &trigger::context(&p.slug, &e.slug, &r.slug),
+                resource_id: r.id,
+                deployment_id: Some(d.id),
+                state: "pending",
+                description: "Deploy queued",
+                target_url: url.as_deref(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn report_statuses(state: &AppState) -> Result<(), CoreError> {
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let due = gdb::due_statuses(&mut tx, 20).await?;
+    for s in due {
+        let result = async {
+            let inst = gdb::get_installation(&mut *tx, s.installation_ref)
+                .await?
+                .ok_or_else(|| CoreError::Conflict("installation gone".into()))?;
+            let app = gdb::get_app(&mut *tx, inst.app_ref)
+                .await?
+                .ok_or_else(|| CoreError::Conflict("app gone".into()))?;
+            let mut body = json!({
+                "state": s.desired_state,
+                "description": s.desired_description.chars().take(140).collect::<String>(),
+                "context": s.context,
+            });
+            if let Some(u) = &s.target_url {
+                body["target_url"] = json!(u);
+            }
+            client::create_status(
+                state,
+                &app,
+                inst.installation_id,
+                &s.repository,
+                &s.sha,
+                &body,
+            )
+            .await
+            .map_err(|e| CoreError::Conflict(e.to_string()))
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                gdb::status_reported(&mut *tx, s.id, &s.desired_state, &s.desired_description)
+                    .await?;
+            }
+            Err(e) => {
+                tracing::debug!(status = %s.id, error = %e, "cannot report a commit status");
+                gdb::status_failed(&mut *tx, s.id, &e.to_string()).await?;
+            }
+        }
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(())
+}
+
+async fn comments(state: &AppState) -> Result<(), CoreError> {
+    for candidate in gdb::previews_to_comment(&state.pool).await? {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let Some(p) = gdb::try_lock_preview(&mut tx, candidate.id).await? else {
+            continue;
+        };
+        let template = tenancy::get_environment(&mut *tx, p.template_environment_id)
+            .await?
+            .map_or_else(|| "?".to_owned(), |e| e.slug);
+        let (lines, states) = match (p.state.as_str(), p.environment_id) {
+            ("active", Some(env)) => preview::comment_lines(state, env).await?,
+            _ => (Vec::new(), Vec::new()),
+        };
+        let dashboard = match (
+            state.config.server.public_base_url.as_deref(),
+            p.environment_id,
+        ) {
+            (Some(b), Some(env)) if p.state == "active" => Some(format!(
+                "{}/projects/{}/environments/{env}",
+                b.trim_end_matches('/'),
+                p.project_id
+            )),
+            _ => None,
+        };
+        let body = preview::comment_body(&p, &template, &lines, &states, dashboard.as_deref());
+        let hash = hex::encode(Sha256::digest(body.as_bytes()));
+        if p.comment_hash.as_deref() == Some(hash.as_str()) {
+            continue;
+        }
+        let Some(inst) = gdb::get_installation(&mut *tx, p.installation_ref).await? else {
+            continue;
+        };
+        let Some(app) = gdb::get_app(&mut *tx, inst.app_ref).await? else {
+            continue;
+        };
+        let number = i64::from(p.pull_request);
+        let posted = match p.comment_id {
+            Some(id) => {
+                client::update_comment(state, &app, inst.installation_id, &p.repository, id, &body)
+                    .await
+                    .map(|()| id)
+            }
+            None => {
+                client::create_comment(
+                    state,
+                    &app,
+                    inst.installation_id,
+                    &p.repository,
+                    number,
+                    &body,
+                )
+                .await
+            }
+        };
+        match posted {
+            Ok(id) => gdb::set_preview_comment(&mut *tx, p.id, id, &hash).await?,
+            // The comment was deleted on GitHub: post a new one next time.
+            Err(e) if e.is_not_found() && p.comment_id.is_some() => {
+                gdb::clear_preview_comment(&mut *tx, p.id).await?;
+            }
+            Err(e) => {
+                tracing::debug!(preview = %p.id, error = %e, "cannot post the preview comment")
+            }
+        }
+        tx.commit().await.map_err(DbError::from)?;
+    }
+    Ok(())
+}

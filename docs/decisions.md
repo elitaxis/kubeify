@@ -62,7 +62,11 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   removes the public route; agents learn the mesh endpoint (`Welcome`,
   `ApplyMesh`) and reconnect. Until then the installer prints a warning,
   `kubeify status` reports "control endpoint public (mesh not up)" and the
-  API's mesh/firewall views report `control_endpoint_public`. After the
+  API's mesh/firewall views report `control_endpoint_public`. Re-runs
+  (Phase 2 council round 3) do not trust a remembered mesh address: the
+  public route stays until the live check passes again, so a mesh that
+  went down between runs costs a public control route (same mitigations)
+  rather than unreachable agents. After the
   switch, an agent that lost its way uses the stable public join endpoint
   only to *look up* the control endpoints (`LocateControl`, node
   certificate required), never to carry the control stream.
@@ -123,3 +127,82 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   uninstall --purge` recognises Kubeify's objects by `kubeify.managed=true`
   plus a resource/environment UUID or a Kubeify system role — a label
   check, not a cryptographic one.
+- **2026-12-03, D4 / spec §5 Sources 1 (Phase 4): GitHub Apps belong to
+  an org.** An org's owners and admins (`provider:manage`) register GitHub
+  Apps (manifest flow, or import of an existing app for GitHub Enterprise
+  Server); credentials are encrypted with the org's data key, and the
+  app's installations and repositories belong to that org. Instance admins
+  have no separate GitHub App. Several apps per org and several
+  installations per app are supported. Webhooks need
+  `server.public_base_url` and a TLS certificate GitHub trusts on 443; until
+  Phase 5 brings panel domains with Let's Encrypt, the installer routes only
+  the webhook path on 443 with the bootstrap certificate (see
+  `docs/install.md`, "Connecting GitHub"). Preview URLs are
+  `http://<server address>:<published port>` until Phase 5 preview domains;
+  `github_previews.url` is the reserved slot.
+- **2026-12-04, spec §4 "Controlling what gets deployed" (Phase 4): deploy
+  controls, where the spec is open.**
+  (1) *Which triggers need approval*: deploy and rollback into a protected
+  environment (they change what runs). Redeploy re-runs the approved
+  release; restart, stop, start and scale operate it — no approval.
+  (2) *Approver role*: a custom role matches exactly; a built-in role is
+  satisfied by itself or a more privileged built-in (Owner ⊃ Admin ⊃
+  Maintainer). The role must include `deploy:approve`; a deleted custom
+  approver role fails closed (nobody eligible). Requests made by Kubeify
+  itself (GitHub) have no requesting user, so any eligible user approves.
+  (3) *Snapshot*: fixed at request time, including the Git commit (pinned
+  then for Git builds; `409 commit_unresolved` when the build server cannot
+  resolve it). An image *tag* is resolved to a digest when the deployment
+  starts, not at request time — enable `require_pinned_digest` to approve
+  exact images.
+  (4) *Expiry and supersede*: default 24 h (5 min–30 days) and on; a
+  superseded or expired request never starts.
+  (5) *Rollbacks*: need approval like deploys, unless the caller holds the
+  new `deploy:emergency_rollback` permission and sends `emergency: true`
+  with a reason — that skips approval and freeze windows (not allowed
+  sources, policy or quotas) and is audited.
+  (6) *Freeze windows*: one-off ranges, or recurring weekday + local start
+  time + real-time duration (≤ 7 days) in an IANA time zone (DST: a
+  nonexistent start moves past the gap, an ambiguous one takes the earlier
+  instant). They block new releases (deploy, redeploy, rollback) but not
+  restart/stop/start/scale. Override: the new `deploy:override_freeze`
+  permission with a reason, audited. An approved request whose start falls
+  into a freeze **waits** and starts when the freeze ends (leader
+  housekeeping), unless it expires first; the same applies while another
+  deployment of the resource is in flight.
+  (7) *Allowed sources*: repository rules for builds and GitHub deploys
+  (patterns without a host mean `github.com`; manual Git builds match their
+  configured ref); fork pull requests are refused unless allowed per
+  environment; image patterns apply to pulled images only (including
+  compose services' pulled images), `managed` names the managed registry.
+  (8) *Runtime policies*: org toggles plus per-project overrides that may
+  be stricter (project `settings:manage`) or looser (needs
+  `settings:manage` at the org); environments have no policy of their own.
+  `block_root_user` requires an explicit non-root `user` (the image's
+  `USER` is not inspected — no agent change in this phase). One-click
+  databases are exempt from `block_root_user` and `require_pinned_digest`
+  (curated images that drop privileges; catalogue tags).
+  (9) *Quotas*: per project and per environment on resources, replicas,
+  CPU and memory (limits × replicas of deployed, running workloads) and
+  storage; storage counts a new optional `spec.storage_mb` or 1 GiB per
+  owned volume (Docker volumes have no size); with a CPU/memory quota,
+  workloads must set the matching limit. Compose stacks count per service
+  from their current release.
+  (10) *Events*: approval lifecycle events are audit entries
+  (`deployment_request.*`) with project and environment set; the Activity
+  feed reads them and Phase 9 notifications will subscribe to
+  `deployment_request.create` ("approval requested").
+- **2026-12-03, short secrets (Phase 3 council review)**: secret values
+  shorter than 4 bytes (`MIN_SCRUB_LEN`) are still accepted, but they are
+  **not masked in logs**: masking every 1–3 byte string would redact
+  ordinary output. The API answers such a write (create, update, import)
+  with a warning (`too short to be masked in logs`) that the dashboard
+  shows; use longer secrets where log exposure matters.
+- **2026-12-03, `${{ RESOURCE.NAME }}` access (Phase 3 council review)**:
+  a reference to another resource's variable needs `env:read` on that
+  resource, and `env:read_secret` when the referenced value is secret.
+  Checked when the variable is written (`reference_resource_forbidden`,
+  422) and again at deploy time: a definition resolves with its author's
+  (last writer's) current access or the deploy initiator's; GitHub-triggered
+  deploys have no human initiator and use the author's alone. Built-ins
+  (`${{ api.KUBEIFY_HOSTNAME }}`) need no access.

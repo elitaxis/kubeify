@@ -113,6 +113,15 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Records where Traefik routes the agent control endpoint on this
+    /// host (`public` or `mesh`). `kubeify install` runs it each time it
+    /// changes the route; the API reports it as
+    /// `MeshSettings.control_endpoint_public`.
+    ControlRoute {
+        /// `public` or `mesh`.
+        #[arg(value_parser = ["public", "mesh"])]
+        route: String,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -404,6 +413,27 @@ async fn agent(config: &Config, cmd: AgentCommand) -> ExitCode {
             json,
         } => issue_join_token_cmd(config, control_plane, join_address, name, ttl, json).await,
         AgentCommand::MeshRekey { server, json } => mesh_rekey_cmd(config, server, json).await,
+        AgentCommand::ControlRoute { route } => control_route_cmd(config, &route).await,
+    }
+}
+
+/// `agent control-route`.
+async fn control_route_cmd(config: &Config, route: &str) -> ExitCode {
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:agent").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server agent: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = kubeify_db::activity::set_control_route(&pool, route).await;
+    pool.close().await;
+    match r {
+        Ok(()) => out(&format!("control route: {route}\n")),
+        Err(e) => {
+            eprintln!("kubeify-server agent control-route: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

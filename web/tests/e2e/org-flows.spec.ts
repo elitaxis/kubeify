@@ -39,9 +39,16 @@ test("create a project, then an environment in it", async ({ page }) => {
   await expect(dialog(page)).toBeHidden()
   await expect(table.getByRole("rowheader", { name: environment, exact: true })).toBeVisible()
 
-  // Mark it protected, delete it with the type-the-name confirm, then restore it.
+  // Protect it in its deploy controls, delete it with the type-the-name confirm, then restore it.
   await page.getByRole("button", { name: `Actions for ${environment}` }).click()
-  await page.getByRole("menuitem", { name: "Mark as protected" }).click()
+  await page.getByRole("menuitem", { name: "Deploy controls…" }).click()
+  await expect(page.getByRole("heading", { level: 1, name: `${environment} settings` })).toBeVisible()
+  await settledPage(page)
+  await page.getByRole("switch", { name: "Require approval to deploy" }).click()
+  await page.getByRole("button", { name: "Save protection" }).click()
+  await expect(page.getByText(`${environment} needs approval to deploy`)).toBeVisible()
+  await page.goBack()
+  await settledPage(page)
   await expect(table.getByRole("row", { name: new RegExp(environment) }).getByText("Protected")).toBeVisible()
 
   await page.getByRole("button", { name: `Actions for ${environment}` }).click()
@@ -136,12 +143,12 @@ test("the audit log shows those actions, with a diff for each", async ({ page })
   // Filters narrow it down; a trailing * matches a prefix.
   await page.getByRole("searchbox", { name: "Filter by action" }).fill("environment.*")
   await expect(log.getByRole("row").filter({ hasText: "project.create" })).toHaveCount(0)
-  await expect(log.getByRole("row").filter({ hasText: "environment.update" }).first()).toBeVisible()
+  await expect(log.getByRole("row").filter({ hasText: "environment.protection.update" }).first()).toBeVisible()
   await review(page, "audit-log")
 
-  await log.getByRole("row").filter({ hasText: "environment.update" }).first().getByRole("button").click()
+  await log.getByRole("row").filter({ hasText: "environment.protection.update" }).first().getByRole("button").click()
   const panel = page.getByRole("dialog")
-  await expect(panel.getByRole("heading", { name: "environment.update" })).toBeVisible()
+  await expect(panel.getByRole("heading", { name: "environment.protection.update" })).toBeVisible()
   const diff = panel.getByRole("list", { name: /Changes to environment/ })
   await expect(diff.getByText('"protected": false')).toBeVisible()
   await expect(diff.getByText('"protected": true')).toBeVisible()
@@ -179,7 +186,7 @@ test("exporting the filtered audit log downloads a CSV", async ({ page }) => {
     expect(row).toHaveLength(header!.length)
     expect(row[action]).toMatch(/^environment\./)
   }
-  expect(rows.some((row) => row[action] === "environment.update")).toBe(true)
+  expect(rows.some((row) => row[action] === "environment.protection.update")).toBe(true)
 })
 
 // RFC 4180: quoted cells may hold commas, quotes ("") and line breaks.
@@ -223,5 +230,5 @@ test("exporting the filtered audit log downloads NDJSON", async ({ page }) => {
     .map((line) => JSON.parse(line) as { action: string; target: { label: string } })
   expect(events.length).toBeGreaterThanOrEqual(3)
   for (const event of events) expect(event.action).toMatch(/^environment\./)
-  expect(events.some((event) => event.action === "environment.update")).toBe(true)
+  expect(events.some((event) => event.action === "environment.protection.update")).toBe(true)
 })

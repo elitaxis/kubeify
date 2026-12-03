@@ -1,0 +1,604 @@
+//! Allowed sources (spec §4): which repositories and branches, and which
+//! image registries and repositories, may deploy into an environment.
+//!
+//! - **Repositories** (builds: Git URLs, GitHub repositories, GitHub push
+//!   and pull request deploys): rules `{repository, branches}`. A
+//!   repository is `host/owner/name` (lowercase, no scheme, port or
+//!   `.git`); patterns without a host mean `github.com`
+//!   (`acme/*` = `github.com/acme/*`). `branches` empty = any branch.
+//!   Manual Git builds match their configured ref (a tag or commit only
+//!   matches `*` patterns); GitHub deploys match the pushed branch (for
+//!   pull requests the head branch). Pull requests from forks are refused
+//!   unless `allow_fork_pull_requests`.
+//! - **Images** (image sources): patterns over `registry/repository`
+//!   (tags and digests are not part of the match). Patterns without a
+//!   registry are Docker Hub (`nginx` = `docker.io/library/nginx`). The
+//!   keyword `managed` matches the Kubeify-managed registry. Images that
+//!   Kubeify builds are governed by the repository rules, not these.
+//!
+//! Glob syntax: `*` matches within one path segment (no `/`), `**` matches
+//! across segments; everything else is literal.
+
+use kubeify_core::FieldError;
+use kubeify_core::deploy::spec::{Repository, ResourceSpec, Source};
+use kubeify_core::deploy::{DeployOrigin, OriginKind};
+use kubeify_core::validate::ImageRef;
+use kubeify_db::deploy_controls::{self as dc, EnvironmentControls};
+use kubeify_db::tenancy::Environment;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Most rules per list.
+pub const MAX_RULES: usize = 100;
+/// The keyword for the managed registry.
+pub const MANAGED: &str = "managed";
+
+/// A repository rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryRule {
+    /// Repository pattern, e.g. `github.com/acme/*` or `acme/api`.
+    pub repository: String,
+    /// Branch patterns (empty = any branch), e.g. `main`, `release/*`.
+    #[serde(default)]
+    pub branches: Vec<String>,
+}
+
+/// Glob match (`*` within a segment, `**` across segments).
+#[must_use]
+pub fn glob(pattern: &str, text: &str) -> bool {
+    fn go(p: &[u8], t: &[u8]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some((b'*', rest)) => {
+                let (deep, rest) = match rest.split_first() {
+                    Some((b'*', r)) => (true, r),
+                    _ => (false, rest),
+                };
+                for i in 0..=t.len() {
+                    if go(rest, &t[i..]) {
+                        return true;
+                    }
+                    if i < t.len() && !deep && t[i] == b'/' {
+                        return false;
+                    }
+                }
+                false
+            }
+            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        }
+    }
+    go(pattern.as_bytes(), text.as_bytes())
+}
+
+/// Normalizes a repository pattern (`acme/*` → `github.com/acme/*`).
+#[must_use]
+pub fn normalize_repository_pattern(p: &str) -> String {
+    let p = p.trim().trim_end_matches('/').to_ascii_lowercase();
+    let p = p.strip_suffix(".git").unwrap_or(&p).to_owned();
+    match p.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') => p,
+        _ => format!("github.com/{p}"),
+    }
+}
+
+/// `host/owner/name` of a Git URL (`https://`, `ssh://`, `git@host:path`).
+#[must_use]
+pub fn repository_of_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = match url.split_once("://") {
+        Some((_, r)) => r.to_owned(),
+        // scp-like: user@host:path
+        None => {
+            let (host, path) = url.split_once(':')?;
+            format!("{host}/{path}")
+        }
+    };
+    let rest = rest.rsplit_once('@').map_or(rest.as_str(), |(_, r)| r);
+    let (host, path) = rest.split_once('/')?;
+    let host = host.split(':').next()?.to_ascii_lowercase();
+    let path = path.trim_matches('/').to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}"))
+}
+
+/// Normalizes an image pattern (`nginx` → `docker.io/library/nginx`).
+#[must_use]
+pub fn normalize_image_pattern(p: &str) -> String {
+    let p = p.trim();
+    if p == MANAGED {
+        return p.to_owned();
+    }
+    let (first, rest) = p.split_once('/').unwrap_or(("", p));
+    let has_registry = first.contains('.') || first.contains(':') || first == "localhost";
+    if has_registry {
+        let reg = first.to_ascii_lowercase();
+        let reg = if reg == "index.docker.io" {
+            "docker.io".to_owned()
+        } else {
+            reg
+        };
+        format!("{reg}/{rest}")
+    } else if p.contains('/') {
+        format!("docker.io/{p}")
+    } else {
+        format!("docker.io/library/{p}")
+    }
+}
+
+/// Validates the rules (patterns are printable, bounded and non-empty).
+#[must_use]
+pub fn validate(repositories: &[RepositoryRule], images: &[String]) -> Vec<FieldError> {
+    let mut out = Vec::new();
+    let bad = |s: &str| {
+        s.trim().is_empty()
+            || s.len() > 255
+            || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    let mut push = |field: String, message: &str| {
+        out.push(FieldError {
+            field,
+            code: "pattern_invalid".into(),
+            message: message.into(),
+        });
+    };
+    if repositories.len() > MAX_RULES {
+        push("repositories".into(), "at most 100 rules");
+    }
+    if images.len() > MAX_RULES {
+        push("images".into(), "at most 100 patterns");
+    }
+    for (i, r) in repositories.iter().enumerate() {
+        if bad(&r.repository) || r.repository.contains("://") || r.repository.contains('@') {
+            push(
+                format!("repositories/{i}/repository"),
+                "a repository pattern such as github.com/acme/* or acme/api (no scheme or user)",
+            );
+        }
+        if r.branches.len() > MAX_RULES {
+            push(
+                format!("repositories/{i}/branches"),
+                "at most 100 branch patterns",
+            );
+        }
+        for (j, b) in r.branches.iter().enumerate() {
+            if bad(b) || b.starts_with("refs/") {
+                push(
+                    format!("repositories/{i}/branches/{j}"),
+                    "a branch pattern such as main or release/* (no refs/heads/ prefix)",
+                );
+            }
+        }
+    }
+    for (i, p) in images.iter().enumerate() {
+        if bad(p) || p.contains('@') || p.contains("://") {
+            push(
+                format!("images/{i}"),
+                "an image repository pattern such as ghcr.io/acme/* or nginx, or 'managed' (no tag or digest)",
+            );
+        }
+    }
+    out
+}
+
+/// What is about to deploy, as matched against the rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Candidate {
+    /// `host/owner/name` of the built repository, if a build.
+    pub repository: Option<String>,
+    /// The branch (or ref) built.
+    pub branch: Option<String>,
+    /// A pull request from a fork.
+    pub fork_pull_request: bool,
+    /// `registry/repository` of a pulled image.
+    pub image: Option<String>,
+    /// The image's registry.
+    pub image_registry: Option<String>,
+}
+
+/// A refused source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotAllowed {
+    /// `repository`, `branch`, `image` or `fork`.
+    pub kind: &'static str,
+    /// The offending value.
+    pub value: String,
+    /// Explanation.
+    pub message: String,
+}
+
+/// Evaluates a candidate against an environment's rules.
+pub fn evaluate(
+    c: &EnvironmentControls,
+    candidate: &Candidate,
+    managed_registry: Option<&str>,
+) -> Result<(), NotAllowed> {
+    if candidate.fork_pull_request && !c.allow_fork_pull_requests {
+        return Err(NotAllowed {
+            kind: "fork",
+            value: candidate.repository.clone().unwrap_or_default(),
+            message: "pull requests from forks may not deploy into this environment".into(),
+        });
+    }
+    if c.restrict_repositories
+        && let Some(repo) = &candidate.repository
+    {
+        let rules: Vec<RepositoryRule> =
+            serde_json::from_value(c.repositories.clone()).unwrap_or_default();
+        let matching: Vec<&RepositoryRule> = rules
+            .iter()
+            .filter(|r| glob(&normalize_repository_pattern(&r.repository), repo))
+            .collect();
+        if matching.is_empty() {
+            return Err(NotAllowed {
+                kind: "repository",
+                value: repo.clone(),
+                message: format!("repository {repo} may not deploy into this environment"),
+            });
+        }
+        let branch = candidate.branch.clone().unwrap_or_default();
+        let branch_ok = matching
+            .iter()
+            .any(|r| r.branches.is_empty() || r.branches.iter().any(|b| glob(b, &branch)));
+        if !branch_ok {
+            return Err(NotAllowed {
+                kind: "branch",
+                value: branch.clone(),
+                message: format!(
+                    "branch '{branch}' of {repo} may not deploy into this environment"
+                ),
+            });
+        }
+    }
+    if c.restrict_images
+        && let Some(image) = &candidate.image
+    {
+        let patterns: Vec<String> = serde_json::from_value(c.images.clone()).unwrap_or_default();
+        let ok = patterns.iter().any(|p| {
+            if p.trim() == MANAGED {
+                managed_registry.is_some()
+                    && candidate.image_registry.as_deref() == managed_registry
+            } else {
+                glob(&normalize_image_pattern(p), image)
+            }
+        });
+        if !ok {
+            return Err(NotAllowed {
+                kind: "image",
+                value: image.clone(),
+                message: format!("image {image} may not deploy into this environment"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Repository and ref of a GitHub repository source (read from its JSON so
+/// this module does not depend on the integration's field layout).
+fn github_repository(repo: &Repository) -> (Option<String>, Option<String>) {
+    let v = serde_json::to_value(repo).unwrap_or_default();
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+    };
+    let name = pick(&["repository", "full_name", "repo"]).map(|r| normalize_repository_pattern(&r));
+    let branch = pick(&["branch", "git_ref", "ref"]);
+    (name, branch)
+}
+
+/// The candidate for a workload spec and its (optional) origin.
+#[must_use]
+pub fn candidate(
+    spec: &ResourceSpec,
+    image: Option<&str>,
+    origin: Option<&DeployOrigin>,
+) -> Candidate {
+    let mut c = Candidate::default();
+    let strip = |r: &str| r.strip_prefix("refs/heads/").unwrap_or(r).to_owned();
+    let repo_of = |r: &Repository| match r {
+        Repository::Git { url, git_ref } => (repository_of_url(url), Some(strip(git_ref))),
+        other @ Repository::Github(_) => github_repository(other),
+    };
+    match &spec.source {
+        Some(Source::Image { image: i }) => {
+            let i = image.unwrap_or(i);
+            if let Ok(r) = ImageRef::parse(i) {
+                c.image = Some(format!("{}/{}", r.registry(), r.repository()));
+                c.image_registry = Some(r.registry().to_owned());
+            } else {
+                c.image = Some(i.to_owned());
+            }
+        }
+        Some(Source::Git(g)) => {
+            c.repository = repository_of_url(&g.url);
+            c.branch = Some(strip(&g.git_ref));
+        }
+        Some(Source::Dockerfile(d)) => (c.repository, c.branch) = repo_of(&d.repository),
+        Some(Source::Compose(cs)) => {
+            if let Some(r) = &cs.repository {
+                (c.repository, c.branch) = repo_of(r);
+            }
+        }
+        None => {}
+    }
+    if let Some(o) = origin
+        && o.kind != OriginKind::Manual
+    {
+        let host = if o.provider.is_empty() || o.provider == "github" {
+            "github.com"
+        } else {
+            o.provider.as_str()
+        };
+        c.repository = Some(format!("{host}/{}", o.repository.to_ascii_lowercase()));
+        c.branch = Some(o.branch.clone());
+        c.fork_pull_request = o.kind == OriginKind::PullRequest && o.fork;
+    }
+    c
+}
+
+/// Refuses with `source_not_allowed` when `spec` (and `origin`) may not
+/// deploy into `env`.
+pub async fn enforce(
+    state: &AppState,
+    env: &Environment,
+    spec: &ResourceSpec,
+    image: Option<&str>,
+    origin: Option<&DeployOrigin>,
+) -> Result<(), ApiError> {
+    let controls = dc::environment_controls(&state.pool, env.id)
+        .await?
+        .unwrap_or_else(|| EnvironmentControls::defaults(env.org_id, env.id));
+    let cand = candidate(spec, image, origin);
+    let managed = if controls.restrict_images {
+        kubeify_db::builds::managed_registry(&state.pool)
+            .await?
+            .address
+    } else {
+        None
+    };
+    evaluate(&controls, &cand, managed.as_deref()).map_err(|n| super::source_not_allowed(env, &n))
+}
+
+/// Why a pulled image (e.g. a compose service's) may not run in the
+/// resource's environment (`None`: allowed).
+pub async fn image_refusal(
+    state: &AppState,
+    resource: &kubeify_db::deploy::Resource,
+    image: &str,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    let Some(controls) = dc::environment_controls(&state.pool, resource.environment_id).await?
+    else {
+        return Ok(None);
+    };
+    if !controls.restrict_images {
+        return Ok(None);
+    }
+    let managed = kubeify_db::builds::managed_registry(&state.pool)
+        .await?
+        .address;
+    let spec = ResourceSpec {
+        source: Some(Source::Image {
+            image: image.to_owned(),
+        }),
+        ..ResourceSpec::default()
+    };
+    Ok(
+        evaluate(&controls, &candidate(&spec, None, None), managed.as_deref())
+            .err()
+            .map(|n| n.message),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeify_core::{EnvironmentId, OrgId};
+    use serde_json::json;
+
+    fn controls(repos: serde_json::Value, images: serde_json::Value) -> EnvironmentControls {
+        EnvironmentControls {
+            restrict_repositories: true,
+            repositories: repos,
+            restrict_images: true,
+            images,
+            ..EnvironmentControls::defaults(OrgId::generate(), EnvironmentId::generate())
+        }
+    }
+
+    #[test]
+    fn glob_table() {
+        let cases = [
+            ("main", "main", true),
+            ("main", "mainline", false),
+            ("release/*", "release/1.2", true),
+            ("release/*", "release/1/2", false),
+            ("release/**", "release/1/2", true),
+            ("*", "feature/x", false),
+            ("**", "feature/x", true),
+            ("github.com/acme/*", "github.com/acme/api", true),
+            ("github.com/acme/*", "github.com/acme/api/sub", false),
+            ("github.com/acme/*", "github.com/acmecorp/api", false),
+            ("docker.io/library/nginx", "docker.io/library/nginx", true),
+            ("ghcr.io/*/api", "ghcr.io/acme/api", true),
+            ("", "", true),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+        ];
+        for (p, t, want) in cases {
+            assert_eq!(glob(p, t), want, "{p} vs {t}");
+        }
+    }
+
+    #[test]
+    fn normalization() {
+        assert_eq!(
+            normalize_repository_pattern("Acme/API.git"),
+            "github.com/acme/api"
+        );
+        assert_eq!(
+            normalize_repository_pattern("gitlab.com/acme/*"),
+            "gitlab.com/acme/*"
+        );
+        assert_eq!(
+            repository_of_url("https://github.com/Acme/api.git").as_deref(),
+            Some("github.com/acme/api")
+        );
+        assert_eq!(
+            repository_of_url("git@github.com:acme/api.git").as_deref(),
+            Some("github.com/acme/api")
+        );
+        assert_eq!(
+            repository_of_url("ssh://git@git.example.com:2222/team/app").as_deref(),
+            Some("git.example.com/team/app")
+        );
+        assert_eq!(
+            repository_of_url("https://tok:x@host.io/a/b/").as_deref(),
+            Some("host.io/a/b")
+        );
+        assert_eq!(normalize_image_pattern("nginx"), "docker.io/library/nginx");
+        assert_eq!(normalize_image_pattern("acme/*"), "docker.io/acme/*");
+        assert_eq!(normalize_image_pattern("GHCR.io/acme/*"), "ghcr.io/acme/*");
+        assert_eq!(
+            normalize_image_pattern("localhost:5000/x"),
+            "localhost:5000/x"
+        );
+        assert_eq!(normalize_image_pattern("managed"), "managed");
+    }
+
+    #[test]
+    fn evaluation_table() {
+        let c = controls(
+            json!([{"repository": "acme/*", "branches": ["main", "release/*"]},
+                   {"repository": "gitlab.com/ops/tools"}]),
+            json!(["ghcr.io/acme/*", "nginx", "managed"]),
+        );
+        let repo = |r: &str, b: &str| Candidate {
+            repository: Some(r.into()),
+            branch: Some(b.into()),
+            ..Candidate::default()
+        };
+        let image = |i: &str| {
+            let r = ImageRef::parse(i).unwrap();
+            Candidate {
+                image: Some(format!("{}/{}", r.registry(), r.repository())),
+                image_registry: Some(r.registry().into()),
+                ..Candidate::default()
+            }
+        };
+        let managed = Some("10.200.0.1:5000");
+        let cases: Vec<(Candidate, Option<&str>)> = vec![
+            (repo("github.com/acme/api", "main"), None),
+            (repo("github.com/acme/api", "release/2.0"), None),
+            (repo("github.com/acme/api", "feature/x"), Some("branch")),
+            (repo("github.com/other/api", "main"), Some("repository")),
+            (repo("gitlab.com/ops/tools", "anything"), None),
+            (image("ghcr.io/acme/web:1.2"), None),
+            (image("nginx:1.29-alpine"), None),
+            (
+                image(&format!(
+                    "docker.io/library/nginx@sha256:{}",
+                    "b".repeat(64)
+                )),
+                None,
+            ),
+            (image("redis:7"), Some("image")),
+            (image("ghcr.io/evil/web:1"), Some("image")),
+            (image("10.200.0.1:5000/kubeify/org/app:abc"), None),
+            (
+                Candidate {
+                    fork_pull_request: true,
+                    ..repo("github.com/acme/api", "main")
+                },
+                Some("fork"),
+            ),
+            (Candidate::default(), None),
+        ];
+        for (cand, want) in cases {
+            let got = evaluate(&c, &cand, managed).err().map(|e| e.kind);
+            assert_eq!(got, want, "{cand:?}");
+        }
+        // Unrestricted environments allow everything but fork PRs.
+        let open = EnvironmentControls::defaults(OrgId::generate(), EnvironmentId::generate());
+        assert!(evaluate(&open, &repo("github.com/x/y", "z"), None).is_ok());
+        assert!(evaluate(&open, &image("redis:7"), None).is_ok());
+        let fork = Candidate {
+            fork_pull_request: true,
+            ..Candidate::default()
+        };
+        assert_eq!(evaluate(&open, &fork, None).unwrap_err().kind, "fork");
+        let forks_ok = EnvironmentControls {
+            allow_fork_pull_requests: true,
+            ..open
+        };
+        assert!(evaluate(&forks_ok, &fork, None).is_ok());
+        // "managed" without a managed registry matches nothing.
+        assert_eq!(
+            evaluate(&c, &image("10.200.0.1:5000/kubeify/org/app:abc"), None)
+                .unwrap_err()
+                .kind,
+            "image"
+        );
+    }
+
+    #[test]
+    fn candidates_from_specs_and_origins() {
+        let spec: ResourceSpec = serde_json::from_value(json!({
+            "source": {"type": "git", "url": "https://github.com/Acme/api.git", "ref": "refs/heads/main"}
+        }))
+        .unwrap();
+        let c = candidate(&spec, None, None);
+        assert_eq!(c.repository.as_deref(), Some("github.com/acme/api"));
+        assert_eq!(c.branch.as_deref(), Some("main"));
+        assert!(c.image.is_none());
+        let origin = DeployOrigin {
+            kind: OriginKind::PullRequest,
+            provider: "github".into(),
+            repository: "Acme/Web".into(),
+            branch: "feature".into(),
+            commit: "a".repeat(40),
+            fork: true,
+            ..DeployOrigin::default()
+        };
+        let c = candidate(&spec, None, Some(&origin));
+        assert_eq!(c.repository.as_deref(), Some("github.com/acme/web"));
+        assert_eq!(c.branch.as_deref(), Some("feature"));
+        assert!(c.fork_pull_request);
+        let img: ResourceSpec =
+            serde_json::from_value(json!({"source": {"type": "image", "image": "nginx:1"}}))
+                .unwrap();
+        let c = candidate(&img, None, None);
+        assert_eq!(c.image.as_deref(), Some("docker.io/library/nginx"));
+        // A rollback checks the release's image.
+        let c = candidate(&img, Some("ghcr.io/acme/web:2"), None);
+        assert_eq!(c.image.as_deref(), Some("ghcr.io/acme/web"));
+    }
+
+    #[test]
+    fn validation() {
+        let ok = vec![RepositoryRule {
+            repository: "acme/*".into(),
+            branches: vec!["main".into()],
+        }];
+        assert!(validate(&ok, &["nginx".into(), "managed".into()]).is_empty());
+        let bad = vec![RepositoryRule {
+            repository: "https://github.com/acme".into(),
+            branches: vec!["refs/heads/main".into(), " ".into()],
+        }];
+        let errs = validate(&bad, &["nginx@sha256:x".into(), String::new()]);
+        let fields: Vec<&str> = errs.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(
+            fields,
+            vec![
+                "repositories/0/repository",
+                "repositories/0/branches/0",
+                "repositories/0/branches/1",
+                "images/0",
+                "images/1"
+            ]
+        );
+    }
+}

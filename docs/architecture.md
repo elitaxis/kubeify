@@ -79,7 +79,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
-| `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping |
+| `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
@@ -157,8 +157,8 @@ instance ── instance admins (D4): sign-in providers, mail, registration, sel
   recovery window, audit retention), `users` (identity-independent fields;
   primary email unique case-insensitively), `orgs` (a fresh install has
   exactly one, `is_default`), `projects` and `environments` (soft delete:
-  `deleted_at` + `purge_after`; `environments.protected` is the Phase 4
-  approval flag), `roles` (5 built-in rows with fixed IDs whose permissions
+  `deleted_at` + `purge_after`; `environments.protected` switches deploy
+  approvals on, see "Deploy controls (Phase 4)"), `roles` (5 built-in rows with fixed IDs whose permissions
   live in code, plus per-org custom roles), `memberships` (org/project/
   environment scope enforced by composite foreign keys), `invites` (SHA-256
   of a single-use token). `audit_log`, `data_keys` and `mail_settings` are
@@ -496,6 +496,47 @@ Cancellation is honoured until the switch; afterwards the rollout
 completes. Scale and start keep healthy replicas of the same release and
 config hash and only add or drain the difference.
 
+```mermaid
+sequenceDiagram
+    participant J as Deploy job (server)
+    participant A as Agent
+    participant N as New replicas
+    participant E as kubeify-edge
+    participant O as Old replicas
+    J->>A: DockerRollout (pinned digest, edge settings)
+    A->>A: prepare networks, refresh host firewall (fails closed)
+    A->>N: pre-deploy hook, start under unique names
+    loop health gate (probe helper / command probes)
+        A->>N: probe
+    end
+    alt unhealthy, exited or cancelled before the switch
+        A->>N: remove
+        A-->>J: failed, kept_previous (old replicas never stopped serving)
+    else healthy
+        A->>N: connect with the service alias
+        A->>E: backends := new replicas (staged, renamed in)
+        A->>E: confirm through the API
+        A->>N: post-deploy hook
+        alt post-deploy hook fails
+            A->>E: backends := old replicas
+            A->>N: remove
+            A-->>J: failed, kept_previous
+        else
+            A->>E: drain: old replicas leave the backends
+            A->>O: wait drain_seconds, stop gracefully, remove
+            A-->>J: succeeded (current release)
+        end
+    end
+    Note over E: stop/remove resource or removing a replica:<br/>backends shrink first (empty → routers removed)
+```
+
+Edge state per resource (`<state>/edge/routes/<resource>.json`):
+`absent` → (rollout with published ports) `serving{backends}` → (rollout,
+scale, drain) `serving{backends'}` → (stop, last replica removed)
+`empty` (routers removed, ports still held) → (remove resource, ports
+unpublished) `absent`. A new or removed host port recreates
+`kubeify-edge` (see Limits).
+
 **Choice: alias swap for internal traffic + a per-server edge router for
 published ports.** Internal service discovery uses Docker's embedded DNS on
 a per-environment bridge network (`kubeify-env-<environment id>`): a
@@ -543,7 +584,10 @@ for resources past their recovery window (containers, volumes by label,
 network when unused), and closes deployments whose job ended without
 finishing them. After a successful release, images of releases outside the
 resource's rollback window (`keep_images`, default 5) are removed if no
-container uses them.
+container uses them. Deployments report `rollback_available`: within the
+window, or every image still kept or pullable again by digest (only the
+managed registry's images are collected); a rollback to a release whose
+images were retired is refused (409) — deploy that version again.
 
 ### Builds (Phase 3)
 
@@ -749,7 +793,12 @@ secure. Compression is left to Postgres (TOAST for long lines).
 
 - `docker_resource_status` with `all_roles` lists every managed container
   (role, resource, usage); `docker_container_action` starts/stops/
-  restarts/removes one container after checking its labels.
+  restarts/removes one container after checking its labels. Removing a
+  replica takes it out of the resource's edge backends first, so removing
+  the last serving replica leaves no route to a container that is gone.
+  The server-wide list shows Kubeify's helpers and unlabeled containers
+  only to server-pool admins; org members see replicas of resources they
+  can read.
 - **File browser: a short-lived helper container** per operation
   (`kubeify-files-*`, the pinned busybox probe image, no network,
   read-only root, capabilities dropped except file access, no new
@@ -834,9 +883,200 @@ running; `kubeify uninstall --purge` on that host removes them.
   the logical dump/restore command per engine (run inside the database
   container, output streamed); Phase 7 adds destinations, schedules and the
   restore flow around it.
-- **Phase 4 runtime policies**: replace `deploy::policy::effective` with the
-  org → project → environment resolution of stored toggles.
+- **Runtime policies**: `deploy::policy::effective` resolves the org's
+  stored toggles with the project's overrides (Phase 4, see "Deploy
+  controls").
 - **UI**: see "Resource screens" in `docs/api.md`.
+
+## Deploy controls (Phase 4)
+
+Spec §4 "Controlling what gets deployed". All controls are applied at **one
+entry point**, `deploy::ops::start`, which every trigger uses: the deploy,
+redeploy, rollback, restart, start, stop and scale endpoints, one-click
+databases (create, exposure changes), GitHub pushes and pull-request
+previews (`github/trigger.rs`). Code: `deploy/controls/` (pure evaluation
+plus enforcement), `deploy/policy.rs`, `api/deploy_controls.rs`; data:
+`crates/db/src/deploy_controls.rs`, migration
+`20261218120000_deploy_controls.sql`.
+
+```text
+ ops::start(Request { trigger, origin, reason, override_freeze, emergency, .. })
+   ├─ idempotency replay        → earlier deployment or deployment request
+   ├─ freeze windows            → 412 frozen          (deploy, redeploy, rollback; not with override/emergency)
+   ├─ snapshot                  (variables resolved, secrets sealed; GitHub: config.origin + config.commit)
+   ├─ allowed sources           → 403 source_not_allowed (deploy, rollback)
+   ├─ runtime policy            → 403 policy_violation{rule} (every trigger but stop)
+   ├─ protected environment?    → deployment request (snapshot fixed, diff, commit pinned) → Outcome::AwaitingApproval
+   └─ quotas (in the tx, lock)  → 403 quota_exceeded{dimension}; deployment + deploy.run job → Outcome::Queued
+```
+
+**Contract** (`deploy::ops`): `Request::new(trigger)` plus struct update
+syntax; `origin: Option<DeployOrigin>` (GitHub push/PR metadata: kind,
+repository, branch, base branch, commit, PR number, actor, fork; `None` =
+manual); `start(..) -> Result<Outcome, ApiError>` with
+`Outcome::Queued { deployment, created }` or
+`Outcome::AwaitingApproval { request, created }`. Refusals are `ApiError`s
+whose `reason()` is `frozen`, `source_not_allowed`, `policy_violation` or
+`quota_exceeded` (problem+json extensions name the window, source, rule or
+limit).
+
+**Which triggers each control applies to.** Freeze windows: new releases
+(deploy, redeploy, rollback). Approvals: deploy and rollback (redeploy
+re-runs the already approved release; restart/stop/start/scale operate it).
+Allowed sources: deploy and rollback (the rollback target's image).
+Runtime policy: everything but stop (and again in the job, authoritative).
+Quotas: deploy, redeploy, rollback, start, scale, and resource
+create/update/restore.
+
+**Data.** `environment_controls` (one optional row per environment:
+required approvals, approver role, request lifetime, supersede flag,
+repository rules, fork pull requests, image patterns; defaults without a
+row); `freeze_windows` (JSON schedule: one-off or recurring);
+`org_runtime_policies` / `project_runtime_policies` (project columns are
+nullable overrides); `resource_quotas` (project row with
+`environment_id IS NULL`, or an environment row); `deployment_requests`
+(state machine below; stores the snapshot: config, sealed secrets, image,
+release, replicas, and the diff against the release serving at request
+time) and `deployment_approvals` (one decision per user);
+`deployments.request_id` links a deployment to the request that started it.
+
+**Deployment requests.**
+
+```text
+ pending ──N distinct approvals──▶ approved ──dispatch──▶ dispatched (deployment_id)
+    ├─ reject (any eligible approver, reason) ─▶ rejected
+    ├─ cancel (requester or deploy:cancel)    ─▶ cancelled
+    ├─ newer request (supersede_pending)      ─▶ superseded (superseded_by)
+    └─ expires_at passed (pending or approved, not started) ─▶ expired
+ approved but blocked: active freeze or another deployment in flight → waits
+   (error_code frozen / deployment_in_progress), housekeeping retries;
+   policy or quota no longer satisfied, resource deleted → failed
+```
+
+Dispatch (`controls::requests::dispatch`) runs at the final approval and
+from leader housekeeping (`deploy::housekeeping`, every maintenance tick):
+it locks the resource and the request, re-checks freeze (unless the request
+was made with a freeze override), the active-deployment index, runtime
+policy and quotas, and inserts the deployment through the same
+`ops::insert_and_enqueue` the direct path uses, with the requester as
+`requested_by` and `request:<id>` as the deployment's idempotency key.
+Expiry is applied by the same housekeeping (system actor).
+
+**Approver eligibility** (`controls::approvals`, pure): `deploy:approve`
+at the environment (API-token scopes respected), the configured approver
+role at a scope containing the environment (custom role: exactly; built-in:
+that role or a more privileged built-in), never the requester. Counting is
+by distinct user.
+
+**Freeze evaluation** (`controls::freeze`, pure, `jiff` time zones):
+recurring windows start on listed weekdays at a local time and last a
+real-time duration (≤ 7 days); overlapping windows chain to the final end.
+
+**Runtime policy resolution** (`deploy::policy`): org row (built-in
+defaults without one) → project overrides (`None` inherits) → per-kind
+exemptions (databases: no `block_root_user`, no `require_pinned_digest`).
+Enforcement points: deploy entry, deploy job (pre-start), compose services
+(parse and roll-out), cron runs (`ops/cron.rs`), and hooks (they run in the
+checked workload).
+
+**Quota accounting** (`controls::quota`): sums live resources of the
+project (all environments) and of the environment; replicas, CPU and memory
+count for deployed, running workloads only; storage counts declared
+`spec.storage_mb` or 1 GiB per owned volume. Checks run inside the
+mutating transaction under a per-project advisory lock.
+
+**Events.** Every transition is an audit event (`deployment_request.create /
+approve / approved / reject / cancel / supersede / expire / wait / fail`,
+`environment.protection.update`, `environment.allowed_sources.update`,
+`freeze_window.*`, `runtime_policy.update`, `quota.update`) with the
+project and environment set, so the project Activity feed shows them and
+Phase 9 notifications can subscribe to `deployment_request.create`
+("approval requested").
+
+## GitHub App integration (Phase 4)
+
+Code: `crates/server/src/github/` (`app`, `client`, `events`, `webhook`,
+`source`, `trigger`, `preview`, `report`), `crates/server/src/api/github.rs`,
+`crates/db/src/github.rs`, migration `20261218130000_github.sql`.
+
+**Ownership (D4).** A GitHub App registration belongs to an **org**, not to
+the instance: org owners and admins (`provider:manage`) register it, and its
+credentials are encrypted with that org's data key. An org may register
+several apps (e.g. github.com and a GitHub Enterprise Server), and each app
+may be installed on several GitHub accounts; every installation and every
+repository it reaches belongs to the registering org. Apps are created
+private (`public: false`), so only the owning GitHub account can install
+them.
+
+```text
+ manifest flow   POST /orgs/{org}/github/apps/manifest ─▶ pending row (state hashed, 1 h)
+                 browser POSTs `manifest` to GitHub ─▶ GitHub redirects to
+                 <public>/settings/integrations/github/callback?code&state
+                 POST /github/apps/manifest/complete ─▶ app-manifests/{code}/conversions
+                 ─▶ app ID, slug, PEM key, webhook secret, client secret (encrypted)
+ webhooks        POST /api/v1/github/webhooks/{app}   public; per-app rate limit; HMAC-SHA256;
+                 recorded once per X-GitHub-Delivery; job `github.webhook` queued (same tx)
+ job             installation*  ─▶ github_installations, github_repositories (listing via token)
+                 push           ─▶ resources with source.repository {type: github, ref == branch,
+                                   auto_deploy} ─▶ deploy::ops::start(origin = push, commit)
+                 pull_request   ─▶ previews (below)
+ builds          git::secrets() ─▶ installation token scoped to the repository (contents: read)
+                 ─▶ the existing sealed HTTPS credential helper on the build server
+ reporter loop   every 2 s per instance (rows claimed FOR UPDATE SKIP LOCKED):
+                 commit statuses, PR comments; every minute: preview TTL, retention
+```
+
+**Sources.** `spec.source.repository = {"type": "github", "installation_id",
+"repository": "owner/name", "ref", "auto_deploy"}` on `dockerfile` and
+`compose` sources. When the resource is saved, Kubeify checks that the
+installation belongs to the resource's org and reaches the repository
+(refreshing the repository list from GitHub when needed), and fills
+`repository_id` and the HTTPS `url` from GitHub's data (values sent by the
+caller are replaced; the clone URL must be on the app's GitHub host). From
+then on a GitHub source is an HTTPS Git source whose credentials are minted
+per fetch.
+
+**The shared deploy entry point.** Pushes and previews call
+`deploy::ops::start` — the function the API's deploy button uses — with a
+system caller labelled `github:<login>` and a `DeployOrigin` (`kind`
+push/pull_request, repository and ID, branch, base branch, commit, PR
+number, actor, fork). Freeze windows, allowed sources, runtime policies,
+quotas and approvals therefore apply unchanged; `start` pins
+`config.commit` to the origin's commit and the build stage fetches exactly
+that commit (`deploy/build.rs`, `Prepared.commit`). Idempotency keys are
+`github:<kind>:<pr>:<sha>`, so a redelivered event never deploys a commit
+twice. A deploy waiting for approval reports `pending` ("Awaiting approval");
+a refused one reports `error` with the reason.
+
+**Previews.** An environment opts in (`github_preview_settings`). On
+`opened`/`reopened`/`synchronize` of a pull request against a repository
+one of its resources builds from, Kubeify creates (or reuses)
+`pr-<n>-<template>` in the same project: a copy of the template's apps,
+services and volumes (spec, files, variables, pull and clone credentials,
+fresh host ports), its deploy controls row and its `protected` flag;
+resources building from the pull request's repository switch to
+`refs/pull/<n>/head` (works for forks) with auto deploy off. Every
+container resource deploys on creation; on new commits only the pull
+request's resources redeploy. `closed` (merged or not) and the TTL delete
+the environment at once (teardown jobs remove containers and volumes,
+ports are released, housekeeping purges the rows). Limits: `max_previews`
+active previews per template, `ttl_hours` without new commits. One
+comment per pull request and template is created and then edited in place
+(status per resource and `http://<server address>:<host port>` URLs;
+`github_previews.url` is reserved for Phase 5 preview domains). Not
+copied: one-click databases, cron jobs, freeze windows and environment
+quotas (project quotas still apply).
+
+**Commit statuses.** Context `kubeify/<project>/<environment>/<resource>`,
+target URL `<public_base_url>/resources/<id>/deployments/<id>`; `pending`
+(queued, building, pushing, deploying, awaiting approval), `success`,
+`failure` (deploy failed), `error` (cancelled or refused). Manual deploys of
+GitHub-sourced resources are picked up too (once the build knows the
+commit). Reports retry with exponential backoff (10 attempts).
+
+**Retention.** Deliveries: 14 days and at most 2000 per app (payloads are
+kept for local redelivery); statuses: 30 days; abandoned manifest flows: a
+day after expiry.
 
 ## High availability and leader election
 

@@ -1,13 +1,35 @@
-//! Starting deployments (every trigger) from the API.
+//! The deploy entry point: every trigger (the dashboard and API, the CLI,
+//! one-click databases, GitHub pushes and pull requests) starts
+//! deployments through [`start`], which applies the deploy controls (spec
+//! §4) in one place:
+//!
+//! ```text
+//!  start(Request)
+//!    ├─ idempotency replay        → the deployment / request the key made
+//!    ├─ freeze windows            → refused: frozen            (deploy, redeploy, rollback)
+//!    ├─ snapshot                  (variables resolved, secrets sealed; GitHub: commit pinned)
+//!    ├─ allowed sources           → refused: source_not_allowed (deploy, rollback)
+//!    ├─ runtime policy            → refused: policy_violation{rule}
+//!    ├─ quotas (project, env)     → refused: quota_exceeded{dimension}
+//!    ├─ protected environment     → AwaitingApproval(deployment request, snapshot fixed)
+//!    └─ deployment row + job      → Queued(deployment)
+//! ```
+//!
+//! An approved request is started by [`super::controls::requests::dispatch`]
+//! through [`insert_and_enqueue`], with the same freeze/policy/quota checks.
 
+use kubeify_core::authz::Permission;
 use kubeify_core::deploy::spec::ResourceSpec;
-use kubeify_core::deploy::{DeploymentState, ResourceKind, Trigger};
-use kubeify_core::{DeploymentId, Error as CoreError};
+use kubeify_core::deploy::{DeployOrigin, DeploymentState, ResourceKind, Trigger};
+use kubeify_core::{DeploymentId, Error as CoreError, ServerId, UserId};
 use kubeify_db::deploy::{self as db, Deployment, NewDeployment, Resource};
+use kubeify_db::deploy_controls::DeploymentRequest;
 use kubeify_db::queue::EnqueueOptions;
 use kubeify_db::tenancy::{Environment, Project};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 
+use super::controls;
 use super::job::DeployJob;
 use super::{initial_stages, snapshot};
 use crate::actor::Caller;
@@ -15,20 +37,98 @@ use crate::audit::{AuditEntry, AuditTarget, Mutation};
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// What to start.
+/// Longest free-text reason (freeze override, emergency rollback, note to
+/// approvers).
+pub const MAX_REASON_LEN: usize = 1000;
+
+/// What to start. Build it with [`Request::new`] and struct update syntax
+/// (`Request { origin: Some(o), ..Request::new(Trigger::Deploy) }`) so new
+/// fields never break callers.
 #[derive(Debug, Clone)]
 pub struct Request {
-    /// Trigger.
+    /// What to do.
     pub trigger: Trigger,
-    /// Deduplicates retries of the same request.
+    /// Deduplicates retries of the same request (also across approval:
+    /// replaying the key returns the deployment request it created).
     pub idempotency_key: Option<String>,
     /// Rollback target.
     pub rollback_to: Option<DeploymentId>,
     /// New replica count (scale).
     pub replicas: Option<u32>,
+    /// The source event (GitHub push / pull request); `None` = manual.
+    /// Allowed sources match its repository and branch; a deploy pins the
+    /// build to its commit.
+    pub origin: Option<DeployOrigin>,
+    /// Why (required with `override_freeze` and `emergency`; shown to
+    /// approvers otherwise).
+    pub reason: Option<String>,
+    /// Deploy despite an active freeze window (`deploy:override_freeze`).
+    pub override_freeze: bool,
+    /// Roll back without approval and despite freeze windows
+    /// (`deploy:emergency_rollback`, rollbacks only).
+    pub emergency: bool,
 }
 
-fn conflict(msg: impl Into<String>) -> ApiError {
+impl Request {
+    /// A request with defaults for everything but the trigger.
+    #[must_use]
+    pub fn new(trigger: Trigger) -> Self {
+        Self {
+            trigger,
+            idempotency_key: None,
+            rollback_to: None,
+            replicas: None,
+            origin: None,
+            reason: None,
+            override_freeze: false,
+            emergency: false,
+        }
+    }
+}
+
+/// What [`start`] did. Refusals are errors (problem+json with a stable
+/// `reason`: `frozen`, `source_not_allowed`, `policy_violation`,
+/// `quota_exceeded`; see [`ApiError::reason`]).
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// A deployment was queued (or, `created = false`, the one the
+    /// idempotency key made earlier).
+    Queued {
+        /// The deployment.
+        deployment: Box<Deployment>,
+        /// Whether this call created it.
+        created: bool,
+    },
+    /// The environment is protected: a deployment request waits for
+    /// approval (or, `created = false`, the one the key made earlier).
+    AwaitingApproval {
+        /// The request (its `secrets_ciphertext` is sealed; never expose).
+        request: Box<DeploymentRequest>,
+        /// Whether this call created it.
+        created: bool,
+    },
+}
+
+impl Outcome {
+    /// Whether this call wrote anything.
+    #[must_use]
+    pub fn created(&self) -> bool {
+        match self {
+            Self::Queued { created, .. } | Self::AwaitingApproval { created, .. } => *created,
+        }
+    }
+
+    /// The deployment, when one was queued.
+    #[must_use]
+    pub fn deployment(&self) -> Option<&Deployment> {
+        match self {
+            Self::Queued { deployment, .. } => Some(deployment),
+            Self::AwaitingApproval { .. } => None,
+        }
+    }
+}
+
+pub(crate) fn conflict(msg: impl Into<String>) -> ApiError {
     CoreError::Conflict(msg.into()).into()
 }
 
@@ -40,16 +140,18 @@ pub fn resource_audit(r: &Resource) -> AuditTarget {
         .in_environment(r.environment_id)
 }
 
-/// Where a new deployment's snapshot comes from.
-struct Source {
-    config: Value,
-    config_hash: String,
-    secrets: Vec<u8>,
-    image: Option<String>,
-    image_digest: Option<String>,
-    source_deployment_id: Option<DeploymentId>,
-    release_id: Option<DeploymentId>,
-    replicas: i32,
+/// Where a new deployment's snapshot comes from (also what a deployment
+/// request stores).
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    pub(crate) config: Value,
+    pub(crate) config_hash: String,
+    pub(crate) secrets: Vec<u8>,
+    pub(crate) image: Option<String>,
+    pub(crate) image_digest: Option<String>,
+    pub(crate) source_deployment_id: Option<DeploymentId>,
+    pub(crate) release_id: Option<DeploymentId>,
+    pub(crate) replicas: i32,
 }
 
 fn from_release(d: &Deployment, replicas: i32, own_release: bool) -> Result<Source, ApiError> {
@@ -73,9 +175,59 @@ fn from_release(d: &Deployment, replicas: i32, own_release: bool) -> Result<Sour
     })
 }
 
-/// Creates a deployment for `req` (audited) and queues its job. With a
-/// known idempotency key the existing deployment is returned instead
-/// (`created = false`; nothing is written).
+fn not_found(kind: &'static str, id: impl ToString) -> ApiError {
+    CoreError::NotFound {
+        kind,
+        id: id.to_string(),
+    }
+    .into()
+}
+
+/// Checks the request's own fields (reason, override permissions).
+fn check_request(caller: &Caller, resource: &Resource, req: &Request) -> Result<(), ApiError> {
+    let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
+    if reason.len() > MAX_REASON_LEN || reason.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(ApiError::invalid_field(
+            "reason",
+            "invalid_length",
+            format!("at most {MAX_REASON_LEN} characters, no control characters"),
+        ));
+    }
+    let target = crate::api::resources::resource_target(resource);
+    if req.override_freeze {
+        caller.authorize(Permission::DeployOverrideFreeze, &target)?;
+        if reason.is_empty() {
+            return Err(ApiError::invalid_field(
+                "reason",
+                "reason_required",
+                "say why the freeze window is overridden (recorded in the audit log)",
+            ));
+        }
+    }
+    if req.emergency {
+        if req.trigger != Trigger::Rollback {
+            return Err(ApiError::invalid_field(
+                "emergency",
+                "not_a_rollback",
+                "only rollbacks can be emergency rollbacks",
+            ));
+        }
+        caller.authorize(Permission::DeployEmergencyRollback, &target)?;
+        if reason.is_empty() {
+            return Err(ApiError::invalid_field(
+                "reason",
+                "reason_required",
+                "say why this rollback cannot wait for approval (recorded in the audit log)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Starts `req` for `resource`: applies the deploy controls, then either
+/// queues a deployment (audited) or, in a protected environment, records a
+/// deployment request waiting for approval. With a known idempotency key
+/// the earlier outcome is returned (`created = false`; nothing is written).
 pub async fn start(
     state: &AppState,
     caller: &Caller,
@@ -83,12 +235,26 @@ pub async fn start(
     project: &Project,
     env: &Environment,
     req: Request,
-) -> Result<(Deployment, bool), ApiError> {
-    if let Some(key) = &req.idempotency_key
-        && let Some(existing) = db::deployment_by_key(&state.pool, resource.id, key).await?
-    {
-        return Ok((existing, false));
+) -> Result<Outcome, ApiError> {
+    if let Some(key) = &req.idempotency_key {
+        if let Some(existing) = db::deployment_by_key(&state.pool, resource.id, key).await? {
+            return Ok(Outcome::Queued {
+                deployment: Box::new(existing),
+                created: false,
+            });
+        }
+        if let Some(id) =
+            kubeify_db::deploy_controls::request_by_key(&state.pool, resource.id, key).await?
+            && let Some(existing) =
+                kubeify_db::deploy_controls::get_request(&state.pool, id).await?
+        {
+            return Ok(Outcome::AwaitingApproval {
+                request: Box::new(existing),
+                created: false,
+            });
+        }
     }
+    check_request(caller, resource, &req)?;
     let kind = resource.kind()?;
     if !kind.runs_containers() {
         return Err(conflict(format!(
@@ -102,6 +268,11 @@ pub async fn start(
         && req.replicas.is_some_and(|n| n > 1)
     {
         return Err(conflict("databases run a single replica"));
+    }
+    // Freeze windows: new releases only (restart, stop, start and scale
+    // operate the release that already runs, e.g. during an incident).
+    if req.trigger.creates_release() && !req.override_freeze && !req.emergency {
+        controls::freeze::enforce(state, env).await?;
     }
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
@@ -118,16 +289,8 @@ pub async fn start(
         })
     };
     let desired_replicas = i32::try_from(spec.replicas).unwrap_or(1);
-    let source = match req.trigger {
+    let mut source = match req.trigger {
         Trigger::Deploy => {
-            super::policy::enforce(
-                &state.pool,
-                resource.org_id,
-                resource.project_id,
-                resource.environment_id,
-                &spec,
-            )
-            .await?;
             crate::api::resources::check_registry_images(
                 state,
                 resource.org_id,
@@ -135,10 +298,20 @@ pub async fn start(
                 &spec,
             )
             .await?;
-            let snap = snapshot::build(state, resource, &spec, project, env).await?;
+            let snap = snapshot::build(state, resource, &spec, project, env, &caller.actor).await?;
+            let mut config = snap.config;
+            // GitHub deploys build exactly the commit the event named.
+            if let Some(o) = &req.origin {
+                config["origin"] =
+                    serde_json::to_value(o).map_err(|e| ApiError::from(CoreError::internal(e)))?;
+                if !o.commit.is_empty() {
+                    config["commit"] = Value::String(o.commit.clone());
+                }
+            }
+            let config_hash = snapshot::hash_config(&config);
             Source {
-                config: snap.config,
-                config_hash: snap.config_hash,
+                config,
+                config_hash,
                 secrets: snap.secrets,
                 image: spec.image().map(str::to_owned),
                 image_digest: None,
@@ -159,17 +332,22 @@ pub async fn start(
             let target = db::get_deployment(&state.pool, target_id)
                 .await?
                 .filter(|d| d.resource_id == resource.id)
-                .ok_or_else(|| {
-                    ApiError::from(CoreError::NotFound {
-                        kind: "deployment",
-                        id: target_id.to_string(),
-                    })
-                })?;
+                .ok_or_else(|| not_found("deployment", target_id))?;
             let ok = target.state()? == DeploymentState::Succeeded
                 && target.trigger()?.creates_release();
             if !ok {
                 return Err(conflict(format!(
                     "deployment #{} is not a successful release",
+                    target.number
+                )));
+            }
+            // Its images may be gone (outside the rollback window).
+            if !super::retention::rollback_available(state, resource)
+                .await?
+                .contains(&target.id)
+            {
+                return Err(conflict(format!(
+                    "deployment #{} is outside the rollback window: its image was removed from the server and the registry (keep_images); deploy that version again instead",
                     target.number
                 )));
             }
@@ -194,23 +372,75 @@ pub async fn start(
             from_release(&need_release()?, i32::try_from(n).unwrap_or(1), false)?
         }
     };
-    let id = DeploymentId::generate();
-    let stages = initial_stages(req.trigger == Trigger::Deploy && snapshot::needs_build(&spec));
+    // The workload this deployment would run.
+    let run_spec = if req.trigger == Trigger::Deploy {
+        spec.clone()
+    } else {
+        snapshot::spec_of(&source.config).unwrap_or_else(|_| spec.clone())
+    };
+    if matches!(req.trigger, Trigger::Deploy | Trigger::Rollback) {
+        let origin = req.origin.clone().or_else(|| {
+            serde_json::from_value::<DeployOrigin>(source.config["origin"].clone()).ok()
+        });
+        controls::sources::enforce(
+            state,
+            env,
+            &run_spec,
+            source.image.as_deref(),
+            origin.as_ref(),
+        )
+        .await?;
+    }
+    if req.trigger != Trigger::Stop {
+        super::policy::enforce_resource(&state.pool, resource, &run_spec)
+            .await
+            .map_err(controls::policy_refusal)?;
+    }
+    let mut quota_spec = run_spec.clone();
+    quota_spec.replicas = u32::try_from(source.replicas.max(0)).unwrap_or(0);
+    let protection = controls::requests::protection(state, env).await?;
+    let needs_approval = protection.is_some()
+        && matches!(req.trigger, Trigger::Deploy | Trigger::Rollback)
+        && !req.emergency;
+    if let (true, Some(settings)) = (needs_approval, protection) {
+        // Approvers see exactly what will run: pin the commit of Git builds.
+        if req.trigger == Trigger::Deploy
+            && source.config["commit"].as_str().is_none_or(str::is_empty)
+            && let Some(commit) = controls::requests::pin_commit(state, resource, &spec).await?
+        {
+            source.config["commit"] = Value::String(commit);
+            source.config_hash = snapshot::hash_config(&source.config);
+        }
+        let request = controls::requests::create(
+            state,
+            caller,
+            resource,
+            &settings,
+            controls::requests::NewRequest {
+                trigger: req.trigger,
+                origin: req.origin.as_ref(),
+                rollback_to: req.rollback_to,
+                source: &source,
+                current: current.as_ref(),
+                quota_spec: &quota_spec,
+                override_freeze: req.override_freeze,
+                reason: req.reason.as_deref().map(str::trim).unwrap_or_default(),
+                idempotency_key: req.idempotency_key.as_deref(),
+            },
+        )
+        .await?;
+        return Ok(Outcome::AwaitingApproval {
+            request: Box::new(request),
+            created: true,
+        });
+    }
     let mut m = Mutation::begin(&state.pool, caller).await?;
     let locked = db::lock_resource(m.conn(), resource.id)
         .await?
         .filter(|r| r.deleted_at.is_none())
-        .ok_or_else(|| {
-            ApiError::from(CoreError::NotFound {
-                kind: "resource",
-                id: resource.id.to_string(),
-            })
-        })?;
-    if let Some(active) = db::active_deployment(m.conn(), resource.id).await? {
-        return Err(conflict(format!(
-            "deployment #{} is still {}; wait for it or cancel it",
-            active.number, active.state
-        )));
+        .ok_or_else(|| not_found("resource", resource.id))?;
+    if !matches!(req.trigger, Trigger::Stop | Trigger::Restart) {
+        controls::quota::enforce(m.conn(), &locked, &quota_spec, true).await?;
     }
     let mut entries = Vec::new();
     if req.trigger == Trigger::Scale {
@@ -226,14 +456,99 @@ pub async fn start(
             ),
         );
     }
-    let label = caller.label.clone();
-    let d = db::insert_deployment(
+    let d = insert_and_enqueue(
+        state,
         m.conn(),
-        &NewDeployment {
-            id,
+        &Enqueue {
             resource: &locked,
             server_id,
             trigger: req.trigger,
+            source: &source,
+            idempotency_key: req.idempotency_key.as_deref(),
+            requested_by: caller.user_id(),
+            requested_label: &caller.label,
+        },
+    )
+    .await?;
+    let mut meta = json!({
+        "deployment_id": d.id,
+        "number": d.number,
+        "config_hash": d.config_hash,
+        "image": d.image,
+        "replicas": d.replicas,
+        "source_deployment_id": d.source_deployment_id,
+    });
+    if let Some(o) = &req.origin {
+        meta["origin"] = serde_json::to_value(o).unwrap_or(Value::Null);
+    }
+    if req.override_freeze {
+        meta["override_freeze"] = Value::Bool(true);
+    }
+    if req.emergency {
+        meta["emergency"] = Value::Bool(true);
+    }
+    if let Some(r) = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        meta["reason"] = Value::String(r.to_owned());
+    }
+    entries.push(
+        AuditEntry::new(
+            format!("deployment.{}", req.trigger.as_str()),
+            resource_audit(&locked),
+        )
+        .metadata(meta),
+    );
+    m.commit_many(entries).await?;
+    let d = db::get_deployment(&state.pool, d.id)
+        .await?
+        .ok_or_else(|| not_found("deployment", d.id))?;
+    Ok(Outcome::Queued {
+        deployment: Box::new(d),
+        created: true,
+    })
+}
+
+/// A deployment to insert and queue (the resource row is locked by the
+/// caller's transaction).
+pub(crate) struct Enqueue<'a> {
+    pub(crate) resource: &'a Resource,
+    pub(crate) server_id: ServerId,
+    pub(crate) trigger: Trigger,
+    pub(crate) source: &'a Source,
+    pub(crate) idempotency_key: Option<&'a str>,
+    pub(crate) requested_by: Option<UserId>,
+    pub(crate) requested_label: &'a str,
+}
+
+/// Inserts the deployment row and queues its job in `conn`'s transaction
+/// (refuses while another deployment of the resource is in flight).
+pub(crate) async fn insert_and_enqueue(
+    state: &AppState,
+    conn: &mut PgConnection,
+    e: &Enqueue<'_>,
+) -> Result<Deployment, ApiError> {
+    if let Some(active) = db::active_deployment(&mut *conn, e.resource.id).await? {
+        return Err(conflict(format!(
+            "deployment #{} is still {}; wait for it or cancel it",
+            active.number, active.state
+        )));
+    }
+    let id = DeploymentId::generate();
+    let builds = e.trigger == Trigger::Deploy
+        && snapshot::spec_of(&e.source.config).is_ok_and(|s| snapshot::needs_build(&s));
+    let stages = initial_stages(builds);
+    let source = e.source;
+    let d = db::insert_deployment(
+        &mut *conn,
+        &NewDeployment {
+            id,
+            resource: e.resource,
+            server_id: e.server_id,
+            trigger: e.trigger,
             stages: &stages,
             release_id: source.release_id,
             source_deployment_id: source.source_deployment_id,
@@ -243,57 +558,37 @@ pub async fn start(
             config_hash: &source.config_hash,
             secrets_ciphertext: Some(&source.secrets),
             replicas: source.replicas,
-            idempotency_key: req.idempotency_key.as_deref(),
-            requested_by: caller.user_id(),
-            requested_label: &label,
+            idempotency_key: e.idempotency_key,
+            requested_by: e.requested_by,
+            requested_label: e.requested_label,
         },
     )
     .await
-    .map_err(|e| {
-        if e.unique_violation().is_some() {
+    .map_err(|err| {
+        if err.unique_violation().is_some() {
             conflict("another deployment of this resource just started")
         } else {
-            e.into()
+            err.into()
         }
     })?;
-    match req.trigger {
-        Trigger::Stop => db::set_desired_state(m.conn(), resource.id, "stopped").await?,
+    match e.trigger {
+        Trigger::Stop => db::set_desired_state(&mut *conn, e.resource.id, "stopped").await?,
         Trigger::Start | Trigger::Deploy | Trigger::Redeploy | Trigger::Rollback => {
-            db::set_desired_state(m.conn(), resource.id, "running").await?;
+            db::set_desired_state(&mut *conn, e.resource.id, "running").await?;
         }
         Trigger::Restart | Trigger::Scale => {}
     }
     let job = state
         .queue
         .enqueue_in(
-            m.conn(),
+            &mut *conn,
             &DeployJob { deployment_id: id },
             EnqueueOptions::new().idempotency_key(format!("deploy:{id}")),
         )
         .await?
         .id();
-    db::set_deployment_job(m.conn(), id, job).await?;
-    entries.push(
-        AuditEntry::new(
-            format!("deployment.{}", req.trigger.as_str()),
-            resource_audit(&locked),
-        )
-        .metadata(json!({
-            "deployment_id": id,
-            "number": d.number,
-            "config_hash": d.config_hash,
-            "image": d.image,
-            "replicas": d.replicas,
-            "source_deployment_id": d.source_deployment_id,
-        })),
-    );
-    m.commit_many(entries).await?;
-    let d = db::get_deployment(&state.pool, id).await?.ok_or_else(|| {
-        ApiError::from(CoreError::internal(std::io::Error::other(
-            "deployment vanished",
-        )))
-    })?;
-    Ok((d, true))
+    db::set_deployment_job(&mut *conn, id, job).await?;
+    Ok(d)
 }
 
 /// Whether a kind can be deployed (for API docs and early checks).

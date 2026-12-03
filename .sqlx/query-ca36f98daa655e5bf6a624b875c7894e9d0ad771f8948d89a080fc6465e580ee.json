@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO resource_quotas (id, org_id, project_id, environment_id, max_resources,\n               max_replicas, max_cpu_millicores, max_memory_mb, max_storage_mb, updated_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())\n           ON CONFLICT (project_id, environment_id) DO UPDATE SET\n               max_resources = EXCLUDED.max_resources,\n               max_replicas = EXCLUDED.max_replicas,\n               max_cpu_millicores = EXCLUDED.max_cpu_millicores,\n               max_memory_mb = EXCLUDED.max_memory_mb,\n               max_storage_mb = EXCLUDED.max_storage_mb,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ca36f98daa655e5bf6a624b875c7894e9d0ad771f8948d89a080fc6465e580ee"
+}

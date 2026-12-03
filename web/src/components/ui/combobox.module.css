@@ -1,0 +1,63 @@
+.row {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.input {
+  width: 100%;
+  min-width: 0;
+  padding-right: 2.25rem;
+}
+
+.input[data-mono] {
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+}
+
+.trigger {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: calc(var(--control-height) - 4px);
+  translate: 0 -50%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-3);
+  cursor: pointer;
+}
+
+.trigger:hover {
+  color: var(--color-text);
+}
+
+.trigger:focus-visible {
+  outline: 2px solid var(--color-text);
+  outline-offset: -2px;
+}
+
+.trigger svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.empty {
+  padding: var(--space-2);
+  color: var(--color-text-3);
+}
+
+.text {
+  display: grid;
+  min-width: 0;
+  padding: var(--space-1) 0;
+}
+
+.hint {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}

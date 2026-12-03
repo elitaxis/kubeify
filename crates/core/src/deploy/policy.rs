@@ -3,9 +3,9 @@
 //!
 //! [`RuntimePolicy::default`] is the built-in policy: privileged
 //! containers, the host network, host path mounts and Docker socket mounts
-//! are blocked. Phase 4 lets orgs and projects toggle each rule; the deploy
-//! pipeline asks a policy source for the effective [`RuntimePolicy`] and
-//! calls [`check`] — nothing else changes.
+//! are blocked. Orgs toggle each rule and projects override them; the
+//! control plane resolves the effective [`RuntimePolicy`]
+//! (`kubeify_server::deploy::policy::effective`) and calls [`check`].
 
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +26,9 @@ pub struct RuntimePolicy {
     /// separately from host paths, so allowing host paths does not allow
     /// the Docker socket).
     pub block_docker_socket_mounts: bool,
-    /// Block workloads that run as root (only enforceable for an explicit
-    /// `user`; off by default).
+    /// Block workloads that run as root: an explicit non-root `user` is
+    /// required (the image's default user is not inspected; off by
+    /// default).
     pub block_root_user: bool,
     /// Block images that are not pinned by digest *in the configuration*
     /// (deploys always pin the digest they resolved; off by default).
@@ -155,12 +156,22 @@ pub fn check(policy: &RuntimePolicy, spec: &ResourceSpec) -> Vec<Violation> {
             ));
         }
     }
-    if policy.block_root_user && spec.user.as_deref().is_some_and(is_root_user) {
-        out.push(Violation::new(
-            "block_root_user",
-            "spec/user",
-            "running as root is blocked by the runtime policy",
-        ));
+    if policy.block_root_user {
+        match spec.user.as_deref() {
+            Some(u) if is_root_user(u) => out.push(Violation::new(
+                "block_root_user",
+                "spec/user",
+                "running as root is blocked by the runtime policy",
+            )),
+            Some(_) => {}
+            // The image's own USER is not known before the container
+            // starts: the policy needs an explicit non-root user.
+            None => out.push(Violation::new(
+                "block_root_user",
+                "spec/user",
+                "the runtime policy blocks running as root: set user to a non-root uid[:gid] (the image's default user is not checked)",
+            )),
+        }
     }
     if policy.require_pinned_digest
         && let Some(image) = spec.image()
@@ -261,6 +272,27 @@ mod tests {
             rules(&check(&strict, &spec(serde_json::json!({"user": "0:0"})))),
             vec!["block_root_user", "require_pinned_digest"]
         );
+        // Table: user → violates block_root_user.
+        let no_digest = RuntimePolicy {
+            block_root_user: true,
+            ..RuntimePolicy::default()
+        };
+        for (user, violates) in [
+            (serde_json::Value::Null, true),
+            (serde_json::json!("root"), true),
+            (serde_json::json!("0"), true),
+            (serde_json::json!("root:root"), true),
+            (serde_json::json!("1000"), false),
+            (serde_json::json!("1000:1000"), false),
+            (serde_json::json!("app"), false),
+        ] {
+            let v = check(&no_digest, &spec(serde_json::json!({"user": user})));
+            assert_eq!(rules(&v) == vec!["block_root_user"], violates, "{user}");
+        }
+        // Pinned images satisfy the digest rule.
+        let pinned = spec(serde_json::json!({"source": {"type": "image",
+            "image": format!("nginx@sha256:{}", "a".repeat(64))}, "user": "101"}));
+        assert!(check(&strict, &pinned).is_empty());
         let open = RuntimePolicy {
             block_privileged: false,
             block_host_network: false,

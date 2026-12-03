@@ -1,0 +1,594 @@
+//! A small GitHub REST client: manifest conversion, installation tokens
+//! (cached in memory only, scrubbed on drop), repositories, commit
+//! statuses and pull request comments.
+//!
+//! **SSRF**: the API URL is admin-supplied (GitHub Enterprise Server), so
+//! every request resolves the host through [`GuardedResolver`], which
+//! drops loopback, link-local/metadata and Kubeify's own private networks
+//! (the mesh overlay, the control plane's internal network) unless the
+//! host is on `deploy.allowed_internal_hosts`; IP-literal hosts are checked
+//! the same way before sending. Redirects are never followed. Tokens and
+//! JWTs only travel in the `Authorization` header and never appear in
+//! errors or logs.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use kubeify_core::validate::net;
+use kubeify_db::github::GithubApp;
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::Value;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::app::{AppKey, Credentials};
+use crate::state::AppState;
+
+/// A GitHub API failure (never contains credentials).
+#[derive(Debug, thiserror::Error)]
+pub enum GithubError {
+    /// The host is not allowed (SSRF guard).
+    #[error("{0}")]
+    HostRefused(String),
+    /// Network failure.
+    #[error("cannot reach GitHub: {0}")]
+    Network(String),
+    /// GitHub answered with an error status.
+    #[error("GitHub answered {status}: {message}")]
+    Status {
+        /// HTTP status.
+        status: u16,
+        /// GitHub's `message`.
+        message: String,
+    },
+    /// Unusable answer or local failure.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl GithubError {
+    /// GitHub answered 404 (or 410).
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 404 | 410,
+                ..
+            }
+        )
+    }
+
+    /// Worth retrying (network, rate limit, server error).
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Network(_) => true,
+            Self::Status { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Guard {
+    internal: Vec<String>,
+    allowed: Vec<String>,
+}
+
+fn guard() -> &'static RwLock<Guard> {
+    static G: OnceLock<RwLock<Guard>> = OnceLock::new();
+    G.get_or_init(|| RwLock::new(Guard::default()))
+}
+
+/// Why an address may not be contacted (`None`: allowed).
+fn refused(host: &str, ip: IpAddr, g: &Guard) -> Option<&'static str> {
+    let allowlisted = g.allowed.iter().any(|e| {
+        let e = e.trim().to_ascii_lowercase();
+        let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        e == h
+            || e.rsplit_once(':')
+                .is_some_and(|(eh, _)| eh.trim_matches(['[', ']']) == h)
+    });
+    match net::fixed_reason(ip) {
+        // Integration tests talk to an in-process mock on loopback.
+        Some(_) if cfg!(feature = "test-auth") && ip.is_loopback() => None,
+        Some(r) => Some(r),
+        None if allowlisted => None,
+        None => net::refused_reason(ip, &g.internal),
+    }
+}
+
+/// DNS resolution that drops addresses Kubeify must not contact.
+#[derive(Debug, Default)]
+struct GuardedResolver;
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let g = guard().read().map(|g| g.clone()).unwrap_or_default();
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| refused(&host, a.ip(), &g).is_none())
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!(
+                    "{host} resolves only to addresses Kubeify does not contact (loopback, link-local or its private networks)"
+                )
+                .into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn http() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(5))
+            .dns_resolver(Arc::new(GuardedResolver))
+            .user_agent(concat!("Kubeify/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot build the GitHub HTTP client");
+                reqwest::Client::new()
+            })
+    })
+}
+
+/// Refreshes the SSRF guard from the current configuration.
+async fn refresh_guard(state: &AppState) {
+    let internal = crate::deploy::git::internal_networks(state)
+        .await
+        .unwrap_or_default();
+    if let Ok(mut g) = guard().write() {
+        g.internal = internal;
+        g.allowed
+            .clone_from(&state.config.deploy.allowed_internal_hosts);
+    }
+}
+
+/// Checks an IP-literal host before sending (names go through the
+/// resolver).
+fn check_literal(url: &str) -> Result<(), GithubError> {
+    let u = url::Url::parse(url).map_err(|e| GithubError::Other(format!("bad URL: {e}")))?;
+    let ip = match u.host() {
+        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+        _ => return Ok(()),
+    };
+    let g = guard().read().map(|g| g.clone()).unwrap_or_default();
+    match refused(&ip.to_string(), ip, &g) {
+        Some(r) => Err(GithubError::HostRefused(format!(
+            "{ip} is {r}; Kubeify does not send requests there"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Most bytes of a GitHub answer read.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+async fn send(
+    state: &AppState,
+    method: Method,
+    url: &str,
+    auth: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Value, GithubError> {
+    refresh_guard(state).await;
+    check_literal(url)?;
+    let mut req = http()
+        .request(method, url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(a) = auth {
+        req = req.header("Authorization", a);
+    }
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| GithubError::Network(e.without_url().to_string()))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| GithubError::Network(e.without_url().to_string()))?;
+    if bytes.len() > MAX_BODY {
+        return Err(GithubError::Other("GitHub's answer is too large".into()));
+    }
+    let v: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    if !status.is_success() {
+        let message: String = v["message"]
+            .as_str()
+            .unwrap_or_else(|| status.canonical_reason().unwrap_or("error"))
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        return Err(GithubError::Status {
+            status: status.as_u16(),
+            message,
+        });
+    }
+    Ok(v)
+}
+
+fn api(app: &GithubApp, path: &str) -> String {
+    format!("{}{path}", app.api_url.trim_end_matches('/'))
+}
+
+/// What a manifest conversion returns.
+#[derive(Deserialize)]
+pub struct Conversion {
+    /// App ID.
+    pub id: i64,
+    /// Slug.
+    pub slug: String,
+    /// Name.
+    pub name: String,
+    /// Client ID.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Client secret.
+    #[serde(default)]
+    pub client_secret: Option<Zeroizing<String>>,
+    /// Webhook secret.
+    #[serde(default)]
+    pub webhook_secret: Option<Zeroizing<String>>,
+    /// Private key.
+    pub pem: Zeroizing<String>,
+    /// App page.
+    #[serde(default)]
+    pub html_url: Option<String>,
+    /// Owner.
+    #[serde(default)]
+    pub owner: Option<Value>,
+}
+
+impl std::fmt::Debug for Conversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conversion")
+            .field("id", &self.id)
+            .field("slug", &self.slug)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Exchanges a manifest `code` for the app's credentials
+/// (`POST /app-manifests/{code}/conversions`, unauthenticated).
+pub async fn convert_manifest(
+    state: &AppState,
+    app: &GithubApp,
+    code: &str,
+) -> Result<Conversion, GithubError> {
+    if code.is_empty()
+        || code.len() > 100
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(GithubError::Other("the code is malformed".into()));
+    }
+    let v = send(
+        state,
+        Method::POST,
+        &api(app, &format!("/app-manifests/{code}/conversions")),
+        None,
+        None,
+    )
+    .await?;
+    serde_json::from_value(v).map_err(|e| GithubError::Other(format!("unexpected answer: {e}")))
+}
+
+/// An app JWT.
+fn app_jwt(app: &GithubApp, creds: &Credentials) -> Result<Zeroizing<String>, GithubError> {
+    let app_id = app
+        .app_id
+        .ok_or_else(|| GithubError::Other("the app is not registered yet".into()))?;
+    let key = AppKey::from_pem(&creds.pem).map_err(GithubError::Other)?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    key.jwt(app_id, now)
+        .map(|j| Zeroizing::new(format!("Bearer {j}")))
+        .map_err(GithubError::Other)
+}
+
+/// The app itself (`GET /app`), to check credentials.
+pub async fn get_app(state: &AppState, app: &GithubApp) -> Result<Value, GithubError> {
+    let creds = super::app::open(state, app)
+        .await
+        .map_err(|e| GithubError::Other(e.to_string()))?;
+    let jwt = app_jwt(app, &creds)?;
+    send(state, Method::GET, &api(app, "/app"), Some(&jwt), None).await
+}
+
+/// The app's installations (`GET /app/installations`).
+pub async fn list_app_installations(
+    state: &AppState,
+    app: &GithubApp,
+) -> Result<Vec<Value>, GithubError> {
+    let creds = super::app::open(state, app)
+        .await
+        .map_err(|e| GithubError::Other(e.to_string()))?;
+    let jwt = app_jwt(app, &creds)?;
+    let mut out = Vec::new();
+    for page in 1..=10 {
+        let v = send(
+            state,
+            Method::GET,
+            &api(app, &format!("/app/installations?per_page=100&page={page}")),
+            Some(&jwt),
+            None,
+        )
+        .await?;
+        let items = v.as_array().cloned().unwrap_or_default();
+        let n = items.len();
+        out.extend(items);
+        if n < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// A cached installation token.
+struct Cached {
+    token: Zeroizing<String>,
+    until: Instant,
+}
+
+type TokenKey = (Uuid, i64, Option<i64>);
+
+fn cache() -> &'static Mutex<HashMap<TokenKey, Cached>> {
+    static C: OnceLock<Mutex<HashMap<TokenKey, Cached>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops every cached token of an app (credentials changed, app removed).
+pub fn forget_app(app: Uuid) {
+    if let Ok(mut c) = cache().lock() {
+        c.retain(|k, _| k.0 != app);
+    }
+}
+
+/// An installation access token (cached until five minutes before it
+/// expires). `repository`: scope the token to one repository with
+/// `contents: read` (for clones); `None`: the installation's permissions.
+pub async fn installation_token(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    repository: Option<i64>,
+) -> Result<Zeroizing<String>, GithubError> {
+    let key = (app.id, installation_id, repository);
+    if let Ok(mut c) = cache().lock() {
+        let now = Instant::now();
+        c.retain(|_, v| v.until > now);
+        if let Some(t) = c.get(&key) {
+            return Ok(t.token.clone());
+        }
+    }
+    let creds = super::app::open(state, app)
+        .await
+        .map_err(|e| GithubError::Other(e.to_string()))?;
+    let jwt = app_jwt(app, &creds)?;
+    let body = repository.map(|r| {
+        serde_json::json!({"repository_ids": [r], "permissions": {"contents": "read", "metadata": "read"}})
+    });
+    let v = send(
+        state,
+        Method::POST,
+        &api(
+            app,
+            &format!("/app/installations/{installation_id}/access_tokens"),
+        ),
+        Some(&jwt),
+        body.as_ref(),
+    )
+    .await?;
+    let token = Zeroizing::new(
+        v["token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| GithubError::Other("GitHub returned no token".into()))?
+            .to_owned(),
+    );
+    let lifetime = v["expires_at"]
+        .as_str()
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .map_or(Duration::from_secs(3600), |t| {
+            Duration::try_from(t - time::OffsetDateTime::now_utc()).unwrap_or_default()
+        });
+    let keep = lifetime.saturating_sub(Duration::from_secs(300));
+    if !keep.is_zero()
+        && let Ok(mut c) = cache().lock()
+    {
+        c.insert(
+            key,
+            Cached {
+                token: token.clone(),
+                until: Instant::now() + keep,
+            },
+        );
+    }
+    Ok(token)
+}
+
+async fn as_installation(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, GithubError> {
+    let token = installation_token(state, app, installation_id, None).await?;
+    let auth = Zeroizing::new(format!("token {}", token.as_str()));
+    send(state, method, &api(app, path), Some(&auth), body).await
+}
+
+/// Every repository an installation can access
+/// (`GET /installation/repositories`, up to 1000).
+pub async fn installation_repositories(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+) -> Result<Vec<Value>, GithubError> {
+    let mut out = Vec::new();
+    for page in 1..=10 {
+        let v = as_installation(
+            state,
+            app,
+            installation_id,
+            Method::GET,
+            &format!("/installation/repositories?per_page=100&page={page}"),
+            None,
+        )
+        .await?;
+        let items = v["repositories"].as_array().cloned().unwrap_or_default();
+        let n = items.len();
+        out.extend(items);
+        if n < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Sets a commit status (`POST /repos/{repo}/statuses/{sha}`).
+pub async fn create_status(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    repository: &str,
+    sha: &str,
+    body: &Value,
+) -> Result<(), GithubError> {
+    as_installation(
+        state,
+        app,
+        installation_id,
+        Method::POST,
+        &format!("/repos/{repository}/statuses/{sha}"),
+        Some(body),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Creates a pull request comment; returns its ID.
+pub async fn create_comment(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    repository: &str,
+    number: i64,
+    body: &str,
+) -> Result<i64, GithubError> {
+    let v = as_installation(
+        state,
+        app,
+        installation_id,
+        Method::POST,
+        &format!("/repos/{repository}/issues/{number}/comments"),
+        Some(&serde_json::json!({"body": body})),
+    )
+    .await?;
+    v["id"]
+        .as_i64()
+        .ok_or_else(|| GithubError::Other("GitHub returned no comment ID".into()))
+}
+
+/// Replaces a comment's body.
+pub async fn update_comment(
+    state: &AppState,
+    app: &GithubApp,
+    installation_id: i64,
+    repository: &str,
+    comment_id: i64,
+    body: &str,
+) -> Result<(), GithubError> {
+    as_installation(
+        state,
+        app,
+        installation_id,
+        Method::PATCH,
+        &format!("/repos/{repository}/issues/comments/{comment_id}"),
+        Some(&serde_json::json!({"body": body})),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_refuses_internal_addresses() {
+        let g = Guard {
+            internal: vec!["10.210.0.0/16".into()],
+            allowed: vec!["ghe.internal:443".into()],
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(refused("x", ip("169.254.169.254"), &g).is_some());
+        assert!(refused("x", ip("10.210.3.4"), &g).is_some());
+        assert!(refused("ghe.internal", ip("10.210.3.4"), &g).is_none());
+        assert!(refused("ghe.internal", ip("169.254.169.254"), &g).is_some());
+        assert!(refused("x", ip("192.168.1.10"), &g).is_none());
+        assert!(refused("x", ip("140.82.112.3"), &g).is_none());
+        assert_eq!(
+            refused("x", ip("127.0.0.1"), &g).is_none(),
+            cfg!(feature = "test-auth")
+        );
+    }
+
+    #[test]
+    fn transient_errors() {
+        assert!(GithubError::Network("x".into()).is_transient());
+        assert!(
+            GithubError::Status {
+                status: 502,
+                message: String::new()
+            }
+            .is_transient()
+        );
+        assert!(
+            GithubError::Status {
+                status: 429,
+                message: String::new()
+            }
+            .is_transient()
+        );
+        assert!(
+            !GithubError::Status {
+                status: 422,
+                message: String::new()
+            }
+            .is_transient()
+        );
+        assert!(
+            GithubError::Status {
+                status: 404,
+                message: String::new()
+            }
+            .is_not_found()
+        );
+    }
+}
