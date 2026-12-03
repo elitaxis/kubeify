@@ -95,7 +95,7 @@ function NewResourceForm({ projectId, detail, environmentId, initialKind }: { pr
   const [failure, setFailure] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
 
-  const compose = kind !== "database" && kind !== "volume" && source.type === "compose"
+  const compose = kind !== "database" && kind !== "volume" && (source.type === "compose" || (source.type === "github" && source.githubBuild === "compose"))
   const onlineServers = (servers.data ?? []).filter((server) => !server.removed_at)
   const engines = catalogue.data?.engines ?? []
   const chosenEngine = engines.find((item) => item.engine === engine) ?? engines[0]

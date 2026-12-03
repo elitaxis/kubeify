@@ -77,7 +77,18 @@ host :443 (--join-port)  ──▶      │
   control-plane host's mesh address is advertised (and the flag cleared)
   only once its agent reports the mesh working on that address, and the
   installer removes the public route only after this host's agent is
-  connected through the mesh endpoint.
+  connected through the mesh endpoint. Re-runs never route by a
+  remembered mesh address: they start from the public route and switch
+  only after the same live check, and restore the public route
+  (withdrawing the mesh entrypoint) on any failure. The flag reports the
+  route the installer last put in place and recorded (`control_route`),
+  falling back to the mesh reports only when none was recorded.
+- **Unconfirmed firewall changes are never made permanent behind their
+  revert timer**: while an apply with `--confirm-within` is pending, the
+  agent's periodic refresh and mesh updates apply nothing (they only
+  record the newest mesh inputs); the revert restores the previous policy
+  *and* the firewall settings from before the apply (unmanaged again if it
+  was not managed), so nothing re-applies the rolled-back change.
 - **The way back to the control plane**: the join endpoint is public and
   stable, so an agent whose stored control endpoints all fail (e.g. the
   control-plane host's mesh address changed while the agent was offline)
@@ -571,6 +582,7 @@ scope relationship (`crates/core/src/authz/tests.rs`).
 | `deploy:create`, `deploy:rollback`, `deploy:cancel` | ✓ | ✓ | ✓ | ✓ | |
 | `project:update`, `environment:create/update/delete`, `resource:create/update/delete/operate`, `env:read_secret`, `env:write`, `deploy:approve`, `domain:manage`, `terminal:open`, `volume:read`, `backup:create` | ✓ | ✓ | ✓ | | |
 | `org:manage`, `member:manage`, `role:manage`, `audit:read`, `notification:manage`, `settings:manage`, `provider:manage`, `server:manage`, `host_shell:open`, `project:create`, `project:delete`, `volume:write`, `backup:restore`, `backup:manage` | ✓ | ✓ | | | |
+| `deploy:override_freeze`, `deploy:emergency_rollback` (Phase 4) | ✓ | ✓ | | | |
 | `org:delete`, `owner:manage` | ✓ | | | | |
 
 `GET /api/v1/permissions` returns the catalogue with a description and
@@ -1157,8 +1169,8 @@ right before the agent starts anything (the deployment fails with
 `block_docker_socket_mounts` (any mount of a runtime socket or a directory
 containing one, after path normalization, even when host paths are
 allowed); `block_root_user` and `require_pinned_digest` exist but are off.
-Phase 4 makes each rule a per-org/project toggle through
-`deploy::policy::effective`.
+Since Phase 4 each rule is a per-org toggle with project overrides (see
+"Deploy controls (Phase 4)").
 
 **Images.** Deploys always run an image pinned by digest (the tag is
 resolved when the deployment starts and recorded in its snapshot);
@@ -1245,18 +1257,27 @@ token, registry credentials and BuildKit secrets live in a tmpfs
 **Git servers and registries on internal addresses.** Git hosts and the
 registries builds push to are resolved on the build server right before
 use; loopback, link-local (cloud metadata, `169.254.0.0/16`,
-`fe80::/10`, `fd00:ec2::/32`) and non-unicast addresses are always
+`fe80::/10`, `fd00:ec2::/32`), fixed cloud platform addresses outside
+those ranges (Azure's WireServer `168.63.129.16`, Alibaba Cloud's
+metadata `100.100.100.200`) and non-unicast addresses are always
 refused, and so are the private mesh (overlay, tailnet ranges) and the
 control plane's internal Docker network (`agent.mesh.avoid_cidrs`) unless
 an instance admin lists the host in `deploy.allowed_internal_hosts`
 (`host_not_allowed`). Ordinary LAN and private Git servers outside those
 networks keep working. IP literals are refused when the resource or org
 registry is saved. Git errors shown to users are one short line, never the
-remote's own output (`remote: ...`), and scrubbed. *Residual*: a name can
+remote's own output (`remote: ...`), and scrubbed. Git never follows HTTP
+redirects (`http.followRedirects=false`): an allowed host cannot send the
+fetch to an address that was never checked. *Residual*: a name can
 resolve differently between the check and git's own lookup (DNS
 rebinding); the agent's check narrows probing, it does not pin addresses.
 Image pulls (`docker pull` by the Engine) are not resolved by the agent;
-registry IP literals in the never-allowed ranges are refused when saved.
+registry IP literals in the never-allowed ranges are refused when saved —
+the image of an image source and every service image of an inline compose
+file — and, for a compose file read from a repository, when the deploy
+pins its images, before any pull (the managed registry is allowed). A
+compose stack's pulls and rollouts get the resource's registry
+credentials only for the registry those credentials name.
 
 **Registry.** The managed registry is published only on its server's mesh
 address (D7; never on a public address — `ss -lntp` on the host shows the
@@ -1296,8 +1317,12 @@ collection deletes only images no current, in-flight or kept release runs.
   address, user agent, target server/container, start/end, bytes in/out,
   exit status, close reason) and `terminal.open` / `terminal.close` audit
   entries (host-shell tickets: `host_shell.ticket`). Sessions close after
-  15 minutes without input and after 8 hours; at most 5 per user.
-- **Recording** is off by default (`terminal_recording`). When on, output
+  15 minutes without input and after 8 hours; at most 5 per user (the
+  count and the new session's insert run under a per-user lock, so
+  concurrent opens cannot exceed it).
+- **Recording** is off by default (`terminal_recording`). When on, it
+  covers **both kinds, host shells included** — the most privileged
+  sessions; an instance admin turns it on knowingly. Output
   and resizes are stored as asciicast v2 in chunks encrypted with
   XChaCha20-Poly1305 under the org's data key (container terminals) or the
   instance key (host shells), bound to the session ID; they are deleted
@@ -1360,25 +1385,168 @@ it). MongoDB backup/restore hooks hand the password over in a private
 temporary config file (`--config`), never as `-p` on a command line (like
 `MYSQL_PWD` / `REDISCLI_AUTH` for the other engines).
 
+## Deploy controls (Phase 4)
+
+Spec §4 "Controlling what gets deployed". Enforced server-side at the one
+deploy entry point (`deploy::ops::start`) that every trigger uses — the
+API, the CLI, one-click databases, GitHub pushes and previews — so a
+control cannot be bypassed by choosing another trigger. Refusals are
+problem+json with a stable `reason` (`frozen`, `source_not_allowed`,
+`policy_violation` + `rule`, `quota_exceeded` + `quota`).
+
+**Who changes what.** Every control change needs `settings:manage` at the
+object's scope (environment, project, org) — Owners and Admins by default;
+Maintainers cannot unprotect production, lift a freeze or loosen a policy.
+Loosening a runtime rule that the org turns on, through a project override,
+needs `settings:manage` **at the org** (decision 2026-12-04). Every change
+is audited with a before/after diff.
+
+**Protected environments.** Deploys and rollbacks into a protected
+environment become *deployment requests*. The snapshot (configuration,
+sealed secrets, image, release, and the Git commit, pinned at request time
+for Git builds and taken from the event for GitHub deploys) is fixed when
+the request is made; approval starts exactly that snapshot, never a newer
+configuration. A request needs N approvals from **distinct** users who
+hold `deploy:approve` at the environment and, when configured, the
+approver role (custom role exactly; built-in role or a more privileged
+built-in). The requester never approves their own request — also not
+through another of their API tokens (counted per user); Kubeify itself
+(GitHub-triggered requests) has no approving identity. Any eligible
+approver can reject (reason required). Requests expire (default 24 h,
+5 min–30 days) and a newer request supersedes older open ones (default
+on). Deleting a custom role that is an environment's approver role leaves
+nobody eligible (fails closed) until the setting changes; the settings view
+flags `approver_role_missing`.
+
+**Emergency rollback.** A rollback with `emergency: true` and a reason,
+by a holder of `deploy:emergency_rollback`, skips approval and freeze
+windows (not allowed sources, runtime policy or quotas) and is audited with
+the reason. Owners and Admins hold it by default.
+
+**Freeze windows.** While a window is active, new releases (deploy,
+redeploy, rollback) are refused with the window's name and when the freeze
+ends. Operations on the running release (restart, stop, start, scale) stay
+possible for incident response. `deploy:override_freeze` with a reason
+deploys anyway (audited; a request made this way keeps the override when
+approved). An approved request whose start falls into a freeze **waits**
+and starts when the freeze ends, unless it expires first.
+
+**Allowed sources.** Per environment: repository rules (host/owner/name
+globs with branch globs) for builds and GitHub deploys, an opt-in for pull
+requests from forks (refused by default — they are untrusted code), and
+image patterns (registry/repository globs, `managed` for the managed
+registry) for pulled images, including compose services' pulled images
+(checked during the roll-out). Images Kubeify builds are governed by the
+repository rules.
+
+**Runtime policies.** Org toggles (the built-in policy until changed) with
+per-project overrides; checked at the deploy entry point, authoritatively
+in the deploy job right before the agent starts anything, for every compose
+service, and before every cron run (pre/post-deploy hooks run inside the
+checked workload). `block_root_user` requires an explicit non-root `user`
+(the image's default user is not inspected, so an unset user counts as
+root). `require_pinned_digest` requires `image@sha256:…` in the
+configuration for image sources (builds always produce digests).
+**Exception:** one-click databases run Kubeify's curated images, whose
+entrypoints start as root to prepare the data directory and then drop
+privileges, referenced by catalogue tag — `block_root_user` and
+`require_pinned_digest` do not apply to them; the other four rules do.
+
+**Quotas.** Per project and per environment: resources, replicas, CPU,
+memory, storage. With a CPU or memory quota, workloads must declare the
+matching limit (unlimited usage cannot be counted). Checked in the
+mutating transaction under a per-project advisory lock, so concurrent
+requests cannot both take the last slot. Lowering a quota below current
+usage keeps what runs and refuses growth.
+
+## GitHub App integration (Phase 4)
+
+- **App credentials.** The private key, webhook secret and OAuth client
+  secret GitHub returns from the manifest conversion (or an admin pastes on
+  import) are stored as one envelope-encrypted blob under the registering
+  org's data key, bound to the app row (`github.app_credentials`). The API
+  never returns them; rotation (`PUT /github/apps/{id}/credentials`) and
+  removal are `provider:manage` and audited. Decrypted values live only in
+  memory (`Zeroizing`), for signing a JWT, verifying a webhook or minting a
+  token.
+- **Manifest flow.** The one-time `state` is random (192 bits), stored as a
+  SHA-256 hash, valid one hour and single-use; completing it needs
+  `provider:manage` on the org that started it. The manifest asks for the
+  least privilege that works: `contents: read`, `metadata: read`,
+  `pull_requests: write` (comments), `statuses: write`; events `push` and
+  `pull_request`. No `administration`, `checks` or `deployments`.
+- **Webhook verification.** `POST /api/v1/github/webhooks/{app}` is public
+  and unauthenticated by design. Before anything else it applies a per-app
+  rate limit (600/min, burst 300) and the router-wide per-IP limit and body
+  cap (`server.body_limit`), then verifies `X-Hub-Signature-256` — HMAC-
+  SHA256 of the raw body with the app's webhook secret — with a
+  constant-time comparison (`Mac::verify_slice`). Unsigned or mis-signed
+  deliveries get `401` and nothing is stored. Signed deliveries are
+  recorded once per `X-GitHub-Delivery` (a unique key per app), so replays
+  of a captured delivery are acknowledged and ignored; deploys are
+  additionally idempotent per commit. Processing is asynchronous.
+- **Tokens.** App JWTs (RS256, 9-minute lifetime) and installation tokens
+  (1 hour) are minted on demand and cached in memory only until five
+  minutes before expiry; they are never stored or logged. Clone tokens are
+  scoped to the single repository with `contents: read`; they reach the
+  build server sealed and are used through the existing tmpfs credential
+  helper (never argv or URLs) and scrubbed from build logs.
+- **Outbound requests (SSRF).** The GitHub API URL is admin-supplied (GitHub
+  Enterprise Server). Every request resolves the host through a resolver
+  that drops loopback, link-local/metadata and Kubeify's private networks
+  (mesh overlay, the control plane's internal network) unless the host is
+  in `deploy.allowed_internal_hosts`; IP-literal hosts are checked the same
+  way; redirects are never followed; answers are capped at 8 MiB. `https://`
+  is required (plain HTTP to loopback exists only in `test-auth` test
+  builds). Clone URLs must be `https://` on the app's own GitHub host, so an
+  installation token is never sent elsewhere.
+- **Fork safety.** Pull requests from forks run untrusted code. They are not
+  previewed unless the template enables `fork_previews` **and** the
+  template's deploy controls allow fork pull requests
+  (`allow_fork_pull_requests`, `settings:manage`); their previews **never**
+  receive secret values — secret variables and secret files are copied
+  empty and variable groups are not attached — regardless of
+  `include_secrets`. Same-repository pull requests get secret values only
+  with `include_secrets` (turning it on needs `env:read_secret`). Previews
+  inherit the template's protection and deploy controls. A deleted fork
+  counts as a fork.
+- **Who can do what.** Registering, rotating, removing apps, syncing
+  installations and reading deliveries: `provider:manage`. Listing apps,
+  installations and repositories: org members. Preview settings:
+  `environment:update` (+ `env:read_secret` for secrets). Deploys triggered
+  by GitHub are audited as `deployment.deploy` with actor label
+  `github:<login>` and the origin in the metadata.
+- **Known limits.** The webhook route on 443 uses the bootstrap
+  certificate until a panel domain with a trusted certificate exists
+  (Phase 5); GitHub verifies TLS, so before that either put a trusted
+  proxy in front or (not recommended) disable SSL verification in the
+  app's webhook settings. Webhook payloads are kept 14 days for local
+  redelivery (they contain commit messages and author names/emails).
+
 ## Not yet built
 
 | Area | Status | Planned |
 |---|---|---|
 | Authentication, sessions, API tokens | built (above); job routes stay **dev-only** (`server.dev_endpoints`) until jobs are scoped to orgs | Phase 10: full review of the auth flows |
-| Authorization, audit | built (above) | Phase 4: approvals and deploy controls on top |
+| Authorization, audit | built (above), with deploy controls (approvals, freeze windows, allowed sources, runtime policies, quotas) | Phase 10: RBAC bypass review |
+| Run-as-root detection | `block_root_user` requires an explicit non-root `user`; the image's own `USER` is not inspected | inspect the image config at pull time on the agent |
+| Volume sizes | storage quotas count declared `storage_mb` (or 1 GiB per volume); Docker does not cap volume size | Phase 6: PVC sizes and Kubernetes ResourceQuotas |
+| Approval of tag-based images | an approved image tag is resolved to a digest when the deployment starts (not when requested) unless `require_pinned_digest` is on | resolve at request time if needed |
 | Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
-| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only; real-host tests pending) | explicitly published app ports (Phase 3/5) |
+| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only; real-host tests pending); published app ports (Phase 3) follow the edge router's routes; a refresh that fails before containers join a new network fails the command (closed) | HTTP/HTTPS entrypoints with domains (Phase 5) |
 | Rate limits | per control-plane instance and in memory (enrollment, renewal, ping, control lookup): N instances allow N times the rate, a restart resets them. The bound on certificate renewals that matters is in the database (an unconfirmed chain renews at most 3 times within 24 h, across instances) | a shared limiter only if multi-instance deployments need one |
 | Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint | Phase 7: CA in self-backups |
 | Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
 | Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
-| Secrets at rest | keyring built; used for the mail provider secret and queued mail | Phase 3: env vars and credentials on the same keyring; KMS master keys later |
+| Secrets at rest | keyring built (Phase 3): secret variables, secret files, registry credentials, deployment secret bundles, terminal recordings, mail secrets | KMS master keys later |
 | Build isolation | one BuildKit daemon (layer cache, cache mounts) per org per build server; contexts confined to the checkout; per-resource build caches; RUN steps reach the internet but the mesh only on the registry port | per-org build servers through `build.server_id`/labels for full isolation; network-less builds and rootless BuildKit later |
 | Registry access for people | none (tokens are minted for builds and pulls only) | a token endpoint (`docker login` with an API token) later |
 | Self-update | manual `kubeify install` | Phase 8: signed rolling updates with rollback |
 | Terminal relay across instances | Postgres `NOTIFY` (best effort, 256 KiB/s); tested by unit tests only | a direct instance-to-instance channel if HA control planes need more |
-| Log scrubbing | exact matches of secret values (≥ 4 bytes; multi-line values line by line) on the agent, again on the control plane before deployment logs and stored command output | encoded variants (base64/URL) if needed |
+| Log scrubbing | exact matches of secret values (≥ 4 bytes; multi-line values line by line) on the agent, again on the control plane before deployment logs and stored command output; shorter secrets are accepted with a warning and are not masked (`decisions.md`) | encoded variants (base64/URL) if needed |
 | Database backups | the hook only (`backup.hook`) | Phase 7 |
+| GitHub webhooks on 443 | bootstrap (self-signed) certificate: GitHub needs a trusted proxy or disabled SSL verification; deliveries rate limited per app and per IP (in memory, per instance) | Phase 5: panel domain with Let's Encrypt on 443 |
+| GitHub API egress | resolver drops loopback, metadata and Kubeify's private networks; no redirects; 8 MiB answers | Phase 10: egress policy for admin-supplied URLs |
 
 A full security review (auth flows, RBAC bypass, secret leakage, SSRF,
 container escape vectors) is Phase 10.

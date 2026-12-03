@@ -24,6 +24,7 @@ export function SidebarNav({
           const current = isCurrentPath(pathname, item.href)
           const Icon = item.icon
           const projects = item.href === "/projects" ? workspace?.projects : undefined
+          const approvals = item.href === "/projects" && workspace?.approvals && workspace.approvals.count > 0 ? workspace.approvals : undefined
           const count = item.href === "/servers" ? workspace?.serverCount : undefined
           return (
             <li key={item.href}>
@@ -32,9 +33,20 @@ export function SidebarNav({
                 {item.label}
                 {count !== undefined ? <span className={styles.navCount}>{count}</span> : null}
               </Link>
-              {projects && projects.length > 0 ? (
+              {(projects && projects.length > 0) || approvals ? (
                 <ul className={styles.subnav} aria-label="Projects">
-                  {projects.map((project) => {
+                  {approvals ? (
+                    <li>
+                      <Link href={approvals.href} className={styles.subLink} aria-current={pathname.startsWith(approvals.href) ? "true" : undefined} onClick={onNavigate}>
+                        Approvals
+                        <span className={styles.navCount}>
+                          {approvals.count}
+                          <span className="visually-hidden"> waiting for you</span>
+                        </span>
+                      </Link>
+                    </li>
+                  ) : null}
+                  {(projects ?? []).map((project) => {
                     const inside = project.paths?.includes(pathname) ?? pathname === project.href
                     return (
                       <li key={project.id ?? project.href}>

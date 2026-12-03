@@ -415,12 +415,8 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
         NetworkCommand::Down { json } => {
             let mesh_r = mesh.down().await;
             let fw_r = fw.revert(firewall::RevertMode::All).await;
-            let ok = mesh_r.is_ok() && fw_r.is_ok();
+            let ok = mesh_r.ok() && fw_r.is_ok();
             if json {
-                let (actions, mesh_err) = match &mesh_r {
-                    Ok(done) => (done.clone(), None),
-                    Err(e) => (Vec::new(), Some(e.to_string())),
-                };
                 let (result, fw_err) = match &fw_r {
                     Ok(firewall::Reverted::Removed) => ("restored", None),
                     Ok(_) => ("nothing", None),
@@ -429,18 +425,16 @@ async fn network(paths: &Paths, cmd: NetworkCommand) -> ExitCode {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "mesh": {"ok": mesh_r.is_ok(), "actions": actions, "error": mesh_err},
+                        "mesh": {"ok": mesh_r.ok(), "actions": mesh_r.actions, "error": mesh_r.error()},
                         "firewall": {"ok": fw_r.is_ok(), "result": result, "error": fw_err},
                     })
                 );
             } else {
-                match &mesh_r {
-                    Ok(done) => {
-                        for d in done {
-                            println!("{d}");
-                        }
-                    }
-                    Err(e) => eprintln!("kubeify-agent network down: {e}"),
+                for d in &mesh_r.actions {
+                    println!("{d}");
+                }
+                for e in &mesh_r.errors {
+                    eprintln!("kubeify-agent network down: {e}");
                 }
                 match &fw_r {
                     Ok(firewall::Reverted::Removed) => {
@@ -539,9 +533,12 @@ async fn firewall_cmd(paths: &Paths, cmd: FirewallCommand) -> ExitCode {
                 (confirm_within > 0).then(|| std::time::Duration::from_secs(confirm_within));
             // Persist "managed" before applying (keeping the SSH ports
             // confirmed so far), so the running agent keeps the policy
-            // current and retries if this apply fails. An unconfirmed apply
-            // that fails is still rolled back (and unmanaged) by its revert
-            // timer.
+            // current and retries if a *confirmed* apply fails. An
+            // unconfirmed apply (`--confirm-within`) is never retried by the
+            // service: while it is pending the service applies nothing, and
+            // its revert timer restores the previous policy *and* the
+            // settings recorded here (unmanaged again if it was not managed
+            // before).
             if let Err(e) = fw.persist_settings(&settings) {
                 eprintln!("kubeify-agent firewall apply: cannot save agent.toml: {e}");
             }

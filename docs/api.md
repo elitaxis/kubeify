@@ -149,6 +149,29 @@ target and a field-level diff with secrets redacted. Read it with
 - export: `.../audit/export?format=ndjson|csv` (same filters) streams every
   matching entry; the export itself is audited.
 
+Deployment outcomes are audited too: besides the request
+(`deployment.deploy`, `.redeploy`, `.rollback`, ...), Kubeify records
+`deployment.succeeded` and `deployment.failed` (actor `system`; metadata
+`deployment_id`, `number`, `trigger`, `error_code`, `error_message`,
+`kept_previous`).
+
+**Project activity** — `GET /api/v1/projects/{project_id}/activity`
+(`project:read`, *not* `audit:read`) reads the same log for one project:
+deploys and their outcomes, rollbacks, restarts/scales, resource
+create/update/delete/restore, variable and shared-group changes,
+databases, scheduled jobs, environments and the project itself, and
+(Phase 4) deploy requests and approvals (`deployment_request.*`,
+`deployment_approval.*`, `approval.*`). Reads of secrets
+(`variable.reveal`, `secret.read`) and terminals are not activity. Items
+(`ActivityItem`) carry `id`, `occurred_at`, `action`, `actor {type,
+label}`, `target {type, id, label}`, `environment_id` and a `metadata`
+object limited to non-secret keys (`deployment_id`, `number`, `trigger`,
+`error_code`, `kept_previous`, `replicas`, `source_deployment_id`, `name`,
+`kind`, `count`) — no IP, user agent, request ID or diff. Events in
+environments the caller cannot read are left out (an environment-scoped
+member sees only theirs). Paging: `limit` (1–100, default 40), opaque
+`cursor` (`next_cursor`), optional `environment_id`.
+
 ## Route overview (Phase 1–2)
 
 | Area | Routes |
@@ -457,7 +480,7 @@ All need `instance:servers`; changes are audited.
 
 | Route | Purpose |
 |---|---|
-| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (agents still reach the control plane over the public route because no control-plane host's agent has reported its mesh working yet — an allocated address alone does not count; a bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
+| `GET /mesh` | Instance mesh settings: `provider` (fixed), `overlay_cidr`, `cidr_locked` (a server has an address), `listen_port` (every node uses it), `rotation_interval_secs`, `revision`, `control_endpoints`, `control_endpoint_public` (the agent control endpoint is routed on the public entrypoints: the route `kubeify install` last put in place and reported — `control_route` `public`/`mesh` with `control_route_reported_at`; the installer keeps the public route until it verified this host's agent connected through the mesh endpoint and restores it on any failure. Never reported (older installs, dev): no control-plane host's agent has reported its mesh working — an allocated address alone does not count. `false` while the mesh is down means the mesh-only route is unreachable: re-run `kubeify install`. A bootstrap fallback, see `decisions.md`), `relay_endpoint`, `tailscale` (`login_server`, `tags`, `auth_key_set` — the key itself is never returned). |
 | `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
 | `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public` and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
 | `POST /servers/{id}/mesh/rotate` | `202`. WireGuard: rotate the server's key at the next leader tick (staged, no dropped tunnels). Tailscale: no key is rotated (Tailscale manages node keys); the node's recorded tailnet address is released so it may report a new one, and for an hour it may receive the stored auth key again (e.g. to re-join after a logout). `409` for a server outside the mesh. Audited as `server.mesh_rotate`. |
@@ -483,9 +506,9 @@ audited.
 | `POST /resources/{id}/files/reveal` | `env:read_secret` | audited |
 | `GET /resources/{id}/containers` | `resource:read` | live status (asks the server) |
 | `POST /resources/{id}/deploy` · `/redeploy` | `deploy:create` | body optional: `{"idempotency_key"}`; `202` + deployment |
-| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release |
+| `POST /resources/{id}/rollback` | `deploy:rollback` | `{"deployment_id"}` of a successful release whose images are kept (`rollback_available` on deployments; `409` otherwise) |
 | `POST /resources/{id}/restart` · `/stop` · `/start` · `/scale` | `resource:operate` | scale: `{"replicas"}` |
-| `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release |
+| `GET /resources/{id}/deploy/preview` | `resource:read` | dry-run diff vs the current release; inline compose files add `diff.compose`: per service `{name, change: added/removed/changed, fields: {image, ports, env, volumes, command, entrypoint}}` |
 | `GET /resources/{id}/deployments` | `resource:read` | newest first; `?before=&limit=` |
 | `GET /deployments/{id}`, `…/diff?against=` | `resource:read` | variable values need `env:read` |
 | `GET /deployments/{id}/logs?after=` | `log:read` | |
@@ -548,6 +571,7 @@ for Phase 4 (`422 source_not_supported`). Errors: `git_url_*`,
 | `${{ NAME }}` | `NAME` in the effective set of the resource being deployed (falls back to the defining group/environment) |
 | `${{ environment.NAME }}` | the environment-level `NAME` |
 | `${{ shared.GROUP.NAME }}` | `NAME` in the shared group `GROUP` (project group first, then org group); the group must be attached to the resource being resolved (`reference_group_not_attached` otherwise), and writing a reference to a group you cannot read is refused (`reference_group_forbidden`) |
+| `${{ RESOURCE.NAME }}` (access) | needs `env:read` on that resource, plus `env:read_secret` when the value is secret: refused when written (`reference_resource_forbidden`), and at deploy time unless the variable's last writer or the deploy initiator still has that access; built-ins need none |
 | `${{ RESOURCE.NAME }}` | `NAME` of another resource in the environment, e.g. `${{ api.PORT }}`, `${{ api.KUBEIFY_HOSTNAME }}` |
 | `$${{` | a literal `${{` |
 
@@ -591,7 +615,11 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
   /environments/{id}/resources`. Each row: name, kind, status dot from
   `status.state` (`running` green, `degraded` amber, `failed` red,
   `stopped` grey) and `status.summary` ("Running, 2 of 2 healthy"),
-  current release number, published ports (`ports[]`). Empty state: one
+  current release from `release.current` (`number`, `commit`, `image`,
+  `deployed_at`), the latest deployment from `release.latest` (`number`,
+  `trigger`, `state` — e.g. a failed or running deploy), published ports
+  (`ports[]`) — no extra calls. Deleted rows (`?deleted=true`) carry
+  `deleted_at` and `purge_after` (restorable until then). Empty state: one
   "New app" action. "Show deleted" uses `?deleted=true` (needs
   `resource:delete`; restore inline).
 - **New resource**: kind (`app`, `service`, `volume`); image; ports
@@ -639,7 +667,7 @@ Overview, Deployments, Logs, Terminal, Environment, Domains, Settings).
 - **New resource → source step**: four choices in one segmented control:
   *Image*, *Dockerfile* (repository + Dockerfile path + context + build
   args + target), *Compose* (repository + file path, or paste a file), and
-  later *GitHub* (Phase 4; disabled with a note). `git` sources are the
+  *GitHub* (Phase 4; see GitHub screens). `git` sources are the
   Dockerfile choice with a plain Git URL — offer one form. While typing a
   compose file, call `POST /environments/{id}/compose/validate` (debounced)
   and show `errors[]` next to the editor (`field` like
@@ -702,7 +730,7 @@ All authenticated, authorized through the central policy, validated and
 | `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy`) [`resource:read` / `resource:create`] |
 | `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`] |
 | `POST /databases/{id}/connection/reveal` | the same with password and URLs in clear [`env:read_secret`; audited `secret.read`] |
-| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it and, when public, a warning [`resource:update` + `deploy:create`] |
+| `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning; a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged [`resource:update` + `deploy:create`] |
 | `GET`/`POST /resources/{id}/cron-jobs` | scheduled jobs of an app/service [`resource:read` / `resource:update`] |
 | `GET`/`PATCH`/`DELETE /cron-jobs/{id}` | one job [`resource:read` / `resource:update`] |
 | `POST /cron-jobs/{id}/run` | run now (`202`, the run) [`resource:operate`] |
@@ -782,6 +810,163 @@ container table, server Workloads and Terminal tabs).
   timeout, starting deadline. "Run now" (`resource:operate`). Run history:
   state, trigger, started, duration, exit code; a run opens its output.
 
+### GitHub (Phase 4): routes
+
+| Route | Who | Notes |
+|---|---|---|
+| `POST /github/webhooks/{app_id}` | **public** (GitHub) | `X-Hub-Signature-256` HMAC required (`401`, reason `webhook_signature_invalid`); `202 {"result":"queued"}`, `200 {"result":"duplicate"}` for a known `X-GitHub-Delivery`, `200 {"result":"pong"}` for `ping`; `429` past 600/min per app |
+| `GET /orgs/{org_id}/github/apps` · `GET /github/apps/{id}` | members | `state` `pending`/`active`, `webhook_url`, `install_url`; never credentials |
+| `POST /orgs/{org_id}/github/apps/manifest` | `provider:manage` | `{name?, organization?, web_url?, api_url?}` → `201 {app, post_url, manifest, state, expires_at}`; `409` without `server.public_base_url` |
+| `POST /github/apps/manifest/complete` | `provider:manage` | `{state, code}` from the redirect → the active app; `404` unknown/expired/used state; `503` GitHub refused the code |
+| `POST /orgs/{org_id}/github/apps` | `provider:manage` | import an existing app `{app_id, private_key, webhook_secret, web_url?, api_url?}` (checked with `GET /app`) |
+| `PUT /github/apps/{id}/credentials` | `provider:manage` | `{private_key?, webhook_secret?}` (write-only) |
+| `DELETE /github/apps/{id}` | `provider:manage` | `{"confirm": "<slug>"}` (`204`) |
+| `GET /orgs/{org_id}/github/installations` | members | installation `id` is what resource sources use |
+| `POST /github/apps/{id}/installations/sync` | `provider:manage` | re-list installations and repositories from GitHub |
+| `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub |
+| `GET /github/apps/{id}/deliveries[?before=&limit=]` · `GET /github/deliveries/{id}` · `POST /github/deliveries/{id}/redeliver` | `provider:manage` | state `queued`/`processed`/`ignored`/`failed` with a `result` line; the single-delivery read includes `payload`; redeliver → `202` |
+| `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `environment:update` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment |
+| `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note`, `environment_id` |
+
+Resource sources: `spec.source` `dockerfile` (or `compose`) with
+`"repository": {"type": "github", "installation_id": "<installation id>",
+"repository": "owner/name", "ref": "main", "auto_deploy": true}`.
+`repository_id` and `url` are filled by Kubeify on save. Field errors:
+`github_installation_not_found`, `github_installation_suspended`,
+`github_repository_not_found`, `github_repository_invalid`,
+`github_clone_url_invalid`. Deploys triggered by GitHub appear in the
+deployment history with `requested_label` `github:<login>`; their
+snapshot carries `origin` (see `DeployOrigin`) and `commit`.
+
+### GitHub screens (Phase 4)
+
+- **Org settings → Integrations → GitHub.** Empty state: one primary
+  action "Connect GitHub" with a short form (GitHub organization login,
+  optional; "GitHub Enterprise Server" disclosure with URL). On submit call
+  `POST /orgs/{org}/github/apps/manifest`, then build a hidden `<form
+  method="post" action={post_url}>` with one field `manifest` =
+  `JSON.stringify(manifest)` and submit it (GitHub requires a top-level
+  form POST; do not fetch). If the answer is `409`, explain that the panel
+  needs a public URL (link to the install guide). A secondary link "Use an
+  existing app" opens the import form (app ID, private key file upload,
+  webhook secret; show the resulting `webhook_url` to paste on GitHub).
+- **Callback page** `/settings/integrations/github/callback`: read `code`
+  and `state` from the query, `POST /github/apps/manifest/complete`, then
+  show the app with one primary action "Install on GitHub" (`install_url`,
+  opens GitHub). Errors: `404` → "This link expired; start again".
+- **App detail.** Header: name, slug, GitHub link (`html_url`), status dot.
+  Sections: *Installations* (account, type, repositories count or "All",
+  suspended badge, last sync; "Sync from GitHub"); *Webhook* (URL with
+  copy, "Recent deliveries" table: time, event/action, repository, state
+  dot, result; row click shows the payload in a code viewer; "Process
+  again"); *Credentials* ("Replace private key", "Replace webhook
+  secret" — write-only); *Danger zone* "Remove" (type the slug; say that
+  resources built from its repositories stop deploying).
+- **New resource → source step.** Enable the *GitHub* choice: installation
+  select (account logins) → repository combobox (`GET
+  /github/installations/{id}/repositories`, filter as you type, "Refresh"
+  calls sync) → branch (default the repository's `default_branch`) →
+  Dockerfile/context or compose path as for other sources → switch "Deploy
+  on every push" (`auto_deploy`, on). One line under the switch: "Commits
+  with [skip deploy] or [skip ci] in the message are not deployed."
+- **Resource → Deployments tab.** Rows triggered by GitHub show the actor
+  (`github:<login>`), the short commit and a small "push" or "PR #n" tag
+  from the snapshot's `origin`. Rows awaiting approval come from the deploy
+  controls screens.
+- **Environment → Settings → Previews.** Switch "Preview pull requests",
+  then: max concurrent previews, time to live (hours), "Include secrets"
+  (switch; disabled without `env:read_secret`; helper text: "Only for pull
+  requests from this repository. Forks never get secrets."), "Preview pull
+  requests from forks" (switch, off; warn that fork code runs on your
+  servers and that the environment's allowed sources must also allow
+  forks). Below: the previews list (PR number linking to GitHub, head
+  commit, state dot, note, link to the preview environment while active).
+- **Project → environments list.** Preview environments are ordinary
+  environments named `PR #n (<template>)` with slug `pr-<n>-<template>`;
+  group them under their template ("Previews") rather than mixing them
+  with long-lived environments.
+- **Activity / audit.** GitHub actions appear as `github_app.*`,
+  `github_installation.sync`, `github_delivery.redeliver`,
+  `environment.preview_settings`, and system-actor `environment.create` /
+  `environment.delete` / `resource.create` with `preview: true`.
+
+### Deploy controls (Phase 4): routes
+
+All under `/api/v1`, tag `deploy-controls`. Reads need `project:read`
+(org policy: `org:read`); writes need `settings:manage` at the object's
+scope; all writes are audited.
+
+| Route | Purpose |
+|---|---|
+| `GET/PUT /environments/{id}/protection` | `protected`, `required_approvals` (1–10), `approver_role_id` (`null` = anyone with `deploy:approve`; must include it, else `422 role_cannot_approve`), `request_ttl_seconds` (300–2592000, default 86400), `supersede_pending` (default true). PUT: omitted fields unchanged. View adds `approver_role` and `approver_role_missing`. |
+| `GET/PUT /environments/{id}/allowed-sources` | `restrict_repositories` + `repositories: [{repository, branches}]`, `allow_fork_pull_requests`, `restrict_images` + `images: [...]` (globs; `managed` = the managed registry). PUT replaces. |
+| `GET/POST /environments/{id}/freeze-windows`, `PATCH/DELETE /freeze-windows/{id}` | Windows `{name, reason, enabled, schedule}`; `schedule` is `{"kind": "one_off", "starts_at", "ends_at"}` or `{"kind": "recurring", "timezone", "weekdays": ["mon"…], "start_time": "HH:MM", "duration_minutes"}`. The list adds `frozen` (`{window_id, name, reason, frozen_until}` or `null`); each item has `active`, `next_starts_at`, `next_ends_at`. |
+| `GET/PUT /orgs/{id}/runtime-policy` | The six toggles (`block_privileged`, `block_host_network`, `block_host_path_mounts`, `block_docker_socket_mounts`, `block_root_user`, `require_pinned_digest`). |
+| `GET/PUT /projects/{id}/runtime-policy` | PUT: overrides (`null`/omitted = inherit). View: `overrides`, `org`, `effective`, `loosened` (rules the project turns off although the org blocks them; setting those needs `settings:manage` at the org). |
+| `GET/PUT /projects/{id}/quota`, `GET/PUT /environments/{id}/quota` | Limits `max_resources`, `max_replicas`, `max_cpu_millicores`, `max_memory_mb`, `max_storage_mb` (`null` = unlimited; all `null` removes the quota) plus current `usage`. |
+| `GET /orgs/{id}/deployment-requests` | Filters `project_id`, `environment_id`, `resource_id`, `state` (comma list), `actionable=true` (only what the caller can decide now — the approvals inbox), `limit` (≤ 200). Only requests of resources the caller can read. |
+| `GET /deployment-requests/{id}` | One request with `diff`, `decisions`, `actions`. |
+| `POST /deployment-requests/{id}/approve` | Body optional `{comment}`. `403` reasons `self_approval`, `approval_permission_required`, `approver_role_required`; `409` reasons `request_not_pending`, `request_expired`, `already_decided`. With enough approvals the response's `state` is `dispatched` (with `deployment_id`) or `approved` (waiting: `blocked_code` `frozen` / `deployment_in_progress`). |
+| `POST /deployment-requests/{id}/reject` | `{comment}` required (`422 reason_required`). |
+| `POST /deployment-requests/{id}/cancel` | Requester or `deploy:cancel`; optional `{reason}`. |
+
+**Deploy triggers.** `POST /resources/{id}/deploy` (and redeploy/restart/
+start/stop) take `{idempotency_key?, reason?, override_freeze?}`;
+`POST /resources/{id}/rollback` also takes `emergency`. Outcomes:
+`202` + `Deployment` (queued), or — deploy and rollback into a protected
+environment — `201` + `DeploymentRequestView` with
+`Location: /api/v1/deployment-requests/{id}`. Refusals: `412 frozen`
+(`freeze_window`, `frozen_until`); `403` with `reason`
+`source_not_allowed` (`source: {kind: repository|branch|image|fork,
+value}`), `policy_violation` (`rule`) or `quota_exceeded` (`quota: {scope,
+dimension, limit, used, missing_limit}`). Scale and resource
+create/update/restore can also answer `403 quota_exceeded`. Database
+exposure changes answer `deployment_id` or, in a protected environment,
+`deployment_request_id`.
+
+### Deploy controls screens (Phase 4)
+
+Guidance for the UI (design option 01; every action in one place):
+
+- **Environment → Settings → Deploy controls** (one tab with four
+  sections, `settings:manage` to edit, read-only otherwise):
+  *Protection* (switch, approvals stepper 1–10, approver role listbox fed by
+  `GET /orgs/{id}/roles` filtered to roles with `deploy:approve`, request
+  lifetime, "newer requests replace older ones" switch; warn when
+  `approver_role_missing`); *Freeze windows* (list with a quiet status dot
+  for `active`, "next: Fri 18:00 → Mon 08:00"; editor with a one-off / weekly
+  segmented control, weekday toggles, time, duration, time zone combobox);
+  *Allowed sources* (two token inputs: repository rules with branch globs,
+  image patterns; fork PR switch); *Quota* (number inputs with
+  "used / limit" meters from `usage`).
+- **Project → Settings → Runtime policy** and **Settings (org) → Runtime
+  policy**: six switches with one-line explanations; project rows show
+  "inherits: on/off" and a reset; mark loosened rules and explain they need
+  org admins.
+- **Deploy buttons**: on `201` show "Waiting for approval" (link to the
+  request) instead of a deployment; on `412 frozen` show the window name,
+  reason and `frozen_until` in local time, with "Deploy anyway…" only for
+  callers holding `deploy:override_freeze` (`GET /me/permissions`), asking
+  for a reason; on `403` show `detail` (it names the rule, source or
+  limit). Rollback dialog: an "Emergency rollback" checkbox with a reason
+  field for holders of `deploy:emergency_rollback`.
+- **Approval card** (resource Deployments tab and the project Activity
+  feed; also the approvals inbox `GET /orgs/{id}/deployment-requests?
+  state=pending&actionable=true`): resource and environment, requester and
+  note, trigger (deploy/rollback), commit or image, origin (GitHub push/PR
+  with branch and PR number), "1 of 2 approvals" with approver names, time
+  left until `expires_at`, the config `diff` collapsed by default; buttons
+  Approve / Reject (reject asks for a reason) only when
+  `actions.can_decide`, else a plain sentence for `cannot_decide_reason`
+  ("You requested this deploy"); Cancel when `actions.can_cancel`. States
+  `approved` + `blocked_code` read "Approved — waiting for the freeze to
+  end". **Mobile**: the inbox is a single-column list of these cards; the
+  diff opens in a sheet; Approve/Reject are full-width at the bottom of the
+  card (44 px targets).
+- **Activity feed**: `deployment_request.*` events (create, approve,
+  approved, reject, cancel, supersede, expire, wait, fail) plus
+  `deployment.deploy` with `request_id` and `approvers` in its metadata.
+
 ### Reason codes
 
 `invalid_credentials`, `invalid_code`, `challenge_invalid`,
@@ -794,8 +979,13 @@ container table, server Workloads and Terminal tabs).
 `setup_completed`, `setup_token_missing`, `would_lock_out`,
 `totp_already_enabled`, `passkey_exists`, `session_revoked` (`401`: the
 session was signed out while the request ran), `default_org` /
-`only_org` / `projects_remain` (`409` on org deletion), plus the OAuth
-redirect reasons above. Branch on `code` first, then `reason`.
+`only_org` / `projects_remain` (`409` on org deletion),
+`webhook_signature_invalid` (`401` on the GitHub webhook receiver),
+deploy controls (`frozen`, `source_not_allowed`, `policy_violation`,
+`quota_exceeded`, `commit_unresolved`, `self_approval`,
+`approval_permission_required`, `approver_role_required`,
+`request_not_pending`, `request_expired`, `already_decided`), plus the
+OAuth redirect reasons above. Branch on `code` first, then `reason`.
 
 ## Request IDs
 
@@ -843,6 +1033,12 @@ permission_denied`. A handshake that carries the session cookie must send
 `Origin` (browsers always do; CSRF tokens cannot be attached to WebSocket
 handshakes). Non-browser clients without a cookie send no `Origin` and are
 unaffected.
+
+Every WebSocket message type is a documented component of the OpenAPI
+document (for generated client types): `JobStreamMessage`,
+`DeploymentStreamMessage` (log lines: `DeploymentLogLine`),
+`LogStreamMessage` (lines: `ResourceLogLine`; the search page is
+`ResourceLogPage`), `TerminalServerMessage` and `TerminalClientMessage`.
 
 ### Live logs (`GET /resources/{id}/logs/live`)
 

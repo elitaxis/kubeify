@@ -24,6 +24,13 @@
 #      breaking SSH, `kubeify status` reporting the mesh-only control
 #      endpoint; removing the control-plane server is refused (409
 #      control_plane_server);
+#   2b. (F2/F1, Phase 2 council round 3) takes the control-plane host's mesh
+#      down on purpose (agent stopped; kubeify0 replaced by a dummy link the
+#      agent cannot configure): `kubeify status` is degraded and names the
+#      mesh problem; re-running `kubeify install` keeps/restores the PUBLIC
+#      control route (no mesh entrypoint published, state not claiming the
+#      mesh, the API reporting control_route=public); then the mesh is
+#      repaired and a third run moves the route back to the mesh;
 #   3. a Docker-published port outside the policy is unreachable from here
 #      (the forward chain drops it before Docker's rules);
 #   4. joins a second server (privileged systemd container with its own
@@ -233,8 +240,8 @@ py() { python3 -c "import json, sys; d = json.load(sys.stdin); $1"; }
 
 say "first-admin setup and a join token"
 api POST /setup "{\"token\":\"$TOKEN\",\"email\":\"owner@example.com\",\"password\":\"correct horse battery staple 1\",\"display_name\":\"Owner\",\"org_name\":\"Test\"}" >/dev/null
-api GET /mesh | py "print('mesh settings:', d); sys.exit(0 if d['listen_port'] == $WG_PORT and not d['control_endpoint_public'] else 1)" \
-  || fail "the API reports the wrong port or a public control endpoint"
+api GET /mesh | py "print('mesh settings:', d); sys.exit(0 if d['listen_port'] == $WG_PORT and not d['control_endpoint_public'] and d['control_route'] == 'mesh' else 1)" \
+  || fail "the API reports the wrong port or a public control endpoint (or no recorded mesh route)"
 
 say "the control-plane server cannot be removed"
 CP=$(api GET /servers | py "s = [x for x in d if x['is_control_plane']][0]; print(s['id'], s['name'])")
@@ -248,6 +255,51 @@ cat "$WORK/remove-cp.json"; echo
 [ "$code" = 409 ] || fail "removing the control-plane server answered $code"
 grep -q '"reason":"control_plane_server"' "$WORK/remove-cp.json" || fail "no control_plane_server reason"
 on "kubeify-agent status | grep state" | grep -qi connected || fail "the control-plane agent lost its connection"
+
+say "F2: the mesh goes down after the install: kubeify status degrades"
+on "systemctl stop kubeify-agent.service && ip link del kubeify0 && ip link add kubeify0 type dummy && ip -brief link show kubeify0"
+set +e
+on "kubeify status" >"$WORK/status-down.out" 2>&1
+code=$?
+set -e
+sed -n '1,14p' "$WORK/status-down.out"
+[ "$code" = 2 ] || fail "kubeify status exited $code with the mesh down (want 2, degraded)"
+grep -q "this host's mesh is NOT up" "$WORK/status-down.out" || fail "kubeify status does not say the mesh is down"
+on "kubeify status --json" | py "m = d['mesh']; print('mesh check', m); sys.exit(0 if not d['healthy'] and not m['up'] and m['error'] else 1)" \
+  || fail "kubeify status --json does not report the live mesh check as down"
+
+say "F1: re-run install with the mesh down: the public route is kept, nothing claims the mesh"
+on "env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-down.out" || fail "the re-run failed"
+grep -q "is running" "$WORK/install-down.out" || fail "the re-run did not report success"
+grep -q "agents now reach the control plane over the mesh" "$WORK/install-down.out" && fail "the re-run claims the mesh although it is down"
+grep -q "SECURITY: until this host's mesh is up" "$WORK/install-down.out" || fail "the re-run did not warn about the public control route"
+grep -q "control route: mesh only" "$WORK/install-down.out" && fail "the re-run wrote a mesh-only route"
+on "cat /etc/kubeify/traefik/dynamic/agents.yml" >"$WORK/agents-down.yml"
+grep -A1 'kubeify-agent-control:' "$WORK/agents-down.yml" | grep -q 'entryPoints: \[websecure, bootstrap\]' || fail "the control route is not public after the re-run"
+on "docker port kubeify-traefik" | tee "$WORK/ports-down.txt"
+grep -q 8445 "$WORK/ports-down.txt" && fail "the mesh entrypoint is still published"
+on "cat /etc/kubeify/install.json" | py "print('state mesh_address', d.get('mesh_address'), 'mesh_joined', d.get('mesh_joined')); sys.exit(0 if d.get('mesh_address') is None and d.get('mesh_joined') else 1)" \
+  || fail "the install state still claims the mesh (or forgot it was joined)"
+cert_issuer control.kubeify.internal | grep -q "kubeify-server" || fail "the public control route is not served on 443"
+echo "control.kubeify.internal is public again: $(cert_issuer control.kubeify.internal)"
+api GET /mesh | py "print('control_route', d['control_route'], 'public', d['control_endpoint_public']); sys.exit(0 if d['control_route'] == 'public' and d['control_endpoint_public'] else 1)" \
+  || fail "the API does not report the public control route"
+set +e
+on "kubeify status" >"$WORK/status-public.out" 2>&1
+code=$?
+set -e
+[ "$code" = 2 ] || fail "kubeify status exited $code with the public route (want 2)"
+grep -q "WARNING control endpoint public (mesh not up" "$WORK/status-public.out" || fail "kubeify status does not warn about the public route"
+on "kubeify-agent status | grep state" | grep -qi connected || fail "the control-plane agent is not connected over the public route"
+
+say "the mesh is repaired: a third run moves the control route back to the mesh"
+on "systemctl stop kubeify-agent.service && ip link del kubeify0 && systemctl start kubeify-agent.service"
+on "env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-up.out" || fail "the repair run failed"
+grep -q "agents now reach the control plane over the mesh" "$WORK/install-up.out" || fail "the repair run did not move the route back to the mesh"
+on "kubeify status" | grep -q "Agent control: mesh only (10.213.128.1:8445)" || fail "kubeify status does not report the mesh-only route after the repair"
+api GET /mesh | py "sys.exit(0 if d['control_route'] == 'mesh' and not d['control_endpoint_public'] else 1)" || fail "the API does not report the mesh route after the repair"
+on "kubeify-agent status | grep endpoint" | grep -q "10.213.128.1:8445" || fail "the control-plane agent is not back on the mesh endpoint"
+CP_FW_BEFORE=$(fw_applied_at)
 
 api POST /join-tokens '{"server_name":"node-2"}' >"$WORK/join.json"
 NODE_TOKEN=$(py "print(d['secret'])" <"$WORK/join.json")

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use kubeify_core::deploy::build::{BuilderCandidate, GitUrl, pick_builder};
 use kubeify_core::deploy::compose::{self, ComposeStack, InterpolationVar, ParseContext};
-use kubeify_core::deploy::spec::{COMPOSE_FILE_NAMES, Repository, ResourceSpec, Source};
+use kubeify_core::deploy::spec::{COMPOSE_FILE_NAMES, ResourceSpec, Source};
 use kubeify_core::deploy::{DeploymentState, Stage, StageState, Trigger, naming};
 use kubeify_core::validate::ImageRef;
 use kubeify_core::{Error as CoreError, ServerId};
@@ -294,7 +294,11 @@ pub async fn run(
         );
     }
     let mut prepared = Prepared {
-        commit: None,
+        // A commit pinned at request time (GitHub push / pull request).
+        commit: d.config["commit"]
+            .as_str()
+            .filter(|c| kubeify_core::deploy::build::is_commit_sha(c))
+            .map(str::to_owned),
         stack: None,
         compose_path: None,
     };
@@ -314,12 +318,13 @@ pub async fn run(
                     Some(p) => vec![p.clone()],
                     None => COMPOSE_FILE_NAMES.iter().map(|s| (*s).to_owned()).collect(),
                 };
+                let pinned = prepared.commit.clone();
                 let r = match resolve(
                     state,
                     resource,
                     builder,
                     url,
-                    git_ref,
+                    pinned.as_deref().unwrap_or(git_ref),
                     read.clone(),
                     Some(format!("deploy:{}:resolve", d.id)),
                 )
@@ -694,7 +699,7 @@ pub async fn run(
             "volumes": stack.volumes,
         });
         // Pulled services are pinned on the app server before any rollout.
-        pin_compose_images(state, hub, d, &mut config, stages, ctx).await?
+        pin_compose_images(state, hub, resource, d, &mut config, stages, ctx).await?
     } else {
         match pinned_by_component.get("") {
             Some(p) => Ok(p.clone()),
@@ -740,6 +745,7 @@ pub async fn run(
 async fn pin_compose_images(
     state: &AppState,
     hub: &AgentHub,
+    resource: &Resource,
     d: &Deployment,
     config: &mut Value,
     stages: &mut Value,
@@ -756,6 +762,19 @@ async fn pin_compose_images(
             continue;
         };
         let name = svc["name"].as_str().unwrap_or_default().to_owned();
+        // An internal registry address (also in a repository's compose
+        // file, which the API never saw) is refused before any pull.
+        match crate::api::resources::check_image_host(state, "image", &image).await {
+            Ok(()) => {}
+            Err(CoreError::InvalidInput(f)) => {
+                let msg = f.first().map_or("", |f| f.message.as_str());
+                return Ok(Err((
+                    "host_not_allowed".to_owned(),
+                    format!("service {name}: {msg}"),
+                )));
+            }
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        }
         match registry::check_pull_scope(state, d.org_id, d.resource_id, &image, "image").await {
             Ok(()) => {}
             Err(e @ CoreError::InvalidInput(_)) => {
@@ -769,9 +788,25 @@ async fn pin_compose_images(
         if ImageRef::parse(&image).is_ok_and(|r| r.is_pinned()) {
             continue;
         }
+        // The managed or the org's registry, else the resource's own
+        // credentials when they are for this image's registry.
+        let auth = match own_auth_for(state, resource, &image).await {
+            Ok(own) => pull_auth(state, resource, &image, own).await,
+            Err(e) => Err(e),
+        };
+        let auth = match auth {
+            Ok(a) => a,
+            Err(e @ CoreError::InvalidInput(_)) => {
+                return Ok(Err((
+                    "registry_repository_not_owned".to_owned(),
+                    format!("service {name}: {}", super::registry_refusal(&e)),
+                )));
+            }
+            Err(e) => return Err(JobError::retryable(e.to_string())),
+        };
         let cmd = AgentCommand::DockerPullImage(Box::new(pb::DockerPullImage {
             image: image.clone(),
-            auth: None,
+            auth,
         }));
         let rec = hub
             .dispatch(
@@ -798,6 +833,50 @@ async fn pin_compose_images(
         .and_then(|s| s["image"].as_str())
         .map(str::to_owned)
         .ok_or_else(|| ("compose_invalid".to_owned(), "no services".to_owned())))
+}
+
+/// A registry host as Docker compares it (`index.docker.io` and
+/// `registry-1.docker.io` are Docker Hub).
+fn registry_host(host: &str) -> String {
+    let h = host.trim().trim_end_matches('/').to_ascii_lowercase();
+    match h.as_str() {
+        "index.docker.io" | "registry-1.docker.io" => "docker.io".to_owned(),
+        _ => h,
+    }
+}
+
+/// The resource's own registry credentials when they are for `image`'s
+/// registry (a compose stack's other images never receive them).
+pub async fn own_auth_for(
+    state: &AppState,
+    resource: &Resource,
+    image: &str,
+) -> Result<Option<pb::RegistryAuth>, CoreError> {
+    let Some(ct) = &resource.registry_auth else {
+        return Ok(None);
+    };
+    let Ok(r) = ImageRef::parse(image) else {
+        return Ok(None);
+    };
+    let plain = state
+        .keyring
+        .decrypt(
+            &snapshot::registry_context(resource.org_id, resource.id),
+            ct,
+        )
+        .await
+        .map_err(CoreError::from)?;
+    let auth: snapshot::RegistryAuth =
+        serde_json::from_slice(plain.expose()).map_err(CoreError::internal)?;
+    if registry_host(&auth.server) != registry_host(r.registry()) {
+        return Ok(None);
+    }
+    Ok(Some(pb::RegistryAuth {
+        server: auth.server.clone(),
+        username: auth.username.clone(),
+        password: auth.password.clone(),
+        ..Default::default()
+    }))
 }
 
 /// Pull credentials for an image of a deployment: the managed registry
@@ -861,6 +940,12 @@ pub async fn sync_compose_ports(
     let mut tx = state.pool.begin().await?;
     db::lock_server_ports(&mut tx, server).await?;
     let current = bdb::component_ports(&mut *tx, resource.id).await?;
+    // Ports the stack held (the edge listens on them for it) are its own,
+    // not "in use on the host".
+    let own: BTreeSet<(String, u16)> = current
+        .iter()
+        .filter_map(|c| Some((c.protocol.clone(), u16::try_from(c.host_port).ok()?)))
+        .collect();
     for c in &current {
         let keep = wanted.iter().any(|(n, p, cp, h)| {
             *n == c.component
@@ -889,6 +974,13 @@ pub async fn sync_compose_ports(
         .iter()
         .filter_map(|a| Some((a.protocol.clone(), u16::try_from(a.host_port).ok()?)))
         .collect();
+    // What is in use on the host itself (as for single-container
+    // resources).
+    let in_use: BTreeSet<(String, u16)> = super::placement::host_ports_in_use(&mut tx, server)
+        .await?
+        .into_iter()
+        .filter(|p| !own.contains(p))
+        .collect();
     for (name, proto, cp, host) in wanted {
         if current.iter().any(|c| {
             c.component == name && c.protocol == proto && c.container_port == i32::from(cp)
@@ -900,17 +992,23 @@ pub async fn sync_compose_ports(
             .filter(|(p, _)| *p == proto)
             .map(|(_, x)| *x)
             .collect();
+        let host_proto: BTreeSet<u16> = in_use
+            .iter()
+            .filter(|(p, _)| *p == proto)
+            .map(|(_, x)| *x)
+            .collect();
         let port = match host {
-            Some(h) => core_ports::check_explicit(h, &same).map(|()| h),
-            None => core_ports::pick(
+            Some(h) => core_ports::check_explicit_on_host(h, &same, &host_proto).map(|()| h),
+            None => core_ports::pick_on_host(
                 u16::try_from(start).unwrap_or(core_ports::DEFAULT_RANGE.0),
                 u16::try_from(end).unwrap_or(core_ports::DEFAULT_RANGE.1),
                 &same,
+                &host_proto,
             ),
         };
         let port = match port {
             Ok(p) => p,
-            Err(PortAllocError::Taken(p)) => {
+            Err(PortAllocError::Taken(p) | PortAllocError::InUseOnHost(p)) => {
                 return Ok(Err(format!(
                     "host port {p}/{proto} ({name}) is already in use on this server"
                 )));
@@ -1095,7 +1193,21 @@ pub async fn rollout_compose(
                 done.is_empty(),
             ));
         };
-        let auth = match pull_auth(state, resource, &image, None).await {
+        // Allowed sources (deploy controls): pulled service images.
+        if svc["built"].as_bool() != Some(true)
+            && let Some(msg) =
+                super::controls::sources::image_refusal(state, resource, &image).await?
+        {
+            return Ok(End::failed(
+                "source_not_allowed",
+                format!("service {name}: {msg}"),
+                done.is_empty(),
+            ));
+        }
+        let own = own_auth_for(state, resource, &image)
+            .await
+            .map_err(|e| JobError::permanent(format!("registry credentials: {e}")))?;
+        let auth = match pull_auth(state, resource, &image, own).await {
             Ok(a) => a,
             Err(e @ CoreError::InvalidInput(_)) => {
                 return Ok(End::failed(
@@ -1224,16 +1336,8 @@ pub fn repository_of(spec: &ResourceSpec) -> Option<(String, String)> {
         .map(|(u, r)| (u.to_owned(), r.to_owned()))
 }
 
-/// Whether the source is a GitHub App repository (reserved).
+/// Whether the source is a GitHub App repository.
 #[must_use]
 pub fn is_github(spec: &ResourceSpec) -> bool {
-    matches!(
-        &spec.source,
-        Some(Source::Dockerfile(
-            kubeify_core::deploy::spec::DockerfileSource {
-                repository: Repository::Github(_),
-                ..
-            }
-        ))
-    )
+    spec.source.as_ref().and_then(Source::github).is_some()
 }

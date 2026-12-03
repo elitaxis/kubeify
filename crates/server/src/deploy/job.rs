@@ -167,8 +167,15 @@ async fn finish(
         _ => {}
     }
     close_stages(stages);
+    // The outcome and its audit event (`deployment.succeeded` /
+    // `deployment.failed`, by Kubeify) commit together.
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
     let finished = db::finish_deployment(
-        &state.pool,
+        &mut *tx,
         d.id,
         &DeploymentOutcome {
             state: end.state,
@@ -180,6 +187,15 @@ async fn finish(
         },
     )
     .await?;
+    if finished {
+        let slug = db::get_resource(&mut *tx, d.resource_id)
+            .await?
+            .map_or_else(|| d.resource_id.to_string(), |r| r.slug);
+        if let Some(entry) = outcome_audit(d, &slug, &end) {
+            crate::audit::record_system(&mut tx, entry).await?;
+        }
+    }
+    tx.commit().await.map_err(kubeify_db::DbError::from)?;
     if !finished {
         return Ok(());
     }
@@ -202,6 +218,31 @@ async fn finish(
         retire_images(state, d).await;
     }
     Ok(())
+}
+
+/// The audit event of a finished deployment (succeeded or failed; a
+/// cancellation is audited when it is requested). Metadata carries no
+/// secrets: the number, trigger, error code and message (already scrubbed
+/// of secret values) and whether the previous release kept serving.
+fn outcome_audit(d: &Deployment, slug: &str, end: &End) -> Option<crate::audit::AuditEntry> {
+    let action = match end.state {
+        DeploymentState::Succeeded => "deployment.succeeded",
+        DeploymentState::Failed => "deployment.failed",
+        _ => return None,
+    };
+    let target = crate::audit::AuditTarget::org(d.org_id, "resource", d.resource_id, slug)
+        .in_project(d.project_id)
+        .in_environment(d.environment_id);
+    Some(
+        crate::audit::AuditEntry::new(action, target).metadata(json!({
+            "deployment_id": d.id,
+            "number": d.number,
+            "trigger": d.trigger,
+            "error_code": end.code,
+            "error_message": end.message,
+            "kept_previous": end.kept_previous,
+        })),
+    )
 }
 
 /// Removes images of releases outside the resource's rollback window

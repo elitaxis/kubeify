@@ -217,6 +217,17 @@ impl ApiError {
         self
     }
 
+    /// The stable `reason` extension (e.g. the deploy controls' `frozen`,
+    /// `source_not_allowed`, `policy_violation`, `quota_exceeded`), if set.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        self.0
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("reason"))
+            .and_then(serde_json::Value::as_str)
+    }
+
     /// HTTP status.
     #[must_use]
     pub fn status(&self) -> StatusCode {

@@ -160,6 +160,10 @@ pub async fn secrets(
     org: OrgId,
     resource: ResourceId,
 ) -> Result<Secrets, CoreError> {
+    // GitHub App repositories: a short-lived installation token.
+    if let Some(s) = crate::github::source::clone_credentials(state, org, resource).await? {
+        return Ok(s);
+    }
     let Some(c) = db::git_credentials(&state.pool, resource).await? else {
         return Ok(Secrets::default());
     };

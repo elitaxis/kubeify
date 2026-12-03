@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT environment_id AS \"environment_id: EnvironmentId\", org_id AS \"org_id: OrgId\",\n                  required_approvals, approver_role_id, request_ttl_seconds, supersede_pending,\n                  restrict_repositories, repositories, allow_fork_pull_requests, restrict_images,\n                  images, updated_at\n           FROM environment_controls WHERE environment_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "required_approvals",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "required_approvals"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "approver_role_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "approver_role_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "request_ttl_seconds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "request_ttl_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "supersede_pending",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "supersede_pending"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "restrict_repositories",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "restrict_repositories"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "repositories",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "repositories"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "allow_fork_pull_requests",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "allow_fork_pull_requests"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "restrict_images",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "restrict_images"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "images",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "images"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "environment_controls",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0c37b386ab87e4cb59558b73e954a6ffa4bcc7aaff9b0ab5fab1dabb0fd5f157"
+}

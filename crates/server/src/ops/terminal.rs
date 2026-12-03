@@ -48,9 +48,10 @@ pub fn recording_context(org: Option<OrgId>, session: Uuid) -> SecretContext {
 }
 
 /// Control messages from the browser (text frames). Keystrokes go as
-/// binary frames.
+/// binary frames. OpenAPI: `TerminalClientMessage`.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[schema(as = TerminalClientMessage)]
 pub enum ClientMessage {
     /// The terminal was resized.
     Resize {
@@ -69,8 +70,10 @@ pub enum ClientMessage {
 }
 
 /// Events to the browser (text frames). Output goes as binary frames.
+/// OpenAPI: `TerminalServerMessage`.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[schema(as = TerminalServerMessage)]
 pub enum ServerMessage {
     /// The session is open.
     Opened {

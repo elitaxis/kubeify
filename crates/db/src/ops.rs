@@ -637,6 +637,18 @@ pub async fn get_terminal_session<'e>(
     .await?)
 }
 
+/// Serializes session opens of one user until the transaction ends (the
+/// per-user limit is checked and the session inserted under it).
+pub async fn lock_user_sessions(conn: &mut PgConnection, user: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('kubeify.terminal_sessions:' || $1::TEXT, 0))",
+        user.to_string(),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Open (or pending) sessions of a user, excluding stale ones.
 pub async fn open_sessions_of<'e>(e: impl PgExecutor<'e>, user: Uuid) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar!(

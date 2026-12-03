@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT block_privileged, block_host_network, block_host_path_mounts,\n                  block_docker_socket_mounts, block_root_user, require_pinned_digest\n           FROM project_runtime_policies WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "block_privileged",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "block_privileged"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "block_host_network",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "block_host_network"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "block_host_path_mounts",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "block_host_path_mounts"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "block_docker_socket_mounts",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "block_docker_socket_mounts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "block_root_user",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "block_root_user"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "require_pinned_digest",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "project_runtime_policies",
+            "name": "require_pinned_digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "53f9917b692ef2210fdee48ecd8d7e36aa02378800e7bbdfaf0e2e7989ae51ae"
+}

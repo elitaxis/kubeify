@@ -1,0 +1,124 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT installation_ref, repository_id, full_name, private, default_branch, clone_url,\n                  html_url, archived, updated_at\n           FROM github_repositories WHERE installation_ref = $1 ORDER BY lower(full_name)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "installation_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "full_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "full_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "private",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "private"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "default_branch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "default_branch"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "clone_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "clone_url"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "html_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "html_url"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "archived",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "archived"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_repositories",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1cd6e6214622966f0b7e1a4f23f9629bde960817cbb21d0a4aeb571a22a2b293"
+}

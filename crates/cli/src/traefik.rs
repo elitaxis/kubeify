@@ -136,12 +136,25 @@ http:
       service: kubeify-web
       middlewares: [kubeify-headers]
       tls: {{}}
+    # GitHub webhooks on 443 (Phase 4): only this path, rate limited. The
+    # server verifies each delivery's HMAC signature.
+    kubeify-github-webhooks:
+      entryPoints: [websecure]
+      rule: \"Method(`POST`) && PathPrefix(`/api/v1/github/webhooks/`)\"
+      priority: 100
+      service: kubeify-server
+      middlewares: [kubeify-webhook-limit]
+      tls: {{}}
   middlewares:
     kubeify-headers:
       headers:
         frameDeny: true
         contentTypeNosniff: true
         referrerPolicy: same-origin
+    kubeify-webhook-limit:
+      rateLimit:
+        average: 20
+        burst: 100
   services:
     kubeify-server:
       loadBalancer:
@@ -289,6 +302,12 @@ mod tests {
             web: "http://web:3000".into(),
         });
         assert!(y.contains("PathPrefix(`/api`)"));
+        // On 443 only the GitHub webhook path is routed over HTTP.
+        let hook = y.split("kubeify-github-webhooks:").nth(1).unwrap();
+        assert!(hook.contains("entryPoints: [websecure]"));
+        assert!(hook.contains("PathPrefix(`/api/v1/github/webhooks/`)"));
+        assert!(hook.contains("middlewares: [kubeify-webhook-limit]"));
+        assert_eq!(y.matches("[websecure]").count(), 1);
         assert!(y.contains("url: \"http://server:8080\""));
         assert!(y.contains("url: \"http://web:3000\""));
         assert!(y.contains("certFile: /etc/traefik/certs/bootstrap.crt"));

@@ -1,0 +1,220 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", installation_ref, repository, sha, context,\n                  resource_id AS \"resource_id: ResourceId\",\n                  deployment_id AS \"deployment_id: DeploymentId\", desired_state,\n                  desired_description, target_url, reported_state, reported_description,\n                  reported_at, attempts, next_attempt_at, last_error\n           FROM github_commit_statuses\n           WHERE (reported_state IS DISTINCT FROM desired_state\n                  OR reported_description IS DISTINCT FROM desired_description)\n             AND next_attempt_at <= now() AND attempts < 10\n           ORDER BY next_attempt_at LIMIT $1\n           FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "installation_ref",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "installation_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "sha"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "context",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "context"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "deployment_id: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "desired_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "desired_state"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "desired_description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "desired_description"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "target_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "target_url"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "reported_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "reported_state"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "reported_description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "reported_description"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "reported_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "reported_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "next_attempt_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "next_attempt_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_commit_statuses",
+            "name": "last_error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "dba9ba541754bd6699d701bce5f53d546f5d8bf619f77d7e94d854f97942e32b"
+}

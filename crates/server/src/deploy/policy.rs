@@ -1,26 +1,125 @@
 //! The runtime policy in force for a workload (spec §4 "Runtime
 //! policies").
 //!
-//! [`effective`] is the single place the deploy pipeline asks; Phase 4
-//! replaces its body with the org → project → environment resolution of
-//! stored toggles. Callers (the deploy API's early check and the
-//! authoritative pre-start check in the deploy job) do not change.
+//! [`effective`] is the single place every enforcement point asks (the
+//! deploy entry point, the authoritative pre-start check in the deploy
+//! job, compose services, cron runs): the org's toggles (the built-in
+//! policy when none are stored) with the project's overrides applied
+//! ([`resolve`]). [`enforce_resource`] adds the per-kind exemptions of
+//! one-click databases (curated images, see `docs/security.md`).
 
+use kubeify_core::deploy::ResourceKind;
 use kubeify_core::deploy::policy::{self, RuntimePolicy, Violation};
 use kubeify_core::deploy::spec::ResourceSpec;
 use kubeify_core::{EnvironmentId, Error as CoreError, OrgId, ProjectId};
+use kubeify_db::deploy::Resource;
+use kubeify_db::deploy_controls::{self as dc, OrgRuntimePolicy, ProjectRuntimePolicy};
 use kubeify_db::{DbError, PgPool};
 
-/// The effective policy for workloads in an environment. Today: the
-/// built-in policy (privileged, host network, host paths and runtime
-/// sockets blocked).
+/// The org policy as a [`RuntimePolicy`] (the built-in one without a row).
+#[must_use]
+pub fn org_policy(row: Option<OrgRuntimePolicy>) -> RuntimePolicy {
+    row.map_or_else(RuntimePolicy::default, |r| RuntimePolicy {
+        block_privileged: r.block_privileged,
+        block_host_network: r.block_host_network,
+        block_host_path_mounts: r.block_host_path_mounts,
+        block_docker_socket_mounts: r.block_docker_socket_mounts,
+        block_root_user: r.block_root_user,
+        require_pinned_digest: r.require_pinned_digest,
+    })
+}
+
+/// The org policy with a project's overrides applied (each `None`
+/// inherits the org's toggle).
+#[must_use]
+pub fn resolve(org: RuntimePolicy, project: Option<ProjectRuntimePolicy>) -> RuntimePolicy {
+    let Some(p) = project else {
+        return org;
+    };
+    RuntimePolicy {
+        block_privileged: p.block_privileged.unwrap_or(org.block_privileged),
+        block_host_network: p.block_host_network.unwrap_or(org.block_host_network),
+        block_host_path_mounts: p
+            .block_host_path_mounts
+            .unwrap_or(org.block_host_path_mounts),
+        block_docker_socket_mounts: p
+            .block_docker_socket_mounts
+            .unwrap_or(org.block_docker_socket_mounts),
+        block_root_user: p.block_root_user.unwrap_or(org.block_root_user),
+        require_pinned_digest: p.require_pinned_digest.unwrap_or(org.require_pinned_digest),
+    }
+}
+
+/// The rules a project override loosens relative to the org (an override
+/// turning a block off that the org turns on). Loosening needs
+/// `settings:manage` at the org.
+#[must_use]
+pub fn loosened(org: RuntimePolicy, project: ProjectRuntimePolicy) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let pairs = [
+        (
+            "block_privileged",
+            org.block_privileged,
+            project.block_privileged,
+        ),
+        (
+            "block_host_network",
+            org.block_host_network,
+            project.block_host_network,
+        ),
+        (
+            "block_host_path_mounts",
+            org.block_host_path_mounts,
+            project.block_host_path_mounts,
+        ),
+        (
+            "block_docker_socket_mounts",
+            org.block_docker_socket_mounts,
+            project.block_docker_socket_mounts,
+        ),
+        (
+            "block_root_user",
+            org.block_root_user,
+            project.block_root_user,
+        ),
+        (
+            "require_pinned_digest",
+            org.require_pinned_digest,
+            project.require_pinned_digest,
+        ),
+    ];
+    for (rule, org_on, over) in pairs {
+        if org_on && over == Some(false) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// The effective policy for workloads in an environment (org toggles with
+/// the project's overrides; environments have no policy of their own).
 pub async fn effective(
-    _pool: &PgPool,
-    _org: OrgId,
-    _project: ProjectId,
+    pool: &PgPool,
+    org: OrgId,
+    project: ProjectId,
     _environment: EnvironmentId,
 ) -> Result<RuntimePolicy, DbError> {
-    Ok(RuntimePolicy::default())
+    let o = dc::org_runtime_policy(pool, org).await?;
+    let p = dc::project_runtime_policy(pool, project).await?;
+    Ok(resolve(org_policy(o), p))
+}
+
+/// The policy for a resource kind: one-click databases run curated images
+/// whose entrypoints start as root and drop privileges, referenced by tag
+/// from Kubeify's catalogue, so `block_root_user` and
+/// `require_pinned_digest` do not apply to them (the other rules do).
+#[must_use]
+pub fn for_kind(mut p: RuntimePolicy, kind: Option<ResourceKind>) -> RuntimePolicy {
+    if kind == Some(ResourceKind::Database) {
+        p.block_root_user = false;
+        p.require_pinned_digest = false;
+    }
+    p
 }
 
 /// Checks `spec` against the environment's policy; the error names the
@@ -33,7 +132,27 @@ pub async fn enforce(
     spec: &ResourceSpec,
 ) -> Result<(), CoreError> {
     let p = effective(pool, org, project, environment).await?;
-    let violations = policy::check(&p, spec);
+    check(&p, spec)
+}
+
+/// [`enforce`] for a resource, with its kind's exemptions.
+pub async fn enforce_resource(
+    pool: &PgPool,
+    resource: &Resource,
+    spec: &ResourceSpec,
+) -> Result<(), CoreError> {
+    let p = effective(
+        pool,
+        resource.org_id,
+        resource.project_id,
+        resource.environment_id,
+    )
+    .await?;
+    check(&for_kind(p, resource.kind().ok()), spec)
+}
+
+fn check(p: &RuntimePolicy, spec: &ResourceSpec) -> Result<(), CoreError> {
+    let violations = policy::check(p, spec);
     match violations.first() {
         None => Ok(()),
         Some(first) => Err(CoreError::PolicyViolation {
@@ -50,4 +169,116 @@ pub fn summarize(v: &[Violation]) -> String {
         .map(|x| format!("{} ({}: {})", x.message, x.rule, x.field))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_OFF: ProjectRuntimePolicy = ProjectRuntimePolicy {
+        block_privileged: Some(false),
+        block_host_network: Some(false),
+        block_host_path_mounts: Some(false),
+        block_docker_socket_mounts: Some(false),
+        block_root_user: Some(false),
+        require_pinned_digest: Some(false),
+    };
+
+    #[test]
+    fn org_defaults_to_builtin() {
+        assert_eq!(org_policy(None), RuntimePolicy::default());
+        let row = OrgRuntimePolicy {
+            block_privileged: false,
+            block_host_network: true,
+            block_host_path_mounts: true,
+            block_docker_socket_mounts: true,
+            block_root_user: true,
+            require_pinned_digest: true,
+        };
+        let p = org_policy(Some(row));
+        assert!(!p.block_privileged && p.block_root_user && p.require_pinned_digest);
+    }
+
+    #[test]
+    fn project_overrides_resolve_per_rule() {
+        let org = RuntimePolicy::default();
+        // Table: (override, expected effective value of each rule).
+        let cases: [(ProjectRuntimePolicy, RuntimePolicy); 3] = [
+            (ProjectRuntimePolicy::default(), org),
+            (
+                ProjectRuntimePolicy {
+                    block_root_user: Some(true),
+                    require_pinned_digest: Some(true),
+                    ..ProjectRuntimePolicy::default()
+                },
+                RuntimePolicy {
+                    block_root_user: true,
+                    require_pinned_digest: true,
+                    ..org
+                },
+            ),
+            (
+                ALL_OFF,
+                RuntimePolicy {
+                    block_privileged: false,
+                    block_host_network: false,
+                    block_host_path_mounts: false,
+                    block_docker_socket_mounts: false,
+                    block_root_user: false,
+                    require_pinned_digest: false,
+                },
+            ),
+        ];
+        for (over, want) in cases {
+            assert_eq!(resolve(org, Some(over)), want, "{over:?}");
+        }
+        assert_eq!(resolve(org, None), org);
+    }
+
+    #[test]
+    fn loosening_is_detected_only_against_org_blocks() {
+        let org = RuntimePolicy::default();
+        assert_eq!(
+            loosened(org, ALL_OFF),
+            vec![
+                "block_privileged",
+                "block_host_network",
+                "block_host_path_mounts",
+                "block_docker_socket_mounts"
+            ]
+        );
+        // Turning on rules the org leaves off is stricter, never loosening.
+        let stricter = ProjectRuntimePolicy {
+            block_root_user: Some(true),
+            require_pinned_digest: Some(true),
+            block_privileged: Some(true),
+            ..ProjectRuntimePolicy::default()
+        };
+        assert!(loosened(org, stricter).is_empty());
+        // Explicitly off where the org is off: not loosening either.
+        assert!(
+            loosened(
+                org,
+                ProjectRuntimePolicy {
+                    block_root_user: Some(false),
+                    ..ProjectRuntimePolicy::default()
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn databases_are_exempt_from_root_and_digest_rules_only() {
+        let strict = RuntimePolicy {
+            block_root_user: true,
+            require_pinned_digest: true,
+            ..RuntimePolicy::default()
+        };
+        let db = for_kind(strict, Some(ResourceKind::Database));
+        assert!(!db.block_root_user && !db.require_pinned_digest);
+        assert!(db.block_privileged && db.block_host_network);
+        assert_eq!(for_kind(strict, Some(ResourceKind::App)), strict);
+        assert_eq!(for_kind(strict, None), strict);
+    }
 }

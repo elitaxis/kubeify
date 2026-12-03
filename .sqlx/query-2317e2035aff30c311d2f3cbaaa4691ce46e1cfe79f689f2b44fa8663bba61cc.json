@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO environment_controls (environment_id, org_id, required_approvals,\n               approver_role_id, request_ttl_seconds, supersede_pending, restrict_repositories,\n               repositories, allow_fork_pull_requests, restrict_images, images, updated_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())\n           ON CONFLICT (environment_id) DO UPDATE SET\n               required_approvals = EXCLUDED.required_approvals,\n               approver_role_id = EXCLUDED.approver_role_id,\n               request_ttl_seconds = EXCLUDED.request_ttl_seconds,\n               supersede_pending = EXCLUDED.supersede_pending,\n               restrict_repositories = EXCLUDED.restrict_repositories,\n               repositories = EXCLUDED.repositories,\n               allow_fork_pull_requests = EXCLUDED.allow_fork_pull_requests,\n               restrict_images = EXCLUDED.restrict_images,\n               images = EXCLUDED.images,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Uuid",
+        "Int4",
+        "Bool",
+        "Bool",
+        "Jsonb",
+        "Bool",
+        "Bool",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2317e2035aff30c311d2f3cbaaa4691ce46e1cfe79f689f2b44fa8663bba61cc"
+}

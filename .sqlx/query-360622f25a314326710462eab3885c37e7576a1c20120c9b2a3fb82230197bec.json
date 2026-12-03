@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_apps WHERE state = 'pending' AND manifest_expires_at < now() - interval '1 day'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "360622f25a314326710462eab3885c37e7576a1c20120c9b2a3fb82230197bec"
+}

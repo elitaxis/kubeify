@@ -245,7 +245,8 @@ pub struct VariableWriteResult {
     /// The variable(s) written.
     pub items: Vec<VariableView>,
     /// Problems resolution reports now (e.g. references to variables that
-    /// do not exist yet); a deploy fails until they are fixed.
+    /// do not exist yet; a deploy fails until they are fixed), and secret
+    /// values too short (under 4 bytes) to be masked in logs.
     pub warnings: Vec<String>,
 }
 
@@ -271,6 +272,16 @@ pub struct CreateVariableRequest {
 
 const fn yes() -> bool {
     true
+}
+
+/// The warning for a secret value too short to be masked in logs.
+fn short_secret_warning(name: &str, secret: bool, value: &str) -> Option<String> {
+    use kubeify_core::deploy::build::MIN_SCRUB_LEN;
+    (secret && !value.is_empty() && value.len() < MIN_SCRUB_LEN).then(|| {
+        format!(
+            "{name}: secret values shorter than {MIN_SCRUB_LEN} bytes are too short to be masked in logs"
+        )
+    })
 }
 
 fn check_value(fields: &mut Fields, field: &str, value: &str) {
@@ -348,6 +359,87 @@ async fn check_group_references(
                 "reference_group_forbidden",
                 format!("you cannot read the shared group '{slug}'"),
             );
+        }
+    }
+    fields.finish()
+}
+
+/// Refuses `${{ RESOURCE.NAME }}` references (in the `pending`
+/// definitions, reported on `fields` in the same order) to another
+/// resource whose variables the caller cannot read, or whose referenced
+/// value is secret when the caller lacks `env:read_secret` there
+/// (`reference_resource_forbidden`, 422). Deploys check again, with the
+/// author's and the initiator's access at that time.
+async fn check_resource_references(
+    state: &AppState,
+    caller: &Caller,
+    o: &Owner,
+    pending: &[(VariableId, Option<vars::VarDef>, String)],
+    fields_of: &[String],
+) -> Result<(), ApiError> {
+    let mut wanted: Vec<(&str, String, String, String)> = Vec::new();
+    for (i, (_, def, _)) in pending.iter().enumerate() {
+        let Some(def) = def else { continue };
+        let field = fields_of.get(i).map_or("value", String::as_str);
+        for r in vars::references(&def.value).unwrap_or_default() {
+            if let vars::Reference::Resource { resource, name } = &r {
+                wanted.push((field, resource.clone(), name.clone(), r.to_string()));
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let own_slug = match o.owner {
+        VarOwner::Resource(r) => db::get_resource(&state.pool, r).await?.map(|r| r.slug),
+        _ => None,
+    };
+    let mut fields = Fields::default();
+    let mut reported = BTreeSet::new();
+    for env_id in &o.environments {
+        let Some(env) = tenancy::get_environment(&state.pool, *env_id).await? else {
+            continue;
+        };
+        let Some(project) = tenancy::get_project(&state.pool, env.project_id).await? else {
+            continue;
+        };
+        let loaded = snapshot::load_scope(state, &project, &env).await?;
+        let mut scope = loaded.scope;
+        apply_pending(&mut scope, state, o, &env, pending).await?;
+        for (field, slug, name, label) in &wanted {
+            if own_slug.as_deref() == Some(slug.as_str()) {
+                continue;
+            }
+            let Some(target) = loaded.resources.iter().find(|r| r.slug == *slug) else {
+                continue; // unknown: a warning from check_resolution
+            };
+            let t = resource_target(target);
+            let what = if kubeify_core::authz::authorize(&caller.actor, Permission::EnvRead, &t)
+                .is_err()
+            {
+                Some("variables")
+            } else {
+                let (resolved, _) = vars::resolve_partial(&scope, slug);
+                let secret = resolved
+                    .iter()
+                    .find(|v| v.name == *name)
+                    .is_some_and(|v| v.secret && v.source != vars::VarSource::Builtin);
+                (secret
+                    && kubeify_core::authz::authorize(&caller.actor, Permission::EnvReadSecret, &t)
+                        .is_err())
+                .then_some("secrets")
+            };
+            let builtin = vars::builtins("", "", slug).iter().any(|b| b.name == *name);
+            if let Some(what) = what
+                && !builtin
+                && reported.insert(((*field).to_owned(), label.clone()))
+            {
+                fields.push(
+                    field,
+                    "reference_resource_forbidden",
+                    format!("{label}: you cannot read the {what} of resource '{slug}'"),
+                );
+            }
         }
     }
     fields.finish()
@@ -500,9 +592,12 @@ async fn create_impl(
         build: req.build,
         runtime: req.runtime,
         revision: Uuid::now_v7(),
+        author: caller.user_id().map(|u| u.as_uuid()),
     };
-    let warnings =
-        check_resolution(state, &o, &[(id, Some(def), name.as_str().to_owned())]).await?;
+    let pending = [(id, Some(def), name.as_str().to_owned())];
+    check_resource_references(state, caller, &o, &pending, &["value".to_owned()]).await?;
+    let mut warnings = check_resolution(state, &o, &pending).await?;
+    warnings.extend(short_secret_warning(name.as_str(), req.secret, &req.value));
     let sealed;
     let value = if req.secret {
         sealed = state
@@ -642,12 +737,28 @@ async fn import_impl(
                 build: req.build,
                 runtime: req.runtime,
                 revision: Uuid::now_v7(),
+                author: caller.user_id().map(|u| u.as_uuid()),
             }),
             name.clone(),
         ));
         plan.push((id, current.cloned(), name.clone(), value.clone(), secret));
     }
-    let warnings = check_resolution(state, &o, &pending).await?;
+    let pending_fields: Vec<String> = pending
+        .iter()
+        .map(|(_, _, n)| {
+            pairs
+                .iter()
+                .position(|(k, _)| k == n)
+                .map_or_else(|| "dotenv".to_owned(), |i| format!("dotenv/{i}"))
+        })
+        .collect();
+    check_resource_references(state, caller, &o, &pending, &pending_fields).await?;
+    let mut warnings = check_resolution(state, &o, &pending).await?;
+    for (_, def, _) in &pending {
+        if let Some(d) = def {
+            warnings.extend(short_secret_warning(&d.name, d.secret, &d.value));
+        }
+    }
     let mut m = Mutation::begin(&state.pool, caller).await?;
     let mut written = Vec::new();
     let mut entries = Vec::new();
@@ -1130,23 +1241,24 @@ pub async fn update_variable(
     };
     let build = req.build.unwrap_or(v.build);
     let runtime = req.runtime.unwrap_or(v.runtime);
-    let warnings = check_resolution(
-        &state,
-        &o,
-        &[(
-            v.id,
-            Some(vars::VarDef {
-                name: name.as_str().to_owned(),
-                value: value.as_str().to_owned(),
-                secret,
-                build,
-                runtime,
-                revision: Uuid::now_v7(),
-            }),
-            v.name.clone(),
-        )],
-    )
-    .await?;
+    // The writer becomes the definition's author (whose access deploys
+    // resolve its references with), so check even when only flags change.
+    let pending = [(
+        v.id,
+        Some(vars::VarDef {
+            name: name.as_str().to_owned(),
+            value: value.as_str().to_owned(),
+            secret,
+            build,
+            runtime,
+            revision: Uuid::now_v7(),
+            author: caller.user_id().map(|u| u.as_uuid()),
+        }),
+        v.name.clone(),
+    )];
+    check_resource_references(&state, &caller, &o, &pending, &["value".to_owned()]).await?;
+    let mut warnings = check_resolution(&state, &o, &pending).await?;
+    warnings.extend(short_secret_warning(name.as_str(), secret, &value));
     let sealed;
     let stored = if secret {
         sealed = state
@@ -1345,7 +1457,8 @@ pub async fn resolved_variables(
     let env = tenancy::get_environment(&state.pool, r.environment_id)
         .await?
         .ok_or_else(|| not_found("environment", r.environment_id))?;
-    let loaded = snapshot::load_scope(&state, &project, &env).await?;
+    let mut loaded = snapshot::load_scope(&state, &project, &env).await?;
+    snapshot::apply_ref_policy(&state, &mut loaded, Some(&caller.actor)).await?;
     let (list, errs) = vars::resolve_partial(&loaded.scope, &r.slug);
     Ok(Json(ResolvedVariables {
         items: list

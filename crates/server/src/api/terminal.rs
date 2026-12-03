@@ -71,6 +71,25 @@ async fn limit_sessions(state: &AppState, caller: &Caller) -> Result<(), ApiErro
     Ok(())
 }
 
+/// The authoritative limit check, in the transaction that inserts the
+/// session: concurrent opens of one user are serialized, so they cannot
+/// all pass the count.
+async fn limit_sessions_locked(
+    conn: &mut sqlx::PgConnection,
+    caller: &Caller,
+) -> Result<(), ApiError> {
+    let Some(user) = caller.user_id() else {
+        return Ok(());
+    };
+    db::lock_user_sessions(&mut *conn, user.as_uuid()).await?;
+    if db::open_sessions_of(&mut *conn, user.as_uuid()).await? >= MAX_SESSIONS_PER_USER {
+        return Err(ApiError::from(CoreError::RateLimited {
+            retry_after_secs: Some(30),
+        }));
+    }
+    Ok(())
+}
+
 async fn first_running(
     state: &AppState,
     server: ServerId,
@@ -193,6 +212,7 @@ pub async fn open_terminal(
     let settings = db::settings(&state.pool).await?;
     let id = Uuid::now_v7();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    limit_sessions_locked(m.conn(), &caller).await?;
     db::insert_terminal_session(
         m.conn(),
         &db::NewTerminalSession {
@@ -349,6 +369,7 @@ pub async fn create_host_shell_ticket(
     let expires_at = OffsetDateTime::now_utc() + TICKET_TTL;
     let session_id = Uuid::now_v7();
     let mut m = Mutation::begin(&state.pool, caller).await?;
+    limit_sessions_locked(m.conn(), caller).await?;
     db::insert_terminal_session(
         m.conn(),
         &db::NewTerminalSession {

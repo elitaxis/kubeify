@@ -74,7 +74,7 @@ pub async fn pick(
 pub async fn host_ports_in_use(
     conn: &mut PgConnection,
     server: ServerId,
-) -> Result<BTreeSet<(String, u16)>, ApiError> {
+) -> Result<BTreeSet<(String, u16)>, kubeify_db::DbError> {
     let mut out = BTreeSet::new();
     if let Some(s) = servers_db::get_server(&mut *conn, server).await?
         && let Some(facts) = s.facts

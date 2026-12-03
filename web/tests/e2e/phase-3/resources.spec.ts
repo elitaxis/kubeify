@@ -108,6 +108,40 @@ test("deploying shows the dry run first, then the deploy's honest state without 
   await review(page, "resource-deployments", phaseThreeShots)
 })
 
+test("rollback is offered only for releases whose images are still kept", async ({ page }) => {
+  // Three releases with keep_images = 1: #1 ran a managed-registry image (removed), #2 a pulled one (pullable again), #3 is current.
+  const registry = "10.210.0.1:8447"
+  const previous = sql(`SELECT coalesce(address, '') FROM managed_registry`)
+  sql(`UPDATE managed_registry SET address = '${registry}'`)
+  try {
+    const owner = await Api.as(ownerStatePath, baseURL)
+    const detail = await owner.get<{ environments: { id: string; slug: string }[] }>(`/projects/${projectId}`)
+    const production = detail.environments.find((env) => env.slug === "production")!.id
+    const keeper = await owner.send<{ id: string }>("POST", `/environments/${production}/resources`, {
+      kind: "app",
+      name: "keeper",
+      placement: { server_id: serverId },
+      spec: { source: { type: "image", image: "mirror.gcr.io/library/nginx:1.27" }, keep_images: 1 },
+    })
+    const digests = [`${registry}/x/keeper@sha256:${"a".repeat(64)}`, `mirror.gcr.io/library/nginx@sha256:${"b".repeat(64)}`, `${registry}/x/keeper@sha256:${"c".repeat(64)}`]
+    for (const digest of digests) {
+      const d = await owner.send<{ id: string }>("POST", `/resources/${keeper.id}/deploy`, {}, 202)
+      sql(`UPDATE deployments SET state = 'succeeded', image_digest = '${digest}', finished_at = now() WHERE id = '${d.id}'`)
+      sql(`UPDATE resources SET current_deployment_id = '${d.id}' WHERE id = '${keeper.id}'`)
+    }
+    await owner.dispose()
+
+    await signedIn(page, `/resources/${keeper.id}/deployments`)
+    const table = page.getByRole("table", { name: "Deployments of keeper" })
+    await expect(table.getByRole("link", { name: "#3" })).toBeVisible()
+    await expect(table.getByRole("button", { name: "Actions for deploy #2" })).toBeVisible()
+    await expect(table.getByRole("button", { name: "Actions for deploy #1" })).toHaveCount(0)
+    await expect(table.getByRole("button", { name: "Actions for deploy #3" })).toHaveCount(0)
+  } finally {
+    sql(previous ? `UPDATE managed_registry SET address = '${previous}'` : `UPDATE managed_registry SET address = NULL`)
+  }
+})
+
 test("variables: add, mask a secret and reveal it, edit with a preview, import .env, delete", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/environment`)
   const variables = page.getByRole("table", { name: "Variables of web", exact: true })

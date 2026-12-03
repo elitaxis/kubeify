@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE freeze_windows SET name = $2, reason = $3, enabled = $4, schedule = $5,\n               updated_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "363bbd0d2f7fbe52401f61d97322191c8a9a037e5b350b118bc5aa5cff1fc0cf"
+}

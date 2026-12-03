@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_commit_statuses SET attempts = attempts + 1, last_error = left($2, 500),\n                  next_attempt_at = now() + make_interval(secs => least(3600, 5 * power(2, attempts)))\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aa9f28bbf6a04dd3b37f3f09945dc928b5c5b5153da4b35428b5aa1c09481743"
+}

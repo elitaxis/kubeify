@@ -74,7 +74,7 @@ fn bounded(fields: &mut Fields, name: &str, s: Option<&String>, max: usize) -> O
     Some(s.to_owned())
 }
 
-fn encode_cursor(c: AuditCursor) -> String {
+pub(crate) fn encode_cursor(c: AuditCursor) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
         "{}:{}",
         c.occurred_at.unix_timestamp_nanos(),
@@ -82,7 +82,7 @@ fn encode_cursor(c: AuditCursor) -> String {
     ))
 }
 
-fn decode_cursor(s: &str) -> Option<AuditCursor> {
+pub(crate) fn decode_cursor(s: &str) -> Option<AuditCursor> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(s.trim())
         .ok()?;

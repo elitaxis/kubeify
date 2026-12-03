@@ -85,7 +85,8 @@ export class Api {
 
   private async headers(): Promise<Record<string, string>> {
     const csrf = csrfFrom(await this.context.storageState())
-    return csrf ? { "X-CSRF-Token": csrf, Origin: new URL(process.env.E2E_BASE_URL ?? "http://localhost:3100").origin } : { Origin: "http://localhost:3100" }
+    const origin = new URL(process.env.E2E_BASE_URL ?? "http://localhost:3100").origin
+    return csrf ? { "X-CSRF-Token": csrf, Origin: origin } : { Origin: origin }
   }
 
   async get<T>(path: string): Promise<T> {

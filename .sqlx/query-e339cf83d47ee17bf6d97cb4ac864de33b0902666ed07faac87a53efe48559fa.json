@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_previews (id, org_id, project_id, template_environment_id,\n                                        installation_ref, repository_id, repository, pull_request,\n                                        head_sha, head_ref, fork, state)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'skipped')\n           ON CONFLICT (template_environment_id, repository_id, pull_request) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e339cf83d47ee17bf6d97cb4ac864de33b0902666ed07faac87a53efe48559fa"
+}

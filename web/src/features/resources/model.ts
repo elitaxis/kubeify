@@ -153,6 +153,10 @@ export function sourceSummary(spec: ResourceSpec): string {
   const source = spec.source
   if (!source) return "No source"
   if (source.type === "image") return source.image
+  if ((source.type === "dockerfile" || source.type === "compose") && source.repository?.type === "github") {
+    const github = `github.com/${source.repository.repository}#${source.repository.ref ?? "main"}`
+    return source.type === "compose" ? `Compose · ${github}` : github
+  }
   const repo = repositoryOf(source)
   if (source.type === "compose") return repo ? `Compose · ${repo.url}` : "Compose file"
   return repo ? `${repo.url}#${repo.ref}` : "Dockerfile"
@@ -215,9 +219,15 @@ export function deploymentLogLine(line: DeploymentLogLine): LogLine {
   return { id: `d${line.seq}`, time: Date.parse(line.at), level, text: line.line }
 }
 
-// "Restart", "Stop" and "Start" are recorded as deployments too; only real releases can be rolled back to.
+// "Restart", "Stop" and "Start" are recorded as deployments too; only real releases can be rolled back to,
+// and only while their images are kept (the server reports it: outside keep_images they are removed).
 export function canRollBackTo(deployment: Deployment): boolean {
-  return deployment.state === "succeeded" && !deployment.current && ["deploy", "redeploy", "rollback"].includes(deployment.trigger)
+  return (
+    deployment.state === "succeeded" &&
+    !deployment.current &&
+    deployment.rollback_available &&
+    ["deploy", "redeploy", "rollback"].includes(deployment.trigger)
+  )
 }
 
 export function splitCommand(text: string): string[] {

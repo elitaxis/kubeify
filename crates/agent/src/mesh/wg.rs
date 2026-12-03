@@ -338,6 +338,8 @@ pub struct FakeWg {
 struct FakeState {
     /// `ensure_link` fails with this (e.g. a missing kernel module).
     fail_link: Option<String>,
+    /// `delete_link` fails with this.
+    fail_delete: Option<String>,
     link: Option<u16>,
     addresses: Vec<String>,
     device: DeviceState,
@@ -351,6 +353,13 @@ impl FakeWg {
     pub fn fail_link(&self, error: Option<&str>) {
         if let Ok(mut s) = self.state.lock() {
             s.fail_link = error.map(str::to_owned);
+        }
+    }
+
+    /// Makes `delete_link` fail with `error` (`None`: works again).
+    pub fn fail_delete(&self, error: Option<&str>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.fail_delete = error.map(str::to_owned);
         }
     }
 
@@ -464,6 +473,9 @@ impl WgBackend for FakeWg {
         })
     }
     async fn delete_link(&self, name: &str) -> Result<(), MeshError> {
+        if let Some(e) = self.with(|s| s.fail_delete.clone())? {
+            return Err(MeshError(e));
+        }
         self.with(|s| {
             s.link = None;
             s.addresses.clear();

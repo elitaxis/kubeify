@@ -501,6 +501,683 @@ async fn shared_references_respect_group_permissions() {
     c.s.shutdown().await;
 }
 
+/// `${{ RESOURCE.NAME }}` reaches another resource's variables only with
+/// the author's (or the deploy initiator's) `env:read`, and its secrets
+/// only with `env:read_secret`: refused at write time and again at deploy
+/// time once the author lost access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_references_respect_secret_permissions() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (p1, env1) = project(&owner, &org, "Refs").await;
+    // A config editor: may read and write variables, deploy, but not read
+    // secrets.
+    let role = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/roles"),
+                json!({"name": "Config Editor", "permissions": [
+                    "org:read", "project:read", "resource:read", "env:read", "env:write",
+                    "deploy:create"]}),
+            )
+            .await,
+        201,
+    );
+    let editor_user = common::user(&c.db, "editor@example.com").await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": editor_user.id, "role_id": role["id"], "project_id": p1}),
+            )
+            .await,
+        201,
+    );
+    let editor = Api::new(&c.s, Some(&editor_user));
+    let mk = |slug: &str| {
+        image_app(
+            slug,
+            &c.server_id,
+            "mirror.gcr.io/library/nginx:1.29-alpine",
+        )
+    };
+    let db_res = expect(
+        &owner
+            .post(&format!("/api/v1/environments/{env1}/resources"), mk("db"))
+            .await,
+        201,
+    );
+    let db_id = db_res["id"].as_str().unwrap().to_owned();
+    let web = expect(
+        &owner
+            .post(&format!("/api/v1/environments/{env1}/resources"), mk("web"))
+            .await,
+        201,
+    );
+    let web_id = web["id"].as_str().unwrap().to_owned();
+    // A secret too short to be masked in logs is accepted with a warning.
+    let short = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{db_id}/variables"),
+                json!({"name": "PIN", "value": "123", "secret": true}),
+            )
+            .await,
+        201,
+    );
+    assert!(
+        short["warnings"]
+            .to_string()
+            .contains("too short to be masked"),
+        "{short}"
+    );
+    for (name, value, secret) in [("PASSWORD", "db-root-secret", true), ("USER", "app", false)] {
+        expect(
+            &owner
+                .post(
+                    &format!("/api/v1/resources/{db_id}/variables"),
+                    json!({"name": name, "value": value, "secret": secret}),
+                )
+                .await,
+            201,
+        );
+    }
+
+    // Write time: create, import (resource and environment) and update.
+    let refused = expect(
+        &editor
+            .post(
+                &format!("/api/v1/resources/{web_id}/variables"),
+                json!({"name": "LEAK", "value": "pw=${{ db.PASSWORD }}"}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_resource_forbidden");
+    let refused = expect(
+        &editor
+            .post(
+                &format!("/api/v1/environments/{env1}/variables/import"),
+                json!({"dotenv": "OK=1\nLEAK=${{ db.PASSWORD }}\n"}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_resource_forbidden");
+    assert_eq!(refused["errors"][0]["field"], "dotenv/1");
+    // Non-secret values and built-ins are fine.
+    expect(
+        &editor
+            .post(
+                &format!("/api/v1/resources/{web_id}/variables"),
+                json!({"name": "DB_USER", "value": "${{ db.USER }}@${{ db.KUBEIFY_HOSTNAME }}"}),
+            )
+            .await,
+        201,
+    );
+    // The owner may wire the secret in; the editor may not take over the
+    // definition (becoming its author) even by changing a flag.
+    let owned = expect(
+        &owner
+            .post(
+                &format!("/api/v1/resources/{web_id}/variables"),
+                json!({"name": "DB_PW", "value": "${{ db.PASSWORD }}"}),
+            )
+            .await,
+        201,
+    );
+    let owned_id = owned["items"][0]["id"].as_str().unwrap().to_owned();
+    let refused = expect(
+        &editor
+            .patch(
+                &format!("/api/v1/variables/{owned_id}"),
+                json!({"build": true}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "reference_resource_forbidden");
+
+    // Deploy time: the owner's definition resolves with the owner's access,
+    // so the editor's deploy works (the value stays masked for them).
+    let resolved = expect(
+        &editor
+            .get(&format!("/api/v1/resources/{web_id}/variables/resolved"))
+            .await,
+        200,
+    );
+    assert!(
+        !resolved.to_string().contains("db-root-secret"),
+        "{resolved}"
+    );
+    expect(
+        &editor
+            .post(&format!("/api/v1/resources/{web_id}/deploy"), json!({}))
+            .await,
+        202,
+    );
+
+    // A maintainer writes a reference, then loses access: deploys started
+    // by someone who cannot read db's secrets fail.
+    let m_user = common::user(&c.db, "maint2@example.com").await;
+    let membership = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": m_user.id, "role_id": role_id(BuiltinRole::Maintainer),
+                       "project_id": p1}),
+            )
+            .await,
+        201,
+    );
+    let maint = Api::new(&c.s, Some(&m_user));
+    let worker_res = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env1}/resources"),
+                mk("worker"),
+            )
+            .await,
+        201,
+    );
+    let api_id = worker_res["id"].as_str().unwrap().to_owned();
+    expect(
+        &maint
+            .post(
+                &format!("/api/v1/resources/{api_id}/variables"),
+                json!({"name": "PW", "value": "${{ db.PASSWORD }}"}),
+            )
+            .await,
+        201,
+    );
+    let membership_id = membership["id"].as_str().unwrap().to_owned();
+    expect(
+        &owner
+            .delete(&format!("/api/v1/memberships/{membership_id}"), None)
+            .await,
+        204,
+    );
+    let refused = expect(
+        &editor
+            .post(&format!("/api/v1/resources/{api_id}/deploy"), json!({}))
+            .await,
+        422,
+    );
+    assert_eq!(
+        refused["errors"][0]["code"], "reference_resource_forbidden",
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("db-root-secret"));
+    // Someone who may read db's secrets can deploy it.
+    expect(
+        &owner
+            .post(&format!("/api/v1/resources/{api_id}/deploy"), json!({}))
+            .await,
+        202,
+    );
+    c.s.shutdown().await;
+}
+
+/// Counts audit entries with `action` (straight from the database).
+async fn audit_count(db: &TestDatabase, action: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1")
+        .bind(action)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// Ends a deployment the (never running) agent would have finished.
+async fn finish_deployments(db: &TestDatabase, resource: &str) {
+    sqlx::query(
+        "UPDATE deployments SET state = 'failed', finished_at = now()
+          WHERE resource_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+    )
+    .bind(Uuid::parse_str(resource).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// Publishing a database only sticks when its deploy starts (or waits for
+/// approval): a deploy in flight (409) or a refusal (freeze) leaves it
+/// private, with no audit entry; two concurrent deploys → one 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_exposure_needs_a_started_deploy() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Expose").await;
+    let pg = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "Main", "slug": "main", "engine": "postgres",
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    );
+    let pg_id = pg["id"].as_str().unwrap().to_owned();
+    let exposure = format!("/api/v1/databases/{pg_id}/exposure");
+    let publish = json!({"public": true, "confirm": "main"});
+    let is_public = || async {
+        expect(&owner.get(&format!("/api/v1/databases/{pg_id}")).await, 200)["public"]
+            .as_bool()
+            .unwrap()
+    };
+    // The create's deployment is still in flight (no agent runs here).
+    let refused = expect(&owner.put(&exposure, publish.clone()).await, 409);
+    assert!(
+        refused["detail"].as_str().unwrap().contains("still"),
+        "{refused}"
+    );
+    assert!(!is_public().await);
+    assert_eq!(audit_count(&c.db, "database.expose").await, 0);
+
+    // Two concurrent deploys: exactly one starts.
+    finish_deployments(&c.db, &pg_id).await;
+    let deploy = format!("/api/v1/resources/{pg_id}/deploy");
+    let (a, b) = tokio::join!(
+        owner.post(&deploy, json!({})),
+        owner.post(&deploy, json!({}))
+    );
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [202, 409], "{a:?} {b:?}");
+    finish_deployments(&c.db, &pg_id).await;
+
+    // A freeze window refuses the deploy: the change is undone.
+    let now = time::OffsetDateTime::now_utc();
+    let fmt = |t: time::OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let w = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/freeze-windows"),
+                json!({"name": "Freeze", "schedule": {"kind": "one_off",
+                       "starts_at": fmt(now - time::Duration::hours(1)),
+                       "ends_at": fmt(now + time::Duration::hours(1))}}),
+            )
+            .await,
+        201,
+    );
+    let frozen = expect(&owner.put(&exposure, publish.clone()).await, 412);
+    assert_eq!(frozen["reason"], "frozen");
+    assert!(!is_public().await, "exposure rolled back");
+    let view = expect(&owner.get(&format!("/api/v1/databases/{pg_id}")).await, 200);
+    assert!(view["connection"]["public_url"].is_null(), "{view}");
+    let ports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM port_allocations WHERE resource_id = $1")
+            .bind(Uuid::parse_str(&pg_id).unwrap())
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ports, 0, "the published port is released again");
+    assert_eq!(audit_count(&c.db, "database.expose").await, 0);
+    expect(
+        &owner
+            .delete(
+                &format!("/api/v1/freeze-windows/{}", w["id"].as_str().unwrap()),
+                None,
+            )
+            .await,
+        204,
+    );
+
+    // Protected environment: published, with a deployment request.
+    expect(
+        &owner
+            .put(
+                &format!("/api/v1/environments/{env}/protection"),
+                json!({"protected": true, "required_approvals": 1}),
+            )
+            .await,
+        200,
+    );
+    let ok = expect(&owner.put(&exposure, publish).await, 200);
+    assert!(ok["deployment_id"].is_null(), "{ok}");
+    assert!(ok["deployment_request_id"].as_str().is_some(), "{ok}");
+    assert!(is_public().await);
+    assert_eq!(audit_count(&c.db, "database.expose").await, 1);
+    c.s.shutdown().await;
+}
+
+/// A compose stack's published ports skip ports the server's agent
+/// reports as listening on the host (like single-container resources).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_ports_skip_host_listeners() {
+    let c = setup().await;
+    let api = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&api, &c.org.to_string(), "Ports").await;
+    let stack = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": "stack", "slug": "stack", "kind": "app",
+                   "placement": {"server_id": c.server_id},
+                   "spec": {"source": {"type": "compose", "inline":
+                       "services:\n  web:\n    image: mirror.gcr.io/library/nginx:1.29-alpine\n"}}}),
+        )
+        .await,
+        201,
+    );
+    let server = Uuid::parse_str(&c.server_id).unwrap();
+    let (start, _): (i32, i32) =
+        sqlx::query_as("SELECT port_range_start, port_range_end FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    // Something outside Kubeify listens on the first two ports of the range.
+    sqlx::query(
+        "UPDATE servers SET facts = jsonb_set(coalesce(facts, '{}'::jsonb), '{listening_ports}', $2)
+          WHERE id = $1",
+    )
+    .bind(server)
+    .bind(json!([{"port": start, "protocol": "tcp"}, {"port": start + 1, "protocol": "tcp"}]))
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let state = c.s.state();
+    let resource = kubeify_db::deploy::get_resource(
+        &state.pool,
+        ResourceId::from_uuid(Uuid::parse_str(stack["id"].as_str().unwrap()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let services = |host: Value| {
+        vec![json!({"name": "web", "spec": {"ports": [
+            {"container_port": 80, "publish": {"host_port": host}}]}})]
+    };
+    let server_id = kubeify_core::ServerId::from_uuid(server);
+    // Explicitly asking for a listening port is refused.
+    let refused = kubeify_server::deploy::build::sync_compose_ports(
+        state,
+        &resource,
+        server_id,
+        &services(json!(start)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|m| m.contains("already in use")),
+        "{refused:?}"
+    );
+    // An automatic one skips them.
+    kubeify_server::deploy::build::sync_compose_ports(
+        state,
+        &resource,
+        server_id,
+        &services(Value::Null),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ports = kubeify_db::builds::component_ports(&state.pool, resource.id)
+        .await
+        .unwrap();
+    assert_eq!(ports.len(), 1, "{ports:?}");
+    assert_eq!(ports[0].host_port, start + 2, "{ports:?}");
+    // Its own port is not "in use" when the stack deploys again.
+    sqlx::query(
+        "UPDATE servers SET facts = jsonb_set(facts, '{listening_ports}', $2) WHERE id = $1",
+    )
+    .bind(server)
+    .bind(json!([{"port": start + 2, "protocol": "tcp"}]))
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    kubeify_server::deploy::build::sync_compose_ports(
+        state,
+        &resource,
+        server_id,
+        &services(Value::Null),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    c.s.shutdown().await;
+}
+
+/// Every service image of an inline compose file goes through the same
+/// registry host check as an image source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_images_on_internal_registries_are_refused() {
+    let c = setup().await;
+    let api = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&api, &c.org.to_string(), "Compose hosts").await;
+    // The mesh overlay is one of Kubeify's private networks.
+    let n = sqlx::query("UPDATE mesh_settings SET overlay_cidr = '10.0.0.0/24'")
+        .execute(&c.db.pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    if n == 0 {
+        sqlx::query("INSERT INTO mesh_settings (overlay_cidr) VALUES ('10.0.0.0/24')")
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+    }
+    let compose = |slug: &str, image: &str| {
+        json!({"name": slug, "slug": slug, "kind": "app", "placement": {"server_id": c.server_id},
+               "spec": {"source": {"type": "compose", "inline": format!(
+                   "services:\n  ok:\n    image: mirror.gcr.io/library/nginx:1.29-alpine\n  bad:\n    image: {image}\n")}}})
+    };
+    for (slug, image) in [
+        ("meta", "169.254.169.254/x"),
+        ("mesh", "10.0.0.5:5000/x"),
+        ("loop", "127.0.0.1:5000/x:1"),
+    ] {
+        let r = expect(
+            &api.post(
+                &format!("/api/v1/environments/{env}/resources"),
+                compose(slug, image),
+            )
+            .await,
+            422,
+        );
+        assert_eq!(r["errors"][0]["code"], "host_not_allowed", "{image}: {r}");
+        assert_eq!(
+            r["errors"][0]["field"], "spec/source/inline/services/bad/image",
+            "{r}"
+        );
+    }
+    // An ordinary LAN registry outside Kubeify's networks is fine.
+    let lan = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            compose("lan", "192.168.1.20:5000/x:1"),
+        )
+        .await,
+        201,
+    );
+    // The dry run lists the stack's services (nothing deployed yet).
+    let preview = expect(
+        &api.get(&format!(
+            "/api/v1/resources/{}/deploy/preview",
+            lan["id"].as_str().unwrap()
+        ))
+        .await,
+        200,
+    );
+    let services = preview["diff"]["compose"].as_array().unwrap();
+    assert_eq!(services.len(), 2, "{preview}");
+    let bad = services.iter().find(|s| s["name"] == "bad").unwrap();
+    assert_eq!(bad["change"], "added");
+    assert_eq!(bad["fields"]["image"], "192.168.1.20:5000/x:1");
+    c.s.shutdown().await;
+}
+
+/// The per-user terminal session limit holds under concurrent opens (the
+/// count and the insert are serialized per user).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_session_limit_is_atomic() {
+    use argon2::PasswordHasher as _;
+    let c = setup().await;
+    const PW: &str = "correct horse battery staple";
+    let salt = argon2::password_hash::SaltString::encode_b64(b"kubeify-test-salt").unwrap();
+    let hash = argon2::Argon2::default()
+        .hash_password(PW.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    kubeify_db::auth::set_password_hash(&c.db.pool, c.owner.id, &hash)
+        .await
+        .unwrap();
+    // Separate sign-ins (a browser session's own requests are serialized).
+    let mut browsers = Vec::new();
+    for _ in 0..6 {
+        let b = common::auth::Browser::new(c.s.local_addr());
+        b.post(
+            "/api/v1/auth/login",
+            json!({"email": "owner@example.com", "password": PW}),
+        )
+        .await
+        .expect(200);
+        browsers.push(b);
+    }
+    // Widen the window between the count and the commit: every insert
+    // waits a little (test database only).
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$;
+         CREATE TRIGGER slow_insert BEFORE INSERT ON terminal_sessions
+           FOR EACH ROW EXECUTE FUNCTION slow_insert();",
+    )
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let tickets = format!("/api/v1/servers/{}/host-shell/tickets", c.server_id);
+    let replies = futures::future::join_all(
+        browsers
+            .iter()
+            .chain(browsers.iter())
+            .map(|b| b.post(&tickets, json!({}))),
+    )
+    .await;
+    let mut codes: Vec<u16> = replies.iter().map(|r| r.status.as_u16()).collect();
+    codes.sort_unstable();
+    let created = codes.iter().filter(|c| **c == 201).count();
+    assert_eq!(
+        created,
+        usize::try_from(kubeify_server::ops::terminal::MAX_SESSIONS_PER_USER).unwrap(),
+        "{codes:?}"
+    );
+    assert!(codes.iter().all(|c| *c == 201 || *c == 429), "{codes:?}");
+    c.s.shutdown().await;
+}
+
+/// Rollback is offered (and accepted) only for releases whose images are
+/// still kept: outside `keep_images`, a release built into the managed
+/// registry is retired; one pulled from elsewhere can be pulled again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_to_a_retired_image_is_refused() {
+    let c = setup().await;
+    sqlx::query("UPDATE managed_registry SET address = $1")
+        .bind(REGISTRY)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let api = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&api, &c.org.to_string(), "Retention").await;
+    let mut body = image_app(
+        "keep",
+        &c.server_id,
+        "mirror.gcr.io/library/nginx:1.29-alpine",
+    );
+    body["spec"]["keep_images"] = json!(1);
+    let r = expect(
+        &api.post(&format!("/api/v1/environments/{env}/resources"), body)
+            .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    let managed = |n: u8| {
+        format!(
+            "{REGISTRY}/{}@sha256:{}",
+            repo(&c.org.to_string(), &rid),
+            format!("{n:x}").repeat(64)
+        )
+    };
+    let external = "mirror.gcr.io/library/nginx@sha256:".to_owned() + &"e".repeat(64);
+    // Three releases: #1 managed, #2 external, #3 managed (current).
+    let mut ids = Vec::new();
+    for digest in [managed(1), external.clone(), managed(3)] {
+        let d = expect(
+            &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+                .await,
+            202,
+        );
+        let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+        sqlx::query(
+            "UPDATE deployments SET state = 'succeeded', image_digest = $2, finished_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&digest)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(&rid).unwrap())
+            .bind(id)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id.to_string());
+    }
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{rid}/deployments"))
+            .await,
+        200,
+    );
+    let avail = |id: &str| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap()["rollback_available"]
+            .clone()
+    };
+    assert_eq!(avail(&ids[0]), json!(false), "retired: {list}");
+    assert_eq!(avail(&ids[1]), json!(true), "pullable again: {list}");
+    assert_eq!(avail(&ids[2]), json!(false), "current");
+    let one = expect(
+        &api.get(&format!("/api/v1/deployments/{}", ids[0])).await,
+        200,
+    );
+    assert_eq!(one["deployment"]["rollback_available"], false);
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/rollback"),
+            json!({"deployment_id": ids[0]}),
+        )
+        .await,
+        409,
+    );
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rollback window"),
+        "{refused}"
+    );
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/rollback"),
+            json!({"deployment_id": ids[1]}),
+        )
+        .await,
+        202,
+    );
+    c.s.shutdown().await;
+}
+
 /// Purging a resource past its recovery window deletes the row, queues
 /// its volume teardown and records the audit entry in one transaction: a
 /// failure in between leaves the resource for the next run.

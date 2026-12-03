@@ -160,7 +160,7 @@ pub async fn container_statuses_of(
 
 /// The edge route keys of a resource: its own and its compose services'
 /// (`<resource>_<service>`).
-fn route_keys(rt: &Runtime, resource: &str) -> Vec<String> {
+pub(crate) fn route_keys(rt: &Runtime, resource: &str) -> Vec<String> {
     let prefix = format!("{resource}_");
     let mut keys: Vec<String> = edge::all_routes(&rt.edge_dir())
         .into_keys()

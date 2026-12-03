@@ -159,6 +159,12 @@ permissions! {
     BackupRestore = "backup:restore", Resource, "Restore backups, including over live data.";
     /// Backup schedules and retention.
     BackupManage = "backup:manage", Resource, "Manage backup schedules and retention, and delete backups.";
+
+    // Deploy controls (Phase 4)
+    /// Deploy during a freeze window.
+    DeployOverrideFreeze = "deploy:override_freeze", Environment, "Deploy during a freeze window (a reason is required; recorded in the audit log).";
+    /// Roll back a protected environment without approval.
+    DeployEmergencyRollback = "deploy:emergency_rollback", Environment, "Roll back without waiting for approval and despite freeze windows (a reason is required; recorded in the audit log).";
 }
 
 impl Permission {

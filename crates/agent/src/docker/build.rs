@@ -979,13 +979,16 @@ git ls-remote "$1" "$2" "refs/heads/$2" "refs/tags/$2" "refs/tags/$2^{}"
 "#;
 
 /// The git environment: SSH with the deploy key and pinned host keys, or
-/// HTTPS with a credential helper reading the token from the tmpfs.
+/// HTTPS with a credential helper reading the token from the tmpfs. HTTP
+/// redirects are never followed: the host was checked, the address a
+/// redirect names was not.
 fn git_env(url: &GitUrl, has_key: bool, has_token: bool) -> Vec<String> {
     let mut env = vec![
         "GIT_TERMINAL_PROMPT=0".to_owned(),
         "GIT_ASKPASS=/bin/false".to_owned(),
         "HOME=/run/kubeify".to_owned(),
     ];
+    let mut config: Vec<(&str, String)> = vec![("http.followRedirects", "false".to_owned())];
     if url.transport == GitTransport::Ssh {
         let key = if has_key {
             format!("-i {SECRETS_DIR}/key -o IdentitiesOnly=yes ")
@@ -996,11 +999,17 @@ fn git_env(url: &GitUrl, has_key: bool, has_token: bool) -> Vec<String> {
             "GIT_SSH_COMMAND=ssh {key}-o UserKnownHostsFile={SECRETS_DIR}/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15"
         ));
     } else if has_token {
-        env.push("GIT_CONFIG_COUNT=1".to_owned());
-        env.push("GIT_CONFIG_KEY_0=credential.helper".to_owned());
-        env.push(format!(
-            "GIT_CONFIG_VALUE_0=!f() {{ echo \"username=$(cat {SECRETS_DIR}/https_user)\"; echo \"password=$(cat {SECRETS_DIR}/https_token)\"; }}; f"
+        config.push((
+            "credential.helper",
+            format!(
+                "!f() {{ echo \"username=$(cat {SECRETS_DIR}/https_user)\"; echo \"password=$(cat {SECRETS_DIR}/https_token)\"; }}; f"
+            ),
         ));
+    }
+    env.push(format!("GIT_CONFIG_COUNT={}", config.len()));
+    for (i, (k, v)) in config.into_iter().enumerate() {
+        env.push(format!("GIT_CONFIG_KEY_{i}={k}"));
+        env.push(format!("GIT_CONFIG_VALUE_{i}={v}"));
     }
     env
 }
@@ -2226,5 +2235,80 @@ mod tests {
             env.iter().all(|e| !e.contains("BEGIN")),
             "no key material in the environment"
         );
+        let env = git_env(
+            &GitUrl::parse("https://h.example/a/b").unwrap(),
+            false,
+            true,
+        );
+        assert!(env.contains(&"GIT_CONFIG_COUNT=2".to_owned()), "{env:?}");
+        assert!(env.contains(&"GIT_CONFIG_KEY_0=http.followRedirects".to_owned()));
+        assert!(env.contains(&"GIT_CONFIG_VALUE_0=false".to_owned()));
+        assert!(env.contains(&"GIT_CONFIG_KEY_1=credential.helper".to_owned()));
+    }
+
+    /// A Git server that redirects elsewhere: Git with Kubeify's
+    /// environment never contacts the redirect target.
+    #[test]
+    fn git_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        // The redirect target answers (a regression fails, never hangs).
+        std::thread::spawn(move || {
+            for c in target.incoming() {
+                let Ok(mut c) = c else { continue };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = redirect.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in redirect.incoming().take(4) {
+                let Ok(mut c) = c else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = c.read(&mut buf);
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/x.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/x.git");
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["ls-remote", &url]).env_clear();
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        for e in git_env(
+            &GitUrl::parse("https://h.example/x.git").unwrap(),
+            false,
+            false,
+        ) {
+            if let Some((k, v)) = e.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env("HOME", home.path());
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{out:?}");
     }
 }

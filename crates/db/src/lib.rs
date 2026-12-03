@@ -10,12 +10,15 @@
 //!   invites and instance settings.
 //! - [`auth`]: authentication: sessions, passwords, second factors,
 //!   sign-in providers, API tokens, throttling.
-//! - [`audit`]: the append-only audit log.
+//! - [`audit`]: the append-only audit log; [`activity`]: the project
+//!   activity feed read from it, release summaries, the control route.
 //! - [`keys`]: wrapped data encryption keys; [`mail`]: mail provider row.
 //! - [`servers`]: the internal CA's certificates, servers, join tokens,
 //!   control-plane instances, agent commands, health history and events.
 //! - [`deploy`]: resources, file mounts, variables and shared groups,
 //!   deployments and their logs, host port allocations.
+//! - [`deploy_controls`]: environment approval settings and allowed sources,
+//!   freeze windows, runtime policies, quotas, deployment requests.
 //! - [`builds`]: Git credentials, pinned SSH host keys, build results,
 //!   compose port allocations, the managed registry, org registry settings.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
@@ -23,11 +26,14 @@
 //! All queries are compile-time checked (`sqlx::query!`). Offline query data
 //! lives in the workspace `.sqlx/` directory; see `docs/migrations.md`.
 
+pub mod activity;
 pub mod audit;
 pub mod auth;
 pub mod builds;
 pub mod deploy;
+pub mod deploy_controls;
 pub mod error;
+pub mod github;
 pub mod keys;
 pub mod leader;
 pub mod lock;

@@ -424,7 +424,7 @@ pub struct CreateEnvironmentRequest {
     /// Slug; derived from the name when omitted.
     #[serde(default)]
     pub slug: Option<String>,
-    /// Protected (deploys need approval from Phase 4). Requires
+    /// Protected (deploys and rollbacks need approval). Requires
     /// `settings:manage`.
     #[serde(default)]
     pub protected: bool,

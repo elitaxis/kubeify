@@ -2533,6 +2533,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",

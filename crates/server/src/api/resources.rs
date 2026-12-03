@@ -212,6 +212,10 @@ pub struct ResourceView {
     pub desired_state: String,
     /// Current release.
     pub current_deployment_id: Option<Uuid>,
+    /// The current release (number, commit, when it was deployed) and the
+    /// latest deployment of any kind (`null` before the first deploy), so
+    /// lists need no extra calls.
+    pub release: Option<ReleaseSummaryView>,
     /// Last reported status.
     pub status: Option<ResourceStatusView>,
     /// When the status was reported.
@@ -229,6 +233,86 @@ pub struct ResourceView {
     /// Purged after.
     #[serde(with = "time::serde::rfc3339::option")]
     pub purge_after: Option<OffsetDateTime>,
+}
+
+/// The current release of a resource.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CurrentReleaseView {
+    /// Deployment ID of the release.
+    pub deployment_id: Uuid,
+    /// Its number (per resource).
+    pub number: i32,
+    /// Commit (Git sources).
+    pub commit: Option<String>,
+    /// Image (pinned digest when resolved, else as configured).
+    pub image: Option<String>,
+    /// When it finished deploying.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub deployed_at: Option<OffsetDateTime>,
+}
+
+/// The latest deployment of a resource (any trigger).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LatestDeploymentView {
+    /// Deployment ID.
+    pub deployment_id: Uuid,
+    /// Its number.
+    pub number: i32,
+    /// What started it.
+    pub trigger: String,
+    /// `queued`, `building`, `pushing`, `deploying`, `succeeded`, `failed`,
+    /// `cancelled`.
+    pub state: String,
+    /// Requested.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    /// Finished.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// Release summary of a resource.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ReleaseSummaryView {
+    /// The release serving now (`null`: none succeeded yet).
+    pub current: Option<CurrentReleaseView>,
+    /// The latest deployment (in progress, failed or the current one).
+    pub latest: Option<LatestDeploymentView>,
+}
+
+impl From<kubeify_db::activity::ReleaseSummary> for ReleaseSummaryView {
+    fn from(s: kubeify_db::activity::ReleaseSummary) -> Self {
+        Self {
+            current: match (s.current_id, s.current_number) {
+                (Some(id), Some(number)) => Some(CurrentReleaseView {
+                    deployment_id: id.as_uuid(),
+                    number,
+                    commit: s.current_commit,
+                    image: s.current_image,
+                    deployed_at: s.deployed_at,
+                }),
+                _ => None,
+            },
+            latest: match (
+                s.latest_id,
+                s.latest_number,
+                s.latest_trigger,
+                s.latest_state,
+            ) {
+                (Some(id), Some(number), Some(trigger), Some(state)) => {
+                    Some(LatestDeploymentView {
+                        deployment_id: id.as_uuid(),
+                        number,
+                        trigger,
+                        state,
+                        created_at: s.latest_created_at,
+                        finished_at: s.latest_finished_at,
+                    })
+                }
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Audit snapshot (no file contents, no credentials).
@@ -276,6 +360,10 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
         .collect();
     let kind = r.kind()?;
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).map_err(internal)?;
+    let release = kubeify_db::activity::release_summaries(&state.pool, &[r.id])
+        .await?
+        .remove(&r.id)
+        .map(ReleaseSummaryView::from);
     Ok(ResourceView {
         id: r.id.as_uuid(),
         org_id: r.org_id.as_uuid(),
@@ -296,6 +384,7 @@ pub async fn view(state: &AppState, r: Resource) -> Result<ResourceView, ApiErro
         files,
         desired_state: r.desired_state,
         current_deployment_id: r.current_deployment_id.map(|d| d.as_uuid()),
+        release,
         status: r.status.and_then(|s| serde_json::from_value(s).ok()),
         status_at: r.status_at,
         created_at: r.created_at,
@@ -557,20 +646,7 @@ pub(crate) async fn check_registry_images(
     if let Some(image) = spec.image() {
         crate::deploy::registry::check_pull_scope(state, org, resource, image, "spec/source/image")
             .await?;
-        // A registry given as an internal IP literal (the managed one is
-        // checked above and allowed).
-        let managed = kubeify_db::builds::managed_registry(&state.pool)
-            .await?
-            .address;
-        if let Ok(r) = ImageRef::parse(image)
-            && managed.as_deref() != Some(r.registry())
-        {
-            let (host, port) = match r.registry().rsplit_once(':') {
-                Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
-                _ => (r.registry().to_owned(), 443),
-            };
-            crate::deploy::git::check_host_literal(state, "spec/source/image", &host, port).await?;
-        }
+        check_image_host(state, "spec/source/image", image).await?;
     }
     {
         use kubeify_core::deploy::spec::{Repository, Source};
@@ -609,10 +685,42 @@ pub(crate) async fn check_registry_images(
                     &format!("spec/source/inline/services/{name}/image"),
                 )
                 .await?;
+                check_image_host(
+                    state,
+                    &format!("spec/source/inline/services/{name}/image"),
+                    image,
+                )
+                .await?;
             }
         }
     }
     Ok(())
+}
+
+/// Refuses an image whose registry is an IP literal Kubeify never pulls
+/// from (loopback, link-local/metadata, its private networks unless
+/// allowlisted: `host_not_allowed`, 422). The managed registry is allowed;
+/// unparsable references (compose interpolation) are checked once
+/// resolved, when the deploy pins them.
+pub(crate) async fn check_image_host(
+    state: &AppState,
+    field: &str,
+    image: &str,
+) -> Result<(), CoreError> {
+    let Ok(r) = ImageRef::parse(image) else {
+        return Ok(());
+    };
+    let managed = kubeify_db::builds::managed_registry(&state.pool)
+        .await?
+        .address;
+    if managed.as_deref() == Some(r.registry()) {
+        return Ok(());
+    }
+    let (host, port) = match r.registry().rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().unwrap_or(443)),
+        _ => (r.registry().to_owned(), 443),
+    };
+    crate::deploy::git::check_host_literal(state, field, &host, port).await
 }
 
 async fn seal_registry(
@@ -716,10 +824,26 @@ pub async fn create_resource(
         return Err(internal(std::io::Error::other("validated input missing")));
     };
     let id = ResourceId::generate();
+    // GitHub App repositories: repository ID and clone URL from GitHub.
+    let mut spec = spec;
+    crate::github::source::prepare(&state, env.org_id, &mut spec).await?;
     check_registry_images(&state, env.org_id, id, &spec).await?;
     let spec_json = serde_json::to_value(&spec).map_err(internal)?;
     let placement_json = serde_json::to_value(&req.placement).map_err(internal)?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Deploy controls: the new resource must fit the quotas (spec §4).
+    crate::deploy::controls::quota::enforce_subject(
+        m.conn(),
+        &crate::deploy::controls::quota::Subject {
+            id,
+            project_id: env.project_id,
+            environment_id: env.id,
+            kind: Some(req.kind),
+            spec: &spec,
+            running: false,
+        },
+    )
+    .await?;
     let server = placement::pick(m.conn(), &req.placement, &spec).await?;
     let r = db::insert_resource(
         m.conn(),
@@ -849,7 +973,8 @@ pub async fn update_resource(
         "description",
         req.description.as_deref().unwrap_or(&r.description),
     );
-    let spec = match req.spec {
+    let new_spec = req.spec.is_some();
+    let mut spec = match req.spec {
         Some(s) => s,
         None => serde_json::from_value(r.spec.clone()).map_err(internal)?,
     };
@@ -867,12 +992,24 @@ pub async fn update_resource(
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(internal(std::io::Error::other("validated input missing")));
     };
+    if new_spec {
+        // GitHub App repositories: repository ID and clone URL from GitHub.
+        crate::github::source::prepare(&state, r.org_id, &mut spec).await?;
+    }
     check_registry_images(&state, r.org_id, r.id, &spec).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let locked = db::lock_resource(m.conn(), r.id)
         .await?
         .filter(|x| x.deleted_at.is_none())
         .ok_or_else(|| not_found("resource", r.id))?;
+    // Deploy controls: a running resource's new spec must fit the quotas.
+    crate::deploy::controls::quota::enforce(
+        m.conn(),
+        &locked,
+        &spec,
+        locked.current_deployment_id.is_some() && locked.desired_state == "running",
+    )
+    .await?;
     let requested_server = placement.server_id.map(ServerId::from_uuid);
     let server = match (requested_server, locked.server_id) {
         (Some(s), Some(cur)) if s == cur => Some(cur),
@@ -995,6 +1132,9 @@ pub async fn restore_resource(
     let r = load_resource(&state, &caller, ResourceId::from_uuid(resource_id), true).await?;
     caller.authorize(Permission::ResourceDelete, &resource_target(&r))?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone()) {
+        crate::deploy::controls::quota::enforce(m.conn(), &r, &spec, false).await?;
+    }
     let restored = db::restore_resource(m.conn(), r.id)
         .await
         .map_err(|e| conflict_on_unique(e, "resource", &r.slug))?

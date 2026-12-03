@@ -22,15 +22,19 @@
 //! roll-out; compose stacks roll out per service. Extension points: the
 //! agent commands in [`crate::agents::commands::AgentCommand`] (`Docker*`,
 //! reusable by operations: status, stop, remove), [`policy::effective`]
-//! (Phase 4 runtime policy toggles).
+//! (org/project runtime policy toggles). Deploy controls (freeze windows,
+//! allowed sources, quotas, approvals) live in [`controls`] and are
+//! applied by [`ops::start`], the one entry point of every trigger.
 
 pub mod build;
+pub mod controls;
 pub mod git;
 pub mod job;
 pub mod ops;
 pub mod placement;
 pub mod policy;
 pub mod registry;
+pub mod retention;
 pub mod snapshot;
 pub mod status;
 
@@ -447,6 +451,11 @@ pub async fn housekeeping(state: &AppState) -> Result<(), DbError> {
     }
     if let Err(e) = self::registry::maybe_schedule_gc(state).await {
         tracing::warn!(error = %e, "cannot schedule registry garbage collection");
+    }
+    // Deployment requests: expiry, and approved ones waiting for a freeze
+    // to end or another deployment to finish.
+    if let Err(e) = controls::housekeeping(state).await {
+        tracing::warn!(error = %e, "deployment request housekeeping failed");
     }
     job::reconcile_interrupted(state).await
 }

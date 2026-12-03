@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max_resources, max_replicas, max_cpu_millicores, max_memory_mb, max_storage_mb\n           FROM resource_quotas\n           WHERE project_id = $1 AND environment_id IS NOT DISTINCT FROM $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max_resources",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resource_quotas",
+            "name": "max_resources"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "max_replicas",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "resource_quotas",
+            "name": "max_replicas"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "max_cpu_millicores",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "resource_quotas",
+            "name": "max_cpu_millicores"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "max_memory_mb",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "resource_quotas",
+            "name": "max_memory_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_storage_mb",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "resource_quotas",
+            "name": "max_storage_mb"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "50669098f813d175628b5ae46402f27b5b687aa3c13db937939eff2743f42710"
+}

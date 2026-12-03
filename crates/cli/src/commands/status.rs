@@ -51,6 +51,79 @@ pub struct Report {
     /// Host ports the public control route is reachable on (empty when
     /// it is mesh-only).
     pub control_endpoint_public_ports: Vec<u16>,
+    /// The live mesh check of this host's agent (`None` when there is no
+    /// local agent to ask).
+    pub mesh: Option<MeshCheck>,
+}
+
+/// What this host's agent reports about its mesh right now
+/// (`kubeify-agent mesh status`), checked like `kubeify-agent
+/// self-check`: an assignment, an overlay address and no error.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MeshCheck {
+    /// The mesh is up.
+    pub up: bool,
+    /// This host's live mesh address.
+    pub address: Option<String>,
+    /// Why it is not up.
+    pub error: Option<String>,
+}
+
+impl MeshCheck {
+    /// Interprets `kubeify-agent mesh status --json` output (or the
+    /// failure to run it).
+    #[must_use]
+    pub fn from_agent(out: std::result::Result<&str, String>) -> Self {
+        let down = |e: String| Self {
+            up: false,
+            address: None,
+            error: Some(e),
+        };
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => return down(e),
+        };
+        if let Some(a) = crate::agent::live_mesh_address(out) {
+            return Self {
+                up: true,
+                address: Some(a),
+                error: None,
+            };
+        }
+        let error = serde_json::from_str::<serde_json::Value>(out.trim())
+            .ok()
+            .and_then(|v| {
+                let e = v.get("error")?.as_str()?.trim().to_owned();
+                (!e.is_empty()).then(|| match v.get("hint").and_then(|h| h.as_str()) {
+                    Some(h) => format!("{e} ({h})"),
+                    None => e,
+                })
+            })
+            .unwrap_or_else(|| {
+                if out.contains("no mesh") {
+                    "no mesh assignment yet".to_owned()
+                } else {
+                    "not up yet".to_owned()
+                }
+            });
+        down(error)
+    }
+
+    /// Asks this host's agent (when installed).
+    #[must_use]
+    pub fn probe(layout: &crate::agent::AgentLayout) -> Option<Self> {
+        if !layout.binary.exists() || !layout.is_enrolled() {
+            return None;
+        }
+        let out = crate::agent::run_agent(layout, &["mesh", "status", "--json"])
+            .map_err(|e| e.to_string());
+        Some(Self::from_agent(out.as_deref().map_err(Clone::clone)))
+    }
+
+    /// Whether the mesh is up with the address the control route uses.
+    fn matches(&self, recorded: Option<&str>) -> bool {
+        self.up && recorded.is_none_or(|r| self.address.as_deref() == Some(r))
+    }
 }
 
 /// Whether the install still serves the agent control endpoint publicly:
@@ -76,10 +149,15 @@ fn control_public_ports(s: &InstallState) -> Vec<u16> {
     v
 }
 
-/// A configured mesh that is not up on a host whose agent runs: the
-/// control endpoint is public although it should be mesh-only (degraded).
-fn mesh_down(s: &InstallState) -> bool {
-    control_public(s) && s.local_agent.is_some()
+/// A configured mesh that is not up on a host whose agent runs
+/// (degraded): the recorded state says the route is still public, or the
+/// live check finds the mesh down (or on another address) — then a
+/// mesh-only control route is unreachable.
+fn mesh_down(s: &InstallState, live: Option<&MeshCheck>) -> bool {
+    if s.local_agent.is_none() {
+        return false;
+    }
+    control_public(s) || live.is_some_and(|m| !m.matches(s.mesh_address.as_deref()))
 }
 
 fn row(component: &str, name: &str, c: Option<&ContainerInfo>) -> Row {
@@ -127,7 +205,11 @@ fn row(component: &str, name: &str, c: Option<&ContainerInfo>) -> Row {
 }
 
 /// Builds the report.
-pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Result<Report> {
+pub async fn report(
+    docker: &dyn DockerApi,
+    install: Option<InstallState>,
+    mesh: Option<MeshCheck>,
+) -> Result<Report> {
     let prefix = install
         .as_ref()
         .map_or(DEFAULT_PREFIX, |s| s.prefix.as_str())
@@ -150,7 +232,7 @@ pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Re
     let healthy = components.iter().all(|r| r.ok)
         && install
             .as_ref()
-            .is_none_or(|s| s.status == Status::Installed && !mesh_down(s));
+            .is_none_or(|s| s.status == Status::Installed && !mesh_down(s, mesh.as_ref()));
     Ok(Report {
         control_endpoint_public: install.as_ref().is_some_and(control_public),
         control_endpoint_public_ports: install
@@ -160,6 +242,7 @@ pub async fn report(docker: &dyn DockerApi, install: Option<InstallState>) -> Re
         install,
         components,
         healthy,
+        mesh,
     })
 }
 
@@ -174,7 +257,18 @@ pub async fn run(cli: &Cli, args: &StatusArgs) -> Result<ExitCode> {
         Err(e) => return Err(e),
     };
     let (engine, _) = super::connect_docker().await?;
-    let r = report(&engine, install).await?;
+    // The live mesh check needs this host's agent (and root to read its
+    // identity).
+    let mesh = if install.as_ref().is_some_and(|s| s.local_agent.is_some()) {
+        let al = crate::agent::AgentLayout::default();
+        tokio::task::spawn_blocking(move || MeshCheck::probe(&al))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let r = report(&engine, install, mesh).await?;
     if args.json {
         let json = serde_json::to_string_pretty(&r).map_err(|e| Error::Invalid(e.to_string()))?;
         ui::out(&json);
@@ -216,10 +310,20 @@ fn print_report(r: &Report, note: Option<&str>) {
                     "  Join port:   {join_port}/tcp (agent endpoints)\n"
                 ));
             }
+            let live = r.mesh.as_ref();
             match &s.mesh_address {
-                Some(a) => out.push_str(&format!(
+                Some(a) if live.is_none_or(|m| m.matches(Some(a))) => out.push_str(&format!(
                     "  Agent control: mesh only ({a}:{})\n",
                     kubeify_core::mesh::MESH_CONTROL_PORT
+                )),
+                Some(a) => out.push_str(&format!(
+                    "  Agent control: WARNING mesh-only on {a}:{}, but this host's mesh is NOT \
+                     up ({}); agents cannot reach the control plane. Run `kubeify install` to \
+                     restore the public control route until the mesh works\n",
+                    kubeify_core::mesh::MESH_CONTROL_PORT,
+                    live.map_or_else(String::new, |m| m.error.clone().unwrap_or_else(|| {
+                        format!("its address is now {}", m.address.as_deref().unwrap_or("-"))
+                    }))
                 )),
                 None => {
                     let ports: Vec<String> = control_public_ports(s)
@@ -227,8 +331,11 @@ fn print_report(r: &Report, note: Option<&str>) {
                         .map(|p| format!("{p}/tcp"))
                         .collect();
                     out.push_str(&format!(
-                        "  Agent control: WARNING control endpoint public (mesh not up) on {}; \
-                         fix the mesh and re-run `kubeify install`\n",
+                        "  Agent control: WARNING control endpoint public (mesh not up{}) on \
+                         {}; fix the mesh and re-run `kubeify install`\n",
+                        live.and_then(|m| m.error.as_deref())
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default(),
                         ports.join(" and ")
                     ));
                 }
@@ -279,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn reports_missing_and_healthy() {
         let d = FakeDocker::default();
-        let r = report(&d, None).await.unwrap();
+        let r = report(&d, None, None).await.unwrap();
         assert!(!r.healthy);
         assert!(r.components.iter().all(|c| c.state == "missing"));
 
@@ -292,7 +399,7 @@ mod tests {
         apply(&d, &s, &plan(&d, &s).await.unwrap(), opts, &|_| {})
             .await
             .unwrap();
-        let r = report(&d, None).await.unwrap();
+        let r = report(&d, None, None).await.unwrap();
         assert!(r.healthy, "{:?}", r.components);
         assert_eq!(r.components[1].version, "1.0.0");
     }
@@ -337,19 +444,53 @@ mod tests {
         apply(&d, &s, &plan(&d, &s).await.unwrap(), opts, &|_| {})
             .await
             .unwrap();
-        let r = report(&d, Some(state(r#","join_port":0"#))).await.unwrap();
+        let r = report(&d, Some(state(r#","join_port":0"#)), None)
+            .await
+            .unwrap();
         assert!(r.healthy && r.control_endpoint_public);
-        let r = report(&d, Some(state(r#","join_port":0,"local_agent":"x""#)))
+        let r = report(&d, Some(state(r#","join_port":0,"local_agent":"x""#)), None)
             .await
             .unwrap();
         assert!(!r.healthy && r.control_endpoint_public);
         assert_eq!(r.control_endpoint_public_ports, vec![8443]);
-        let r = report(
-            &d,
-            Some(state(r#","local_agent":"x","mesh_address":"10.213.128.1""#)),
-        )
-        .await
-        .unwrap();
+        let mesh_state = || state(r#","local_agent":"x","mesh_address":"10.213.128.1""#);
+        let r = report(&d, Some(mesh_state()), None).await.unwrap();
         assert!(r.healthy && !r.control_endpoint_public);
+
+        // F2: the live check overrides the recorded state.
+        let up = MeshCheck::from_agent(Ok(
+            r#"{"overlay_address":"10.213.128.1/17","error":"","hint":null}"#,
+        ));
+        assert!(up.up);
+        let r = report(&d, Some(mesh_state()), Some(up)).await.unwrap();
+        assert!(r.healthy);
+        let down = MeshCheck::from_agent(Ok(
+            r#"{"overlay_address":"10.213.128.1/17","error":"Cannot find device \"kubeify0\"","hint":"load the wireguard module"}"#,
+        ));
+        assert!(!down.up);
+        assert_eq!(
+            down.error.as_deref(),
+            Some("Cannot find device \"kubeify0\" (load the wireguard module)")
+        );
+        let r = report(&d, Some(mesh_state()), Some(down.clone()))
+            .await
+            .unwrap();
+        assert!(
+            !r.healthy,
+            "a mesh-only route with the mesh down is degraded"
+        );
+        assert_eq!(r.mesh.as_ref(), Some(&down));
+        // Up, but on another address than the route uses.
+        let moved =
+            MeshCheck::from_agent(Ok(r#"{"overlay_address":"10.213.128.9/17","error":""}"#));
+        let r = report(&d, Some(mesh_state()), Some(moved)).await.unwrap();
+        assert!(!r.healthy);
+        // The agent cannot be asked / has no assignment.
+        let gone = MeshCheck::from_agent(Err("kubeify-agent mesh: failed".into()));
+        assert!(!gone.up);
+        let none = MeshCheck::from_agent(Ok("no mesh on this server\n"));
+        assert_eq!(none.error.as_deref(), Some("no mesh assignment yet"));
+        let r = report(&d, Some(mesh_state()), Some(none)).await.unwrap();
+        assert!(!r.healthy);
     }
 }

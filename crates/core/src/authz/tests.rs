@@ -63,6 +63,8 @@ const MATRIX: &[(&str, [u8; 5])] = &[
     ("backup:create", [1, 1, 1, 0, 0]),
     ("backup:restore", [1, 1, 0, 0, 0]),
     ("backup:manage", [1, 1, 0, 0, 0]),
+    ("deploy:override_freeze", [1, 1, 0, 0, 0]),
+    ("deploy:emergency_rollback", [1, 1, 0, 0, 0]),
 ];
 
 struct World {

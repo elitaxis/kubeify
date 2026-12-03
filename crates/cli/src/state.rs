@@ -132,10 +132,17 @@ pub struct InstallState {
     /// Overlay CIDR of the WireGuard mesh (`--mesh-cidr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_cidr: Option<String>,
-    /// This host's mesh address, once its agent joined the mesh (the agent
-    /// control endpoint is published there).
+    /// This host's mesh address while the agent control route is on the
+    /// mesh: set only after the installer verified this host's agent
+    /// connected through the mesh endpoint, cleared whenever the public
+    /// control route is (back) in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_address: Option<String>,
+    /// This host has been on the mesh at least once (servers have mesh
+    /// addresses, so the overlay CIDR and port are fixed), even while the
+    /// control route is public again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_joined: bool,
     /// `--headscale-url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_login_server: Option<String>,
@@ -226,6 +233,7 @@ mod tests {
             local_agent: None,
             mesh_cidr: None,
             mesh_address: None,
+            mesh_joined: false,
             tailscale_login_server: None,
             mesh_port: None,
             firewall: None,

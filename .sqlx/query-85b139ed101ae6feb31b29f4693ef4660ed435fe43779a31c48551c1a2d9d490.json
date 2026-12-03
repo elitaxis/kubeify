@@ -1,0 +1,220 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id AS \"org_id: OrgId\", state, name, web_url, api_url, owner_login,\n                  app_id, slug, client_id, html_url, credentials, manifest_state_hash,\n                  manifest_expires_at, created_by AS \"created_by: UserId\", created_at, updated_at\n           FROM github_apps\n           WHERE org_id = $1 AND (state = 'active' OR manifest_expires_at > now())\n           ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "web_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "web_url"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "api_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "api_url"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "owner_login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "owner_login"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "app_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "app_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "client_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "client_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "html_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "html_url"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "credentials",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "credentials"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "manifest_state_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "manifest_state_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "manifest_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "manifest_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "created_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_apps",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "85b139ed101ae6feb31b29f4693ef4660ed435fe43779a31c48551c1a2d9d490"
+}

@@ -246,6 +246,26 @@ pub fn proto_duration(d: Duration) -> prost_types::Duration {
     }
 }
 
+/// Takes `container` out of the edge routes of `resource` (its own and its
+/// compose services').
+async fn drop_backend(
+    rt: &Runtime,
+    docker: &Docker,
+    settings: &pb::EdgeSettings,
+    resource: &str,
+    container: &str,
+) -> Result<(), RuntimeError> {
+    for key in super::ops::route_keys(rt, resource) {
+        if let Some(mut r) = super::edge::load(&rt.edge_dir(), &key)
+            && r.backends.iter().any(|b| b == container)
+        {
+            r.backends.retain(|b| b != container);
+            super::edge::apply(docker, &rt.edge_dir(), settings, r, &super::ops::Quiet).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Starts, stops, restarts or removes one managed container of a resource.
 pub async fn container_action(
     rt: &Runtime,
@@ -306,6 +326,11 @@ pub async fn container_action(
                 .await
         }
         "remove" => {
+            // Out of the edge first: removing the last serving replica
+            // leaves no route to a container that is gone.
+            if let Some(settings) = &cmd.edge {
+                drop_backend(rt, docker, settings, &cmd.resource_id, &cmd.container).await?;
+            }
             super::stop_and_remove(docker, &cmd.container, cmd.stop_grace_seconds.clamp(1, 300))
                 .await?;
             remove_files(&rt.files_dir(), &cmd.container);

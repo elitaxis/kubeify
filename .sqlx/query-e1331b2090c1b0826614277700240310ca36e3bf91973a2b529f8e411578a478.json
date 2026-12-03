@@ -1,0 +1,155 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"id!: ResourceId\",\n                  cur.id AS \"current_id?: DeploymentId\", cur.number AS \"current_number?\",\n                  cur.commit_sha AS \"current_commit?\",\n                  COALESCE(cur.image_digest, cur.image) AS \"current_image?\",\n                  cur.finished_at AS \"deployed_at?\",\n                  lat.id AS \"latest_id?: DeploymentId\", lat.number AS \"latest_number?\",\n                  lat.trigger AS \"latest_trigger?\", lat.state AS \"latest_state?\",\n                  lat.created_at AS \"latest_created_at?\", lat.finished_at AS \"latest_finished_at?\"\n           FROM resources r\n           LEFT JOIN deployments cur ON cur.id = r.current_deployment_id\n           LEFT JOIN LATERAL (\n               SELECT d.id, d.number, d.trigger, d.state, d.created_at, d.finished_at\n               FROM deployments d WHERE d.resource_id = r.id\n               ORDER BY d.number DESC LIMIT 1\n           ) lat ON TRUE\n           WHERE r.id = ANY($1::uuid[])\n             AND (cur.id IS NOT NULL OR lat.id IS NOT NULL)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "current_id?: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "current_number?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "current_commit?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "commit_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "current_image?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "deployed_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "latest_id?: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "latest_number?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "latest_trigger?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "latest_state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "latest_created_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "latest_finished_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "e1331b2090c1b0826614277700240310ca36e3bf91973a2b529f8e411578a478"
+}

@@ -1,0 +1,131 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO github_preview_settings (environment_id, org_id, enabled, include_secrets,\n                                                fork_previews, max_previews, ttl_hours, updated_by)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT (environment_id) DO UPDATE\n           SET enabled = EXCLUDED.enabled, include_secrets = EXCLUDED.include_secrets,\n               fork_previews = EXCLUDED.fork_previews, max_previews = EXCLUDED.max_previews,\n               ttl_hours = EXCLUDED.ttl_hours, updated_by = EXCLUDED.updated_by, updated_at = now()\n           RETURNING environment_id AS \"environment_id: EnvironmentId\", org_id AS \"org_id: OrgId\",\n                     enabled, include_secrets, fork_previews, max_previews, ttl_hours,\n                     updated_by AS \"updated_by: UserId\", updated_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "include_secrets",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "include_secrets"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fork_previews",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "fork_previews"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "max_previews",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "max_previews"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "ttl_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "ttl_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "updated_by"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_preview_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "14daf71fa13940b1e03d65f59b2796f1223f6d6c43e03237d6fa81449489d859"
+}

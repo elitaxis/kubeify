@@ -177,6 +177,23 @@ pub async fn server_address(state: &AppState, server: kubeify_core::ServerId) ->
         .unwrap_or_else(|| "<server address>".into())
 }
 
+/// The public connection string variable's value, if set.
+pub async fn public_url(
+    state: &AppState,
+    r: &Resource,
+) -> Result<Option<zeroize::Zeroizing<String>>, ApiError> {
+    let vars = ddb::list_variables(&state.pool, VarOwner::Resource(r.id)).await?;
+    match vars
+        .iter()
+        .find(|v| v.name == catalogue::PUBLIC_URL_VARIABLE)
+    {
+        Some(v) => Ok(Some(
+            crate::deploy::snapshot::variable_value(&state.keyring, v).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Sets (or clears) the public connection string variable.
 pub async fn set_public_url(
     state: &AppState,

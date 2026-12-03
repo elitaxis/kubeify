@@ -369,21 +369,28 @@ impl MeshManager {
 
     /// Takes the mesh down (`network down`, uninstall): removes the
     /// WireGuard interface (keys and assignment stay) and leaves the
-    /// tailnet if Kubeify joined it. Returns what it did.
-    pub async fn down(&self) -> Result<Vec<String>, MeshError> {
-        let mut done = Vec::new();
-        // Both steps run even if the other fails.
-        let wg = self.wg.down().await;
-        if wg.is_ok() {
-            done.push(format!("removed the {INTERFACE} interface"));
+    /// tailnet if Kubeify joined it. Both parts run even if the other
+    /// fails; the report has what was done *and* what failed, so a failed
+    /// interface removal does not hide a tailnet logout (or the other way
+    /// round).
+    pub async fn down(&self) -> MeshDown {
+        let mut out = MeshDown::default();
+        match self.wg.down().await {
+            Ok(()) => out
+                .actions
+                .push(format!("removed the {INTERFACE} interface")),
+            Err(e) => out
+                .errors
+                .push(format!("cannot remove the {INTERFACE} interface: {e}")),
         }
-        let ts = self.ts.down().await;
-        if matches!(ts, Ok(true)) {
-            done.push("left the tailnet (tailscale logout)".to_owned());
+        match self.ts.down().await {
+            Ok(true) => out
+                .actions
+                .push("left the tailnet (tailscale logout)".to_owned()),
+            Ok(false) => {}
+            Err(e) => out.errors.push(format!("cannot leave the tailnet: {e}")),
         }
-        wg?;
-        ts?;
-        Ok(done)
+        out
     }
 
     async fn status_inner(&self) -> Option<pb::MeshStatus> {
@@ -525,6 +532,29 @@ pub fn host_network(paths: &Paths) -> (Arc<MeshManager>, Arc<firewall::Manager>)
     )
 }
 
+/// What [`MeshManager::down`] did and what failed (each part on its own).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshDown {
+    /// Actions taken.
+    pub actions: Vec<String>,
+    /// Parts that failed.
+    pub errors: Vec<String>,
+}
+
+impl MeshDown {
+    /// Whether every part succeeded.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// The failures as one message (`None` when every part succeeded).
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        (!self.errors.is_empty()).then(|| self.errors.join("; "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +668,57 @@ mod tests {
         assert_eq!(fake.dump(INTERFACE).await.unwrap().peers.len(), 1);
         m2.teardown().await.unwrap();
         assert!(MeshManager::persisted(&paths).is_none());
+    }
+
+    /// `network down`: the interface removal fails but the tailnet logout
+    /// works; the report has both.
+    #[tokio::test]
+    async fn partial_teardown_reports_the_logout_and_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        // Kubeify joined the tailnet earlier.
+        std::fs::write(paths.config_dir.join("tailscale-joined"), "x").unwrap();
+        let fake_ts = Arc::new(tailscale::FakeTailscale::default());
+        *fake_ts.address.lock().unwrap() = Some("100.64.0.4".into());
+        let fake = Arc::new(wg::FakeWg::default());
+        fake.fail_delete(Some("RTNETLINK answers: Operation not permitted"));
+        let m = MeshManager::new(
+            &paths,
+            Arc::new(wireguard::WireguardDriver::new(
+                &paths,
+                fake.clone(),
+                None,
+                None,
+                51820,
+            )),
+            Arc::new(tailscale::TailscaleDriver::new(&paths, fake_ts.clone())),
+            None,
+        );
+        let d = m.down().await;
+        assert!(!d.ok());
+        assert_eq!(d.actions, vec!["left the tailnet (tailscale logout)"]);
+        assert!(
+            d.error()
+                .is_some_and(|e| e.contains("kubeify0") && e.contains("not permitted")),
+            "{d:?}"
+        );
+        assert!(
+            fake_ts
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == &["logout"])
+        );
+        // Everything works: no error.
+        fake.fail_delete(None);
+        let d = m.down().await;
+        assert!(d.ok() && d.error().is_none(), "{d:?}");
+        assert_eq!(d.actions, vec!["removed the kubeify0 interface"]);
     }
 
     /// The first apply fails (no WireGuard kernel module): the assignment

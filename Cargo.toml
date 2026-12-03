@@ -116,6 +116,9 @@ testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pki-types = "1.16.0"
+# RS256 JWTs for GitHub App authentication (crates/server); already in the
+# tree through rustls.
+ring = "0.17.14"
 x509-parser = "0.18.1"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 

@@ -54,6 +54,9 @@ export function EnvironmentTab() {
   return <EnvironmentPanel />
 }
 
+// Secrets under 4 bytes are accepted but too short to be masked in logs; the API says so in its warnings.
+const isShortSecretWarning = (warning: string) => warning.includes("too short to be masked")
+
 function EnvironmentPanel() {
   const { resource, perms } = useResource()
   const ownKey = `/resources/${resource.id}/variables`
@@ -117,7 +120,7 @@ function EnvironmentPanel() {
   return (
     <div className={styles.panel}>
       {warnings.length > 0 ? (
-        <Notice tone="warning" title="Saved, but a deploy would fail until this is fixed" live>
+        <Notice tone="warning" title={warnings.every(isShortSecretWarning) ? "Saved, but not masked in logs" : "Saved, but a deploy would fail until this is fixed"} live>
           {warnings.join(" ")}
         </Notice>
       ) : null}

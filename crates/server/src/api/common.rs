@@ -107,7 +107,7 @@ pub struct EnvironmentView {
     pub slug: String,
     /// Display name.
     pub name: String,
-    /// Deploys need approval (enforced from Phase 4).
+    /// Deploys and rollbacks need approval (settings: `GET /environments/{id}/protection`).
     pub protected: bool,
     /// Created.
     #[serde(with = "time::serde::rfc3339")]

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_previews\n           SET environment_id = $2, head_sha = $3, head_ref = $4, fork = $5,\n               secrets_included = $6, state = $7, note = $8, last_event_at = now(),\n               updated_at = now(),\n               closed_at = CASE WHEN $7 IN ('closed', 'expired') THEN now() ELSE NULL END\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "033b50abf1536711ae3dba1d189e1ad3090de756206f5b2ee824a71797786277"
+}

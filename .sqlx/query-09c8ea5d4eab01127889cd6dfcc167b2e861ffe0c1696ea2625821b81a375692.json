@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_deliveries SET state = 'queued', result = '' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09c8ea5d4eab01127889cd6dfcc167b2e861ffe0c1696ea2625821b81a375692"
+}

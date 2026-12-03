@@ -486,10 +486,89 @@ export interface paths {
          *     again) — `resource:update` and `deploy:create`; audited. Off by default.
          *     Publishing needs the slug in `confirm` and answers with a warning. The
          *     change redeploys the database (it restarts: stop, then start) and the
-         *     host firewall follows the published port.
+         *     host firewall follows the published port. A refused deploy (one in
+         *     flight, a freeze window, policy, quota) leaves the exposure unchanged;
+         *     in a protected environment the change is stored with the deployment
+         *     request that applies it.
          */
         put: operations["setDatabaseExposure"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployment-requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A deployment request with its diff and decisions (`resource:read`). */
+        get: operations["getDeploymentRequest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployment-requests/{request_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approves a request (`deploy:approve` and the environment's approver
+         *     role; never one's own). With enough distinct approvals it starts at
+         *     once, or waits while a freeze window is active or another deployment
+         *     runs. Audited.
+         */
+        post: operations["approveDeploymentRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployment-requests/{request_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancels an open request (its requester, or `deploy:cancel`). Audited. */
+        post: operations["cancelDeploymentRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/deployment-requests/{request_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rejects a request with a reason (any eligible approver; ends it).
+         *     Audited.
+         */
+        post: operations["rejectDeploymentRequest"];
         delete?: never;
         options?: never;
         head?: never;
@@ -637,6 +716,27 @@ export interface paths {
         patch: operations["updateEnvironment"];
         trace?: never;
     };
+    "/api/v1/environments/{environment_id}/allowed-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An environment's allowed sources (`project:read`). */
+        get: operations["getAllowedSources"];
+        /**
+         * Replaces an environment's allowed sources (`settings:manage`; audited).
+         *     Enforced for every trigger at the deploy entry point.
+         */
+        put: operations["setAllowedSources"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/environments/{environment_id}/build-settings": {
         parameters: {
             query?: never;
@@ -699,6 +799,101 @@ export interface paths {
          *     check, never public. Deploys it unless `deploy` is false.
          */
         post: operations["createDatabase"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/freeze-windows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Freeze windows and the current freeze status (`project:read`). */
+        get: operations["listFreezeWindows"];
+        put?: never;
+        /** Adds a freeze window (`settings:manage`; audited). */
+        post: operations["createFreezeWindow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/github/preview-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An environment's pull request preview settings. */
+        get: operations["getPreviewSettings"];
+        /**
+         * Sets an environment's pull request preview settings
+         *     (`environment:update`; `env:read_secret` to include secrets).
+         */
+        put: operations["setPreviewSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/github/previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the pull request previews of a template environment. */
+        get: operations["listPreviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/protection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An environment's protection and approval settings (`project:read`). */
+        get: operations["getEnvironmentProtection"];
+        /** Changes protection and approval settings (`settings:manage`; audited). */
+        put: operations["setEnvironmentProtection"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An environment's quota and usage (`project:read`). */
+        get: operations["getEnvironmentQuota"];
+        /**
+         * Sets an environment's quota (`settings:manage`; all `null` removes
+         *     it). Audited.
+         */
+        put: operations["setEnvironmentQuota"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -806,6 +1001,227 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["importEnvironmentVariables"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/freeze-windows/{freeze_window_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes a freeze window (`settings:manage`; audited). */
+        delete: operations["deleteFreezeWindow"];
+        options?: never;
+        head?: never;
+        /** Changes a freeze window (`settings:manage`; audited). */
+        patch: operations["updateFreezeWindow"];
+        trace?: never;
+    };
+    "/api/v1/github/apps/manifest/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Completes the manifest flow (`provider:manage` on the pending app's
+         *     org): exchanges `code` for the app's credentials and stores them
+         *     encrypted.
+         */
+        post: operations["completeGithubManifest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/apps/{app_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches a GitHub App (members). */
+        get: operations["getGithubApp"];
+        put?: never;
+        post?: never;
+        /**
+         * Removes an app registration (`provider:manage`; type the app's slug,
+         *     or its name while pending). Its installations, deliveries, previews
+         *     and statuses go with it; resources built from its repositories stop
+         *     deploying. Uninstall or delete the app on GitHub separately.
+         */
+        delete: operations["deleteGithubApp"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/apps/{app_id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replaces an app's private key and/or webhook secret
+         *     (`provider:manage`), e.g. after rotating them on GitHub.
+         */
+        put: operations["rotateGithubAppCredentials"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/apps/{app_id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists an app's recent webhook deliveries (`provider:manage`; kept 14
+         *     days, at most 2000 per app).
+         */
+        get: operations["listGithubDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/apps/{app_id}/installations/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fetches the app's installations from GitHub and refreshes their
+         *     repositories (`provider:manage`) — for when webhooks were missed.
+         */
+        post: operations["syncGithubInstallations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/deliveries/{delivery_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetches one delivery with its payload (`provider:manage`). */
+        get: operations["getGithubDelivery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/deliveries/{delivery_id}/redeliver": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Processes a recorded delivery again (`provider:manage`), e.g. after a
+         *     failure was fixed. Deploys are deduplicated per commit, so a delivery
+         *     that already deployed does not deploy twice.
+         */
+        post: operations["redeliverGithubDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/installations/{installation_id}/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the repositories an installation can access (members). */
+        get: operations["listGithubRepositories"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/installations/{installation_id}/repositories/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refreshes an installation's repository list from GitHub (members with
+         *     `resource:create` anywhere in the org would need it to pick a new
+         *     repository; requires `provider:manage` or is done implicitly when a
+         *     resource names an unknown repository).
+         */
+        post: operations["syncGithubRepositories"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/webhooks/{app_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Receives a GitHub webhook delivery. **Public** (called by GitHub):
+         *     authenticated by the `X-Hub-Signature-256` HMAC of the body with the
+         *     app's webhook secret. Deliveries are deduplicated by
+         *     `X-GitHub-Delivery` and processed asynchronously.
+         */
+        post: operations["receiveGithubWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1780,6 +2196,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/deployment-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Deployment requests of an org the caller can see (`resource:read` on
+         *     each resource). `actionable=true` lists what waits for the caller
+         *     (the approvals inbox, e.g. on mobile).
+         */
+        get: operations["listDeploymentRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/git-host-keys": {
         parameters: {
             query?: never;
@@ -1812,6 +2249,71 @@ export interface paths {
          *     only do this when the host's key change is expected.
          */
         post: operations["forgetGitHostKeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/github/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists an org's GitHub Apps (members). */
+        get: operations["listGithubApps"];
+        put?: never;
+        /**
+         * Registers an existing GitHub App by its ID, private key and webhook
+         *     secret (`provider:manage`), e.g. one created by hand on GitHub
+         *     Enterprise Server. The credentials are checked against GitHub
+         *     (`GET /app`) and stored encrypted. Set the app's webhook URL on GitHub
+         *     to `webhook_url` from the answer.
+         */
+        post: operations["importGithubApp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/github/apps/manifest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts registering a GitHub App with the manifest flow
+         *     (`provider:manage`). Needs `server.public_base_url`: GitHub must reach
+         *     the webhook URL. The dashboard POSTs `manifest` to `post_url`; GitHub
+         *     creates the app and redirects to
+         *     `<public_base_url>/settings/integrations/github/callback?code=…&state=…`,
+         *     which completes the flow with `POST /github/apps/manifest/complete`.
+         */
+        post: operations["startGithubManifest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/github/installations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the org's installations (members). */
+        get: operations["listGithubInstallations"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1926,6 +2428,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/runtime-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An org's runtime policy (every rule toggleable). */
+        get: operations["getOrgRuntimePolicy"];
+        /**
+         * Replaces an org's runtime policy (`settings:manage` at the org;
+         *     audited). Applies before any workload starts: deploys, compose
+         *     services, hooks and cron runs.
+         */
+        put: operations["setOrgRuntimePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/terminal-sessions": {
         parameters: {
             query?: never;
@@ -2006,6 +2530,26 @@ export interface paths {
         patch: operations["updateProject"];
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A project's activity (`project:read`; events in environments the
+         *     caller cannot read are left out).
+         */
+        get: operations["projectActivity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/environments": {
         parameters: {
             query?: never;
@@ -2028,6 +2572,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project's quota and usage (`project:read`). */
+        get: operations["getProjectQuota"];
+        /**
+         * Sets a project's quota (`settings:manage`; all limits `null` removes
+         *     it). Existing usage above a new limit is kept; further growth is
+         *     refused. Audited.
+         */
+        put: operations["setProjectQuota"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/restore": {
         parameters: {
             query?: never;
@@ -2039,6 +2605,28 @@ export interface paths {
         put?: never;
         /** Restores a soft-deleted project (`project:delete`). */
         post: operations["restoreProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/runtime-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project's runtime policy (`project:read`). */
+        get: operations["getProjectRuntimePolicy"];
+        /**
+         * Replaces a project's overrides (`settings:manage` on the project;
+         *     loosening a rule the org turns on needs `settings:manage` at the org).
+         *     Audited.
+         */
+        put: operations["setProjectRuntimePolicy"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3300,6 +3888,62 @@ export interface components {
             /** @description The user. */
             user: components["schemas"]["SessionUser"];
         };
+        /** @description Who did it. */
+        ActivityActor: {
+            /** @description Email of the user (or `system`). */
+            label: string;
+            /** @description `user`, `api_token` or `system` (Kubeify itself). */
+            type: string;
+        };
+        /** @description One activity item. */
+        ActivityItem: {
+            /**
+             * @description Action (`deployment.deploy`, `deployment.succeeded`,
+             *     `deployment.failed`, `deployment.rollback`, `resource.create`,
+             *     `variable.update`, ...).
+             */
+            action: string;
+            /** @description Who. */
+            actor: components["schemas"]["ActivityActor"];
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id?: string | null;
+            /**
+             * Format: uuid
+             * @description ID (the audit event's).
+             */
+            id: string;
+            /**
+             * @description A few non-secret details (`number`, `trigger`, `error_code`,
+             *     `kept_previous`, ...).
+             */
+            metadata: Record<string, never>;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            occurred_at: string;
+            /** @description What. */
+            target: components["schemas"]["ActivityTarget"];
+        };
+        /** @description A page of activity, newest first. */
+        ActivityPage: {
+            /** @description Items. */
+            items: components["schemas"]["ActivityItem"][];
+            /** @description Pass as `cursor` for older items; null on the last page. */
+            next_cursor?: string | null;
+        };
+        /** @description What it was done to. */
+        ActivityTarget: {
+            /** @description ID. */
+            id?: string | null;
+            /** @description Name at the time. */
+            label: string;
+            /** @description `resource`, `environment`, `project`, `variable`, ... */
+            type: string;
+        };
         /** @description Give an existing user a role. */
         AddMemberRequest: {
             /** @description ...or by primary email. */
@@ -3324,6 +3968,19 @@ export interface components {
              * @description The user, by ID...
              */
             user_id?: string | null;
+        };
+        /** @description Allowed sources of an environment. */
+        AllowedSources: {
+            /** @description Pull requests from forks may deploy (preview deployments). */
+            allow_fork_pull_requests?: boolean;
+            /** @description Image repository globs (`ghcr.io/acme/*`, `nginx`, `managed`). */
+            images?: string[];
+            /** @description Repository rules (`github.com/acme/*`, `acme/api`; branch globs). */
+            repositories?: components["schemas"]["RepositoryRule"][];
+            /** @description Only listed images may deploy (image sources). */
+            restrict_images?: boolean;
+            /** @description Only builds from listed repositories/branches may deploy. */
+            restrict_repositories?: boolean;
         };
         /** @description An API token (the secret is never returned after creation). */
         ApiTokenView: {
@@ -3359,6 +4016,25 @@ export interface components {
             prefix: string;
             /** @description `active`, `expired` or `revoked`. */
             status: string;
+        };
+        /** @description One approver's decision. */
+        ApprovalView: {
+            /** @description Comment (the reason of a rejection). */
+            comment: string;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            created_at: string;
+            /** @description `approve` or `reject`. */
+            decision: string;
+            /**
+             * Format: uuid
+             * @description User.
+             */
+            user_id: string;
+            /** @description User (email at the time). */
+            user_label: string;
         };
         /** @description The groups attached to a resource. */
         AttachGroupsRequest: {
@@ -3548,6 +4224,11 @@ export interface components {
             /** @description Permissions. */
             permissions: string[];
         };
+        /** @description Cancel a request. */
+        CancelRequest: {
+            /** @description Why (optional). */
+            reason?: string;
+        };
         /** @description Response of `POST /jobs/{id}/cancel`. */
         CancelResponse: {
             /** @description The job after the request. */
@@ -3630,6 +4311,13 @@ export interface components {
             groups?: string | null;
             /** @description Display-name claim (default `name`, then `preferred_username`). */
             name?: string | null;
+        };
+        /** @description Completes the manifest flow. */
+        CompleteManifestRequest: {
+            /** @description `code` from the redirect (valid one hour, once). */
+            code: string;
+            /** @description `state` from the redirect. */
+            state: string;
         };
         /** @description How a compose service is built from the repository. */
         ComposeBuild: {
@@ -3854,12 +4542,23 @@ export interface components {
             /** @description Display name. */
             name: string;
             /**
-             * @description Protected (deploys need approval from Phase 4). Requires
+             * @description Protected (deploys and rollbacks need approval). Requires
              *     `settings:manage`.
              */
             protected?: boolean;
             /** @description Slug; derived from the name when omitted. */
             slug?: string | null;
+        };
+        /** @description Create a freeze window. */
+        CreateFreezeWindow: {
+            /** @description Enabled (default true). */
+            enabled?: boolean;
+            /** @description Name (1–100 characters). */
+            name: string;
+            /** @description Why (at most 500 characters; shown in refusals). */
+            reason?: string;
+            /** @description Schedule. */
+            schedule: components["schemas"]["FreezeSchedule"];
         };
         /** @description Create a group. */
         CreateGroupRequest: {
@@ -4225,6 +4924,28 @@ export interface components {
             /** @description `schedule` or `manual`. */
             trigger: string;
         };
+        /** @description The current release of a resource. */
+        CurrentReleaseView: {
+            /** @description Commit (Git sources). */
+            commit?: string | null;
+            /**
+             * Format: date-time
+             * @description When it finished deploying.
+             */
+            deployed_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Deployment ID of the release.
+             */
+            deployment_id: string;
+            /** @description Image (pinned digest when resolved, else as configured). */
+            image?: string | null;
+            /**
+             * Format: int32
+             * @description Its number (per resource).
+             */
+            number: number;
+        };
         /** @description Databases of an environment. */
         DatabaseList: {
             /** @description Databases. */
@@ -4271,6 +4992,11 @@ export interface components {
             status?: string | null;
             /** @description Version. */
             version: string;
+        };
+        /** @description A decision's comment. */
+        DecisionRequest: {
+            /** @description Comment (required to reject; at most 1000 characters). */
+            comment?: string;
         };
         /** @description Choose the default organization. */
         DefaultOrgRequest: {
@@ -4324,6 +5050,41 @@ export interface components {
              *     from the Git host.
              */
             replaced: boolean;
+        };
+        /**
+         * @description The source event behind a deployment request (`None` on a request
+         *     means [`OriginKind::Manual`]).
+         */
+        DeployOrigin: {
+            /** @description The provider account that caused the event (GitHub login). */
+            actor?: string | null;
+            /** @description Pull requests: the branch the pull request targets. */
+            base_branch?: string | null;
+            /** @description The pushed branch; for pull requests the head branch name. */
+            branch: string;
+            /** @description Full 40-character commit SHA the build is pinned to. */
+            commit: string;
+            /**
+             * @description Pull requests: the head repository is a fork of the base repository
+             *     (untrusted code; never receives secrets).
+             */
+            fork?: boolean;
+            /** @description What happened. */
+            kind: components["schemas"]["OriginKind"];
+            /** @description Source provider (`github`). */
+            provider: string;
+            /**
+             * Format: int64
+             * @description Pull request number.
+             */
+            pull_request?: number | null;
+            /** @description The (base) repository, `owner/name`. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description The provider's numeric repository ID (stable across renames).
+             */
+            repository_id?: number | null;
         };
         /** @description What a deploy would change. */
         DeployPreview: {
@@ -4433,6 +5194,12 @@ export interface components {
             /** @description Rollout details (containers, steps). */
             result?: unknown;
             /**
+             * @description Whether a rollback to it is possible now: a successful release that
+             *     is not the current one and whose images are still kept on the
+             *     server or in the registry (`keep_images`).
+             */
+            rollback_available: boolean;
+            /**
              * Format: uuid
              * @description Server.
              */
@@ -4492,11 +5259,206 @@ export interface components {
              */
             next_before?: number | null;
         };
+        /** @description A deployment log line (OpenAPI: `DeploymentLogLine`). */
+        DeploymentLogLine: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description Text (secret values masked by the agent). */
+            line: string;
+            /**
+             * Format: int32
+             * @description Sequence number.
+             */
+            seq: number;
+            /** @description `system`, `stdout`, `stderr`. */
+            stream: string;
+        };
+        /** @description Deployment log lines (OpenAPI: `DeploymentLogPage`). */
+        DeploymentLogPage: {
+            /** @description Lines. */
+            items: components["schemas"]["DeploymentLogLine"][];
+            /**
+             * Format: int32
+             * @description Pass as `after` for more.
+             */
+            next_after: number;
+        };
+        /** @description Deployment requests. */
+        DeploymentRequestList: {
+            /** @description Requests, newest first. */
+            items: components["schemas"]["DeploymentRequestView"][];
+        };
+        /**
+         * @description A deployment request (a deploy or rollback into a protected
+         *     environment waiting for, or decided by, approvers).
+         */
+        DeploymentRequestView: {
+            /** @description What the caller may do. */
+            actions: components["schemas"]["RequestActions"];
+            /** @description Distinct approvals so far. */
+            approvals: number;
+            /**
+             * Format: uuid
+             * @description Approver role (`null`: anyone with `deploy:approve`).
+             */
+            approver_role_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The release serving when the request was made.
+             */
+            base_deployment_id?: string | null;
+            /**
+             * @description Why an approved request waits (`frozen`, `deployment_in_progress`)
+             *     or failed to start.
+             */
+            blocked_code?: string | null;
+            /** @description Explanation of `blocked_code`. */
+            blocked_message?: string | null;
+            /** @description Commit that will be built (Git sources; pinned when requested). */
+            commit?: string | null;
+            /** @description Configuration hash of the snapshot. */
+            config_hash: string;
+            /**
+             * Format: date-time
+             * @description Requested.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Decided.
+             */
+            decided_at?: string | null;
+            /** @description Decided by. */
+            decided_label?: string | null;
+            /** @description Reason of a rejection or cancellation. */
+            decision_reason?: string | null;
+            /** @description Decisions, oldest first. */
+            decisions: components["schemas"]["ApprovalView"][];
+            /**
+             * Format: uuid
+             * @description The deployment it started.
+             */
+            deployment_id?: string | null;
+            /**
+             * @description Configuration diff against it (variable values only with
+             *     `env:read`; secret values never).
+             */
+            diff: unknown;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /** @description Environment name. */
+            environment_name: string;
+            /**
+             * Format: date-time
+             * @description Expires (open requests).
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Image (as configured, or the release's pinned digest). */
+            image?: string | null;
+            /** @description Pinned digest (rollbacks). */
+            image_digest?: string | null;
+            /**
+             * Format: int32
+             * @description Per-resource number.
+             */
+            number: number;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            origin?: components["schemas"]["DeployOrigin"] | null;
+            /** @description Requested with a freeze override. */
+            override_freeze: boolean;
+            /**
+             * Format: uuid
+             * @description Project.
+             */
+            project_id: string;
+            /** @description Requester's note. */
+            reason: string;
+            /**
+             * Format: int32
+             * @description Replicas.
+             */
+            replicas: number;
+            /**
+             * Format: uuid
+             * @description Requester (`null`: Kubeify, e.g. a GitHub push).
+             */
+            requested_by?: string | null;
+            /** @description Requester label (email, or `github:<login>`). */
+            requested_label: string;
+            /**
+             * Format: int32
+             * @description Approvals needed.
+             */
+            required_approvals: number;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+            /** @description Resource name. */
+            resource_name: string;
+            /** @description Resource slug. */
+            resource_slug: string;
+            /**
+             * Format: uuid
+             * @description Rollback target.
+             */
+            rollback_to?: string | null;
+            /**
+             * @description `pending`, `approved` (waiting to start), `dispatched`, `rejected`,
+             *     `expired`, `superseded`, `cancelled`, `failed`.
+             */
+            state: string;
+            /**
+             * Format: uuid
+             * @description The request that superseded it.
+             */
+            superseded_by?: string | null;
+            /** @description `deploy` or `rollback`. */
+            trigger: string;
+        };
         /**
          * @description Lifecycle state of a deployment.
          * @enum {string}
          */
         DeploymentState: "queued" | "building" | "pushing" | "deploying" | "succeeded" | "failed" | "cancelled";
+        /** @description A message on a deployment's event stream. */
+        DeploymentStreamMessage: {
+            /** @description The deployment. */
+            deployment: components["schemas"]["Deployment"];
+            /** @enum {string} */
+            type: "snapshot";
+        } | {
+            /** @description Lines. */
+            lines: components["schemas"]["DeploymentLogLine"][];
+            /** @enum {string} */
+            type: "logs";
+        } | {
+            /** @description Message. */
+            message?: string | null;
+            /**
+             * Format: int32
+             * @description Percent.
+             */
+            percent?: number | null;
+            /** @enum {string} */
+            type: "progress";
+        };
         /** @description Docker Engine facts. */
         DockerFactsView: {
             /** @description API version. */
@@ -4601,7 +5563,7 @@ export interface components {
              * @description Project.
              */
             project_id: string;
-            /** @description Deploys need approval (enforced from Phase 4). */
+            /** @description Deploys and rollbacks need approval (settings: `GET /environments/{id}/protection`). */
             protected: boolean;
             /**
              * Format: date-time
@@ -4664,9 +5626,15 @@ export interface components {
             database: components["schemas"]["DatabaseView"];
             /**
              * Format: uuid
-             * @description The deployment applying it.
+             * @description The deployment applying it (absent in a protected environment: see
+             *     `deployment_request_id`).
              */
-            deployment_id: string;
+            deployment_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Protected environment: the deployment request waiting for approval.
+             */
+            deployment_request_id?: string | null;
             /** @description Shown when public. */
             warning?: string | null;
         };
@@ -4820,6 +5788,102 @@ export interface components {
              */
             port?: number;
         };
+        /** @description When a freeze window applies. */
+        FreezeSchedule: {
+            /**
+             * Format: date-time
+             * @description End, exclusive (RFC 3339).
+             */
+            ends_at: string;
+            /** @enum {string} */
+            kind: "one_off";
+            /**
+             * Format: date-time
+             * @description Start (RFC 3339).
+             */
+            starts_at: string;
+        } | {
+            /**
+             * Format: int32
+             * @description Length of each occurrence in minutes (1–10080); may run past
+             *     midnight and over several days.
+             */
+            duration_minutes: number;
+            /** @enum {string} */
+            kind: "recurring";
+            /** @description Local start time, `HH:MM` (24-hour). */
+            start_time: string;
+            /** @description IANA time zone, e.g. `Europe/Berlin`. */
+            timezone: string;
+            /** @description Days an occurrence starts on. */
+            weekdays: components["schemas"]["Weekday"][];
+        };
+        /** @description The freeze in force now. */
+        FreezeStatus: {
+            /**
+             * Format: date-time
+             * @description When no window is active any more (chained windows included).
+             */
+            frozen_until: string;
+            /** @description Its name. */
+            name: string;
+            /** @description Its reason. */
+            reason: string;
+            /**
+             * Format: uuid
+             * @description The active window (the one ending last).
+             */
+            window_id: string;
+        };
+        /** @description Freeze windows of an environment and the freeze in force. */
+        FreezeWindowList: {
+            frozen?: components["schemas"]["FreezeStatus"] | null;
+            /** @description Windows, oldest first. */
+            items: components["schemas"]["FreezeWindowView"][];
+        };
+        /** @description A freeze window. */
+        FreezeWindowView: {
+            /** @description Active now. */
+            active: boolean;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Enabled. */
+            enabled: boolean;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: date-time
+             * @description End of the next occurrence.
+             */
+            next_ends_at?: string | null;
+            /**
+             * Format: date-time
+             * @description The next occurrence (start, end) after now, if within 8 days (or
+             *     a future one-off window).
+             */
+            next_starts_at?: string | null;
+            /** @description Why (shown in refusals). */
+            reason: string;
+            schedule?: components["schemas"]["FreezeSchedule"] | null;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+        };
         /** @description Result of a connection check. */
         GitCheckView: {
             /**
@@ -4900,6 +5964,174 @@ export interface components {
          * @enum {string}
          */
         GitTransport: "ssh" | "https";
+        /** @description Apps of an org. */
+        GithubAppList: {
+            /** @description Apps. */
+            items: components["schemas"]["GithubAppView"][];
+        };
+        /** @description A registered GitHub App (no secrets). */
+        GithubAppView: {
+            /** @description REST API URL. */
+            api_url: string;
+            /**
+             * Format: int64
+             * @description GitHub's app ID.
+             */
+            app_id?: number | null;
+            /** @description Created. */
+            created_at: string;
+            /** @description The app's settings page on GitHub. */
+            html_url?: string | null;
+            /**
+             * Format: uuid
+             * @description Kubeify ID.
+             */
+            id: string;
+            /** @description Page that installs the app on accounts and repositories. */
+            install_url?: string | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /** @description GitHub account the app belongs to. */
+            owner_login?: string | null;
+            /** @description Slug. */
+            slug?: string | null;
+            /** @description `pending` (manifest flow running) or `active`. */
+            state: string;
+            /** @description GitHub (or GitHub Enterprise Server) URL. */
+            web_url: string;
+            /** @description Where GitHub delivers webhooks (needs `server.public_base_url`). */
+            webhook_url?: string | null;
+        };
+        /** @description Deliveries. */
+        GithubDeliveryList: {
+            /** @description Newest first. */
+            items: components["schemas"]["GithubDeliveryView"][];
+            /** @description Pass as `before` for the next page. */
+            next_before?: string | null;
+        };
+        /** @description A webhook delivery. */
+        GithubDeliveryView: {
+            /** @description Action. */
+            action?: string | null;
+            /**
+             * Format: int32
+             * @description Processing attempts.
+             */
+            attempts: number;
+            /** @description `X-GitHub-Delivery`. */
+            delivery_id: string;
+            /** @description Event. */
+            event: string;
+            /**
+             * Format: uuid
+             * @description Kubeify ID.
+             */
+            id: string;
+            /** @description The payload (only when fetching one delivery). */
+            payload?: unknown;
+            /** @description Processed. */
+            processed_at?: string | null;
+            /** @description Received. */
+            received_at: string;
+            /** @description Repository. */
+            repository?: string | null;
+            /** @description What processing did. */
+            result: string;
+            /** @description `queued`, `processed`, `ignored` or `failed`. */
+            state: string;
+        };
+        /** @description Installations. */
+        GithubInstallationList: {
+            /** @description Installations. */
+            items: components["schemas"]["GithubInstallationView"][];
+        };
+        /** @description An installation of an app. */
+        GithubInstallationView: {
+            /** @description Account login. */
+            account_login: string;
+            /** @description `User` or `Organization`. */
+            account_type: string;
+            /**
+             * Format: uuid
+             * @description App (Kubeify ID).
+             */
+            app_id: string;
+            /**
+             * Format: uuid
+             * @description Kubeify ID (used in resource sources as `installation_id`).
+             */
+            id: string;
+            /**
+             * Format: int64
+             * @description GitHub's installation ID.
+             */
+            installation_id: number;
+            /** @description Last repository listing. */
+            repositories_synced_at?: string | null;
+            /** @description `all` or `selected`. */
+            repository_selection: string;
+            /** @description Suspended on GitHub. */
+            suspended: boolean;
+        };
+        /** @description A repository of a GitHub App installation. */
+        GithubRepository: {
+            /**
+             * @description Deploy on every push to `ref` (default on). Pushes whose head
+             *     commit message contains `[skip deploy]` or `[skip ci]` are skipped.
+             */
+            auto_deploy?: boolean;
+            /**
+             * Format: uuid
+             * @description The Kubeify GitHub installation (`GET /orgs/{org_id}/github/installations`).
+             */
+            installation_id: string;
+            /**
+             * @description Branch, tag or commit SHA (default `main`). Pushes to this branch
+             *     deploy automatically when `auto_deploy` is on.
+             */
+            ref?: string;
+            /** @description `owner/name`. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description GitHub's numeric repository ID. **Set by Kubeify** when the
+             *     resource is saved (any value sent is replaced).
+             */
+            repository_id?: number | null;
+            /**
+             * @description HTTPS clone URL. **Set by Kubeify** from GitHub's repository data
+             *     when the resource is saved (any value sent is replaced).
+             */
+            url?: string;
+        };
+        /** @description Repositories. */
+        GithubRepositoryList: {
+            /** @description Repositories. */
+            items: components["schemas"]["GithubRepositoryView"][];
+        };
+        /** @description A repository an installation can access. */
+        GithubRepositoryView: {
+            /** @description Archived. */
+            archived: boolean;
+            /** @description Default branch. */
+            default_branch: string;
+            /** @description `owner/name` (use as `repository` in a resource source). */
+            full_name: string;
+            /** @description Web page. */
+            html_url: string;
+            /** @description Private. */
+            private: boolean;
+            /**
+             * Format: int64
+             * @description GitHub's repository ID.
+             */
+            repository_id: number;
+        };
         /** @description Groups. */
         GroupList: {
             /** @description Org-level first, then by project. */
@@ -5105,6 +6337,22 @@ export interface components {
             provider: string;
             /** @description Provider name. */
             provider_name: string;
+        };
+        /** @description Registers an existing GitHub App. */
+        ImportAppRequest: {
+            /** @description API URL (default derived from `web_url`). */
+            api_url?: string | null;
+            /**
+             * Format: int64
+             * @description GitHub's app ID.
+             */
+            app_id: number;
+            /** @description The app's private key (PEM). */
+            private_key: string;
+            /** @description GitHub Enterprise Server URL (default github.com). */
+            web_url?: string | null;
+            /** @description The app's webhook secret. */
+            webhook_secret: string;
         };
         /** @description Import a `.env` document. */
         ImportRequest: {
@@ -5376,6 +6624,36 @@ export interface components {
          * @enum {string}
          */
         JoinTokenState: "active" | "used" | "expired" | "revoked";
+        /** @description The latest deployment of a resource (any trigger). */
+        LatestDeploymentView: {
+            /**
+             * Format: date-time
+             * @description Requested.
+             */
+            created_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Deployment ID.
+             */
+            deployment_id: string;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: int32
+             * @description Its number.
+             */
+            number: number;
+            /**
+             * @description `queued`, `building`, `pushing`, `deploying`, `succeeded`, `failed`,
+             *     `cancelled`.
+             */
+            state: string;
+            /** @description What started it. */
+            trigger: string;
+        };
         /**
          * @description Log levels (stored as `SMALLINT`).
          * @enum {string}
@@ -5404,33 +6682,6 @@ export interface components {
             /** @description `tcp` or `udp`. */
             protocol: string;
         };
-        /** @description A log line. */
-        LogLineView: {
-            /**
-             * Format: date-time
-             * @description When.
-             */
-            at: string;
-            /** @description Text (secret values masked by the agent). */
-            line: string;
-            /**
-             * Format: int32
-             * @description Sequence number.
-             */
-            seq: number;
-            /** @description `system`, `stdout`, `stderr`. */
-            stream: string;
-        };
-        /** @description Deployment log lines. */
-        LogPage: {
-            /** @description Lines. */
-            items: components["schemas"]["LogLineView"][];
-            /**
-             * Format: int32
-             * @description Pass as `after` for more.
-             */
-            next_after: number;
-        };
         /** @description Log limits of a resource. */
         LogSettings: {
             /**
@@ -5444,6 +6695,21 @@ export interface components {
              *     the instance retention).
              */
             retention_days?: number | null;
+        };
+        /** @description Messages on the live-tail stream. */
+        LogStreamMessage: {
+            /** @description Lines. */
+            lines: components["schemas"]["ResourceLogLine"][];
+            /** @enum {string} */
+            type: "lines";
+        } | {
+            /**
+             * Format: int64
+             * @description Lines skipped.
+             */
+            skipped: number;
+            /** @enum {string} */
+            type: "gap";
         };
         /** @description Log usage and limits of a resource. */
         LogUsage: {
@@ -5565,6 +6831,25 @@ export interface components {
              */
             tls_not_after?: string | null;
         };
+        /** @description What the dashboard needs to send the browser to GitHub. */
+        ManifestFlow: {
+            /** @description The pending app. */
+            app: components["schemas"]["GithubAppView"];
+            /** @description Expires. */
+            expires_at: string;
+            /** @description The manifest. */
+            manifest: unknown;
+            /**
+             * @description POST a form with one field, `manifest` (the JSON below as a string),
+             *     to this URL in the browser.
+             */
+            post_url: string;
+            /**
+             * @description One-time state (also in `post_url`); GitHub returns it to the
+             *     redirect page with `code`. Valid for one hour.
+             */
+            state: string;
+        };
         /** @description The member's user. */
         MemberUser: {
             /** @description Display name. */
@@ -5684,15 +6969,33 @@ export interface components {
             /** @description The CIDR can no longer change (a node has an address). */
             cidr_locked: boolean;
             /**
-             * @description The control endpoint is still public: agents reach it through the
-             *     join address on 443 because no control-plane host's agent has
-             *     reported its mesh working yet (an allocated but never-applied
+             * @description The agent control endpoint (`control.kubeify.internal`) is routed
+             *     on the public entrypoints (the join address and the bootstrap
+             *     port). This is the route `kubeify install` last put in place and
+             *     reported (`control_route`): the installer keeps the public route
+             *     until it has verified, live, that the control-plane host's agent
+             *     connects through the mesh endpoint, and restores it on any failure.
+             *     When no route was ever reported (installs from before this was
+             *     recorded, dev setups) it falls back to: no control-plane host's
+             *     agent reports its mesh working (an allocated but never-applied
              *     address does not count), or there is no mesh. A bootstrap fallback
-             *     until the mesh is up (`docs/decisions.md`, D7 note).
+             *     until the mesh is up (`docs/decisions.md`, D7 note). `false` with a
+             *     mesh that is down means agents cannot reach the control endpoint
+             *     at all (the route is mesh-only); re-run `kubeify install` there.
              */
             control_endpoint_public: boolean;
             /** @description Control endpoints agents use (mesh addresses of control-plane nodes). */
             control_endpoints: string[];
+            /**
+             * @description The route `kubeify install` last reported (`public` or `mesh`;
+             *     `null`: never reported).
+             */
+            control_route?: string | null;
+            /**
+             * Format: date-time
+             * @description When it was reported.
+             */
+            control_route_reported_at?: string | null;
             /**
              * Format: int32
              * @description WireGuard UDP port.
@@ -5918,6 +7221,11 @@ export interface components {
             /** @description `managed` (Kubeify's registry on the mesh) or `external`. */
             mode: string;
         };
+        /**
+         * @description What triggered a deployment request.
+         * @enum {string}
+         */
+        OriginKind: "manual" | "push" | "pull_request";
         /** @description Operating system. */
         OsFacts: {
             /** @description `x86_64` or `aarch64`. */
@@ -6063,6 +7371,21 @@ export interface components {
              */
             server_id?: string | null;
         };
+        /** @description Project overrides of the org's runtime policy (`null` = inherit). */
+        PolicyOverrides: {
+            /** @description Block container runtime socket mounts. */
+            block_docker_socket_mounts?: boolean | null;
+            /** @description Block the host network. */
+            block_host_network?: boolean | null;
+            /** @description Block host path mounts. */
+            block_host_path_mounts?: boolean | null;
+            /** @description Block privileged containers. */
+            block_privileged?: boolean | null;
+            /** @description Require an explicit non-root user. */
+            block_root_user?: boolean | null;
+            /** @description Require images pinned by digest. */
+            require_pinned_digest?: boolean | null;
+        };
         /** @description A port the container listens on. */
         PortConfig: {
             /**
@@ -6101,6 +7424,76 @@ export interface components {
             host_port: number;
             /** @description `tcp` or `udp`. */
             protocol: string;
+        };
+        /** @description Previews. */
+        PreviewList: {
+            /** @description Newest first. */
+            items: components["schemas"]["PreviewView"][];
+        };
+        /** @description Pull request preview settings of a template environment. */
+        PreviewSettingsView: {
+            /** @description Create a preview environment per pull request. */
+            enabled: boolean;
+            /**
+             * @description Preview pull requests from forks too (their code runs on your
+             *     servers; they never get secrets).
+             */
+            fork_previews?: boolean;
+            /**
+             * @description Copy secret values into previews of same-repository pull requests
+             *     (previews of forks never get secrets). Turning it on needs
+             *     `env:read_secret`.
+             */
+            include_secrets?: boolean;
+            /**
+             * Format: int32
+             * @description Most concurrent previews of this environment (1–50, default 5).
+             */
+            max_previews?: number;
+            /**
+             * Format: int32
+             * @description Remove a preview after this many hours without new commits (1–720,
+             *     default 72).
+             */
+            ttl_hours?: number;
+        };
+        /** @description A pull request preview. */
+        PreviewView: {
+            /** @description Created. */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description The preview environment (while it exists).
+             */
+            environment_id?: string | null;
+            /** @description From a fork. */
+            fork: boolean;
+            /** @description Head branch. */
+            head_ref: string;
+            /** @description Head commit. */
+            head_sha: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Last event. */
+            last_event_at: string;
+            /** @description Details. */
+            note: string;
+            /**
+             * Format: int32
+             * @description Pull request number.
+             */
+            pull_request: number;
+            /** @description `owner/name`. */
+            repository: string;
+            /** @description Secret values were copied. */
+            secrets_included: boolean;
+            /** @description `active`, `closed`, `expired` or `skipped`. */
+            state: string;
+            /** @description Preview domain URL (arrives with preview domains). */
+            url?: string | null;
         };
         /** @description How a health check probes a replica. */
         Probe: {
@@ -6201,6 +7594,71 @@ export interface components {
         ProjectList: {
             /** @description Projects visible to the caller. */
             items: components["schemas"]["Project"][];
+        };
+        /** @description A project's runtime policy: overrides, the org policy and the result. */
+        ProjectPolicyView: {
+            /**
+             * @description What applies to the project's workloads (databases are exempt from
+             *     `block_root_user` and `require_pinned_digest`).
+             */
+            effective: components["schemas"]["RuntimePolicy"];
+            /** @description Rules the overrides loosen relative to the org. */
+            loosened: string[];
+            /** @description The org policy. */
+            org: components["schemas"]["RuntimePolicy"];
+            /** @description Overrides (`null` = inherit the org's toggle). */
+            overrides: components["schemas"]["PolicyOverrides"];
+        };
+        /** @description Change protection settings (omitted fields unchanged). */
+        ProtectionRequest: {
+            /**
+             * Format: uuid
+             * @description Approver role (`null` clears it: anyone with `deploy:approve`). The
+             *     role must include `deploy:approve`.
+             */
+            approver_role_id?: string | null;
+            /** @description Deploys and rollbacks need approval. */
+            protected?: boolean | null;
+            /**
+             * Format: int32
+             * @description Seconds a request stays open (300–2592000).
+             */
+            request_ttl_seconds?: number | null;
+            /**
+             * Format: int32
+             * @description Distinct approvals needed (1–10).
+             */
+            required_approvals?: number | null;
+            /** @description A new request supersedes older open ones of the same resource. */
+            supersede_pending?: boolean | null;
+        };
+        /** @description Protection and approval settings of an environment. */
+        ProtectionView: {
+            approver_role?: components["schemas"]["RoleSummary"] | null;
+            /**
+             * @description The configured approver role no longer exists: nobody can approve
+             *     until the setting is changed.
+             */
+            approver_role_missing: boolean;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /** @description Deploys and rollbacks need approval. */
+            protected: boolean;
+            /**
+             * Format: int32
+             * @description Seconds a request stays open (300–2592000, default 86400).
+             */
+            request_ttl_seconds: number;
+            /**
+             * Format: int32
+             * @description Distinct approvals needed (1–10).
+             */
+            required_approvals: number;
+            /** @description A new request supersedes older open ones of the same resource. */
+            supersede_pending: boolean;
         };
         /**
          * @description Provider kind.
@@ -6318,6 +7776,43 @@ export interface components {
              */
             job_id: string;
         };
+        /** @description Quota limits (`null` = unlimited). */
+        QuotaLimitsView: {
+            /**
+             * Format: int64
+             * @description CPU limits × replicas, in millicores.
+             */
+            max_cpu_millicores?: number | null;
+            /**
+             * Format: int64
+             * @description Memory limits × replicas, in MiB.
+             */
+            max_memory_mb?: number | null;
+            /**
+             * Format: int32
+             * @description Replicas of running workloads.
+             */
+            max_replicas?: number | null;
+            /**
+             * Format: int32
+             * @description Resources (every kind).
+             */
+            max_resources?: number | null;
+            /**
+             * Format: int64
+             * @description Declared storage, in MiB.
+             */
+            max_storage_mb?: number | null;
+        };
+        /** @description A quota with current usage. */
+        QuotaView: {
+            /** @description Limits. */
+            limits: components["schemas"]["QuotaLimitsView"];
+            /** @description `project` or `environment`. */
+            scope: string;
+            /** @description Current usage. */
+            usage: components["schemas"]["Usage"];
+        };
         /** @description Readiness checks. */
         ReadyChecks: {
             /** @description Postgres answers queries. */
@@ -6395,6 +7890,11 @@ export interface components {
             /** @description User name. */
             username: string;
         };
+        /** @description Release summary of a resource. */
+        ReleaseSummaryView: {
+            current?: components["schemas"]["CurrentReleaseView"] | null;
+            latest?: components["schemas"]["LatestDeploymentView"] | null;
+        };
         /** @description Rename a passkey. */
         RenameRequest: {
             /** @description New name. */
@@ -6411,10 +7911,17 @@ export interface components {
             type: "git";
             /** @description URL. */
             url: string;
-        } | (components["schemas"]["ReservedSource"] & {
+        } | (components["schemas"]["GithubRepository"] & {
             /** @enum {string} */
             type: "github";
         });
+        /** @description A repository rule. */
+        RepositoryRule: {
+            /** @description Branch patterns (empty = any branch), e.g. `main`, `release/*`. */
+            branches?: string[];
+            /** @description Repository pattern, e.g. `github.com/acme/*` or `acme/api`. */
+            repository: string;
+        };
         /** @description The repository a resource builds from. */
         RepositoryView: {
             /** @description Host. */
@@ -6431,6 +7938,18 @@ export interface components {
             /** @description Git URL. */
             url: string;
         };
+        /** @description What the caller may do with a request. */
+        RequestActions: {
+            /** @description May cancel (the requester, or `deploy:cancel`). */
+            can_cancel: boolean;
+            /** @description May approve or reject now. */
+            can_decide: boolean;
+            /**
+             * @description Why not (`self_approval`, `approval_permission_required`,
+             *     `approver_role_required`, `request_not_pending`, `already_decided`).
+             */
+            cannot_decide_reason?: string | null;
+        };
         /** @description Resend input. */
         ResendInput: {
             /**
@@ -6438,13 +7957,6 @@ export interface components {
              * @description API key. Omit to keep the stored one.
              */
             api_key?: string | null;
-        };
-        /**
-         * @description Fields of a source type that is not deployable yet (kept opaque until
-         *     the phase that defines them).
-         */
-        ReservedSource: {
-            [key: string]: unknown;
         };
         /** @description Choose a new password with a reset token. */
         ResetPasswordRequest: {
@@ -6550,6 +8062,7 @@ export interface components {
              */
             purge_after?: string | null;
             registry?: components["schemas"]["RegistryView"] | null;
+            release?: components["schemas"]["ReleaseSummaryView"] | null;
             /**
              * Format: uuid
              * @description Server it runs on (D11: exactly one).
@@ -6580,6 +8093,56 @@ export interface components {
         ResourceList: {
             /** @description Resources visible to the caller. */
             items: components["schemas"]["Resource"][];
+        };
+        /** @description One stored line (OpenAPI: `ResourceLogLine`). */
+        ResourceLogLine: {
+            /**
+             * Format: date-time
+             * @description When the container wrote it.
+             */
+            at: string;
+            /** @description Container. */
+            container: string;
+            /**
+             * Format: uuid
+             * @description Release.
+             */
+            deployment_id?: string | null;
+            /** @description Level heuristic. */
+            level: components["schemas"]["Level"];
+            /** @description The line (secret values replaced by `[redacted]`). */
+            line: string;
+            /**
+             * Format: int32
+             * @description Replica index.
+             */
+            replica: number;
+            /** @description `replica`, `hook` or `job`. */
+            role: string;
+            /**
+             * Format: int64
+             * @description Sequence (live-tail cursor).
+             */
+            seq: number;
+            /** @description `stdout` or `stderr`. */
+            stream: string;
+        };
+        /** @description A page of lines, newest first (OpenAPI: `ResourceLogPage`). */
+        ResourceLogPage: {
+            /** @description Lines, newest first. */
+            items: components["schemas"]["ResourceLogLine"][];
+            /** @description Pass as `before` for the next (older) page. */
+            next_before?: string | null;
+            /**
+             * @description A regex search stopped after examining its limit of rows before
+             *     filling the page; continue with `next_before`.
+             */
+            scan_limited: boolean;
+            /**
+             * Format: int64
+             * @description Rows examined (regex search).
+             */
+            scanned: number;
         };
         /** @description The configuration of a resource. */
         ResourceSpec: {
@@ -6640,6 +8203,14 @@ export interface components {
              * @description Seconds a replica gets to stop gracefully (1–300, default 10).
              */
             stop_grace_seconds?: number;
+            /**
+             * Format: int32
+             * @description Declared storage in MiB of the resource's own volumes (for a
+             *     `volume` resource: its size), counted against storage quotas.
+             *     Without it each owned volume counts [`DEFAULT_VOLUME_STORAGE_MB`].
+             *     Docker mode does not cap volume size on disk.
+             */
+            storage_mb?: number | null;
             /** @description User (`uid[:gid]` or a name the image knows). */
             user?: string | null;
             /** @description Named volumes. */
@@ -6769,6 +8340,20 @@ export interface components {
              */
             permissions: string[];
         };
+        /** @description A role, briefly. */
+        RoleSummary: {
+            /** @description Built-in. */
+            builtin: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Key (`maintainer`, or a custom role's slug). */
+            key: string;
+            /** @description Display name. */
+            name: string;
+        };
         /** @description Roll back to a release. */
         RollbackRequest: {
             /**
@@ -6776,8 +8361,24 @@ export interface components {
              * @description A previous successful deploy/redeploy/rollback of this resource.
              */
             deployment_id: string;
+            /**
+             * @description Emergency rollback (`deploy:emergency_rollback`): no approval in a
+             *     protected environment and no freeze check; audited with the reason.
+             */
+            emergency?: boolean;
             /** @description Idempotency key. */
             idempotency_key?: string | null;
+            /** @description Roll back despite an active freeze window (`deploy:override_freeze`). */
+            override_freeze?: boolean;
+            /** @description Why (required with `emergency` or `override_freeze`). */
+            reason?: string | null;
+        };
+        /** @description New credentials for an app (each optional). */
+        RotateCredentialsRequest: {
+            /** @description A new private key (PEM), after generating one on GitHub. */
+            private_key?: string | null;
+            /** @description A new webhook secret, after changing it on GitHub. */
+            webhook_secret?: string | null;
         };
         /** @description Result of a rotation. */
         RotateKeysResponse: {
@@ -6805,6 +8406,32 @@ export interface components {
         RotationRequested: {
             /** @description The rotation starts at the next leader tick (within ~15 s). */
             requested: boolean;
+        };
+        /** @description The effective runtime policy for one workload. */
+        RuntimePolicy: {
+            /**
+             * @description Block mounts that expose a container runtime socket (always checked
+             *     separately from host paths, so allowing host paths does not allow
+             *     the Docker socket).
+             */
+            block_docker_socket_mounts: boolean;
+            /** @description Block `host_network: true`. */
+            block_host_network: boolean;
+            /** @description Block host path mounts. */
+            block_host_path_mounts: boolean;
+            /** @description Block `privileged: true`. */
+            block_privileged: boolean;
+            /**
+             * @description Block workloads that run as root: an explicit non-root `user` is
+             *     required (the image's default user is not inspected; off by
+             *     default).
+             */
+            block_root_user: boolean;
+            /**
+             * @description Block images that are not pinned by digest *in the configuration*
+             *     (deploys always pin the digest they resolved; off by default).
+             */
+            require_pinned_digest: boolean;
         };
         /** @description Scale a resource. */
         ScaleRequest: {
@@ -6982,8 +8609,9 @@ export interface components {
         /** @description Containers of a server. */
         ServerContainers: {
             /**
-             * @description Containers (resources the caller cannot see are omitted unless the
-             *     caller manages the server pool).
+             * @description Containers (unless the caller manages the server pool: only those
+             *     of resources the caller can see; Kubeify's helpers and unlabeled
+             *     containers are omitted).
              */
             items: components["schemas"]["ServerContainerView"][];
             /**
@@ -7374,6 +9002,20 @@ export interface components {
             /** @description `pending`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`. */
             state: string;
         };
+        /** @description Starts the manifest flow. */
+        StartManifestRequest: {
+            /** @description GitHub Enterprise Server API URL (default `<web_url>/api/v3`). */
+            api_url?: string | null;
+            /** @description App name on GitHub (unique on GitHub; default `Kubeify (<org slug>)`). */
+            name?: string | null;
+            /**
+             * @description GitHub organization to create the app under (default: the signed-in
+             *     GitHub user's account).
+             */
+            organization?: string | null;
+            /** @description GitHub Enterprise Server URL (default github.com). */
+            web_url?: string | null;
+        };
         /** @description Status reply. */
         StatusReply: {
             /** @description What happened. */
@@ -7387,6 +9029,72 @@ export interface components {
             login_server?: string | null;
             /** @description ACL tags nodes advertise. */
             tags: string[];
+        };
+        /**
+         * @description Control messages from the browser (text frames). Keystrokes go as
+         *     binary frames. OpenAPI: `TerminalClientMessage`.
+         */
+        TerminalClientMessage: {
+            /**
+             * Format: int32
+             * @description Columns.
+             */
+            cols: number;
+            /**
+             * Format: int32
+             * @description Rows.
+             */
+            rows: number;
+            /** @enum {string} */
+            type: "resize";
+        } | {
+            /** @description UTF-8 text. */
+            data: string;
+            /** @enum {string} */
+            type: "input";
+        } | {
+            /** @enum {string} */
+            type: "close";
+        };
+        /**
+         * @description Events to the browser (text frames). Output goes as binary frames.
+         *     OpenAPI: `TerminalServerMessage`.
+         */
+        TerminalServerMessage: {
+            /**
+             * Format: int64
+             * @description Closes after this many seconds without input.
+             */
+            idle_timeout_seconds: number;
+            /**
+             * Format: int64
+             * @description Longest session in seconds.
+             */
+            max_session_seconds: number;
+            /** @description Whether it is recorded. */
+            recorded: boolean;
+            /**
+             * Format: uuid
+             * @description Session (audit, recording).
+             */
+            session_id: string;
+            /** @enum {string} */
+            type: "opened";
+        } | {
+            /**
+             * Format: int64
+             * @description Exit status (-1 unknown).
+             */
+            exit_code: number;
+            /** @description Why. */
+            reason: string;
+            /** @enum {string} */
+            type: "closed";
+        } | {
+            /** @description What. */
+            message: string;
+            /** @enum {string} */
+            type: "error";
         };
         /** @description A terminal session. */
         TerminalSessionView: {
@@ -7507,6 +9215,16 @@ export interface components {
              *     created instead of starting another.
              */
             idempotency_key?: string | null;
+            /**
+             * @description Deploy despite an active freeze window (`deploy:override_freeze`;
+             *     audited with the reason).
+             */
+            override_freeze?: boolean;
+            /**
+             * @description Why: required with `override_freeze`; shown to approvers of a
+             *     protected environment (at most 1000 characters).
+             */
+            reason?: string | null;
         };
         /** @description Two-factor status. */
         TwoFactorView: {
@@ -7549,6 +9267,16 @@ export interface components {
             protected?: boolean | null;
             /** @description Slug. */
             slug?: string | null;
+        };
+        /** @description Change a freeze window (omitted fields unchanged). */
+        UpdateFreezeWindow: {
+            /** @description Enabled. */
+            enabled?: boolean | null;
+            /** @description Name. */
+            name?: string | null;
+            /** @description Reason. */
+            reason?: string | null;
+            schedule?: components["schemas"]["FreezeSchedule"] | null;
         };
         /** @description Change a group. */
         UpdateGroupRequest: {
@@ -7672,6 +9400,34 @@ export interface components {
             secret?: boolean | null;
             /** @description New value (required when turning a secret into a non-secret). */
             value?: string | null;
+        };
+        /** @description Usage in every dimension. */
+        Usage: {
+            /**
+             * Format: int64
+             * @description CPU in millicores.
+             */
+            cpu_millicores: number;
+            /**
+             * Format: int64
+             * @description Memory in MiB.
+             */
+            memory_mb: number;
+            /**
+             * Format: int64
+             * @description Replicas.
+             */
+            replicas: number;
+            /**
+             * Format: int64
+             * @description Resources.
+             */
+            resources: number;
+            /**
+             * Format: int64
+             * @description Storage in MiB.
+             */
+            storage_mb: number;
         };
         /** @description Where a variable is defined. */
         VarSource: {
@@ -7830,7 +9586,8 @@ export interface components {
             items: components["schemas"]["Variable"][];
             /**
              * @description Problems resolution reports now (e.g. references to variables that
-             *     do not exist yet); a deploy fails until they are fixed.
+             *     do not exist yet; a deploy fails until they are fixed), and secret
+             *     values too short (under 4 bytes) to be masked in logs.
              */
             warnings: string[];
         };
@@ -7888,6 +9645,21 @@ export interface components {
              */
             name: string;
         };
+        /** @description What the webhook endpoint answers. */
+        WebhookAck: {
+            /**
+             * Format: uuid
+             * @description The recorded delivery (when queued).
+             */
+            delivery_id?: string | null;
+            /** @description `queued`, `duplicate` or `pong`. */
+            result: string;
+        };
+        /**
+         * @description A day of the week.
+         * @enum {string}
+         */
+        Weekday: "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
     };
     responses: never;
     parameters: never;
@@ -7898,8 +9670,14 @@ export interface components {
 export type SchemaAcceptInviteRequest = components['schemas']['AcceptInviteRequest'];
 export type SchemaAccepted = components['schemas']['Accepted'];
 export type SchemaAccountView = components['schemas']['AccountView'];
+export type SchemaActivityActor = components['schemas']['ActivityActor'];
+export type SchemaActivityItem = components['schemas']['ActivityItem'];
+export type SchemaActivityPage = components['schemas']['ActivityPage'];
+export type SchemaActivityTarget = components['schemas']['ActivityTarget'];
 export type SchemaAddMemberRequest = components['schemas']['AddMemberRequest'];
+export type SchemaAllowedSources = components['schemas']['AllowedSources'];
 export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
+export type SchemaApprovalView = components['schemas']['ApprovalView'];
 export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsRequest'];
 export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
@@ -7911,6 +9689,7 @@ export type SchemaBackupHook = components['schemas']['BackupHook'];
 export type SchemaBackupInfo = components['schemas']['BackupInfo'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
+export type SchemaCancelRequest = components['schemas']['CancelRequest'];
 export type SchemaCancelResponse = components['schemas']['CancelResponse'];
 export type SchemaCancelResult = components['schemas']['CancelResult'];
 export type SchemaCatalogue = components['schemas']['Catalogue'];
@@ -7920,6 +9699,7 @@ export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordR
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaCompleteManifestRequest = components['schemas']['CompleteManifestRequest'];
 export type SchemaComposeBuild = components['schemas']['ComposeBuild'];
 export type SchemaComposeServiceSettings = components['schemas']['ComposeServiceSettings'];
 export type SchemaComposeServiceView = components['schemas']['ComposeServiceView'];
@@ -7935,6 +9715,7 @@ export type SchemaContainerList = components['schemas']['ContainerList'];
 export type SchemaContainerView = components['schemas']['ContainerView'];
 export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
+export type SchemaCreateFreezeWindow = components['schemas']['CreateFreezeWindow'];
 export type SchemaCreateGroupRequest = components['schemas']['CreateGroupRequest'];
 export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
 export type SchemaCreateJoinTokenRequest = components['schemas']['CreateJoinTokenRequest'];
@@ -7954,18 +9735,26 @@ export type SchemaCronRunLine = components['schemas']['CronRunLine'];
 export type SchemaCronRunList = components['schemas']['CronRunList'];
 export type SchemaCronRunLogs = components['schemas']['CronRunLogs'];
 export type SchemaCronRunView = components['schemas']['CronRunView'];
+export type SchemaCurrentReleaseView = components['schemas']['CurrentReleaseView'];
 export type SchemaDatabaseList = components['schemas']['DatabaseList'];
 export type SchemaDatabaseView = components['schemas']['DatabaseView'];
+export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
 export type SchemaDeployKeyView = components['schemas']['DeployKeyView'];
+export type SchemaDeployOrigin = components['schemas']['DeployOrigin'];
 export type SchemaDeployPreview = components['schemas']['DeployPreview'];
 export type SchemaDeployment = components['schemas']['Deployment'];
 export type SchemaDeploymentDetail = components['schemas']['DeploymentDetail'];
 export type SchemaDeploymentDiff = components['schemas']['DeploymentDiff'];
 export type SchemaDeploymentList = components['schemas']['DeploymentList'];
+export type SchemaDeploymentLogLine = components['schemas']['DeploymentLogLine'];
+export type SchemaDeploymentLogPage = components['schemas']['DeploymentLogPage'];
+export type SchemaDeploymentRequestList = components['schemas']['DeploymentRequestList'];
+export type SchemaDeploymentRequestView = components['schemas']['DeploymentRequestView'];
 export type SchemaDeploymentState = components['schemas']['DeploymentState'];
+export type SchemaDeploymentStreamMessage = components['schemas']['DeploymentStreamMessage'];
 export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
 export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
@@ -7991,11 +9780,24 @@ export type SchemaFileView = components['schemas']['FileView'];
 export type SchemaFirewallReport = components['schemas']['FirewallReport'];
 export type SchemaFlowMode = components['schemas']['FlowMode'];
 export type SchemaForgetHostKeysRequest = components['schemas']['ForgetHostKeysRequest'];
+export type SchemaFreezeSchedule = components['schemas']['FreezeSchedule'];
+export type SchemaFreezeStatus = components['schemas']['FreezeStatus'];
+export type SchemaFreezeWindowList = components['schemas']['FreezeWindowList'];
+export type SchemaFreezeWindowView = components['schemas']['FreezeWindowView'];
 export type SchemaGitCheckView = components['schemas']['GitCheckView'];
 export type SchemaGitCredentialsView = components['schemas']['GitCredentialsView'];
 export type SchemaGitSource = components['schemas']['GitSource'];
 export type SchemaGitStatusView = components['schemas']['GitStatusView'];
 export type SchemaGitTransport = components['schemas']['GitTransport'];
+export type SchemaGithubAppList = components['schemas']['GithubAppList'];
+export type SchemaGithubAppView = components['schemas']['GithubAppView'];
+export type SchemaGithubDeliveryList = components['schemas']['GithubDeliveryList'];
+export type SchemaGithubDeliveryView = components['schemas']['GithubDeliveryView'];
+export type SchemaGithubInstallationList = components['schemas']['GithubInstallationList'];
+export type SchemaGithubInstallationView = components['schemas']['GithubInstallationView'];
+export type SchemaGithubRepository = components['schemas']['GithubRepository'];
+export type SchemaGithubRepositoryList = components['schemas']['GithubRepositoryList'];
+export type SchemaGithubRepositoryView = components['schemas']['GithubRepositoryView'];
 export type SchemaGroupList = components['schemas']['GroupList'];
 export type SchemaGroupRoleMapping = components['schemas']['GroupRoleMapping'];
 export type SchemaHealthCheck = components['schemas']['HealthCheck'];
@@ -8008,6 +9810,7 @@ export type SchemaHostMount = components['schemas']['HostMount'];
 export type SchemaHostShellTicket = components['schemas']['HostShellTicket'];
 export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
+export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
@@ -8019,18 +9822,19 @@ export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
+export type SchemaLatestDeploymentView = components['schemas']['LatestDeploymentView'];
 export type SchemaLevel = components['schemas']['Level'];
 export type SchemaLimits = components['schemas']['Limits'];
 export type SchemaListeningPortView = components['schemas']['ListeningPortView'];
-export type SchemaLogLineView = components['schemas']['LogLineView'];
-export type SchemaLogPage = components['schemas']['LogPage'];
 export type SchemaLogSettings = components['schemas']['LogSettings'];
+export type SchemaLogStreamMessage = components['schemas']['LogStreamMessage'];
 export type SchemaLogUsage = components['schemas']['LogUsage'];
 export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
 export type SchemaManagedRegistryRequest = components['schemas']['ManagedRegistryRequest'];
 export type SchemaManagedRegistryView = components['schemas']['ManagedRegistryView'];
+export type SchemaManifestFlow = components['schemas']['ManifestFlow'];
 export type SchemaMemberUser = components['schemas']['MemberUser'];
 export type SchemaMembership = components['schemas']['Membership'];
 export type SchemaMembershipList = components['schemas']['MembershipList'];
@@ -8049,6 +9853,7 @@ export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
 export type SchemaOrgRegistryRequest = components['schemas']['OrgRegistryRequest'];
 export type SchemaOrgRegistryView = components['schemas']['OrgRegistryView'];
+export type SchemaOriginKind = components['schemas']['OriginKind'];
 export type SchemaOsFacts = components['schemas']['OsFacts'];
 export type SchemaPasskeyOptions = components['schemas']['PasskeyOptions'];
 export type SchemaPasskeyProof = components['schemas']['PasskeyProof'];
@@ -8059,14 +9864,21 @@ export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog']
 export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
 export type SchemaPingResult = components['schemas']['PingResult'];
 export type SchemaPlacement = components['schemas']['Placement'];
+export type SchemaPolicyOverrides = components['schemas']['PolicyOverrides'];
 export type SchemaPortConfig = components['schemas']['PortConfig'];
 export type SchemaPortRangeRequest = components['schemas']['PortRangeRequest'];
 export type SchemaPortView = components['schemas']['PortView'];
+export type SchemaPreviewList = components['schemas']['PreviewList'];
+export type SchemaPreviewSettingsView = components['schemas']['PreviewSettingsView'];
+export type SchemaPreviewView = components['schemas']['PreviewView'];
 export type SchemaProbe = components['schemas']['Probe'];
 export type SchemaProblem = components['schemas']['Problem'];
 export type SchemaProject = components['schemas']['Project'];
 export type SchemaProjectDetail = components['schemas']['ProjectDetail'];
 export type SchemaProjectList = components['schemas']['ProjectList'];
+export type SchemaProjectPolicyView = components['schemas']['ProjectPolicyView'];
+export type SchemaProtectionRequest = components['schemas']['ProtectionRequest'];
+export type SchemaProtectionView = components['schemas']['ProtectionView'];
 export type SchemaProviderKind = components['schemas']['ProviderKind'];
 export type SchemaProviderSettings = components['schemas']['ProviderSettings'];
 export type SchemaProviderView = components['schemas']['ProviderView'];
@@ -8074,6 +9886,8 @@ export type SchemaPublicProvider = components['schemas']['PublicProvider'];
 export type SchemaPublish = components['schemas']['Publish'];
 export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
 export type SchemaQueuedJob = components['schemas']['QueuedJob'];
+export type SchemaQuotaLimitsView = components['schemas']['QuotaLimitsView'];
+export type SchemaQuotaView = components['schemas']['QuotaView'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
 export type SchemaReauth = components['schemas']['Reauth'];
@@ -8084,11 +9898,13 @@ export type SchemaRegistrationMode = components['schemas']['RegistrationMode'];
 export type SchemaRegistryCredentials = components['schemas']['RegistryCredentials'];
 export type SchemaRegistryGcPlan = components['schemas']['RegistryGcPlan'];
 export type SchemaRegistryView = components['schemas']['RegistryView'];
+export type SchemaReleaseSummaryView = components['schemas']['ReleaseSummaryView'];
 export type SchemaRenameRequest = components['schemas']['RenameRequest'];
 export type SchemaRepository = components['schemas']['Repository'];
+export type SchemaRepositoryRule = components['schemas']['RepositoryRule'];
 export type SchemaRepositoryView = components['schemas']['RepositoryView'];
+export type SchemaRequestActions = components['schemas']['RequestActions'];
 export type SchemaResendInput = components['schemas']['ResendInput'];
-export type SchemaReservedSource = components['schemas']['ReservedSource'];
 export type SchemaResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
 export type SchemaResolveProblem = components['schemas']['ResolveProblem'];
 export type SchemaResolvedVariableView = components['schemas']['ResolvedVariableView'];
@@ -8096,6 +9912,8 @@ export type SchemaResolvedVariables = components['schemas']['ResolvedVariables']
 export type SchemaResource = components['schemas']['Resource'];
 export type SchemaResourceKind = components['schemas']['ResourceKind'];
 export type SchemaResourceList = components['schemas']['ResourceList'];
+export type SchemaResourceLogLine = components['schemas']['ResourceLogLine'];
+export type SchemaResourceLogPage = components['schemas']['ResourceLogPage'];
 export type SchemaResourceSpec = components['schemas']['ResourceSpec'];
 export type SchemaResourceStatusView = components['schemas']['ResourceStatusView'];
 export type SchemaRestartPolicy = components['schemas']['RestartPolicy'];
@@ -8107,11 +9925,14 @@ export type SchemaRevokedCount = components['schemas']['RevokedCount'];
 export type SchemaRole = components['schemas']['Role'];
 export type SchemaRoleList = components['schemas']['RoleList'];
 export type SchemaRoleRequest = components['schemas']['RoleRequest'];
+export type SchemaRoleSummary = components['schemas']['RoleSummary'];
 export type SchemaRollbackRequest = components['schemas']['RollbackRequest'];
+export type SchemaRotateCredentialsRequest = components['schemas']['RotateCredentialsRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
 export type SchemaRotatedKey = components['schemas']['RotatedKey'];
 export type SchemaRotatedReply = components['schemas']['RotatedReply'];
 export type SchemaRotationRequested = components['schemas']['RotationRequested'];
+export type SchemaRuntimePolicy = components['schemas']['RuntimePolicy'];
 export type SchemaScaleRequest = components['schemas']['ScaleRequest'];
 export type SchemaScaleResponse = components['schemas']['ScaleResponse'];
 export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
@@ -8141,8 +9962,11 @@ export type SchemaSmtpSecurity = components['schemas']['SmtpSecurity'];
 export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
 export type SchemaSource = components['schemas']['Source'];
 export type SchemaStageView = components['schemas']['StageView'];
+export type SchemaStartManifestRequest = components['schemas']['StartManifestRequest'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
+export type SchemaTerminalClientMessage = components['schemas']['TerminalClientMessage'];
+export type SchemaTerminalServerMessage = components['schemas']['TerminalServerMessage'];
 export type SchemaTerminalSessionView = components['schemas']['TerminalSessionView'];
 export type SchemaTerminalSessions = components['schemas']['TerminalSessions'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
@@ -8157,6 +9981,7 @@ export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
 export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
+export type SchemaUpdateFreezeWindow = components['schemas']['UpdateFreezeWindow'];
 export type SchemaUpdateGroupRequest = components['schemas']['UpdateGroupRequest'];
 export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
 export type SchemaUpdateMeshSettingsRequest = components['schemas']['UpdateMeshSettingsRequest'];
@@ -8166,6 +9991,7 @@ export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderR
 export type SchemaUpdateResourceRequest = components['schemas']['UpdateResourceRequest'];
 export type SchemaUpdateServerRequest = components['schemas']['UpdateServerRequest'];
 export type SchemaUpdateVariableRequest = components['schemas']['UpdateVariableRequest'];
+export type SchemaUsage = components['schemas']['Usage'];
 export type SchemaVarSource = components['schemas']['VarSource'];
 export type SchemaVariable = components['schemas']['Variable'];
 export type SchemaVariableChangeView = components['schemas']['VariableChangeView'];
@@ -8178,6 +10004,8 @@ export type SchemaVersionResponse = components['schemas']['VersionResponse'];
 export type SchemaVolumeList = components['schemas']['VolumeList'];
 export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
+export type SchemaWebhookAck = components['schemas']['WebhookAck'];
+export type SchemaWeekday = components['schemas']['Weekday'];
 export type $defs = Record<string, never>;
 export interface operations {
     resendVerification: {
@@ -9070,7 +10898,219 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Refused by a deploy control (`reason`: `frozen`, …); nothing changed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Missing confirmation. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getDeploymentRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment request ID */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
+            /** @description No such request (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    approveDeploymentRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment request ID */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded (state shows whether it is approved or dispatched). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
+            /** @description Not an eligible approver (`reason`: `self_approval`, `approval_permission_required`, `approver_role_required`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not pending, expired, or already decided by the caller (`reason`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelDeploymentRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment request ID */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Cancelled. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
+            /** @description Not the requester and missing deploy:cancel. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No longer open. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rejectDeploymentRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Deployment request ID */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Rejected. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
+            /** @description Not an eligible approver (`reason`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not pending, or expired (`reason`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A reason is required. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -9251,7 +11291,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LogPage"];
+                    "application/json": components["schemas"]["DeploymentLogPage"];
                 };
             };
             /** @description Missing log:read. */
@@ -9440,6 +11480,83 @@ export interface operations {
             };
         };
     };
+    getAllowedSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rules. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedSources"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setAllowedSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AllowedSources"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedSources"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid pattern. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getEnvironmentBuildSettings: {
         parameters: {
             query?: never;
@@ -9602,6 +11719,355 @@ export interface operations {
                 };
             };
             /** @description Invalid input (unknown version, ...). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listFreezeWindows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Windows. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeWindowList"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createFreezeWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFreezeWindow"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeWindowView"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getPreviewSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings (defaults when never set). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewSettingsView"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setPreviewSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewSettingsView"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewSettingsView"];
+                };
+            };
+            /** @description Missing environment:update (or env:read_secret). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment is itself a preview. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listPreviews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Template environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Previews. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewList"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEnvironmentProtection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProtectionView"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setEnvironmentProtection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProtectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProtectionView"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (e.g. a role without deploy:approve). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEnvironmentQuota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Limits and usage. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaView"];
+                };
+            };
+            /** @description No such environment (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setEnvironmentQuota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaLimitsView"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaView"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Negative limit. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -9948,6 +12414,574 @@ export interface operations {
             };
             /** @description Invalid document or a reference cycle. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteFreezeWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Freeze window ID */
+                freeze_window_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such window. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateFreezeWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Freeze window ID */
+                freeze_window_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateFreezeWindow"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeWindowView"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such window. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    completeGithubManifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompleteManifestRequest"];
+            };
+        };
+        responses: {
+            /** @description The registered app; install it next (`install_url`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown or expired state. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitHub refused the code or is unreachable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getGithubApp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The app. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppView"];
+                };
+            };
+            /** @description No such app (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteGithubApp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotateGithubAppCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateCredentialsRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid key or secret. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubDeliveries: {
+        parameters: {
+            query?: {
+                /** @description Only deliveries received before this RFC 3339 time. */
+                before?: string;
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deliveries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubDeliveryList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    syncGithubInstallations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify GitHub App ID */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The app's installations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubInstallationList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitHub is unreachable or refused. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getGithubDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify delivery ID */
+                delivery_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The delivery. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubDeliveryView"];
+                };
+            };
+            /** @description No such delivery (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    redeliverGithubDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify delivery ID */
+                delivery_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued again. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubDeliveryView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubRepositories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify installation ID */
+                installation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repositories. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubRepositoryList"];
+                };
+            };
+            /** @description No such installation (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    syncGithubRepositories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Kubeify installation ID */
+                installation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repositories. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubRepositoryList"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitHub is unreachable or refused. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    receiveGithubWebhook: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Event name */
+                "X-GitHub-Event": string;
+                /** @description Delivery GUID */
+                "X-GitHub-Delivery": string;
+                /** @description `sha256=` HMAC of the body */
+                "X-Hub-Signature-256": string;
+            };
+            path: {
+                /** @description Kubeify GitHub App ID (from the app's webhook URL) */
+                app_id: string;
+            };
+            cookie?: never;
+        };
+        /** @description The event payload (raw body). */
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Already received (replay) or `ping`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookAck"];
+                };
+            };
+            /** @description Queued for processing. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookAck"];
+                };
+            };
+            /** @description Missing or invalid signature. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such app. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Body too large. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Malformed headers or payload. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many deliveries for this app. */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12678,6 +15712,60 @@ export interface operations {
             };
         };
     };
+    listDeploymentRequests: {
+        parameters: {
+            query?: {
+                /** @description Project. */
+                project_id?: string;
+                /** @description Environment. */
+                environment_id?: string;
+                /** @description Resource. */
+                resource_id?: string;
+                /** @description Comma-separated states (`pending,approved`); default all. */
+                state?: string;
+                /** @description Only requests the caller can approve or reject now. */
+                actionable?: boolean;
+                /** @description At most this many (1–200, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Requests. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestList"];
+                };
+            };
+            /** @description No such organization (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid filter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listGitHostKeys: {
         parameters: {
             query?: never;
@@ -12746,6 +15834,187 @@ export interface operations {
             };
             /** @description Confirmation does not match. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubApps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Apps. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importGithubApp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportAppRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAppView"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already registered. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitHub refused the credentials or is unreachable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    startGithubManifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartManifestRequest"];
+            };
+        };
+        responses: {
+            /** @description Pending app and manifest. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManifestFlow"];
+                };
+            };
+            /** @description Missing provider:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description server.public_base_url is not set. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubInstallations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Installations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubInstallationList"];
+                };
+            };
+            /** @description No such org (or no access). */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13173,6 +16442,74 @@ export interface operations {
             };
         };
     };
+    getOrgRuntimePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy (the built-in one until changed). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimePolicy"];
+                };
+            };
+            /** @description No such organization (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setOrgRuntimePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Organization ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuntimePolicy"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimePolicy"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listTerminalSessions: {
         parameters: {
             query?: {
@@ -13458,6 +16795,54 @@ export interface operations {
             };
         };
     };
+    projectActivity: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–100, default 40). */
+                limit?: number;
+                /** @description `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Only this environment. */
+                environment_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Activity, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityPage"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid paging. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listEnvironments: {
         parameters: {
             query?: {
@@ -13547,6 +16932,83 @@ export interface operations {
             };
         };
     };
+    getProjectQuota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Limits and usage. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaView"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setProjectQuota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaLimitsView"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QuotaView"];
+                };
+            };
+            /** @description Missing settings:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Negative limit. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     restoreProject: {
         parameters: {
             query?: never;
@@ -13579,6 +17041,74 @@ export interface operations {
             };
             /** @description Its slug was reused meanwhile. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getProjectRuntimePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectPolicyView"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setProjectRuntimePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyOverrides"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectPolicyView"];
+                };
+            };
+            /** @description Missing settings:manage (at the org when loosening). */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13959,6 +17489,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued (or the deployment an idempotency key already created). */
             202: {
                 headers: {
@@ -13968,7 +17507,7 @@ export interface operations {
                     "application/json": components["schemas"]["Deployment"];
                 };
             };
-            /** @description Missing deploy:create, or blocked by the runtime policy (`policy_violation` names the rule). */
+            /** @description Missing deploy:create, or refused by a deploy control: `reason` is `policy_violation` (with `rule`), `source_not_allowed` (with `source`) or `quota_exceeded` (with `quota`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -13979,6 +17518,15 @@ export interface operations {
             };
             /** @description A deployment is in progress, or nothing to act on. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14417,7 +17965,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LogPage"];
+                    "application/json": components["schemas"]["ResourceLogPage"];
                 };
             };
             /** @description Missing log:read. */
@@ -14535,6 +18083,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued (or the deployment an idempotency key already created). */
             202: {
                 headers: {
@@ -14555,6 +18112,15 @@ export interface operations {
             };
             /** @description A deployment is in progress, or nothing to act on. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14666,6 +18232,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued (or the deployment an idempotency key already created). */
             202: {
                 headers: {
@@ -14686,6 +18261,15 @@ export interface operations {
             };
             /** @description A deployment is in progress, or nothing to act on. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14761,6 +18345,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued. */
             202: {
                 headers: {
@@ -14770,7 +18363,7 @@ export interface operations {
                     "application/json": components["schemas"]["Deployment"];
                 };
             };
-            /** @description Missing deploy:rollback. */
+            /** @description Missing deploy:rollback, or refused by a deploy control (`reason`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -14788,8 +18381,17 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Not a successful release, or a deployment is in progress. */
+            /** @description Not a successful release, outside the rollback window (its images were removed: see `rollback_available`), or a deployment is in progress. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14824,7 +18426,7 @@ export interface operations {
                     "application/json": components["schemas"]["ScaleResponse"];
                 };
             };
-            /** @description Missing resource:operate. */
+            /** @description Missing resource:operate, or a quota would be exceeded (`reason: quota_exceeded`, `quota`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -14869,6 +18471,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued (or the deployment an idempotency key already created). */
             202: {
                 headers: {
@@ -14889,6 +18500,15 @@ export interface operations {
             };
             /** @description A deployment is in progress, or nothing to act on. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14923,6 +18543,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Protected environment: a deployment request now waits for approval (`Location`: the request). Deploy and rollback only. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentRequestView"];
+                };
+            };
             /** @description Queued (or the deployment an idempotency key already created). */
             202: {
                 headers: {
@@ -14943,6 +18572,15 @@ export interface operations {
             };
             /** @description A deployment is in progress, or nothing to act on. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A freeze window is active (`reason: frozen`, `freeze_window`, `frozen_until`). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

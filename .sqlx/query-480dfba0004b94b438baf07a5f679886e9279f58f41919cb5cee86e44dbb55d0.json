@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE instance_settings SET control_route = $1, control_route_reported_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "480dfba0004b94b438baf07a5f679886e9279f58f41919cb5cee86e44dbb55d0"
+}

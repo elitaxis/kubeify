@@ -18,6 +18,8 @@ import { PageHeader } from "@/components/ui/page-header"
 import { Section } from "@/components/ui/section"
 import { SkeletonLines } from "@/components/ui/skeleton"
 import { notify } from "@/components/ui/toast"
+import { environmentSettingsHref, projectPolicyHref } from "@/features/deploy-controls/model"
+import { isPreviewEnvironment } from "@/features/github/previews"
 import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -49,16 +51,6 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
   const environments = detail.data?.environments ?? []
   const recentlyDeleted = (deletedEnvs.data?.items ?? []).filter((env) => env.deleted_at)
 
-  const setProtected = async (env: Environment, value: boolean) => {
-    try {
-      await api.patch(`/environments/${env.id}`, { protected: value })
-      notify.success(value ? `${env.name} is protected` : `${env.name} is no longer protected`)
-      await refresh()
-    } catch (caught) {
-      notify.error("Couldn’t change protection", { description: errorMessage(caught) })
-    }
-  }
-
   const columns = useMemo<Column<Environment>[]>(
     () => [
       {
@@ -89,8 +81,9 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
             label={`Actions for ${env.name}`}
             items={[
               ...(perms.can("environment:update") ? [{ id: "rename", label: "Rename", onSelect: () => setAction({ kind: "rename", env }) }] : []),
-              ...(perms.can("settings:manage")
-                ? [{ id: "protect", label: env.protected ? "Remove protection" : "Mark as protected", onSelect: () => void setProtected(env, !env.protected) }]
+              ...(perms.can("settings:manage") ? [{ id: "controls", label: "Deploy controls…", onSelect: () => router.push(environmentSettingsHref(projectId, env.id)) }] : []),
+              ...(perms.can("environment:update") && !isPreviewEnvironment(env)
+                ? [{ id: "previews", label: "Pull request previews…", onSelect: () => router.push(environmentSettingsHref(projectId, env.id, "previews")) }]
                 : []),
               ...(perms.can("environment:delete") ? [{ id: "delete", label: "Delete", danger: true, separated: true, onSelect: () => setAction({ kind: "delete", env }) }] : []),
             ]}
@@ -98,9 +91,7 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         ),
       },
     ],
-    // setProtected only closes over stable values and the project id.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [perms],
+    [perms, router, projectId],
   )
 
   if (detail.error && !detail.data) {
@@ -127,7 +118,9 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
   }
 
   const canCreateEnv = perms.can("environment:create")
-  const selected = environments.find((env) => env.slug === wanted) ?? environments[0]
+  const selected = environments.find((env) => env.slug === wanted || env.id === wanted) ?? environments[0]
+  const longLived = environments.filter((env) => !isPreviewEnvironment(env))
+  const previews = environments.filter(isPreviewEnvironment)
 
   return (
     <>
@@ -167,8 +160,25 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
             Environments like production and staging keep each stage’s apps and settings apart.
           </EmptyState>
         ) : (
-          <DataTable label="Environments" columns={columns} rows={environments} rowKey={(env) => env.id} defaultSort={{ key: "created", direction: "ascending" }} />
+          <DataTable label="Environments" columns={columns} rows={longLived} rowKey={(env) => env.id} defaultSort={{ key: "created", direction: "ascending" }} />
         )}
+      </Section>
+      {previews.length > 0 ? (
+        <Section id="preview-environments" title="Previews" description={String(previews.length)}>
+          <DataTable label="Preview environments" columns={columns} rows={previews} rowKey={(env) => env.id} dense defaultSort={{ key: "created", direction: "descending" }} />
+        </Section>
+      ) : null}
+      <Section
+        id="project-policy"
+        title="Runtime policy and quota"
+        layout="aside"
+        description="Rules every workload must follow and limits on what this project may use."
+      >
+        <div>
+          <Link href={projectPolicyHref(project.id)} className="link">
+            {perms.can("settings:manage") ? "Edit runtime policy and quota" : "View runtime policy and quota"}
+          </Link>
+        </div>
       </Section>
       {recentlyDeleted.length > 0 ? (
         <Section id="deleted-environments" title="Recently deleted" description={String(recentlyDeleted.length)}>
@@ -430,7 +440,7 @@ function EnvironmentDialogs({
         </FormField>
         <SwitchField
           label="Protected"
-          description="Marks it as production-like. Deploy approvals for protected environments arrive in a later release."
+          description="Deploys and rollbacks wait for approval. Choose approvers in the environment’s deploy controls."
           checked={isProtected}
           onCheckedChange={(checked: boolean) => setProtected(checked)}
         />

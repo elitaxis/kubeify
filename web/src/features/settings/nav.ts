@@ -21,6 +21,8 @@ export const orgSettings: SubnavGroup = {
     // Every member sees Members: without member:read it shows only their own roles, which is where they leave.
     { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users", "leave"] },
     { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
+    { href: "/settings/integrations/github" as Route, label: "GitHub", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"] },
+    { href: "/settings/runtime-policy" as Route, label: "Runtime policy", keywords: ["privileged", "host network", "docker socket", "root", "digest", "deploy controls"] },
     { href: "/settings/registry" as Route, label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
     { href: "/settings/audit" as Route, label: "Audit log", keywords: ["history", "events", "export"], permission: "audit:read" },
     { href: "/settings/terminal-sessions" as Route, label: "Terminal sessions", keywords: ["shell", "recordings", "exec"], permission: "audit:read" },

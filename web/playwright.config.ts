@@ -26,7 +26,7 @@ export default defineConfig({
     {
       name: "chromium",
       dependencies: ["first-run"],
-      testIgnore: [/first-run\.setup\.ts$/, /phase-3\//],
+      testIgnore: [/first-run\.setup\.ts$/, /phase-3\//, /phase-4\//],
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
     },
     // Phase 3 adds a (fake, agentless) server to the pool so resources can be placed; it runs after the
@@ -36,6 +36,14 @@ export default defineConfig({
       // E2E_PHASE3_ONLY=1 with --project=phase-3 skips the main suite while iterating on these tests.
       dependencies: process.env.E2E_PHASE3_ONLY ? ["first-run"] : ["chromium"],
       testMatch: /phase-3\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 4: GitHub settings, deploy controls and approvals. Runs after Phase 3 (it adds its own agentless server).
+    {
+      name: "phase-4",
+      // E2E_PHASE4_ONLY=1 with --project=phase-4 skips the earlier suites while iterating on these tests.
+      dependencies: process.env.E2E_PHASE4_ONLY ? ["first-run"] : ["phase-3"],
+      testMatch: /phase-4\/.*\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
     },
   ],

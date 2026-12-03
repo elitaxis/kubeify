@@ -34,6 +34,13 @@
 //! wiring the group in may read it, so a reference alone never reaches a
 //! group (`reference_group_not_attached` otherwise).
 //!
+//! `${{ RESOURCE.NAME }}` to another resource is checked against a
+//! [`RefPolicy`] when the scope carries one (deploys do): the definition's
+//! author (its last writer) or the deploy initiator must be able to read
+//! the target resource's variables, and its secrets when the referenced
+//! value is secret (`reference_resource_forbidden` otherwise). Built-ins
+//! (`${{ api.KUBEIFY_HOSTNAME }}`) are not sensitive and need no access.
+//!
 //! Built-ins every resource has: `KUBEIFY_RESOURCE` (slug),
 //! `KUBEIFY_HOSTNAME` (the name other resources in the environment reach it
 //! by), `KUBEIFY_ENVIRONMENT`, `KUBEIFY_PROJECT`.
@@ -227,6 +234,10 @@ pub struct VarDef {
     /// Changes whenever the value or flags change (for config hashes that
     /// must not reveal secret values).
     pub revision: Uuid,
+    /// Who last wrote it (whose access `${{ RESOURCE.NAME }}` references
+    /// resolve with under a [`RefPolicy`]); `None` for built-ins and
+    /// definitions whose author is gone.
+    pub author: Option<Uuid>,
 }
 
 impl VarDef {
@@ -240,6 +251,43 @@ impl VarDef {
             build: false,
             runtime: true,
             revision: Uuid::nil(),
+            author: None,
+        }
+    }
+}
+
+/// What one principal may read of a resource's variables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefAccess {
+    /// `env:read`: non-secret values.
+    pub read: bool,
+    /// `env:read_secret`: secret values too.
+    pub read_secret: bool,
+}
+
+/// Who may read which resource's variables, for `${{ RESOURCE.NAME }}`
+/// references to another resource. Access is the union of the
+/// definition author's and the initiator's; anything missing is denied.
+#[derive(Debug, Clone, Default)]
+pub struct RefPolicy {
+    /// Access by (author, target resource slug).
+    pub authors: BTreeMap<(Uuid, String), RefAccess>,
+    /// The deploy initiator's access by target resource slug.
+    pub initiator: BTreeMap<String, RefAccess>,
+}
+
+impl RefPolicy {
+    /// The access a definition by `author` has to `resource`.
+    #[must_use]
+    pub fn access(&self, author: Option<Uuid>, resource: &str) -> RefAccess {
+        let a = author
+            .and_then(|a| self.authors.get(&(a, resource.to_owned())))
+            .copied()
+            .unwrap_or_default();
+        let i = self.initiator.get(resource).copied().unwrap_or_default();
+        RefAccess {
+            read: a.read || i.read,
+            read_secret: (a.read && a.read_secret) || (i.read && i.read_secret),
         }
     }
 }
@@ -265,6 +313,9 @@ pub struct Scope {
     pub groups: BTreeMap<String, Vec<VarDef>>,
     /// Resources of the environment by slug.
     pub resources: BTreeMap<String, ResourceVars>,
+    /// Access checks for cross-resource references (`None`: unchecked, for
+    /// write-time cycle checks that run their own access checks).
+    pub ref_policy: Option<RefPolicy>,
 }
 
 /// A resolved variable.
@@ -320,6 +371,21 @@ pub enum ResolveError {
         /// The resource being resolved.
         resource: String,
     },
+    /// A `RESOURCE.NAME` reference to a resource whose variables (or
+    /// secrets) neither the definition's author nor the initiator may read.
+    #[error(
+        "{name}: {reference} reads {resource}, whose {what} neither the variable's author nor the deploy initiator may read"
+    )]
+    Forbidden {
+        /// Variable.
+        name: String,
+        /// The reference.
+        reference: String,
+        /// The referenced resource.
+        resource: String,
+        /// `variables` or `secrets`.
+        what: &'static str,
+    },
     /// A reference cycle.
     #[error("{name}: reference cycle {}", .chain.join(" → "))]
     Cycle {
@@ -346,6 +412,7 @@ impl ResolveError {
             Self::Template { .. } => "reference_invalid",
             Self::Unknown { .. } => "reference_unknown",
             Self::NotAttached { .. } => "reference_group_not_attached",
+            Self::Forbidden { .. } => "reference_resource_forbidden",
             Self::Cycle { .. } => "reference_cycle",
             Self::TooLarge { .. } => "reference_too_large",
         }
@@ -358,6 +425,7 @@ impl ResolveError {
             Self::Template { name, .. }
             | Self::Unknown { name, .. }
             | Self::NotAttached { name, .. }
+            | Self::Forbidden { name, .. }
             | Self::Cycle { name, .. }
             | Self::TooLarge { name, .. } => name,
         }
@@ -534,6 +602,8 @@ impl<'a> Resolver<'a> {
                         name: top.to_owned(),
                         reference: r.to_string(),
                     };
+                    // Access to check for a cross-resource reference.
+                    let mut guard: Option<(&'a str, RefAccess)> = None;
                     let (next_ctx, next_loc) = match &r {
                         Reference::Own(n) => (
                             ctx,
@@ -585,10 +655,41 @@ impl<'a> Resolver<'a> {
                                 .get_key_value(resource.as_str())
                                 .ok_or_else(unknown)?;
                             let rkey = rkey.as_str();
-                            (rkey, self.effective(rkey, name).ok_or_else(unknown)?)
+                            let target = self.effective(rkey, name).ok_or_else(unknown)?;
+                            // Its own values flow into its own containers anyway.
+                            let own = rkey == ctx
+                                || matches!(loc, Loc::Res(owner, _, _) if owner == rkey);
+                            let builtin = matches!(target, Loc::Res(_, _, true));
+                            if let Some(p) = &self.scope.ref_policy
+                                && !own
+                                && !builtin
+                            {
+                                let access = p.access(def.author, rkey);
+                                if !access.read {
+                                    return Err(ResolveError::Forbidden {
+                                        name: top.to_owned(),
+                                        reference: r.to_string(),
+                                        resource: rkey.to_owned(),
+                                        what: "variables",
+                                    });
+                                }
+                                guard = Some((rkey, access));
+                            }
+                            (rkey, target)
                         }
                     };
                     let v = self.eval(next_ctx, next_loc, top)?;
+                    if let Some((rkey, access)) = guard
+                        && v.secret
+                        && !access.read_secret
+                    {
+                        return Err(ResolveError::Forbidden {
+                            name: top.to_owned(),
+                            reference: r.to_string(),
+                            resource: rkey.to_owned(),
+                            what: "secrets",
+                        });
+                    }
                     out.value.push_str(&v.value);
                     out.secret |= v.secret;
                     out.revisions.extend(v.revisions);
@@ -916,5 +1017,83 @@ mod tests {
         let errs = resolve(&scope, "big").unwrap_err();
         assert!(errs.iter().all(|e| e.code() == "reference_too_large"));
         assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn resource_references_follow_the_ref_policy() {
+        let alice = Uuid::from_u128(1);
+        let mallory = Uuid::from_u128(2);
+        let by = |d: VarDef, who: Uuid| VarDef {
+            author: Some(who),
+            ..d
+        };
+        let mut scope = Scope::default();
+        scope.resources.insert(
+            "db".into(),
+            res(
+                vec![secret("PASSWORD", "s3cret"), VarDef::plain("USER", "app")],
+                &[],
+                "db",
+            ),
+        );
+        scope.resources.insert(
+            "web".into(),
+            res(
+                vec![
+                    by(VarDef::plain("PW", "${{ db.PASSWORD }}"), mallory),
+                    by(VarDef::plain("U", "${{ db.USER }}"), mallory),
+                    by(VarDef::plain("HOST", "${{ db.KUBEIFY_HOSTNAME }}"), mallory),
+                    by(VarDef::plain("OK", "${{ db.PASSWORD }}"), alice),
+                ],
+                &[],
+                "web",
+            ),
+        );
+        // Unchecked scope (write-time cycle checks): everything resolves.
+        assert!(resolve(&scope, "web").is_ok());
+        // Mallory may read db's variables but not its secrets; Alice both.
+        let mut p = RefPolicy::default();
+        p.authors.insert(
+            (mallory, "db".into()),
+            RefAccess {
+                read: true,
+                read_secret: false,
+            },
+        );
+        p.authors.insert(
+            (alice, "db".into()),
+            RefAccess {
+                read: true,
+                read_secret: true,
+            },
+        );
+        scope.ref_policy = Some(p.clone());
+        let errs = resolve(&scope, "web").unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].code(), "reference_resource_forbidden");
+        assert_eq!(errs[0].variable(), "PW");
+        let (ok, _) = resolve_partial(&scope, "web");
+        assert_eq!(get(&ok, "OK").value, "s3cret");
+        assert_eq!(get(&ok, "U").value, "app");
+        assert_eq!(get(&ok, "HOST").value, "db", "built-ins need no access");
+        // No access at all: even non-secret values are refused.
+        p.authors.remove(&(mallory, "db".into()));
+        scope.ref_policy = Some(p.clone());
+        let errs = resolve(&scope, "web").unwrap_err();
+        let mut names: Vec<&str> = errs.iter().map(ResolveError::variable).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["PW", "U"]);
+        // The initiator's access is enough on its own.
+        p.initiator.insert(
+            "db".into(),
+            RefAccess {
+                read: true,
+                read_secret: true,
+            },
+        );
+        scope.ref_policy = Some(p);
+        assert!(resolve(&scope, "web").is_ok());
+        // db resolving its own variables is never checked.
+        assert!(resolve(&scope, "db").is_ok());
     }
 }

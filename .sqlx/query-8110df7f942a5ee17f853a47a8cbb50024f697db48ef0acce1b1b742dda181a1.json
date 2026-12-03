@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"resource_id: ResourceId\", r.slug, r.kind,\n                  d.id AS \"deployment_id?: DeploymentId\", d.state AS \"state?\",\n                  d.error_message AS \"error_message?\", d.commit_sha AS \"commit_sha?\"\n           FROM resources r\n           LEFT JOIN LATERAL (\n               SELECT id, state, error_message, commit_sha FROM deployments\n               WHERE resource_id = r.id ORDER BY created_at DESC LIMIT 1) d ON TRUE\n           WHERE r.environment_id = $1 AND r.deleted_at IS NULL\n           ORDER BY r.slug",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id: ResourceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "deployment_id?: DeploymentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "error_message?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "commit_sha?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "commit_sha"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "8110df7f942a5ee17f853a47a8cbb50024f697db48ef0acce1b1b742dda181a1"
+}

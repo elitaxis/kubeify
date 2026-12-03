@@ -84,6 +84,8 @@
   grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
   gap: var(--space-3) var(--space-4);
   align-items: start;
+  /* Without it, the auto-fit columns' minimum (three at 40rem) widens the form past a phone screen. */
+  min-width: 0;
   max-width: 40rem;
 }
 

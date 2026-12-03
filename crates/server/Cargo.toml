@@ -33,6 +33,7 @@ prost-types.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
+ring.workspace = true
 x509-parser.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 
