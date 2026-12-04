@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT destination_id FROM backup_policy_destinations WHERE policy_id = $1\n         ORDER BY destination_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "destination_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backup_policy_destinations",
+            "name": "destination_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5ab97a35d200733ce0d63c11415e1abde780bf3a73bb4da590dd63e68717c554"
+}

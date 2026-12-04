@@ -390,9 +390,21 @@ async fn deploy_controls_end_to_end() {
         409,
     );
     assert_eq!(twice["reason"], "request_not_pending");
+    // Replaying the key of a dispatched request returns its deployment
+    // (never a second deploy, never "awaiting approval").
+    let (st, replay) = deployer
+        .post(&deploy, json!({"idempotency_key": "k1"}))
+        .await;
+    assert!(st.is_success(), "{st} {replay}");
+    assert_eq!(replay["id"], dep_id.as_str(), "{replay}");
 
     // --- Reject ----------------------------------------------------------------
-    let r2 = expect(&deployer.post(&deploy, json!({})).await, 201);
+    let r2 = expect(
+        &deployer
+            .post(&deploy, json!({"idempotency_key": "k2"}))
+            .await,
+        201,
+    );
     let r2_id = r2["id"].as_str().unwrap().to_owned();
     expect(
         &approver
@@ -414,6 +426,16 @@ async fn deploy_controls_end_to_end() {
     );
     assert_eq!(rejected["state"], "rejected");
     assert_eq!(rejected["decision_reason"], "not during the sale");
+    // Replaying a rejected request's key is a fresh attempt, not the dead
+    // request reported as awaiting approval.
+    let fresh = expect(
+        &deployer
+            .post(&deploy, json!({"idempotency_key": "k2"}))
+            .await,
+        201,
+    );
+    assert_ne!(fresh["id"], r2_id.as_str());
+    assert_eq!(fresh["state"], "pending");
 
     // --- Supersede and cancel ----------------------------------------------------
     let a = expect(&deployer.post(&deploy, json!({})).await, 201);

@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id, b.created_at, b.method,\n                  COALESCE(array_agg(c.destination_id) FILTER (WHERE c.status = 'stored'),\n                           '{}') AS \"destinations!: Vec<Uuid>\"\n           FROM backups b\n           LEFT JOIN backup_copies c ON c.backup_id = b.id\n           WHERE b.policy_id = $1 AND b.status IN ('succeeded', 'partial')\n             AND b.pruned_at IS NULL AND b.pruning_at IS NULL\n           GROUP BY b.id\n           ORDER BY b.created_at DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "method",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "method"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "destinations!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f3d7aa5b48515657ef26a86bd31d3c6f259b7030784d3fe135e746b19d14a695"
+}

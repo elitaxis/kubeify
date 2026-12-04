@@ -2,7 +2,7 @@ import { expect, test, type Browser, type Page } from "@playwright/test"
 import { Api, defaultOrg, inviteMember, ownerStatePath, roleId, sql, unique } from "./support/backend"
 import { settledPage } from "./support/ui"
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 
 async function signedInAs(browser: Browser, statePath: string): Promise<Page> {
   const context = await browser.newContext({ storageState: statePath, viewport: { width: 1280, height: 800 } })

@@ -682,6 +682,12 @@ pub const KEYS: &[Key] = &[
         "Development and tests only: the address the managed registry binds to instead of its server's mesh address.",
     ),
     key(
+        "deploy.registry_token_realm",
+        Kind::Str,
+        "",
+        "Development and tests only: the URL the managed registry sends clients to for tokens instead of the token endpoint on the first control-plane host's mesh address.",
+    ),
+    key(
         "deploy.registry_gc_interval",
         Kind::Duration,
         "24h",
@@ -728,6 +734,114 @@ pub const KEYS: &[Key] = &[
         Kind::Str,
         "",
         "Route 53 API endpoint override (tests and partitions such as China/GovCloud). Default: https://route53.amazonaws.com.",
+    ),
+    key(
+        "clusters.k3s_download_url",
+        Kind::Str,
+        kubeify_core::cluster::k3s::DEFAULT_DOWNLOAD_BASE,
+        "Where agents download k3s binaries (`<url>/<version>/k3s`, GitHub's release layout). A mirror (https://, or file:// on the servers) for air-gapped installs; binaries must still match the pinned SHA-256.",
+    ),
+    key(
+        "clusters.traefik_image",
+        Kind::Str,
+        DEFAULT_EDGE_IMAGE,
+        "Traefik image Kubeify installs as each cluster's ingress controller (pinned by digest).",
+    ),
+    key(
+        "clusters.health_interval",
+        Kind::Duration,
+        "30s",
+        "How often the clusters leader checks every cluster (API reachability, version, nodes, permissions).",
+    ),
+    key(
+        "clusters.registry_credential_rotation",
+        Kind::Duration,
+        "720h",
+        "How often each provisioned cluster's node credential for the managed registry is replaced (the nodes are reconfigured one at a time; k3s restarts on each, running pods are kept).",
+    ),
+    key(
+        "clusters.acme_upstreams",
+        Kind::List,
+        "",
+        "Development and tests only: `ip:port` of the HTTP-01 responder that clusters' Traefik reaches instead of each control-plane host's mesh entrypoint (through the nodes' relay).",
+    ),
+    key(
+        "updates.enabled",
+        Kind::Bool,
+        "true",
+        "Look for new Kubeify releases on the configured channel (Settings → Updates). Off: only manually uploaded manifests are offered.",
+    ),
+    key(
+        "updates.check_interval",
+        Kind::Duration,
+        "6h",
+        "How often the leader checks the release channel for a newer signed release.",
+    ),
+    key(
+        "updates.download_url",
+        Kind::Str,
+        "",
+        "Release source (GitHub Releases layout: `<url>/download/channel/<channel>.json`, `<url>/download/v<version>/…`). Default: the install's `--download-url` as recorded by the installer, else GitHub Releases. `file://` mirrors are read through the control-plane host's agent.",
+    ),
+    key(
+        "updates.dev_trust_key_file",
+        Kind::Path,
+        "/run/secrets/kubeify/dev-trust.pub",
+        "Development builds only: minisign public key trusted for release manifests (the installer writes it when run with `--dev-trust-key`). Release builds ignore it and trust only the embedded release key.",
+    ),
+    key(
+        "updates.host_timeout",
+        Kind::Duration,
+        "45m",
+        "Longest a control-plane host's `kubeify update` may run before the update is treated as failed.",
+    ),
+    key(
+        "updates.health_timeout",
+        Kind::Duration,
+        "10m",
+        "After a host's update finished: how long its new instance and agent may take to show up healthy before the update is rolled back.",
+    ),
+    key(
+        "updates.agent_timeout",
+        Kind::Duration,
+        "5m",
+        "How long an updated agent may take to reconnect on its new version before it counts as failed (it restores its previous binary on its own).",
+    ),
+    key(
+        "notifications.official_hosts_only",
+        Kind::Bool,
+        "true",
+        "Slack and Discord channels accept only their official webhook hosts (`hooks.slack.com`, `discord.com`) over HTTPS. Turn off only for a self-hosted proxy or for tests.",
+    ),
+    key(
+        "notifications.telegram_api_base",
+        Kind::Str,
+        "https://api.telegram.org",
+        "Base URL of the Telegram Bot API (a self-hosted Bot API server, or a mock in tests).",
+    ),
+    key(
+        "notifications.retry_base",
+        Kind::Duration,
+        "15s",
+        "First retry delay of a failed notification delivery (doubles per attempt, 8 attempts).",
+    ),
+    key(
+        "notifications.dispatch_interval",
+        Kind::Duration,
+        "5s",
+        "How often the notification dispatcher looks for events that were not dispatched yet (events normally dispatch at once).",
+    ),
+    key(
+        "notifications.coalesce_window",
+        Kind::Duration,
+        "15m",
+        "Repeats of the same alert (a flapping server, low disk) to the same target within this window are held back and counted in the next message.",
+    ),
+    key(
+        "notifications.retention",
+        Kind::Duration,
+        "720h",
+        "How long notification events and the delivery log are kept.",
     ),
 ];
 
@@ -951,6 +1065,8 @@ pub struct DeployConfig {
     pub registry_gc_interval: Duration,
     /// Bind address override of the managed registry (tests/dev).
     pub registry_bind: Option<String>,
+    /// Token realm override of the managed registry (tests/dev).
+    pub registry_token_realm: Option<String>,
     /// Git servers/registries allowed although they resolve to the mesh or
     /// the internal network (`host` or `host:port`).
     pub allowed_internal_hosts: Vec<String>,
@@ -1273,6 +1389,71 @@ pub struct Config {
     pub deploy: DeployConfig,
     /// Public TLS certificates.
     pub certs: CertsConfig,
+    /// Kubernetes clusters (Phase 6).
+    pub clusters: ClustersConfig,
+    /// Kubeify self-update (Phase 8).
+    pub updates: UpdatesConfig,
+    /// Notifications (Phase 9).
+    pub notifications: NotificationsConfig,
+}
+
+/// Notifications (Phase 9).
+#[derive(Debug, Clone)]
+pub struct NotificationsConfig {
+    /// Slack/Discord only on their official hosts.
+    pub official_hosts_only: bool,
+    /// Telegram Bot API base URL.
+    pub telegram_api_base: String,
+    /// First retry delay.
+    pub retry_base: Duration,
+    /// Dispatcher sweep interval.
+    pub dispatch_interval: Duration,
+    /// Coalescing window for repeated alerts.
+    pub coalesce_window: Duration,
+    /// Event and delivery log retention.
+    pub retention: Duration,
+}
+
+/// Kubeify self-update (Phase 8).
+#[derive(Debug, Clone)]
+pub struct UpdatesConfig {
+    /// Release discovery on/off.
+    pub enabled: bool,
+    /// How often to check the channel.
+    pub check_interval: Duration,
+    /// Release source override.
+    pub download_url: Option<String>,
+    /// Development trust key (development builds only).
+    pub dev_trust_key_file: std::path::PathBuf,
+    /// Longest host update.
+    pub host_timeout: Duration,
+    /// Health check deadline after a host update.
+    pub health_timeout: Duration,
+    /// Agent reconnect deadline.
+    pub agent_timeout: Duration,
+}
+
+/// Kubernetes clusters (Phase 6, clusters half).
+#[derive(Debug, Clone)]
+pub struct ClustersConfig {
+    /// Base URL of k3s downloads.
+    pub k3s_download_url: String,
+    /// Traefik image installed in clusters.
+    pub traefik_image: String,
+    /// Health check period.
+    pub health_interval: Duration,
+    /// Node registry credential rotation period.
+    pub registry_credential_rotation: Duration,
+    /// HTTP-01 upstream override for clusters' Traefik (`ip:port`; tests).
+    pub acme_upstreams: Vec<String>,
+}
+
+impl Config {
+    /// Base URL of k3s downloads (`clusters.k3s_download_url`).
+    #[must_use]
+    pub fn clusters_download_base(&self) -> String {
+        self.clusters.k3s_download_url.clone()
+    }
 }
 
 /// Result of loading: the config plus non-fatal warnings (to log once
@@ -1638,6 +1819,9 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let agent = build_agent(r, &server, warnings);
     let deploy = build_deploy(r);
     let certs = build_certs(r);
+    let clusters = build_clusters(r);
+    let updates = build_updates(r);
+    let notifications = build_notifications(r);
     Some(Config {
         server,
         database: database?,
@@ -1650,7 +1834,141 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         agent,
         deploy,
         certs,
+        clusters,
+        updates,
+        notifications,
     })
+}
+
+fn build_notifications(r: &mut Reader<'_>) -> NotificationsConfig {
+    let base = r
+        .string("notifications.telegram_api_base")
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.telegram.org".to_owned());
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        r.err(
+            "notifications.telegram_api_base",
+            format_args!("expected an https:// or http:// URL, got '{base}'"),
+        );
+    }
+    NotificationsConfig {
+        official_hosts_only: r.bool("notifications.official_hosts_only", true),
+        telegram_api_base: base,
+        retry_base: r.duration(
+            "notifications.retry_base",
+            Duration::from_secs(15),
+            Duration::from_millis(10),
+        ),
+        dispatch_interval: r.duration(
+            "notifications.dispatch_interval",
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        ),
+        coalesce_window: r.duration(
+            "notifications.coalesce_window",
+            Duration::from_secs(15 * 60),
+            Duration::ZERO,
+        ),
+        retention: r.duration(
+            "notifications.retention",
+            Duration::from_secs(30 * 86_400),
+            Duration::from_secs(3600),
+        ),
+    }
+}
+
+fn build_updates(r: &mut Reader<'_>) -> UpdatesConfig {
+    let download_url = r
+        .string("updates.download_url")
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(u) = &download_url
+        && !(u.starts_with("https://") || u.starts_with("http://") || u.starts_with("file://"))
+    {
+        r.err(
+            "updates.download_url",
+            format_args!("expected an https://, http:// or file:// URL, got '{u}'"),
+        );
+    }
+    UpdatesConfig {
+        enabled: r.bool("updates.enabled", true),
+        check_interval: r.duration(
+            "updates.check_interval",
+            Duration::from_secs(6 * 3600),
+            Duration::from_millis(200),
+        ),
+        download_url,
+        dev_trust_key_file: r.string("updates.dev_trust_key_file").map_or_else(
+            || std::path::PathBuf::from("/run/secrets/kubeify/dev-trust.pub"),
+            std::path::PathBuf::from,
+        ),
+        host_timeout: r.duration(
+            "updates.host_timeout",
+            Duration::from_secs(45 * 60),
+            Duration::from_secs(1),
+        ),
+        health_timeout: r.duration(
+            "updates.health_timeout",
+            Duration::from_secs(600),
+            Duration::from_millis(200),
+        ),
+        agent_timeout: r.duration(
+            "updates.agent_timeout",
+            Duration::from_secs(300),
+            Duration::from_millis(200),
+        ),
+    }
+}
+
+fn build_clusters(r: &mut Reader<'_>) -> ClustersConfig {
+    let base = r
+        .string("clusters.k3s_download_url")
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| kubeify_core::cluster::k3s::DEFAULT_DOWNLOAD_BASE.to_owned());
+    if !(base.starts_with("https://") || base.starts_with("file://")) {
+        r.err(
+            "clusters.k3s_download_url",
+            format_args!("expected an https:// or file:// URL, got '{base}'"),
+        );
+    }
+    let image = r
+        .string("clusters.traefik_image")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_EDGE_IMAGE.to_owned());
+    if let Err(e) = kubeify_core::validate::ImageRef::parse(&image) {
+        r.err("clusters.traefik_image", e);
+    }
+    ClustersConfig {
+        k3s_download_url: base,
+        traefik_image: image,
+        health_interval: r.duration(
+            "clusters.health_interval",
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+        ),
+        registry_credential_rotation: r.duration(
+            "clusters.registry_credential_rotation",
+            Duration::from_secs(30 * 24 * 3600),
+            Duration::from_secs(60),
+        ),
+        acme_upstreams: {
+            let list = r.list("clusters.acme_upstreams").unwrap_or_default();
+            let mut out = Vec::new();
+            for u in list.iter().map(|u| u.trim()).filter(|u| !u.is_empty()) {
+                match u.parse::<std::net::SocketAddr>() {
+                    Ok(a) => out.push(a.to_string()),
+                    Err(_) => r.err(
+                        "clusters.acme_upstreams",
+                        format_args!("expected ip:port, got '{u}'"),
+                    ),
+                }
+            }
+            out
+        },
+    }
 }
 
 fn build_certs(r: &mut Reader<'_>) -> CertsConfig {
@@ -1756,6 +2074,10 @@ fn build_deploy(r: &mut Reader<'_>) -> DeployConfig {
         registry_bind: r
             .string("deploy.registry_bind")
             .filter(|s| s.parse::<std::net::IpAddr>().is_ok()),
+        registry_token_realm: r
+            .string("deploy.registry_token_realm")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://")),
         allowed_internal_hosts: r
             .list("deploy.allowed_internal_hosts")
             .unwrap_or_default()

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT manifest_signing_key FROM self_backup_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "manifest_signing_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "manifest_signing_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e0fe6222bfd5fff0723cba8f01802ec772ab236ff53b4a3183f52893307e1507"
+}

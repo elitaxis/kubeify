@@ -4,7 +4,7 @@ import { review, settledPage } from "./support/ui"
 
 test.describe.configure({ mode: "serial" })
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 let projectId = ""
 let projectName = ""
 let viewerState = ""

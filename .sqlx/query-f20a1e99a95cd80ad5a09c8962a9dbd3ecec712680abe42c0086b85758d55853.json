@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployment_requests SET idempotency_key = NULL\n           WHERE id = $1 AND state NOT IN ('pending', 'approved')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f20a1e99a95cd80ad5a09c8962a9dbd3ecec712680abe42c0086b85758d55853"
+}

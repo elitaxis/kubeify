@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE docker_prune_plans SET executed_at = now()\n         WHERE id = $1 AND executed_at IS NULL AND expires_at > now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6eab55c267a39b0182aca55b754c0711f3c8d85372638963a71222f31af27c7f"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backup_settings\n           SET recovery_public_key = $1, recovery_key_id = $2, recovery_key_set_at = now(),\n               recovery_key_set_by = $3, manifest_signing_key = $4, manifest_verify_key = $5,\n               updated_at = now(), updated_by = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44cb9202dff6a212cf87089febab92d629f47d413218a648cba0e77b7a64b537"
+}

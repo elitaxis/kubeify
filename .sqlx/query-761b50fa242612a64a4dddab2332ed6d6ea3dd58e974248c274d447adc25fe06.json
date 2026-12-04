@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE notification_channels\n           SET consecutive_failures = consecutive_failures + 1, last_failure_at = now(),\n               last_error = $2\n           WHERE id = $1\n           RETURNING consecutive_failures, enabled",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "consecutive_failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "notification_channels",
+            "name": "consecutive_failures"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "notification_channels",
+            "name": "enabled"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "761b50fa242612a64a4dddab2332ed6d6ea3dd58e974248c274d447adc25fe06"
+}

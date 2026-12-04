@@ -273,6 +273,7 @@ pub async fn gc(rt: &Runtime, cmd: &pb::RegistryGc) -> Result<pb::RegistryGcResu
         Err(e) => return Err(RuntimeError::docker("registry_failed", "the registry", &e)),
     }
     let mut deleted = 0;
+    let mut deleted_tags = Vec::new();
     for t in &cmd.tags {
         if !super::build::valid_tag(&t.repository, &t.tag) {
             return Err(RuntimeError::new(
@@ -293,6 +294,7 @@ pub async fn gc(rt: &Runtime, cmd: &pb::RegistryGc) -> Result<pb::RegistryGcResu
         .await?;
         if out.exit_code == 0 {
             deleted += 1;
+            deleted_tags.push(t.clone());
         }
     }
     let out = super::exec(
@@ -322,6 +324,7 @@ pub async fn gc(rt: &Runtime, cmd: &pb::RegistryGc) -> Result<pb::RegistryGcResu
     Ok(pb::RegistryGcResult {
         deleted_tags: deleted,
         output: tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        deleted: deleted_tags,
     })
 }
 

@@ -359,3 +359,18 @@ jobs:
             ref=$(cat "images/image-$c.ref")
             docker buildx imagetools create -t "${ref%@*}:$CHANNEL" "$ref"
           done
+      # Self-updating installs (Phase 8) read <base>/download/channel/<channel>.json to find the
+      # newest release, then fetch and verify its signed manifest. The pointer lives on a fixed
+      # `channel` pre-release (never "latest"), only moves forward, and is not trusted itself.
+      - name: Move the ${{ env.CHANNEL }} channel pointer (only after the release exists)
+        if: steps.head.outputs.newest == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask channel-pointer --version "$VERSION" --out "$RUNNER_TEMP/channel"
+          if ! gh release view channel --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create channel --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Release channels" --prerelease --latest=false \
+              --notes "Channel pointers for self-updating Kubeify installs (stable.json, beta.json). Not a release."
+          fi
+          gh release upload channel "$RUNNER_TEMP/channel/$CHANNEL.json" --repo "$GITHUB_REPOSITORY" --clobber

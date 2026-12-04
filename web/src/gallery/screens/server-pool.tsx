@@ -14,7 +14,7 @@ import { useNow } from "@/lib/data"
 import { plural } from "@/lib/format"
 import { serverStatus } from "@/features/servers/model"
 import { ServerOverview } from "@/features/servers/server-overview"
-import { LaterTab, ServerHeader } from "@/features/servers/server-screen"
+import { ServerHeader } from "@/features/servers/server-screen"
 import { ServersTable } from "@/features/servers/servers-table"
 import { SampleTag } from "../sample-tag"
 
@@ -213,6 +213,8 @@ const firewall = (now: number): ServerFirewall => ({
     drift: true,
     drift_detail: "+ tcp dport 8080 accept",
     error: "",
+    pending: false,
+    pending_deadline: null,
   },
 })
 
@@ -269,12 +271,8 @@ export function ServerHostSample() {
               onPing={() => new Promise((resolve) => setTimeout(() => resolve({ round_trip_ms: 38 }), 300))}
               onRotateKey={() => new Promise((resolve) => setTimeout(resolve, 300))}
             />
-          ) : value === "settings" ? (
-            <p>Settings are shown on a real server.</p>
-          ) : value === "updates" ? (
-            <LaterTab tab="updates" />
           ) : (
-            <p>Workloads and the host shell are shown on a real server.</p>
+            <p>Workloads, updates, the host shell and settings are shown on a real server.</p>
           )
         }
       </ResourceTabs>

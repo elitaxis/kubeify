@@ -114,6 +114,14 @@ impl LiveChecks {
 /// and by `kubeify install` (a re-run repairs it).
 #[must_use]
 pub fn live_problems(s: &InstallState, live: &LiveChecks) -> Vec<String> {
+    let mut out = link_problems(s, live);
+    out.extend(firewall_problems(s, live));
+    out
+}
+
+/// The mesh and agent part of [`live_problems`].
+#[must_use]
+pub fn link_problems(s: &InstallState, live: &LiveChecks) -> Vec<String> {
     let mut out = Vec::new();
     if s.local_agent.is_none() {
         return out;
@@ -148,34 +156,60 @@ pub fn live_problems(s: &InstallState, live: &LiveChecks) -> Vec<String> {
             }
         }
     }
-    if s.firewall == Some(true) || s.firewall_pending {
-        match &live.firewall {
-            None => out.push(
-                "the host firewall state cannot be read (kubeify-agent firewall status)".to_owned(),
-            ),
-            Some(f) if f.pending => out.push(format!(
-                "the host firewall change is NOT confirmed: it reverts{} unless \
-                 `kubeify-agent firewall confirm` runs",
-                f.pending_deadline
-                    .and_then(|d| OffsetDateTime::from_unix_timestamp(d).ok())
-                    .and_then(|d| d
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .ok())
-                    .map(|d| format!(" at {d}"))
-                    .unwrap_or_default()
-            )),
-            Some(f) if !f.managed => out.push(
-                "Kubeify does not manage the host firewall (the unconfirmed change was \
-                 reverted); re-run `kubeify install` to be asked again"
-                    .to_owned(),
-            ),
-            Some(_) if s.firewall_pending => out.push(
-                "the host firewall was confirmed after the install; re-run `kubeify install` \
-                 to record it"
-                    .to_owned(),
-            ),
-            Some(_) => {}
-        }
+    out
+}
+
+/// The firewall part of [`live_problems`]: a firewall Kubeify was let
+/// manage (or that an install left unconfirmed or unsettled) is reverted,
+/// unconfirmed, failing to apply, or has no backend. `kubeify install
+/// --firewall=skip` ignores these.
+#[must_use]
+pub fn firewall_problems(s: &InstallState, live: &LiveChecks) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.local_agent.is_none() || !(s.firewall == Some(true) || s.firewall_pending) {
+        return out;
+    }
+    match &live.firewall {
+        None => out.push(
+            "the host firewall state cannot be read (kubeify-agent firewall status)".to_owned(),
+        ),
+        Some(f) if f.pending => out.push(format!(
+            "the host firewall change is NOT confirmed: it reverts{} unless \
+             `kubeify-agent firewall confirm` runs",
+            f.pending_deadline
+                .and_then(|d| OffsetDateTime::from_unix_timestamp(d).ok())
+                .and_then(|d| d
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok())
+                .map(|d| format!(" at {d}"))
+                .unwrap_or_default()
+        )),
+        // Accepted, but reverted before it was confirmed (F1).
+        Some(_) if s.firewall.is_none() => out.push(
+            "the host firewall was accepted but reverted before it was confirmed; re-run \
+             `kubeify install` to be asked again"
+                .to_owned(),
+        ),
+        Some(f) if !f.managed => out.push(
+            "Kubeify does not manage the host firewall (the unconfirmed change was \
+             reverted); re-run `kubeify install` to be asked again"
+                .to_owned(),
+        ),
+        Some(f) if !f.error.is_empty() => out.push(format!(
+            "the host firewall's last apply failed: {}",
+            f.error
+        )),
+        Some(f) if f.backend.is_empty() => out.push(
+            "Kubeify manages the host firewall but no rule set is applied (no backend); \
+             re-run `kubeify install`"
+                .to_owned(),
+        ),
+        Some(_) if s.firewall_pending => out.push(
+            "the host firewall was confirmed after the install; re-run `kubeify install` \
+             to record it"
+                .to_owned(),
+        ),
+        Some(_) => {}
     }
     out
 }
@@ -448,9 +482,18 @@ fn print_report(r: &Report, note: Option<&str>) {
                     out.push_str("  Firewall:    applied, NOT confirmed (reverts on its own)\n");
                 }
                 (Some(f), _) if f.managed => out.push_str(&format!(
-                    "  Firewall:    managed by Kubeify ({}{})\n",
-                    f.backend,
-                    if f.drift { ", drifted" } else { "" }
+                    "  Firewall:    managed by Kubeify ({}{}{})\n",
+                    if f.backend.is_empty() {
+                        "NO rule set applied"
+                    } else {
+                        f.backend.as_str()
+                    },
+                    if f.drift { ", drifted" } else { "" },
+                    if f.error.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", last apply FAILED: {}", f.error)
+                    }
                 )),
                 (Some(_), _) | (None, Some(false)) => {
                     out.push_str("  Firewall:    not managed by Kubeify\n");
@@ -781,10 +824,35 @@ mod tests {
         );
         assert!(recorded_pending.firewall_pending);
         assert!(!live_problems(&recorded_pending, &with(Some(pending))).is_empty());
-        assert!(!live_problems(&recorded_pending, &with(Some(in_force))).is_empty());
+        assert!(!live_problems(&recorded_pending, &with(Some(in_force.clone()))).is_empty());
         // Declined or skipped: not Kubeify's.
         let declined =
             state(r#","local_agent":"x","mesh_address":"10.213.128.1","firewall":false"#);
         assert!(live_problems(&declined, &with(Some(LiveFirewall::default()))).is_empty());
+        // F2 (P2 R5): a failed apply or a missing backend degrades.
+        let failing = LiveFirewall {
+            error: "nft: Could not process rule".into(),
+            ..in_force.clone()
+        };
+        let p = live_problems(&managed, &with(Some(failing)));
+        assert!(p.len() == 1 && p[0].contains("last apply failed"), "{p:?}");
+        let no_backend = LiveFirewall {
+            backend: String::new(),
+            ..in_force.clone()
+        };
+        let p = live_problems(&managed, &with(Some(no_backend)));
+        assert!(p.len() == 1 && p[0].contains("no backend"), "{p:?}");
+        // F1 (P2 R5): accepted but reverted (recorded unsettled).
+        let unsettled =
+            state(r#","local_agent":"x","mesh_address":"10.213.128.1","firewall_pending":true"#);
+        let p = live_problems(&unsettled, &with(Some(LiveFirewall::default())));
+        assert!(
+            p.len() == 1 && p[0].contains("accepted but reverted"),
+            "{p:?}"
+        );
+        assert_eq!(
+            firewall_problems(&unsettled, &with(Some(LiveFirewall::default()))),
+            p
+        );
     }
 }

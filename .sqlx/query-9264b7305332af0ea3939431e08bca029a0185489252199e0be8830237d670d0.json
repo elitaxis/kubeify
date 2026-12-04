@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE host_maintenance_policy SET concurrency = $1, detect_interval_minutes = $2,\n             disk_low_percent = $3, updated_by = $4, updated_at = now() WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9264b7305332af0ea3939431e08bca029a0185489252199e0be8830237d670d0"
+}

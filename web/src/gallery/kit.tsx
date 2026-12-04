@@ -138,6 +138,10 @@ const mocks: { href: string; title: string; note: string }[] = [
   { href: "/_gallery/screens/server-host", title: "Server (Phase 2)", note: "The real overview: usage, mesh, firewall, events" },
   { href: "/_gallery/screens/resource-sample", title: "Resource (Phase 3)", note: "The real resource tabs: release timeline, replicas, deployments, logs, terminal" },
   { href: "/_gallery/screens/deployment-sample", title: "Deploy (Phase 3)", note: "The real deploy page: stages, live build log, config diff" },
+  { href: "/_gallery/screens/backups-sample", title: "Backups (Phase 7)", note: "Health by resource, missed schedules, history, destinations" },
+  { href: "/_gallery/screens/backup-sample", title: "Backup (Phase 7)", note: "Copies, checksums, restore test, restores" },
+  { href: "/_gallery/screens/resource-backups-sample", title: "Resource backups (Phase 7)", note: "Schedules and the point-in-time list" },
+  { href: "/_gallery/screens/self-backup-sample", title: "Kubeify itself (Phase 7)", note: "Recovery key, schedule, history, disaster recovery" },
 ]
 
 const sparkStart = Date.UTC(2026, 11, 1, 12)

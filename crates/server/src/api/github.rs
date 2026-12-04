@@ -6,8 +6,11 @@
 //! reading deliveries need `provider:manage` on the org (owners and
 //! admins); listing apps, installations and repositories needs only
 //! membership (`org:read`) so maintainers can pick a repository for a
-//! resource. Preview settings need `environment:update` on the template
-//! environment (`env:read_secret` as well to turn `include_secrets` on).
+//! resource. Preview settings need `settings:manage` on the template
+//! environment (`env:read_secret` as well to turn `include_secrets` on);
+//! a change takes effect on live previews at once (previews or fork
+//! previews turned off close the previews they no longer allow; secret
+//! copying turned off blanks the copied secrets at the next housekeeping).
 //! The webhook receiver itself is in [`crate::github::webhook`].
 
 use axum::Json;
@@ -1221,7 +1224,11 @@ pub async fn get_preview_settings(
 }
 
 /// Sets an environment's pull request preview settings
-/// (`settings:manage`; `env:read_secret` to include secrets).
+/// (`settings:manage`; `env:read_secret` to include secrets). Live previews
+/// the new settings no longer allow are closed in the same transaction
+/// (previews off: all of them; fork previews off: those of forks); with
+/// `include_secrets` turned off, housekeeping blanks the secrets copied
+/// into the remaining ones.
 #[utoipa::path(
     put, path = "/api/v1/environments/{environment_id}/github/preview-settings", tag = "github", operation_id = "setPreviewSettings",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
@@ -1278,6 +1285,9 @@ pub async fn set_preview_settings(
     }
     let before = gdb::preview_settings(&state.pool, env.id).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Serialized with pull request events creating previews of this
+    // template: none is created under the old settings after this closes.
+    gdb::lock_preview_template(m.conn(), env.id).await?;
     let s = gdb::put_preview_settings(
         m.conn(),
         &PreviewSettings {
@@ -1294,19 +1304,32 @@ pub async fn set_preview_settings(
     )
     .await?;
     let view: PreviewSettingsView = (&s).into();
-    m.commit(
-        AuditEntry::new(
-            "environment.preview_settings",
-            AuditTarget::org(env.org_id, "environment", env.id, &env.slug)
-                .in_project(env.project_id)
-                .in_environment(env.id),
-        )
-        .diff(
-            before.as_ref().map(PreviewSettingsView::from).as_ref(),
-            Some(&view),
-        ),
+    let outside = gdb::previews_outside_settings(m.conn(), Some(env.id)).await?;
+    let closed = crate::github::preview::close_previews(
+        &state,
+        m.conn(),
+        &outside,
+        if s.enabled {
+            "fork previews were turned off for the template environment"
+        } else {
+            "previews were turned off for the template environment"
+        },
     )
     .await?;
+    let mut entry = AuditEntry::new(
+        "environment.preview_settings",
+        AuditTarget::org(env.org_id, "environment", env.id, &env.slug)
+            .in_project(env.project_id)
+            .in_environment(env.id),
+    )
+    .diff(
+        before.as_ref().map(PreviewSettingsView::from).as_ref(),
+        Some(&view),
+    );
+    if closed > 0 {
+        entry = entry.metadata(json!({"previews_closed": closed}));
+    }
+    m.commit(entry).await?;
     Ok(Json(view))
 }
 

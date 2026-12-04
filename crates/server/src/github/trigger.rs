@@ -185,10 +185,28 @@ pub fn caller(actor: Option<&str>) -> Caller {
     Caller::new(Actor::system(), label, RequestMeta::default())
 }
 
+/// Longest commit status context Kubeify sends. Slugs are at most 40
+/// characters, so a full context can reach 130; contexts are kept
+/// conservatively short for GitHub (and GitHub Enterprise Server) and
+/// their lists.
+pub const MAX_CONTEXT: usize = 100;
+
 /// The status context of a resource: `kubeify/<project>/<environment>/<resource>`.
+/// Longer than [`MAX_CONTEXT`]: cut, with `~` and a short hash of the full
+/// context appended, so contexts stay unique and stable.
 #[must_use]
 pub fn context(project: &str, env: &str, resource: &str) -> String {
-    format!("kubeify/{project}/{env}/{resource}")
+    use sha2::{Digest, Sha256};
+    let full = format!("kubeify/{project}/{env}/{resource}");
+    if full.chars().count() <= MAX_CONTEXT {
+        return full;
+    }
+    let tail = format!("~{}", &hex::encode(Sha256::digest(full.as_bytes()))[..10]);
+    let head: String = full
+        .chars()
+        .take(MAX_CONTEXT - tail.chars().count())
+        .collect();
+    format!("{head}{tail}")
 }
 
 /// The dashboard page of a deployment (or of the resource).
@@ -367,6 +385,29 @@ async fn attempt(
             "the environment is gone".into(),
         ));
     };
+    // A waiting deploy can outlive its installation's suspension or
+    // removal: never deploy (or report) for one that is not usable now.
+    match gdb::get_installation(&state.pool, installation_ref).await? {
+        Some(i) if i.org_id != resource.org_id => {
+            return Ok(Started::Refused(
+                "not_found".into(),
+                "the GitHub installation is gone".into(),
+            ));
+        }
+        Some(i) if i.suspended => {
+            return Ok(Started::Refused(
+                "github_installation_suspended".into(),
+                "the GitHub installation is suspended".into(),
+            ));
+        }
+        Some(_) => {}
+        None => {
+            return Ok(Started::Refused(
+                "not_found".into(),
+                "the GitHub installation is gone".into(),
+            ));
+        }
+    }
     let ctx = context(&project.slug, &env.slug, &resource.slug);
     let key = deploy_key(&event.delivery_id, resource.id);
     // Busy (and not a replay of a deploy already made for this event):
@@ -486,6 +527,14 @@ mod tests {
             context("shop", "production", "api"),
             "kubeify/shop/production/api"
         );
+        // P4 R1: clamped, unique and stable.
+        let (p, e) = ("p".repeat(40), "e".repeat(40));
+        let a = context(&p, &e, &format!("{}a", "r".repeat(39)));
+        let b = context(&p, &e, &format!("{}b", "r".repeat(39)));
+        assert_eq!(a.chars().count(), MAX_CONTEXT);
+        assert_ne!(a, b);
+        assert_eq!(a, context(&p, &e, &format!("{}a", "r".repeat(39))));
+        assert!(a.starts_with("kubeify/ppp"));
         assert_eq!(
             description_of_refusal("frozen", "until Monday"),
             "Deploy blocked: freeze window: until Monday"

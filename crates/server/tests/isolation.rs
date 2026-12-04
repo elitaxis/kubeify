@@ -1843,3 +1843,161 @@ async fn internal_git_and_registry_hosts_are_refused() {
     );
     c.s.shutdown().await;
 }
+
+/// A release recorded as retired (its images were removed) stays out of
+/// the rollback window when `keep_images` is raised later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_releases_stay_unavailable_after_keep_images_grows() {
+    let c = setup().await;
+    sqlx::query("UPDATE managed_registry SET address = $1")
+        .bind(REGISTRY)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let api = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&api, &c.org.to_string(), "Retired").await;
+    let mut body = image_app(
+        "kept",
+        &c.server_id,
+        "mirror.gcr.io/library/nginx:1.29-alpine",
+    );
+    body["spec"]["keep_images"] = json!(1);
+    let r = expect(
+        &api.post(&format!("/api/v1/environments/{env}/resources"), body)
+            .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    let mut ids = Vec::new();
+    for n in 1..=3_u8 {
+        let digest = format!(
+            "{REGISTRY}/{}@sha256:{}",
+            repo(&c.org.to_string(), &rid),
+            format!("{n:x}").repeat(64)
+        );
+        let d = expect(
+            &api.post(&format!("/api/v1/resources/{rid}/deploy"), json!({}))
+                .await,
+            202,
+        );
+        let id = Uuid::parse_str(d["id"].as_str().unwrap()).unwrap();
+        sqlx::query(
+            "UPDATE deployments SET state = 'succeeded', image_digest = $2, finished_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&digest)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(&rid).unwrap())
+            .bind(id)
+            .execute(&c.db.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // #1's images were removed (recorded from the agent's answer).
+    kubeify_db::deploy::mark_images_retired(
+        &c.db.pool,
+        &[kubeify_core::DeploymentId::from_uuid(ids[0])],
+    )
+    .await
+    .unwrap();
+    // keep_images raised afterwards.
+    sqlx::query(
+        "UPDATE resources SET spec = jsonb_set(spec, '{keep_images}', '10'::jsonb) WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&rid).unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let list = expect(
+        &api.get(&format!("/api/v1/resources/{rid}/deployments"))
+            .await,
+        200,
+    );
+    let avail = |id: Uuid| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id.to_string())
+            .unwrap()["rollback_available"]
+            .clone()
+    };
+    assert_eq!(avail(ids[0]), json!(false), "retired stays out: {list}");
+    assert_eq!(avail(ids[1]), json!(true), "back in the window: {list}");
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/resources/{rid}/rollback"),
+            json!({"deployment_id": ids[0]}),
+        )
+        .await,
+        409,
+    );
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rollback window"),
+        "{refused}"
+    );
+    c.s.shutdown().await;
+}
+
+/// Cron runs get registry credentials exactly like deploys: a resource's
+/// own credentials for registry A are never sent with an image from
+/// registry B (the agent passes the run's credentials to `docker pull`
+/// when the image is not on the host).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_runs_send_registry_credentials_only_to_their_registry() {
+    let c = setup().await;
+    let api = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&api, &c.org.to_string(), "Cron creds").await;
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            image_app("jobs", &c.server_id, "registry-a.test/acme/jobs:1"),
+        )
+        .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    expect(
+        &api.put(
+            &format!("/api/v1/resources/{rid}/registry-credentials"),
+            json!({"server": "registry-a.test", "username": "a-user", "password": "a-secret"}),
+        )
+        .await,
+        200,
+    );
+    let resource = kubeify_db::deploy::get_resource(
+        &c.db.pool,
+        ResourceId::from_uuid(Uuid::parse_str(&rid).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let state = c.s.state();
+    let auth = |image: &'static str| {
+        let resource = resource.clone();
+        async move {
+            kubeify_server::ops::cron::run_pull_auth(state, &resource, image)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The release's image is in registry A: A's credentials.
+    let a = auth("registry-a.test/acme/jobs@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .await
+        .unwrap();
+    assert_eq!(a.server, "registry-a.test");
+    assert_eq!(a.password, "a-secret");
+    // An image in registry B (the release changed source): nothing of A's.
+    assert!(auth("registry-b.test/acme/jobs:2").await.is_none());
+    assert!(auth("nginx:1").await.is_none());
+    c.s.shutdown().await;
+}

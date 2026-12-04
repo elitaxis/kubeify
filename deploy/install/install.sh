@@ -8,6 +8,7 @@
 #   curl -fsSL <same URL> | sh -s -- --version 0.2.0        # a specific release
 #   curl -fsSL <same URL> | sh -s -- --dry-run --mode=k8s   # preflight + plan only
 #   curl -fsSL <same URL> | sh -s -- --uninstall            # or any kubeify subcommand
+#   curl -fsSL <same URL> | sh -s -- restore --from s3://bucket/kubeify --recovery-key-file /root/rk
 #   curl -fsSL <same URL> | KUBEIFY_JOIN_TOKEN='kbj1_...' sh -s -- join --server cp:443
 #                          # add a server (the dashboard shows this command; the
 #                          # token stays out of every process's arguments)
@@ -180,7 +181,7 @@ TMP=""
 trap - EXIT INT TERM
 if [ "$UNINSTALL" = 1 ]; then exec "$INSTALL_DIR/kubeify" uninstall "$@"; fi
 case ${1:-} in
-  install | uninstall | status | version | preflight | join | admin | restore)
+  install | uninstall | status | version | preflight | join | admin | restore | backup)
     exec "$INSTALL_DIR/kubeify" "$@"
     ;;
   *) exec "$INSTALL_DIR/kubeify" install "$@" ;;

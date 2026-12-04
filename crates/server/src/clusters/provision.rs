@@ -1,0 +1,1053 @@
+//! Provisioning k3s on servers: the first server (cluster-init, embedded
+//! etcd), Kubeify's own service account, joining servers and agents,
+//! removing nodes, uninstalling.
+//!
+//! - **Tokens**: the cluster has a server token (joins control-plane
+//!   nodes) and an agent token (joins workers only), random, encrypted
+//!   with the instance data key. Joining nodes get the secure form
+//!   (`K10<CA hash>::server:<secret>` / `::node:<secret>`), so they verify
+//!   the cluster CA before trusting it. Tokens travel only inside sealed
+//!   agent commands and land in 0600 files on the node.
+//! - **Credentials**: the first server returns k3s's admin kubeconfig sealed
+//!   to a one-time X25519 key held in this job's memory. Kubeify uses it
+//!   once to create its own service account (`kubeify-system/
+//!   kubeify-control-plane`, bound to the `kubeify-control-plane`
+//!   ClusterRole: [`control_plane_cluster_role`]) with a long-lived token,
+//!   stores a kubeconfig for that token (encrypted) and forgets the admin
+//!   one.
+//! - **Network**: every node binds the API server, kubelet, etcd and flannel
+//!   to its mesh address (asked from the agent at install time).
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Namespace, Secret, ServiceAccount};
+use k8s_openapi::api::rbac::v1::ClusterRoleBinding;
+use kube::api::{Api, Patch, PatchParams};
+use kubeify_core::cluster::k3s::{self, Arch, NodeConfig, RegistryConfig};
+use kubeify_core::cluster::{self as core_cluster, ClusterId, LoadBalancer, NodeRole};
+use kubeify_core::{SecretString, ServerId};
+use kubeify_db::clusters::{self as db, ClusterNode};
+use kubeify_db::servers as servers_db;
+use kubeify_proto::agent::v1 as pb;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+use super::{NodeSpec, OpError, Run, addons, nodes};
+use crate::agents::AgentHub;
+use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::kube_access;
+use crate::secrets::SecretContext;
+
+/// Name of Kubeify's service account in every cluster it provisions.
+pub const SERVICE_ACCOUNT: &str = "kubeify-control-plane";
+/// How long one node install may take (download, start, join).
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a node may take to report Ready after its install.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default drain timeout of node removals and upgrades.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Encryption context of the server token.
+#[must_use]
+pub fn server_token_context(cluster: ClusterId) -> SecretContext {
+    SecretContext::instance("cluster.server_token").for_object(cluster)
+}
+
+/// Encryption context of the agent token.
+#[must_use]
+pub fn agent_token_context(cluster: ClusterId) -> SecretContext {
+    SecretContext::instance("cluster.agent_token").for_object(cluster)
+}
+
+/// A new random token secret (32 bytes, hex).
+///
+/// # Errors
+///
+/// Randomness failures.
+pub fn new_token() -> Result<SecretString, String> {
+    let mut b = Zeroizing::new([0u8; 32]);
+    getrandom::fill(b.as_mut()).map_err(|e| e.to_string())?;
+    Ok(SecretString::new(hex::encode(b.as_ref())))
+}
+
+fn hub(run: &Run) -> Result<&AgentHub, OpError> {
+    run.state
+        .agents
+        .as_ref()
+        .ok_or_else(|| OpError("agent endpoints are disabled on this control plane".into()))
+}
+
+/// The server's mesh interface and address (asked from its agent).
+async fn mesh_of(
+    hub: &AgentHub,
+    server: ServerId,
+    name: &str,
+) -> Result<(String, IpAddr), OpError> {
+    let out = hub
+        .run(
+            server,
+            &AgentCommand::MeshStatus,
+            &DispatchOptions {
+                deliver_within: Duration::from_secs(30),
+                timeout: Some(Duration::from_secs(60)),
+                requested_by: "cluster".into(),
+                ..DispatchOptions::default()
+            },
+        )
+        .await?;
+    let Some(CommandOutput::MeshStatus(m)) = out.output else {
+        return Err(OpError(format!(
+            "{name} did not report its mesh: {}",
+            out.error_message.unwrap_or_default()
+        )));
+    };
+    let ip = m
+        .overlay_address
+        .split('/')
+        .next()
+        .and_then(|a| a.parse::<IpAddr>().ok());
+    match ip {
+        Some(ip) if !m.interface.is_empty() => Ok((m.interface.clone(), ip)),
+        _ => Err(OpError(format!(
+            "{name} has no mesh address{}; the cluster's API server and kubelet bind to the mesh \
+             only (D7), so the mesh must be up first",
+            if m.error.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", m.error)
+            }
+        ))),
+    }
+}
+
+/// Everything installing one node needs about its cluster.
+struct ClusterSecrets {
+    server_secret: SecretString,
+    agent_secret: SecretString,
+}
+
+async fn secrets(run: &Run) -> Result<ClusterSecrets, OpError> {
+    let creds = db::credentials(&run.state.pool, run.cluster)
+        .await?
+        .ok_or_else(|| OpError("the cluster no longer exists".into()))?;
+    let (Some(s), Some(a)) = (creds.server_token, creds.agent_token) else {
+        return Err(OpError("the cluster has no join tokens".into()));
+    };
+    Ok(ClusterSecrets {
+        server_secret: run
+            .state
+            .keyring
+            .decrypt_str(&server_token_context(run.cluster), &s)
+            .await?,
+        agent_secret: run
+            .state
+            .keyring
+            .decrypt_str(&agent_token_context(run.cluster), &a)
+            .await?,
+    })
+}
+
+/// How a node joins.
+#[derive(Debug, Clone)]
+enum Join {
+    /// The first server.
+    Init,
+    /// Through an existing server's API (`https://<mesh>:6443`), pinning the
+    /// CA hash.
+    Server { url: String, ca_hash: String },
+}
+
+/// What an install does on the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A new node (binary, configuration, tokens, unit).
+    Install,
+    /// Replace the binary; configuration and data stay.
+    Upgrade,
+    /// Only the registry configuration and the HTTP-01 relay settings.
+    Reconfigure,
+}
+
+/// One node install's result.
+struct Installed {
+    out: pb::K3sInstalled,
+    /// Admin kubeconfig (first server only).
+    admin_kubeconfig: Option<Zeroizing<String>>,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn install_node(
+    run: &Run,
+    cluster: &db::Cluster,
+    node: &ClusterNode,
+    secrets: &ClusterSecrets,
+    join: &Join,
+    version: &str,
+    mode: Mode,
+) -> Result<Installed, OpError> {
+    let hub = hub(run)?;
+    let server_id = node
+        .server_id
+        .ok_or_else(|| OpError(format!("{} is not a Kubeify server", node.name)))?;
+    let server = servers_db::get_server(&run.state.pool, server_id)
+        .await?
+        .filter(|s| s.removed_at.is_none())
+        .ok_or_else(|| OpError(format!("server of {} was removed", node.name)))?;
+    let arch = Arch::parse(&server.arch).ok_or_else(|| {
+        OpError(format!(
+            "{} runs on {}, which k3s does not support",
+            server.name, server.arch
+        ))
+    })?;
+    let release = k3s::release(version)
+        .ok_or_else(|| OpError(format!("k3s {version} is not in the catalogue")))?;
+    let role = NodeRole::parse(&node.role).unwrap_or(NodeRole::Agent);
+    let (iface, ip) = mesh_of(hub, server_id, &server.name).await?;
+    let lb = LoadBalancer::parse(&cluster.load_balancer).unwrap_or(LoadBalancer::Servicelb);
+    let mut labels: BTreeMap<String, String> =
+        serde_json::from_value(node.labels.clone()).unwrap_or_default();
+    labels.insert(core_cluster::SERVER_ID_LABEL.into(), server_id.to_string());
+    if lb == LoadBalancer::Servicelb {
+        // Explicit on every node: with the label on no node at all, k3s's
+        // ServiceLB would answer on every node (a control-plane host's 443
+        // belongs to the installer's Traefik).
+        labels.insert(
+            core_cluster::SERVICELB_LABEL.into(),
+            if node.ingress { "true" } else { "false" }.into(),
+        );
+    }
+    let taints: Vec<String> = serde_json::from_value(node.taints.clone()).unwrap_or_default();
+    let mut disable = vec!["traefik".to_owned()];
+    if lb != LoadBalancer::Servicelb {
+        disable.push("servicelb".into());
+    }
+    let (cluster_init, server_url, server_token, agent_token) = match (join, role) {
+        (Join::Init, _) => (
+            true,
+            None,
+            secrets.server_secret.expose().to_owned(),
+            secrets.agent_secret.expose().to_owned(),
+        ),
+        (Join::Server { url, ca_hash }, NodeRole::Server) => (
+            false,
+            Some(url.clone()),
+            k3s::secure_token(ca_hash, "server", secrets.server_secret.expose()),
+            secrets.agent_secret.expose().to_owned(),
+        ),
+        (Join::Server { url, ca_hash }, NodeRole::Agent) => (
+            false,
+            Some(url.clone()),
+            String::new(),
+            k3s::secure_token(ca_hash, "node", secrets.agent_secret.expose()),
+        ),
+    };
+    let config = NodeConfig {
+        role,
+        cluster_init,
+        server_url,
+        node_name: node.name.clone(),
+        node_ip: ip,
+        flannel_iface: iface,
+        tls_sans: Vec::new(),
+        disable,
+        cluster_cidr: cluster
+            .cluster_cidr
+            .clone()
+            .unwrap_or_else(|| k3s::DEFAULT_CLUSTER_CIDR.into()),
+        service_cidr: cluster
+            .service_cidr
+            .clone()
+            .unwrap_or_else(|| k3s::DEFAULT_SERVICE_CIDR.into()),
+        labels,
+        taints,
+    };
+    if let Some(p) = k3s::config_problem(&config) {
+        return Err(OpError(p));
+    }
+    let registries = RegistryConfig {
+        mirrors: serde_json::from_value(cluster.registry_mirrors.clone()).unwrap_or_default(),
+        ..RegistryConfig::default()
+    };
+    // Kubeify's managed registry (built images): the internal CA and the
+    // cluster's node credential; the HTTP-01 relay's upstreams.
+    let node_registry = crate::clusters::registry::node_registry(&run.state, run.cluster)
+        .await
+        .map_err(|e| OpError(format!("the nodes' registry settings: {e}")))?;
+    let (secret, public) = crate::clusters::addons::result_keypair()?;
+    let want_kubeconfig = matches!(join, Join::Init) && mode == Mode::Install;
+    let (server_token, agent_token) = if mode == Mode::Reconfigure {
+        // The node keeps its tokens.
+        (String::new(), String::new())
+    } else {
+        (server_token, agent_token)
+    };
+    let cmd = pb::K3sInstall {
+        version: release.version.to_owned(),
+        sha256: release.sha256(arch).to_owned(),
+        download_url: release.url(&run.state.config.clusters_download_base(), arch),
+        node_config: serde_json::to_vec(&config)?,
+        server_token,
+        agent_token,
+        registries: serde_json::to_vec(&registries)?,
+        registry_cas: node_registry.cas,
+        registry_auths: node_registry.auths,
+        acme_upstreams: node_registry.acme_upstreams,
+        public_ports: node_registry.public_ports,
+        result_public_key: if want_kubeconfig {
+            public.to_vec()
+        } else {
+            Vec::new()
+        },
+        want_kubeconfig,
+        upgrade: mode == Mode::Upgrade,
+        reconfigure: mode == Mode::Reconfigure,
+        ready_timeout: Some(crate::agents::commands::proto_duration(READY_TIMEOUT)),
+    };
+    let out = hub
+        .run(
+            server_id,
+            &AgentCommand::K3sInstall(Box::new(cmd)),
+            &DispatchOptions {
+                deliver_within: Duration::from_secs(60),
+                timeout: Some(INSTALL_TIMEOUT),
+                idempotency_key: None,
+                requested_by: format!("cluster_operation:{}", run.op),
+            },
+        )
+        .await?;
+    let installed = match out.output {
+        Some(CommandOutput::K3sInstalled(i)) if out.error_code.is_none() => *i,
+        _ => {
+            return Err(OpError(format!(
+                "installing k3s on {} failed: {}",
+                node.name,
+                out.error_message
+                    .unwrap_or_else(|| format!("{:?}", out.state))
+            )));
+        }
+    };
+    let admin_kubeconfig = if want_kubeconfig {
+        let plain =
+            crate::clusters::addons::open_sealed(&secret, &public, &installed.sealed_kubeconfig)
+                .map_err(OpError)?;
+        Some(Zeroizing::new(String::from_utf8(plain.to_vec()).map_err(
+            |_| OpError("the admin kubeconfig is not UTF-8".into()),
+        )?))
+    } else {
+        None
+    };
+    Ok(Installed {
+        out: installed,
+        admin_kubeconfig,
+    })
+}
+
+/// The ClusterRole of Kubeify's service account: the kinds it renders
+/// into tenant namespaces ([`crate::k8s::render::Kind`]), namespaces,
+/// nodes (cordon, labels, removal), pods with their logs, exec, attach,
+/// eviction and proxy (terminal, file browser, backups, drains, canary
+/// metrics), the cluster edge (EndpointSlices, Traefik's objects), the
+/// add-ons (CRDs, Traefik's RBAC, k3s HelmCharts, MetalLB pools), the
+/// RBAC of backup runners, and read access to storage and priority
+/// classes, events and metrics.
+///
+/// Still broad by necessity (documented in `security.md`): Secrets
+/// cluster-wide, CRDs, ClusterRoles and k3s HelmCharts (which the Helm
+/// controller installs with its own cluster-admin rights). What it no
+/// longer has: everything else (`*` on `*`), `escalate` and `bind` (it can
+/// only grant what it holds), and node proxy, certificates, tokens and
+/// admission webhooks.
+#[must_use]
+pub fn control_plane_cluster_role() -> serde_json::Value {
+    let all = [
+        "get",
+        "list",
+        "watch",
+        "create",
+        "update",
+        "patch",
+        "delete",
+        "deletecollection",
+    ];
+    let read = ["get", "list", "watch"];
+    json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+        "metadata": { "name": SERVICE_ACCOUNT,
+                      "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } },
+        "rules": [
+            { "apiGroups": [""], "resources": [
+                "namespaces", "pods", "services", "configmaps", "secrets", "serviceaccounts",
+                "persistentvolumeclaims", "resourcequotas", "limitranges", "endpoints"
+              ], "verbs": all },
+            { "apiGroups": [""], "resources": ["nodes"],
+              "verbs": ["get", "list", "watch", "patch", "update", "delete"] },
+            { "apiGroups": [""], "resources": ["pods/log", "pods/proxy"], "verbs": ["get"] },
+            { "apiGroups": [""], "resources": ["pods/exec", "pods/attach"], "verbs": ["get", "create"] },
+            { "apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"] },
+            { "apiGroups": [""], "resources": ["persistentvolumes", "events"], "verbs": read },
+            { "apiGroups": ["apps"], "resources": ["deployments", "statefulsets"], "verbs": all },
+            { "apiGroups": ["apps"], "resources": ["deployments/scale", "statefulsets/scale"],
+              "verbs": ["get", "update", "patch"] },
+            { "apiGroups": ["apps"], "resources": ["replicasets", "daemonsets", "controllerrevisions"],
+              "verbs": read },
+            { "apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": all },
+            { "apiGroups": ["policy"], "resources": ["poddisruptionbudgets"], "verbs": all },
+            { "apiGroups": ["autoscaling"], "resources": ["horizontalpodautoscalers"], "verbs": all },
+            { "apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"], "verbs": all },
+            { "apiGroups": ["networking.k8s.io"], "resources": ["ingressclasses"], "verbs": read },
+            { "apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": all },
+            { "apiGroups": ["traefik.io"], "resources": ["*"], "verbs": all },
+            { "apiGroups": ["rbac.authorization.k8s.io"],
+              "resources": ["roles", "rolebindings", "clusterroles", "clusterrolebindings"], "verbs": all },
+            { "apiGroups": ["apiextensions.k8s.io"], "resources": ["customresourcedefinitions"], "verbs": all },
+            { "apiGroups": ["helm.cattle.io"], "resources": ["helmcharts", "helmchartconfigs"], "verbs": all },
+            { "apiGroups": ["metallb.io"], "resources": ["ipaddresspools", "l2advertisements"], "verbs": all },
+            { "apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"],
+              "verbs": ["get", "list", "watch", "patch", "update"] },
+            { "apiGroups": ["scheduling.k8s.io"], "resources": ["priorityclasses"], "verbs": read },
+            { "apiGroups": ["metrics.k8s.io"], "resources": ["pods", "nodes"], "verbs": read },
+            { "apiGroups": ["authorization.k8s.io"],
+              "resources": ["selfsubjectaccessreviews", "subjectaccessreviews"], "verbs": ["create"] }
+        ]
+    })
+}
+
+/// Creates Kubeify's service account with a long-lived token, waits for
+/// the token and stores a kubeconfig for it.
+async fn bootstrap_credentials(
+    run: &Run,
+    admin_kubeconfig: &str,
+    api_url: &str,
+) -> Result<(), OpError> {
+    let policy = kube_access::AddressPolicy::of(&run.state.config);
+    let (client, validated) = kube_access::client_from_kubeconfig(admin_kubeconfig, None, &policy)
+        .await
+        .map_err(|e| {
+            OpError(format!(
+                "cannot use the new cluster's admin credentials: {e}"
+            ))
+        })?;
+    let ca = ca_data_of(admin_kubeconfig)?;
+    let pp = PatchParams::apply(core_cluster::FIELD_MANAGER).force();
+    let ns: Api<Namespace> = Api::all(client.clone());
+    ns.patch(
+        core_cluster::SYSTEM_NAMESPACE,
+        &pp,
+        &Patch::Apply(json!({
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": { "name": core_cluster::SYSTEM_NAMESPACE,
+                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE,
+                                      "pod-security.kubernetes.io/enforce": "privileged" } }
+        })),
+    )
+    .await?;
+    let sa: Api<ServiceAccount> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
+    sa.patch(
+        SERVICE_ACCOUNT,
+        &pp,
+        &Patch::Apply(json!({
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": { "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE,
+                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } }
+        })),
+    )
+    .await?;
+    let cr: Api<k8s_openapi::api::rbac::v1::ClusterRole> = Api::all(client.clone());
+    cr.patch(
+        SERVICE_ACCOUNT,
+        &pp,
+        &Patch::Apply(control_plane_cluster_role()),
+    )
+    .await?;
+    let crb: Api<ClusterRoleBinding> = Api::all(client.clone());
+    crb.patch(
+        SERVICE_ACCOUNT,
+        &pp,
+        &Patch::Apply(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+            "metadata": { "name": SERVICE_ACCOUNT,
+                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": SERVICE_ACCOUNT },
+            "subjects": [{ "kind": "ServiceAccount", "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE }]
+        })),
+    )
+    .await?;
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
+    let token_secret = format!("{SERVICE_ACCOUNT}-token");
+    secrets
+        .patch(
+            &token_secret,
+            &pp,
+            &Patch::Apply(json!({
+                "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
+                "metadata": { "name": token_secret, "namespace": core_cluster::SYSTEM_NAMESPACE,
+                              "annotations": { "kubernetes.io/service-account.name": SERVICE_ACCOUNT },
+                              "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } }
+            })),
+        )
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let token = loop {
+        if let Some(t) = secrets
+            .get_opt(&token_secret)
+            .await?
+            .and_then(|s| s.data)
+            .and_then(|d| d.get("token").cloned())
+            && !t.0.is_empty()
+        {
+            break Zeroizing::new(
+                String::from_utf8(t.0).map_err(|_| OpError("token is not UTF-8".into()))?,
+            );
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(OpError(
+                "the service account token was not issued within 60 s".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let kubeconfig = Zeroizing::new(kubeify_core::cluster::kubeconfig::normalize(
+        "kubeify",
+        api_url,
+        ca.as_deref(),
+        None,
+        Some(&token),
+        None,
+    ));
+    // Prove the new credentials work before storing them.
+    let (sa_client, _) = kube_access::client_from_kubeconfig(&kubeconfig, None, &policy)
+        .await
+        .map_err(|e| OpError(format!("Kubeify's service account cannot connect: {e}")))?;
+    sa_client.apiserver_version().await?;
+    let sealed = run
+        .state
+        .keyring
+        .encrypt(
+            &kube_access::kubeconfig_context(run.cluster),
+            kubeconfig.as_bytes(),
+        )
+        .await?;
+    db::set_kubeconfig(&run.state.pool, run.cluster, &sealed, api_url).await?;
+    kube_access::invalidate(run.cluster);
+    drop(validated);
+    Ok(())
+}
+
+fn ca_data_of(kubeconfig: &str) -> Result<Option<String>, OpError> {
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(kubeconfig)
+        .map_err(|_| OpError("the admin kubeconfig is not valid YAML".into()))?;
+    Ok(v.get("clusters")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("cluster"))
+        .and_then(|c| c.get("certificate-authority-data"))
+        .and_then(serde_yaml_ng::Value::as_str)
+        .map(ToOwned::to_owned))
+}
+
+async fn load(run: &Run) -> Result<db::Cluster, OpError> {
+    db::get_cluster(&run.state.pool, run.cluster)
+        .await?
+        .filter(|c| c.deleted_at.is_none())
+        .ok_or_else(|| OpError("the cluster no longer exists".into()))
+}
+
+async fn node_record(run: &Run, server: uuid::Uuid) -> Result<ClusterNode, OpError> {
+    db::node_of_server(&run.state.pool, ServerId::from_uuid(server))
+        .await?
+        .filter(|n| n.cluster_id == run.cluster)
+        .ok_or_else(|| {
+            OpError(format!(
+                "server {server} has no node record in this cluster"
+            ))
+        })
+}
+
+/// Installs one joining node and waits for it in the API.
+async fn join_node(
+    run: &Run,
+    cluster: &db::Cluster,
+    rec: &ClusterNode,
+    secrets: &ClusterSecrets,
+    version: &str,
+    percent: u8,
+) -> Result<(), OpError> {
+    let (url, ca_hash) = match (&cluster.api_url, &cluster.ca_hash) {
+        (u, Some(h)) if !u.is_empty() => (u.clone(), h.clone()),
+        _ => {
+            return Err(OpError(
+                "the cluster has no API address or CA hash yet".into(),
+            ));
+        }
+    };
+    db::set_node_state(&run.state.pool, rec.id, "installing", "").await?;
+    run.step(
+        Some(percent),
+        Some(&rec.name),
+        &format!("Installing k3s {version} on {} ({})", rec.name, rec.role),
+    )
+    .await;
+    let r = install_node(
+        run,
+        cluster,
+        rec,
+        secrets,
+        &Join::Server { url, ca_hash },
+        version,
+        Mode::Install,
+    )
+    .await;
+    if let Err(e) = r {
+        db::set_node_state(&run.state.pool, rec.id, "failed", &e.0).await?;
+        return Err(e);
+    }
+    let client = kube_access::client(&run.state, run.cluster).await?;
+    run.step(
+        None,
+        Some(&rec.name),
+        &format!("Waiting for {} to be Ready", rec.name),
+    )
+    .await;
+    if let Err(e) =
+        nodes::wait_ready(&client, &rec.name, None, READY_TIMEOUT, &run.cancel_token()).await
+    {
+        db::set_node_state(&run.state.pool, rec.id, "failed", &e).await?;
+        return Err(OpError(e));
+    }
+    db::set_node_state(&run.state.pool, rec.id, "active", "").await?;
+    run.event(
+        Some(&rec.name),
+        "info",
+        &format!("{} joined the cluster", rec.name),
+    )
+    .await;
+    Ok(())
+}
+
+/// The `provision` operation.
+///
+/// # Errors
+///
+/// The first failing step (nodes installed so far stay; re-run to
+/// resume, or uninstall).
+pub async fn provision(run: &Run, specs: &[NodeSpec]) -> Result<(), OpError> {
+    let cluster = load(run).await?;
+    let version = cluster
+        .k3s_version
+        .clone()
+        .unwrap_or_else(|| k3s::DEFAULT_VERSION.to_owned());
+    let secrets = secrets(run).await?;
+    let first_spec = specs
+        .iter()
+        .find(|s| s.role == NodeRole::Server)
+        .ok_or_else(|| OpError("no control-plane node".into()))?;
+    let first = node_record(run, first_spec.server_id).await?;
+    let total = specs.len().max(1);
+    if cluster.ca_hash.is_none() || !cluster.has_credentials {
+        db::set_node_state(&run.state.pool, first.id, "installing", "").await?;
+        run.step(
+            Some(5),
+            Some(&first.name),
+            &format!(
+                "Installing k3s {version} on {} (first control-plane node)",
+                first.name
+            ),
+        )
+        .await;
+        let installed = match install_node(
+            run,
+            &cluster,
+            &first,
+            &secrets,
+            &Join::Init,
+            &version,
+            Mode::Install,
+        )
+        .await
+        {
+            Ok(i) => i,
+            Err(e) => {
+                db::set_node_state(&run.state.pool, first.id, "failed", &e.0).await?;
+                return Err(e);
+            }
+        };
+        if !k3s::is_sha256_hex(&installed.out.ca_sha256) {
+            return Err(OpError("the first server did not report its CA".into()));
+        }
+        db::set_ca_hash(&run.state.pool, run.cluster, &installed.out.ca_sha256).await?;
+        run.step(
+            Some(25),
+            Some(&first.name),
+            "Creating Kubeify's service account",
+        )
+        .await;
+        let admin = installed
+            .admin_kubeconfig
+            .ok_or_else(|| OpError("the first server returned no kubeconfig".into()))?;
+        bootstrap_credentials(run, &admin, &installed.out.api_url).await?;
+        let client = kube_access::client(&run.state, run.cluster).await?;
+        nodes::wait_ready(
+            &client,
+            &first.name,
+            None,
+            READY_TIMEOUT,
+            &run.cancel_token(),
+        )
+        .await
+        .map_err(OpError)?;
+        db::set_node_state(&run.state.pool, first.id, "active", "").await?;
+        run.event(
+            Some(&first.name),
+            "info",
+            &format!("{} initialised the cluster", first.name),
+        )
+        .await;
+    }
+    let cluster = load(run).await?;
+    // Other servers first (control plane), then agents.
+    let mut rest: Vec<&NodeSpec> = specs
+        .iter()
+        .filter(|s| s.server_id != first_spec.server_id)
+        .collect();
+    rest.sort_by_key(|s| s.role);
+    for (i, spec) in rest.iter().enumerate() {
+        run.check_cancelled()?;
+        let rec = node_record(run, spec.server_id).await?;
+        if rec.state == "active" {
+            continue;
+        }
+        let percent = u8::try_from(30 + 50 * (i + 1) / total).unwrap_or(80);
+        join_node(run, &cluster, &rec, &secrets, &version, percent).await?;
+    }
+    run.step(Some(85), None, "Installing Kubeify's cluster components")
+        .await;
+    addons::install(run).await?;
+    // Every node got the current registry settings at install.
+    if let Ok(r) = crate::clusters::registry::node_registry(&run.state, run.cluster).await {
+        kubeify_db::cluster_registry::set_node_config_hash(&run.state.pool, run.cluster, &r.hash)
+            .await?;
+    }
+    db::set_status(&run.state.pool, run.cluster, "ready", "").await?;
+    Ok(())
+}
+
+/// The `add_nodes` operation.
+///
+/// # Errors
+///
+/// The first failing node.
+pub async fn add_nodes(run: &Run, specs: &[NodeSpec]) -> Result<(), OpError> {
+    let cluster = load(run).await?;
+    let version = cluster
+        .k3s_version
+        .clone()
+        .unwrap_or_else(|| k3s::DEFAULT_VERSION.to_owned());
+    let secrets = secrets(run).await?;
+    let mut sorted: Vec<&NodeSpec> = specs.iter().collect();
+    sorted.sort_by_key(|s| s.role);
+    let total = sorted.len().max(1);
+    for (i, spec) in sorted.iter().enumerate() {
+        run.check_cancelled()?;
+        let rec = node_record(run, spec.server_id).await?;
+        if rec.state == "active" {
+            continue;
+        }
+        let percent = u8::try_from(5 + 85 * i / total).unwrap_or(90);
+        join_node(run, &cluster, &rec, &secrets, &version, percent).await?;
+    }
+    Ok(())
+}
+
+async fn uninstall_on(run: &Run, rec: &ClusterNode) -> Result<(), OpError> {
+    let Some(server) = rec.server_id else {
+        return Ok(());
+    };
+    let hub = hub(run)?;
+    let out = hub
+        .run(
+            server,
+            &AgentCommand::K3sUninstall(Box::new(pb::K3sUninstall { keep_binary: false })),
+            &DispatchOptions {
+                deliver_within: Duration::from_secs(60),
+                timeout: Some(Duration::from_secs(600)),
+                idempotency_key: None,
+                requested_by: format!("cluster_operation:{}", run.op),
+            },
+        )
+        .await?;
+    match out.output {
+        Some(CommandOutput::K3sStatus(s)) if out.error_code.is_none() => {
+            if s.installed || !s.listening.is_empty() {
+                return Err(OpError(format!(
+                    "k3s is still present on {} after the uninstall ({})",
+                    rec.name,
+                    s.listening.join(", ")
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(OpError(format!(
+            "removing k3s from {} failed: {}",
+            rec.name,
+            out.error_message.unwrap_or_default()
+        ))),
+    }
+}
+
+/// The `remove_node` operation: drain → delete the node → uninstall k3s
+/// on its server.
+///
+/// # Errors
+///
+/// Refusals (last control-plane node, quorum) and step failures.
+pub async fn remove_node(run: &Run, name: &str, force: bool) -> Result<(), OpError> {
+    let rec = db::get_node(&run.state.pool, run.cluster, name)
+        .await?
+        .ok_or_else(|| OpError(format!("no node {name}")))?;
+    let all = db::list_nodes(&run.state.pool, run.cluster).await?;
+    if rec.role == "server" {
+        let servers = all.iter().filter(|n| n.role == "server").count();
+        kubeify_core::cluster::plan::check_control_plane_size(servers.saturating_sub(1))
+            .map_err(|e| OpError(format!("removing {name} is refused: {e}")))?;
+    }
+    db::set_node_state(&run.state.pool, rec.id, "removing", "").await?;
+    if let Ok(client) = kube_access::client(&run.state, run.cluster).await {
+        if rec.state == "active" || rec.state == "failed" {
+            run.step(Some(10), Some(name), &format!("Draining {name}"))
+                .await;
+            let cancel = run.cancel_token();
+            if let Err(e) =
+                nodes::drain(&client, name, force, DRAIN_TIMEOUT, &cancel, &|_| {}).await
+            {
+                db::set_node_state(&run.state.pool, rec.id, "active", &e).await?;
+                return Err(OpError(format!("draining {name} failed: {e}")));
+            }
+        }
+        run.step(Some(40), Some(name), &format!("Deleting node {name}"))
+            .await;
+        nodes::delete_node(&client, name).await?;
+    }
+    run.step(Some(60), Some(name), &format!("Removing k3s from {name}"))
+        .await;
+    uninstall_on(run, &rec).await?;
+    db::set_node_state(&run.state.pool, rec.id, "removed", "").await?;
+    run.event(Some(name), "info", &format!("{name} left the cluster"))
+        .await;
+    Ok(())
+}
+
+/// The `uninstall` operation: k3s leaves every server (agents first), the
+/// cluster is forgotten (credentials deleted, environments must have been
+/// unbound).
+///
+/// # Errors
+///
+/// The first server that could not be cleaned (the operation can be run
+/// again).
+pub async fn uninstall(run: &Run) -> Result<(), OpError> {
+    db::set_status(&run.state.pool, run.cluster, "deleting", "").await?;
+    let mut nodes = db::list_nodes(&run.state.pool, run.cluster).await?;
+    nodes.sort_by_key(|n| n.role != "agent");
+    let total = nodes.len().max(1);
+    for (i, n) in nodes.iter().enumerate() {
+        run.check_cancelled()?;
+        let percent = u8::try_from(5 + 85 * i / total).unwrap_or(90);
+        run.step(
+            Some(percent),
+            Some(&n.name),
+            &format!("Removing k3s from {}", n.name),
+        )
+        .await;
+        if n.server_id.is_some() {
+            uninstall_on(run, n).await?;
+        }
+        db::set_node_state(&run.state.pool, n.id, "removed", "").await?;
+    }
+    db::remove_all_nodes(&run.state.pool, run.cluster).await?;
+    db::mark_deleted(&run.state.pool, run.cluster).await?;
+    kube_access::invalidate(run.cluster);
+    Ok(())
+}
+
+/// Re-installs a node's binary for an upgrade or a rollback (keeps its
+/// configuration).
+///
+/// # Errors
+///
+/// The install's failure.
+pub async fn reinstall_binary(
+    run: &Run,
+    cluster: &db::Cluster,
+    rec: &ClusterNode,
+    version: &str,
+) -> Result<pb::K3sInstalled, OpError> {
+    let secrets = secrets(run).await?;
+    let join = match (&cluster.api_url, &cluster.ca_hash) {
+        (u, Some(h)) if !u.is_empty() => Join::Server {
+            url: u.clone(),
+            ca_hash: h.clone(),
+        },
+        _ => return Err(OpError("the cluster has no API address or CA hash".into())),
+    };
+    install_node(run, cluster, rec, &secrets, &join, version, Mode::Upgrade)
+        .await
+        .map(|i| i.out)
+}
+
+/// The `reconfigure` operation: every active node gets the current
+/// registry configuration (node credential, CA) and HTTP-01 relay
+/// settings, workers first, one node at a time (k3s restarts on a node
+/// whose files changed; its pods keep running). Then the previous node
+/// credential expires.
+///
+/// # Errors
+///
+/// The first node that failed (the previous credential stays valid; the
+/// leader tries again later).
+pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
+    let cluster = load(run).await?;
+    if cluster.kind != "k3s" {
+        return Ok(());
+    }
+    let desired = crate::clusters::registry::node_registry(&run.state, run.cluster)
+        .await
+        .map_err(|e| OpError(e.to_string()))?;
+    let version = cluster
+        .k3s_version
+        .clone()
+        .unwrap_or_else(|| k3s::DEFAULT_VERSION.to_owned());
+    let secrets = secrets(run).await?;
+    let join = match (&cluster.api_url, &cluster.ca_hash) {
+        (u, Some(h)) if !u.is_empty() => Join::Server {
+            url: u.clone(),
+            ca_hash: h.clone(),
+        },
+        _ => return Err(OpError("the cluster has no API address or CA hash".into())),
+    };
+    let mut nodes: Vec<ClusterNode> = db::list_nodes(&run.state.pool, run.cluster)
+        .await?
+        .into_iter()
+        .filter(|n| n.state == "active" && n.server_id.is_some())
+        .collect();
+    nodes.sort_by(|a, b| (a.role != "agent", &a.name).cmp(&(b.role != "agent", &b.name)));
+    let total = nodes.len().max(1);
+    for (i, rec) in nodes.iter().enumerate() {
+        run.check_cancelled()?;
+        let percent = u8::try_from(5 + 90 * i / total).unwrap_or(90);
+        run.step(
+            Some(percent),
+            Some(&rec.name),
+            &format!("Updating the registry settings of {}", rec.name),
+        )
+        .await;
+        let out = install_node(
+            run,
+            &cluster,
+            rec,
+            &secrets,
+            &join,
+            &version,
+            Mode::Reconfigure,
+        )
+        .await
+        .map_err(|e| OpError(format!("{}: {}", rec.name, e.0)))?;
+        if out.out.changed
+            && let Ok(client) = kube_access::client(&run.state, run.cluster).await
+        {
+            nodes::wait_ready(&client, &rec.name, None, READY_TIMEOUT, &run.cancel_token())
+                .await
+                .map_err(|e| {
+                    OpError(format!("{} is not Ready after the restart: {e}", rec.name))
+                })?;
+        }
+    }
+    kubeify_db::cluster_registry::set_node_config_hash(&run.state.pool, run.cluster, &desired.hash)
+        .await?;
+    crate::clusters::registry::retire_previous(&run.state, run.cluster)
+        .await
+        .map_err(|e| OpError(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::render::Kind;
+
+    fn allows(role: &serde_json::Value, group: &str, resource: &str, verb: &str) -> bool {
+        role["rules"].as_array().into_iter().flatten().any(|r| {
+            let has = |k: &str, v: &str| {
+                r[k].as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|x| x == v || x == "*")
+            };
+            has("apiGroups", group) && has("resources", resource) && has("verbs", verb)
+        })
+    }
+
+    /// Kubeify's own ClusterRole covers what it manages, and nothing as
+    /// broad as cluster-admin.
+    #[test]
+    fn control_plane_role_is_scoped() {
+        let role = control_plane_cluster_role();
+        for kind in Kind::ALL {
+            let ar = kind.api_resource();
+            for verb in ["get", "list", "create", "patch", "delete"] {
+                assert!(
+                    allows(&role, &ar.group, &ar.plural, verb),
+                    "{verb} {}/{}",
+                    ar.group,
+                    ar.plural
+                );
+            }
+        }
+        for (g, r, v) in [
+            ("", "nodes", "patch"),
+            ("", "pods/eviction", "create"),
+            ("", "pods/exec", "create"),
+            ("", "pods/log", "get"),
+            ("", "pods/proxy", "get"),
+            ("discovery.k8s.io", "endpointslices", "create"),
+            ("traefik.io", "tlsstores", "patch"),
+            ("helm.cattle.io", "helmcharts", "create"),
+            (
+                "apiextensions.k8s.io",
+                "customresourcedefinitions",
+                "create",
+            ),
+            ("rbac.authorization.k8s.io", "clusterrolebindings", "create"),
+            ("scheduling.k8s.io", "priorityclasses", "list"),
+            ("authorization.k8s.io", "selfsubjectaccessreviews", "create"),
+        ] {
+            assert!(allows(&role, g, r, v), "{v} {g}/{r}");
+        }
+        // Nothing for every group, no escalation verbs, no node proxy.
+        for rule in role["rules"].as_array().unwrap() {
+            assert!(
+                !rule["apiGroups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g == "*")
+            );
+            for v in rule["verbs"].as_array().unwrap() {
+                assert!(v != "*" && v != "escalate" && v != "bind" && v != "impersonate");
+            }
+        }
+        assert!(!allows(&role, "", "nodes/proxy", "get"));
+        assert!(!allows(
+            &role,
+            "certificates.k8s.io",
+            "certificatesigningrequests",
+            "create"
+        ));
+        assert!(!allows(
+            &role,
+            "admissionregistration.k8s.io",
+            "validatingwebhookconfigurations",
+            "create"
+        ));
+    }
+}

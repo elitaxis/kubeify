@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_runs\n           SET contract_ignored_hosts = contract_ignored_hosts || jsonb_build_array($2::jsonb)\n           WHERE id = $1 AND kind = 'update' AND state IN ('queued', 'running')\n             AND contract_applied_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e132aa68b0fd978e3f2efd42cca2fb9520380d6f1ba60052f5d181d5f18b631"
+}

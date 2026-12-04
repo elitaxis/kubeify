@@ -868,6 +868,8 @@ async fn pull_request_previews() {
         .await,
         200,
     );
+    // P4 R1: turning fork previews off closes the fork's live preview.
+    assert!(env_by_slug(api, &c.project, &pslug(8)).await.is_none());
     let (_, _, d) = hook
         .send("pull_request", &pr_payload("opened", 10, SHA3, 999, false))
         .await;
@@ -877,6 +879,16 @@ async fn pull_request_previews() {
             .1
             .contains("forks are not previewed")
     );
+    // The freed slot: the skipped same-repository pull request gets its
+    // preview with its next commit.
+    let (_, _, d) = hook
+        .send(
+            "pull_request",
+            &pr_payload("synchronize", 9, SHA3, 501, false),
+        )
+        .await;
+    let (_, res) = processed(api, app, &d).await;
+    assert!(res.contains("preview created"), "{res}");
     let mock = c.mock.clone();
     wait_for("skip comment", Duration::from_secs(30), || async {
         mock.seen
@@ -922,26 +934,30 @@ async fn pull_request_previews() {
     .await;
 
     // TTL: an idle preview expires at housekeeping.
-    sqlx::query("UPDATE github_previews SET last_event_at = now() - interval '4 days' WHERE pull_request = 8")
+    sqlx::query("UPDATE github_previews SET last_event_at = now() - interval '4 days' WHERE pull_request = 9")
         .execute(&c.db.pool)
         .await
         .unwrap();
     kubeify_server::github::report::housekeeping(c.s.state())
         .await
         .unwrap();
-    assert!(env_by_slug(api, &c.project, &pslug(8)).await.is_none());
+    assert!(env_by_slug(api, &c.project, &pslug(9)).await.is_none());
     let previews = expect(
         &api.get(&format!("/api/v1/environments/{}/github/previews", c.env))
             .await,
         200,
     );
-    let p8 = previews["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["pull_request"] == 8)
-        .unwrap();
-    assert_eq!(p8["state"], "expired");
+    let item = |n: i64| {
+        previews["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pull_request"] == n)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(item(9)["state"], "expired");
+    assert_eq!(item(8)["state"], "closed");
 
     // A preview environment cannot become a template.
     let (_, _, d) = hook
@@ -1593,4 +1609,461 @@ async fn preview_references_resolve_within_the_preview() {
     let env = deployed_env(&c, &w).await;
     assert_eq!(env["WEB_PORT"], "8080");
     assert_eq!(env["WEB_KEY"], "");
+}
+
+/// Phase 4 council fixes: comment claims, secrets withdrawn when the
+/// template stops allowing them, late notes never reopen a preview, slug
+/// collisions skip, failed copies retry, late terminal statuses sync, and
+/// large payloads are not kept after processing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn preview_and_reporting_council_fixes() {
+    use kubeify_db::github as gdb;
+    let c = setup().await;
+    let (api, hook, app) = (&c.api, &c.hook, &c.app);
+    expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    // A copy that does not build from the pull request.
+    let cache = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            json!({"name": "cache", "kind": "app", "placement": {"server_id": c.server_id},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"}}}),
+        )
+        .await,
+        201,
+    );
+    let cache_id = cache["id"].as_str().unwrap().to_owned();
+    expect(
+        &api.post(
+            &format!("/api/v1/resources/{cache_id}/variables"),
+            json!({"name": "TOKEN", "value": "t0ken-value", "secret": true}),
+        )
+        .await,
+        201,
+    );
+    let settings = format!("/api/v1/environments/{}/github/preview-settings", c.env);
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": true, "include_secrets": true, "max_previews": 10}),
+        )
+        .await,
+        200,
+    );
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("opened", 21, SHA1, 501, false))
+        .await;
+    let (st, res) = processed(api, app, &d).await;
+    assert_eq!(st, "processed", "{res}");
+    let penv = env_by_slug(api, &c.project, &pslug(21)).await.unwrap();
+    let penv_id = penv["id"].as_str().unwrap().to_owned();
+    let list = expect(
+        &api.get(&format!("/api/v1/environments/{penv_id}/resources"))
+            .await,
+        200,
+    );
+    let copy = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["slug"] == "cache")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(secret_value(api, &copy, "TOKEN").await, "t0ken-value");
+
+    // F7: the copy's first deploy failed; the next update retries it (once
+    // per head commit).
+    assert_eq!(deployments(&c.db, &copy).await.len(), 1);
+    sqlx::query(
+        "UPDATE deployments SET state = 'failed', finished_at = now() WHERE resource_id = $1::uuid",
+    )
+    .bind(&copy)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (_, _, d) = hook
+        .send(
+            "pull_request",
+            &pr_payload("synchronize", 21, SHA2, 501, false),
+        )
+        .await;
+    processed(api, app, &d).await;
+    assert_eq!(deployments(&c.db, &copy).await.len(), 2);
+
+    // F1: comment work is claimed with one statement (a second claim
+    // within two minutes gets nothing).
+    let pid: Uuid = sqlx::query_scalar("SELECT id FROM github_previews WHERE pull_request = 21")
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE github_previews SET comment_claimed_until = NULL WHERE id = $1")
+        .bind(pid)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert!(
+        gdb::claim_preview_comment(&c.db.pool, pid)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        gdb::claim_preview_comment(&c.db.pool, pid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    gdb::release_preview_comment(&c.db.pool, pid).await.unwrap();
+
+    // F2: secret copying turned off: housekeeping blanks the copied values
+    // (names stay; plain values stay).
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": true, "include_secrets": false, "max_previews": 10}),
+        )
+        .await,
+        200,
+    );
+    kubeify_server::github::report::housekeeping(c.s.state())
+        .await
+        .unwrap();
+    assert_eq!(secret_value(api, &copy, "TOKEN").await, "");
+    let (inc, state): (bool, String) =
+        sqlx::query_as("SELECT secrets_included, state FROM github_previews WHERE id = $1")
+            .bind(pid)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert!(!inc);
+    assert_eq!(state, "active");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'github.preview.secrets_withdrawn'",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // The template's own secret is untouched.
+    assert_eq!(secret_value(api, &cache_id, "TOKEN").await, "t0ken-value");
+
+    // F4: a late note never brings a closed preview back.
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("closed", 21, SHA2, 501, false))
+        .await;
+    processed(api, app, &d).await;
+    assert!(
+        !gdb::set_active_preview_note(&c.db.pool, pid, "late")
+            .await
+            .unwrap()
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM github_previews WHERE id = $1")
+        .bind(pid)
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "closed");
+
+    // F6: an environment already holding the preview's slug (one made
+    // before `pr-` was reserved — the API refuses it now): skipped with a
+    // note, not a failed delivery.
+    let refused = expect(
+        &api.post(
+            &format!("/api/v1/projects/{}/environments", c.project),
+            json!({"name": "Squatter", "slug": pslug(22)}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(refused["errors"][0]["code"], "name_reserved", "{refused}");
+    sqlx::query(
+        "INSERT INTO environments (id, org_id, project_id, slug, name)
+         SELECT gen_random_uuid(), org_id, id, $2, 'Squatter' FROM projects WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&c.project).unwrap())
+    .bind(pslug(22))
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("opened", 22, SHA1, 501, false))
+        .await;
+    let (st, res) = processed(api, app, &d).await;
+    assert_eq!(st, "processed", "{res}");
+    assert!(res.contains("already exists"), "{res}");
+
+    // F3: a status still pending for a deployment that finished days
+    // after the status was created is synced.
+    let sid: Uuid = sqlx::query_scalar(
+        "SELECT s.id FROM github_commit_statuses s WHERE s.deployment_id IS NOT NULL LIMIT 1",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap_or_else(|_| panic!("a tracked status"));
+    sqlx::query(
+        "UPDATE github_commit_statuses SET created_at = now() - interval '3 days', desired_state = 'pending' WHERE id = $1",
+    )
+    .bind(sid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE deployments SET state = 'failed', finished_at = now()
+         WHERE id = (SELECT deployment_id FROM github_commit_statuses WHERE id = $1)",
+    )
+    .bind(sid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    gdb::sync_status_states(&c.db.pool).await.unwrap();
+    let desired: String =
+        sqlx::query_scalar("SELECT desired_state FROM github_commit_statuses WHERE id = $1")
+            .bind(sid)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(desired, "failure");
+
+    // F9: a large payload is processed, then only a marker is kept.
+    let mut big = push_payload("other-branch", SHA3, "big");
+    big["padding"] = json!("x".repeat(1_200_000));
+    let (_, _, d) = hook.send("push", &big).await;
+    processed(api, app, &d).await;
+    let stored: Value =
+        sqlx::query_scalar("SELECT payload FROM github_deliveries WHERE delivery_id = $1")
+            .bind(&d)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored["truncated"],
+        true,
+        "{}",
+        &stored.to_string()[..200.min(stored.to_string().len())]
+    );
+    assert!(stored["bytes"].as_i64().unwrap() > 1_200_000);
+    assert_eq!(stored["sha256"].as_str().unwrap().len(), 64);
+}
+
+/// P4 council R1: preview settings changes and installation suspension
+/// revoke previews; a pull request closed while suspended still tears its
+/// previews down; waiting deploys go with the installation; environment
+/// views carry the preview marker; user environments cannot take the
+/// reserved `pr-` prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn previews_are_revoked_by_settings_and_suspension() {
+    let c = setup().await;
+    let (api, hook, app) = (&c.api, &c.hook, &c.app);
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/environments/{}/resources", c.env),
+            github_app_body("web", &c.installation, &c.server_id, "acme/api", "main"),
+        )
+        .await,
+        201,
+    );
+    let rid = r["id"].as_str().unwrap().to_owned();
+    let settings = format!("/api/v1/environments/{}/github/preview-settings", c.env);
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": true, "fork_previews": true, "max_previews": 10, "ttl_hours": 24}),
+        )
+        .await,
+        200,
+    );
+    let previews = || async {
+        expect(
+            &api.get(&format!("/api/v1/environments/{}/github/previews", c.env))
+                .await,
+            200,
+        )["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["pull_request"].as_i64().unwrap(),
+                    p["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<i64, String>>()
+    };
+    let open = |n: i64, head_repo: i64| {
+        let p = pr_payload("opened", n, SHA1, head_repo, false);
+        async move {
+            let (_, _, d) = hook.send("pull_request", &p).await;
+            processed(api, app, &d).await
+        }
+    };
+    let (st, res) = open(11, 501).await;
+    assert!(res.contains("preview created"), "{st} {res}");
+    let (st, res) = open(12, 999).await;
+    assert!(res.contains("preview created"), "{st} {res}");
+    let pv = previews().await;
+    assert_eq!((pv[&11].as_str(), pv[&12].as_str()), ("active", "active"));
+
+    // Environment views carry the marker (not a slug guess).
+    let penv = env_by_slug(api, &c.project, &pslug(11)).await.unwrap();
+    assert_eq!(penv["preview"], true, "{penv}");
+    let template = expect(
+        &api.get(&format!("/api/v1/environments/{}", c.env)).await,
+        200,
+    );
+    assert_eq!(template["preview"], false);
+    let one = expect(
+        &api.get(&format!(
+            "/api/v1/environments/{}",
+            penv["id"].as_str().unwrap()
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(one["preview"], true);
+    let detail = expect(
+        &api.get(&format!("/api/v1/projects/{}", c.project)).await,
+        200,
+    );
+    assert!(
+        detail["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["preview"] == true)
+    );
+    // `pr-` is reserved for previews.
+    let reserved = expect(
+        &api.post(
+            &format!("/api/v1/projects/{}/environments", c.project),
+            json!({"name": "PR 5 staging"}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(reserved["errors"][0]["code"], "name_reserved", "{reserved}");
+    expect(
+        &api.post(
+            &format!("/api/v1/projects/{}/environments", c.project),
+            json!({"name": "Staging", "slug": "pr-9-x"}),
+        )
+        .await,
+        422,
+    );
+    expect(
+        &api.patch(
+            &format!("/api/v1/environments/{}", c.env),
+            json!({"slug": "pr-1-prod"}),
+        )
+        .await,
+        422,
+    );
+
+    // Fork previews turned off: the fork's preview is closed at once (its
+    // environment removed); the same-repository one stays.
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": true, "fork_previews": false, "max_previews": 10, "ttl_hours": 24}),
+        )
+        .await,
+        200,
+    );
+    let pv = previews().await;
+    assert_eq!((pv[&11].as_str(), pv[&12].as_str()), ("active", "closed"));
+    assert!(env_by_slug(api, &c.project, &pslug(12)).await.is_none());
+    // Previews turned off: every preview is closed.
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": false, "max_previews": 10, "ttl_hours": 24}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(previews().await[&11], "closed");
+    assert!(env_by_slug(api, &c.project, &pslug(11)).await.is_none());
+
+    // Suspension: previews closed, waiting deploys dropped.
+    expect(
+        &api.put(
+            &settings,
+            json!({"enabled": true, "max_previews": 10, "ttl_hours": 24}),
+        )
+        .await,
+        200,
+    );
+    let (_, res) = open(13, 501).await;
+    assert!(res.contains("preview created"), "{res}");
+    let inst = Uuid::parse_str(&c.installation).unwrap();
+    let waiting = |key: &'static str| {
+        let (pool, rid) = (c.db.pool.clone(), Uuid::parse_str(&rid).unwrap());
+        async move {
+            sqlx::query(
+                "INSERT INTO github_pending_deploys (resource_id, key, generation, org_id, installation_ref,
+                     delivery_id, received_at, origin)
+                 VALUES ($1, $2, gen_random_uuid(), $3, $4, 'd-test', now(), '{}'::jsonb)",
+            )
+            .bind(rid)
+            .bind(key)
+            .bind(c.org)
+            .bind(inst)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let pending = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM github_pending_deploys WHERE installation_ref = $1 AND state = 'pending'",
+        )
+        .bind(inst)
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap()
+    };
+    waiting("branch:main").await;
+    assert_eq!(pending().await, 1);
+    let mut suspend = installation_payload();
+    suspend["action"] = json!("suspend");
+    let (_, _, d) = hook.send("installation", &suspend).await;
+    let (st, res) = processed(api, app, &d).await;
+    assert_eq!(st, "processed", "{res}");
+    assert!(
+        res.contains("1 preview(s) removed") && res.contains("1 waiting deploy(s) dropped"),
+        "{res}"
+    );
+    assert_eq!(previews().await[&13], "closed");
+    assert_eq!(pending().await, 0);
+    // While suspended: nothing new is previewed...
+    let (st, res) = open(14, 501).await;
+    assert_eq!(st, "ignored", "{res}");
+    // ...but a closed pull request is still processed (teardown only).
+    let (_, _, d) = hook
+        .send("pull_request", &pr_payload("closed", 13, SHA1, 501, true))
+        .await;
+    let (st, res) = processed(api, app, &d).await;
+    assert_eq!(st, "processed", "{res}");
+
+    // Uninstalled: its waiting deploys go with it.
+    let mut unsuspend = installation_payload();
+    unsuspend["action"] = json!("unsuspend");
+    let (_, _, d) = hook.send("installation", &unsuspend).await;
+    processed(api, app, &d).await;
+    waiting("branch:other").await;
+    assert_eq!(pending().await, 1);
+    let mut uninstall = installation_payload();
+    uninstall["action"] = json!("deleted");
+    let (_, _, d) = hook.send("installation", &uninstall).await;
+    processed(api, app, &d).await;
+    assert_eq!(pending().await, 0);
 }

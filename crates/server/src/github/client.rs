@@ -7,7 +7,9 @@
 //! drops loopback, link-local/metadata and Kubeify's own private networks
 //! (the mesh overlay, the control plane's internal network) unless the
 //! host is on `deploy.allowed_internal_hosts`; IP-literal hosts are checked
-//! the same way before sending. Redirects are never followed. Tokens and
+//! the same way before sending. Redirects are never followed, and proxy
+//! variables from the environment are ignored (a proxy would resolve the
+//! host again, past the guard). Tokens and
 //! JWTs only travel in the `Authorization` header and never appear in
 //! errors or logs.
 
@@ -130,6 +132,8 @@ fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
     C.get_or_init(|| {
         reqwest::Client::builder()
+            // A proxy would resolve the host itself, past the guard.
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(5))
@@ -646,6 +650,82 @@ mod tests {
         assert!(refused("x", ip("140.82.112.3"), &g).is_none());
         assert_eq!(
             refused("x", ip("127.0.0.1"), &g).is_none(),
+            cfg!(feature = "test-auth")
+        );
+    }
+
+    /// Accepts connections on 127.0.0.1 and counts them, answering each
+    /// with `{}`.
+    fn counting_listener() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = n.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+            }
+        });
+        (port, n)
+    }
+
+    /// Child half of [`proxy_env_is_ignored`]: runs only with the
+    /// variables the parent sets.
+    #[tokio::test]
+    #[ignore = "run by proxy_env_is_ignored in a child process"]
+    async fn proxy_env_child() {
+        let Ok(port) = std::env::var("KUBEIFY_GITHUB_PROXY_TEST_PORT") else {
+            return;
+        };
+        // A name, so the guarded resolver is in play. It refuses loopback
+        // (outside `test-auth` builds), so the request must fail without
+        // reaching anything; through a proxy it would reach the proxy.
+        let r = http()
+            .get(format!("http://localhost:{port}/api/v3"))
+            .send()
+            .await;
+        if cfg!(feature = "test-auth") {
+            assert_eq!(r.unwrap().status().as_u16(), 200);
+        } else {
+            assert!(r.is_err(), "loopback must be refused");
+        }
+    }
+
+    /// Proxy variables never route GitHub (Enterprise Server) traffic past
+    /// the guarded resolver (the child process gets them; tests cannot set
+    /// the environment).
+    #[test]
+    fn proxy_env_is_ignored() {
+        let (port, hits) = counting_listener();
+        let (proxy_port, proxy_hits) = counting_listener();
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "github::client::tests::proxy_env_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("KUBEIFY_GITHUB_PROXY_TEST_PORT", port.to_string())
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("HTTPS_PROXY", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             cfg!(feature = "test-auth")
         );
     }

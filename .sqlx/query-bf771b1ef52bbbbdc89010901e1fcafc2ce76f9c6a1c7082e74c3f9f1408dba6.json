@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_updates SET state = $2, error = $3, finished_at = now()\n         WHERE server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf771b1ef52bbbbdc89010901e1fcafc2ce76f9c6a1c7082e74c3f9f1408dba6"
+}

@@ -1,0 +1,337 @@
+//! Planning a run: which items, exactly which packages and versions, and
+//! what happens to the server's workloads.
+//!
+//! **Docker mode has nowhere to migrate to** (D11: an app lives on exactly
+//! one server), so for Docker/containerd updates and reboots "drain" is a
+//! planned outage: the server's running resources stop in order (apps
+//! first, databases last), the change is applied, and they start again in
+//! reverse (databases first) with a health check each. The plan lists
+//! every affected resource and needs the server's name typed to confirm.
+//! In a k3s cluster, nodes drain through the Eviction API (pods move to
+//! other nodes; PodDisruptionBudgets hold) — that is the migration.
+
+use std::collections::BTreeSet;
+
+use kubeify_core::hostmaint::Component;
+use kubeify_core::hostmaint::plan::{DrainResource, start_order, stop_order};
+use kubeify_core::{Error as CoreError, FieldError};
+use kubeify_db::servers::Server;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use super::Membership;
+use super::items::{ItemAction, UpdateItemView};
+use crate::state::AppState;
+
+/// A package with the versions confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = UpdatePackageTarget)]
+pub struct PackageTarget {
+    /// Name.
+    pub name: String,
+    /// Installed version when planned.
+    pub from: String,
+    /// Version to install.
+    pub to: String,
+}
+
+/// One item of a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = HostUpdateItem)]
+pub struct RunItem {
+    /// Component (`os`, `docker`, ..., or `reboot`).
+    pub component: String,
+    /// Display name.
+    pub label: String,
+    /// Packages (package items).
+    pub packages: Vec<PackageTarget>,
+    /// Version before (non-package items).
+    pub from: Option<String>,
+    /// Target version (k3s) or image (Traefik).
+    pub to: Option<String>,
+}
+
+/// A workload affected by a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = AffectedResource)]
+pub struct AffectedResource {
+    /// Resource ID.
+    pub id: uuid::Uuid,
+    /// Slug.
+    pub slug: String,
+    /// Kind (`app`, `database`, ...).
+    pub kind: String,
+    /// `Project / Environment`.
+    pub location: String,
+}
+
+/// What a run will do to workloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = HostUpdatePlan)]
+pub struct DrainPlan {
+    /// Resources stopped, in this order (apps first, databases last);
+    /// they start again in reverse order.
+    pub stop_order: Vec<AffectedResource>,
+    /// The Docker Engine restarts (Docker or containerd item).
+    pub restarts_docker: bool,
+    /// A k3s cluster upgrade runs (every node, one at a time).
+    pub cluster_upgrade: Option<String>,
+    /// The kernel is staged: a reboot (confirmed separately) is needed.
+    pub reboot_after: bool,
+    /// The server reboots (reboot runs).
+    pub reboots: bool,
+    /// Typing the server's name is required.
+    pub confirm_required: bool,
+    /// Plain-language notes (control-plane host, outage, …).
+    pub notes: Vec<String>,
+}
+
+fn invalid(field: &str, code: &str, message: String) -> CoreError {
+    CoreError::InvalidInput(vec![FieldError {
+        field: field.into(),
+        code: code.into(),
+        message,
+    }])
+}
+
+/// Running resources on `server`, in stop order.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn affected(
+    state: &AppState,
+    server: uuid::Uuid,
+) -> Result<Vec<AffectedResource>, CoreError> {
+    let placed = kubeify_db::hostmaint::placed_resources(&state.pool, server).await?;
+    let resources: Vec<DrainResource> = placed
+        .iter()
+        .map(|r| DrainResource {
+            id: r.id.to_string(),
+            slug: r.slug.clone(),
+            kind: r.kind.clone(),
+            desired_state: r.desired_state.clone(),
+            location: format!("{} / {}", r.project, r.environment),
+        })
+        .collect();
+    Ok(stop_order(&resources)
+        .into_iter()
+        .filter_map(|r| {
+            Some(AffectedResource {
+                id: r.id.parse().ok()?,
+                slug: r.slug,
+                kind: r.kind,
+                location: r.location,
+            })
+        })
+        .collect())
+}
+
+/// The start order of a confirmed plan.
+#[must_use]
+pub fn starts(plan: &DrainPlan) -> Vec<String> {
+    let as_drain: Vec<DrainResource> = plan
+        .stop_order
+        .iter()
+        .map(|r| DrainResource {
+            id: r.id.to_string(),
+            slug: r.slug.clone(),
+            kind: r.kind.clone(),
+            desired_state: "running".into(),
+            location: r.location.clone(),
+        })
+        .collect();
+    start_order(&as_drain).into_iter().map(|r| r.id).collect()
+}
+
+/// Plans an update run of `components` (`all` = every updatable item),
+/// limiting the OS item to `os_packages` when given.
+///
+/// # Errors
+///
+/// `422` for unknown, up-to-date or not-updatable-here items.
+pub async fn update(
+    state: &AppState,
+    server: &Server,
+    m: &Membership,
+    list: &[UpdateItemView],
+    components: &[String],
+    os_packages: Option<&[String]>,
+) -> Result<(Vec<RunItem>, DrainPlan), CoreError> {
+    let all = components.iter().any(|c| c == "all");
+    let mut wanted: Vec<&UpdateItemView> = Vec::new();
+    for item in list {
+        let named = components.iter().any(|c| c == &item.component);
+        if all && item.action == ItemAction::Update || named {
+            wanted.push(item);
+        }
+    }
+    for c in components {
+        if c == "all" {
+            continue;
+        }
+        let Some(item) = list.iter().find(|i| &i.component == c) else {
+            return Err(invalid(
+                "items",
+                "unknown_item",
+                format!("{c} is not an update item of this server"),
+            ));
+        };
+        match item.action {
+            ItemAction::Update => {}
+            ItemAction::SelfUpdate => {
+                return Err(invalid(
+                    "items",
+                    "self_update_item",
+                    format!(
+                        "{} updates with Kubeify itself (Settings → Updates), not per server",
+                        item.label
+                    ),
+                ));
+            }
+            ItemAction::None => {
+                return Err(invalid(
+                    "items",
+                    "nothing_to_update",
+                    format!(
+                        "{} has no update to apply{}",
+                        item.label,
+                        item.note
+                            .as_deref()
+                            .map(|n| format!(": {n}"))
+                            .unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Err(invalid(
+            "items",
+            "nothing_to_update",
+            "no updates to apply".into(),
+        ));
+    }
+    wanted.sort_by_key(|i| Component::parse(&i.component).map_or(99, Component::order));
+
+    let mut items = Vec::new();
+    let mut plan = DrainPlan::default();
+    for item in wanted {
+        let component = Component::parse(&item.component).unwrap_or(Component::Os);
+        let mut packages: Vec<PackageTarget> = item
+            .packages
+            .iter()
+            .map(|p| PackageTarget {
+                name: p.name.clone(),
+                from: p.current.clone(),
+                to: p.latest.clone(),
+            })
+            .collect();
+        if component == Component::Os
+            && let Some(only) = os_packages
+        {
+            let only: BTreeSet<&str> = only.iter().map(String::as_str).collect();
+            if let Some(bad) = only
+                .iter()
+                .find(|n| !packages.iter().any(|p| p.name == **n))
+            {
+                return Err(invalid(
+                    "os_packages",
+                    "unknown_package",
+                    format!("{bad} has no update among this server's OS packages"),
+                ));
+            }
+            packages.retain(|p| only.contains(p.name.as_str()));
+        }
+        match component {
+            Component::Docker | Component::Containerd => plan.restarts_docker = true,
+            Component::Kernel => plan.reboot_after = true,
+            Component::K3s => {
+                plan.cluster_upgrade = Some(format!(
+                    "cluster {} to {}",
+                    m.cluster_name.as_deref().unwrap_or("?"),
+                    item.target.as_deref().unwrap_or("?")
+                ));
+            }
+            _ => {}
+        }
+        items.push(RunItem {
+            component: item.component.clone(),
+            label: item.label.clone(),
+            packages,
+            from: item.current.clone(),
+            to: match component {
+                Component::K3s => item.target.clone(),
+                Component::Traefik => Some(state.config.deploy.edge_image.clone()),
+                _ => item.latest.clone(),
+            },
+        });
+    }
+    if plan.restarts_docker {
+        plan.stop_order = affected(state, server.id.as_uuid()).await?;
+        plan.notes.push(if plan.stop_order.is_empty() {
+            "The Docker Engine restarts; no Kubeify workloads run on this server.".into()
+        } else {
+            format!(
+                "Planned outage: {} resource(s) on this server stop while the Docker Engine is updated, then start again (databases first) and are checked for health. Docker mode has no other server to move them to.",
+                plan.stop_order.len()
+            )
+        });
+        if server.is_control_plane {
+            plan.notes.push(
+                "This server runs the control plane: the dashboard and API are unavailable while Docker restarts."
+                    .into(),
+            );
+        }
+    }
+    if let Some(c) = &plan.cluster_upgrade {
+        plan.notes.push(format!(
+            "Upgrades {c}: control-plane nodes first, one node at a time; each node is drained (pods move to other nodes, PodDisruptionBudgets hold), upgraded, checked and uncordoned. A failing node gets its previous k3s back."
+        ));
+    }
+    if plan.reboot_after {
+        plan.notes.push(
+            "The new kernel is only installed. It runs after a reboot, which you start and confirm separately."
+                .into(),
+        );
+    }
+    plan.confirm_required = plan.restarts_docker || plan.cluster_upgrade.is_some();
+    Ok((items, plan))
+}
+
+/// Plans a reboot.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn reboot(
+    state: &AppState,
+    server: &Server,
+    m: &Membership,
+) -> Result<DrainPlan, CoreError> {
+    let mut plan = DrainPlan {
+        stop_order: affected(state, server.id.as_uuid()).await?,
+        reboots: true,
+        confirm_required: true,
+        ..DrainPlan::default()
+    };
+    if !plan.stop_order.is_empty() {
+        plan.notes.push(format!(
+            "Planned outage: {} resource(s) stop before the reboot (apps first, databases last) and start after it (databases first).",
+            plan.stop_order.len()
+        ));
+    }
+    if let Some(node) = &m.node_name {
+        plan.notes.push(format!(
+            "Node {node} of cluster {} is drained first (pods move to other nodes) and uncordoned after the reboot.",
+            m.cluster_name.as_deref().unwrap_or("?")
+        ));
+    }
+    if server.is_control_plane {
+        plan.notes.push(
+            "This server runs the control plane: the dashboard and API are down until it is back."
+                .into(),
+        );
+    }
+    Ok(plan)
+}

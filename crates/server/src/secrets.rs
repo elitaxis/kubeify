@@ -85,6 +85,10 @@ pub enum CryptoError {
     /// Random number generation failed.
     #[error("random number generator failed")]
     Rng,
+    /// The master key provider never releases its key (KMS), so it cannot
+    /// be sealed into a Kubeify self-backup.
+    #[error("the master key cannot be exported from its provider (self-backups need a local key)")]
+    NotExportable,
     /// Database error.
     #[error(transparent)]
     Db(#[from] kubeify_db::DbError),
@@ -177,6 +181,12 @@ pub trait MasterKeyProvider: Send + Sync + fmt::Debug {
     async fn wrap(&self, dek: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError>;
     /// Decrypts a DEK.
     async fn unwrap(&self, wrapped: &[u8], aad: &[u8]) -> Result<SecretBytes, CryptoError>;
+    /// The raw key, for providers that hold it locally: Kubeify
+    /// self-backups seal it to the offline recovery key (never anything
+    /// else). `None` for providers that never release their key (KMS).
+    fn export(&self) -> Option<SecretBytes> {
+        None
+    }
 }
 
 /// A master key held in memory (from a file or an environment variable).
@@ -218,6 +228,10 @@ impl MasterKeyProvider for LocalMasterKey {
 
     async fn unwrap(&self, wrapped: &[u8], aad: &[u8]) -> Result<SecretBytes, CryptoError> {
         open(self.key.expose(), aad, wrapped)
+    }
+
+    fn export(&self) -> Option<SecretBytes> {
+        Some(SecretBytes::new(self.key.expose().to_vec()))
     }
 }
 
@@ -385,6 +399,13 @@ impl Keyring {
     #[must_use]
     pub fn master_key_id(&self) -> Option<&str> {
         self.inner.current.as_deref().map(MasterKeyProvider::key_id)
+    }
+
+    /// The current master key's raw bytes, only for sealing them into a
+    /// Kubeify self-backup for the offline recovery key
+    /// (`crate::selfbackup`). Never log, store or return them.
+    pub fn export_master_key(&self) -> Result<SecretBytes, CryptoError> {
+        self.current()?.export().ok_or(CryptoError::NotExportable)
     }
 
     fn current(&self) -> Result<&Arc<dyn MasterKeyProvider>, CryptoError> {

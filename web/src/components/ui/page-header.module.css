@@ -144,3 +144,16 @@
     flex: 1;
   }
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .topbar {
+    height: var(--control-height);
+  }
+
+  .crumbLink {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height);
+  }
+}

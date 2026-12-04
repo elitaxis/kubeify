@@ -11,8 +11,10 @@ pub mod activity;
 pub mod audit;
 pub mod auth;
 pub mod auth_admin;
+pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod clusters;
 pub mod common;
 pub mod containers;
 pub mod cron;
@@ -20,16 +22,21 @@ pub mod databases;
 pub mod deploy_controls;
 pub mod deployments;
 pub mod github;
+pub mod hostmaint;
 pub mod instance;
 pub mod jobs;
+pub mod kubernetes;
 pub mod logs;
 pub mod me;
 pub mod members;
 pub mod mesh;
+pub mod notifications;
 pub mod orgs;
 pub mod projects;
 pub mod resources;
 pub mod routing;
+pub mod self_backup;
+pub mod self_update;
 pub mod servers;
 pub mod system;
 pub mod terminal;
@@ -88,6 +95,12 @@ use crate::state::AppState;
         (name = "github", description = "GitHub App integration (Phase 4): registering apps (manifest flow or import; credentials encrypted), installations and repositories, webhook deliveries and redelivery, pull request preview settings and previews. The webhook receiver is public and authenticated by the delivery's HMAC signature; everything else requires an authenticated caller. Guide: `docs/api.md` (GitHub screens)."),
         (name = "routing", description = "Routing (Phase 5): domains of resources (several per resource, path prefixes, target port, HTTP→HTTPS and www↔apex redirects, request/response headers, basic auth, IP allowlists, rate limits), DNS hints, the panel domain and bootstrap port (D8), preview domains (wildcard base or sslip.io-style names) and each server's routing state. Requires an authenticated caller; writes need `domain:manage` (domains), instance admin (instance settings) or `settings:manage` (org settings). Guide: `docs/api.md` (Domains screens)."),
         (name = "certificates", description = "TLS certificates (Phase 5): ACME settings and account (instance), certificates ordered from an ACME CA (HTTP-01, DNS-01 for wildcards) or uploaded (key encrypted, never returned), renewal, certificate status per host name, and DNS providers for DNS-01 (Cloudflare, Route 53, RFC 2136; credentials encrypted and write-only). Org objects need `org:read` to read, `domain:manage` (certificates) or `provider:manage` (DNS providers) to change; instance-owned ones need instance admin. Guide: `docs/api.md` (Certificates screens)."),
+        (name = "clusters", description = "Kubernetes clusters (Phase 6): k3s provisioned on servers of the pool (control-plane and worker nodes, embedded etcd, HA with 3+ control-plane nodes; the API server, kubelet, etcd and flannel bound to the mesh) or existing clusters imported with a kubeconfig (validated, encrypted, nodes read-only); nodes (cordon, drain through the Eviction API, add, remove), k3s upgrades node by node with rollback, Kubeify's cluster installs (Traefik, ServiceLB/MetalLB, Longhorn), operations and events, and the environment ↔ cluster binding. Reads need `instance:servers` or `server:read`; changes need `instance:servers`; binding an environment needs `settings:manage` on it."),
+        (name = "kubernetes", description = "Kubernetes-mode resources (Phase 6): status (pods, restarts, drift, node pressure in plain language), the generated YAML per object, validated override patches (JSON Patch or merge patch; runtime policy re-checked; server-side dry run), pods (restart), pod logs (including a crashed container's previous run), events, PersistentVolumeClaims with a read-only file browser, and CronJob run history. Terminals into pods use `GET /resources/{id}/terminal`; stored logs and the live tail use `/resources/{id}/logs`. Guide: `docs/api.md` (Kubernetes resource screens)."),
+        (name = "backups", description = "Backups (Phase 7): backup destinations (S3-compatible, SFTP, local disk, another server over the mesh), workload backups of databases and volumes, restores, and Kubeify self-backups of the control plane (instance admins) with the offline recovery key. Guide: `docs/api.md` (Backups screens)."),
+        (name = "maintenance", description = "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."),
+        (name = "updates", description = "Kubeify self-update (Phase 8, `instance:update`): the running release and live control-plane instances, channel (stable/beta) and the optional automatic-update window, available releases (discovered on the channel or uploaded for air-gapped installs; minisign-verified with the embedded release key), the plan preview (images by digest, expand/contract migrations, hosts, agent batches), rolling update runs with per-step progress and logs, cancel before the point of no return, rollback while the contract migrations have not run, and every server's agent version with \"update this agent\". Guide: `docs/api.md` (Settings → Updates)."),
+        (name = "notifications", description = "Notifications (Phase 9): org channels (email, Slack, Discord, Telegram, generic webhooks with HMAC-signed payloads; credentials encrypted and write-only), test sends, routing rules (org defaults and per-project rules by event kind/group and minimum severity), personal email settings, the event catalogue and the delivery log (status, attempts, last error). Channels and org rules need `notification:manage`; project rules `notification:manage` or `project:update`. Guide and webhook verification: `docs/api.md` (Notifications)."),
         (name = "jobs", description = "Durable background jobs. **Phase 0: unauthenticated, served only when `server.dev_endpoints` is enabled.**"),
         (name = "dev", description = "Development-only helpers. **Unauthenticated, served only when `server.dev_endpoints` is enabled. Never enable in production.**"),
     ),
@@ -261,6 +274,26 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(instance::test_mail))
         .routes(routes!(instance::rotate_keys))
+        .routes(routes!(
+            self_backup::get_settings,
+            self_backup::update_settings
+        ))
+        .routes(routes!(self_backup::set_recovery_key))
+        .routes(routes!(self_backup::list, self_backup::create))
+        .routes(routes!(self_backup::get, self_backup::delete))
+        // Kubeify self-update (Phase 8).
+        .routes(routes!(self_update::get_updates))
+        .routes(routes!(self_update::check_now))
+        .routes(routes!(self_update::put_settings))
+        .routes(routes!(self_update::upload_release))
+        .routes(routes!(self_update::get_plan))
+        .routes(routes!(self_update::list_runs, self_update::start_update))
+        .routes(routes!(self_update::get_run))
+        .routes(routes!(self_update::cancel_run))
+        .routes(routes!(self_update::ignore_contract_host))
+        .routes(routes!(self_update::rollback))
+        .routes(routes!(self_update::list_agents))
+        .routes(routes!(self_update::get_agent, self_update::update_agent))
         .routes(routes!(servers::list_servers))
         .routes(routes!(
             servers::get_server,
@@ -275,6 +308,58 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
             servers::create_join_token
         ))
         .routes(routes!(servers::revoke_join_token))
+        // Host maintenance (Phase 8).
+        .routes(routes!(hostmaint::get_updates))
+        .routes(routes!(hostmaint::detect_updates))
+        .routes(routes!(hostmaint::plan_updates))
+        .routes(routes!(hostmaint::list_runs, hostmaint::create_run))
+        .routes(routes!(hostmaint::get_run))
+        .routes(routes!(hostmaint::cancel_run))
+        .routes(routes!(hostmaint::reboot_plan))
+        .routes(routes!(hostmaint::reboot_server))
+        .routes(routes!(
+            hostmaint::list_server_windows,
+            hostmaint::create_server_window
+        ))
+        .routes(routes!(
+            hostmaint::list_cluster_windows,
+            hostmaint::create_cluster_window
+        ))
+        .routes(routes!(hostmaint::update_window, hostmaint::delete_window))
+        .routes(routes!(hostmaint::get_policy, hostmaint::set_policy))
+        .routes(routes!(hostmaint::get_disk))
+        .routes(routes!(hostmaint::plan_prune))
+        .routes(routes!(hostmaint::execute_prune))
+        // Kubernetes clusters (Phase 6).
+        .routes(routes!(
+            clusters::list_clusters,
+            clusters::provision_cluster
+        ))
+        .routes(routes!(clusters::import_cluster))
+        .routes(routes!(clusters::k3s_versions))
+        .routes(routes!(
+            clusters::get_cluster,
+            clusters::update_cluster,
+            clusters::delete_cluster
+        ))
+        .routes(routes!(clusters::replace_kubeconfig))
+        .routes(routes!(clusters::reinstall_addons))
+        .routes(routes!(clusters::list_operations))
+        .routes(routes!(clusters::get_operation))
+        .routes(routes!(clusters::cancel_operation))
+        .routes(routes!(clusters::list_events))
+        .routes(routes!(clusters::add_nodes))
+        .routes(routes!(clusters::update_node, clusters::remove_node))
+        .routes(routes!(clusters::cordon_node))
+        .routes(routes!(clusters::uncordon_node))
+        .routes(routes!(clusters::drain_plan))
+        .routes(routes!(clusters::drain_node))
+        .routes(routes!(clusters::upgrade_plan))
+        .routes(routes!(clusters::upgrade_cluster))
+        .routes(routes!(
+            clusters::get_environment_runtime,
+            clusters::set_environment_runtime
+        ))
         .routes(routes!(mesh::get_mesh_settings, mesh::update_mesh_settings))
         .routes(routes!(mesh::get_server_mesh))
         .routes(routes!(mesh::rotate_server_mesh_key))
@@ -297,6 +382,23 @@ fn authenticated_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(resources::reveal_file))
         .routes(routes!(resources::list_containers))
+        // Kubernetes-mode resources (Phase 6, workloads).
+        .routes(routes!(kubernetes::get_status))
+        .routes(routes!(kubernetes::get_manifests))
+        .routes(routes!(
+            kubernetes::get_overrides,
+            kubernetes::set_overrides
+        ))
+        .routes(routes!(kubernetes::validate_overrides))
+        .routes(routes!(kubernetes::list_pods))
+        .routes(routes!(kubernetes::pod_action))
+        .routes(routes!(kubernetes::pod_logs))
+        .routes(routes!(kubernetes::list_events))
+        .routes(routes!(kubernetes::list_claims))
+        .routes(routes!(kubernetes::list_claim_files))
+        .routes(routes!(kubernetes::read_claim_file))
+        .routes(routes!(kubernetes::cron_runs))
+        .routes(routes!(kubernetes::storage_classes))
         .routes(routes!(deployments::deploy_resource))
         .routes(routes!(deployments::redeploy_resource))
         .routes(routes!(deployments::rollback_resource))
@@ -415,6 +517,49 @@ fn operations_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(cron::cancel_cron_run))
 }
 
+/// Backups (Phase 7): destinations, schedules, backups, restores.
+/// Authenticated like [`authenticated_routes`].
+fn backups_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(
+            backups::get_backup_settings,
+            backups::put_backup_settings
+        ))
+        .routes(routes!(
+            backups::list_org_destinations,
+            backups::create_org_destination
+        ))
+        .routes(routes!(
+            backups::list_instance_destinations,
+            backups::create_instance_destination
+        ))
+        .routes(routes!(
+            backups::get_destination,
+            backups::update_destination,
+            backups::delete_destination
+        ))
+        .routes(routes!(backups::test_destination))
+        .routes(routes!(backups::list_policies, backups::create_policy))
+        .routes(routes!(backups::list_org_policies))
+        .routes(routes!(
+            backups::get_policy,
+            backups::update_policy,
+            backups::delete_policy
+        ))
+        .routes(routes!(backups::run_policy))
+        .routes(routes!(
+            backups::list_resource_backups,
+            backups::create_backup
+        ))
+        .routes(routes!(backups::list_org_backups))
+        .routes(routes!(backups::get_backup, backups::delete_backup))
+        .routes(routes!(backups::restore_test))
+        .routes(routes!(backups::restore_backup))
+        .routes(routes!(backups::list_backup_restores))
+        .routes(routes!(backups::list_resource_restores))
+        .routes(routes!(backups::get_restore))
+}
+
 /// GitHub App integration (Phase 4). Authenticated like
 /// [`authenticated_routes`].
 fn github_routes() -> OpenApiRouter<AppState> {
@@ -510,6 +655,36 @@ fn certs_routes() -> OpenApiRouter<AppState> {
 }
 
 /// The public GitHub webhook receiver (signature-authenticated).
+fn notifications_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(notifications::catalog))
+        .routes(routes!(
+            notifications::list_channels,
+            notifications::create_channel
+        ))
+        .routes(routes!(
+            notifications::get_channel,
+            notifications::update_channel,
+            notifications::delete_channel
+        ))
+        .routes(routes!(notifications::test_channel))
+        .routes(routes!(notifications::list_channel_deliveries))
+        .routes(routes!(notifications::list_org_deliveries))
+        .routes(routes!(
+            notifications::get_org_rules,
+            notifications::set_org_rules
+        ))
+        .routes(routes!(
+            notifications::get_project_rules,
+            notifications::set_project_rules
+        ))
+        .routes(routes!(
+            notifications::get_personal,
+            notifications::set_personal
+        ))
+        .routes(routes!(notifications::list_my_deliveries))
+}
+
 fn github_webhook_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(crate::github::webhook::receive))
 }
@@ -550,6 +725,8 @@ pub fn authenticated_router() -> Router<AppState> {
         .merge(certs_routes())
         .merge(github_routes())
         .merge(routing_routes())
+        .merge(backups_routes())
+        .merge(notifications_routes())
         .split_for_parts()
         .0
 }
@@ -572,6 +749,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge(certs_routes())
         .merge(github_routes())
         .merge(routing_routes())
+        .merge(backups_routes())
+        .merge(notifications_routes())
         .merge(github_webhook_routes())
         .merge(dev_routes())
         .into_openapi()

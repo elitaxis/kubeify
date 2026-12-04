@@ -10,11 +10,23 @@
 //! version already migrated the database during a rolling update) are
 //! tolerated: under the expand/contract rules in `docs/migrations.md`, old
 //! binaries keep working against the expanded schema.
+//!
+//! **Phases** (Phase 8): a migration whose leading comment block has
+//! `-- kubeify:phase=contract` is a *contract* migration; everything else
+//! is *expand*. [`MigrationScope::Expand`] applies only expand migrations —
+//! what a starting instance and the self-updater's "expand" step run while
+//! instances of the previous release keep serving. Contract migrations run
+//! only with [`MigrationScope::All`]: from the self-updater once every
+//! control-plane instance runs the new release, `kubeify-server migrate
+//! --phase contract`, or on a fresh database (nothing to stay compatible
+//! with). See [`startup_scope`].
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
-use sqlx::migrate::Migrator;
+use kubeify_release::manifest::{MigrationPhase, migration_phase};
+use sqlx::migrate::{Migration, Migrator};
 use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::{DbError, LockKey};
@@ -32,6 +44,87 @@ pub fn migrator() -> Migrator {
     m
 }
 
+/// Which migrations a run applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationScope {
+    /// Only expand migrations (backward compatible with the previous
+    /// release).
+    Expand,
+    /// Everything pending, contract migrations included, in version order.
+    All,
+}
+
+/// The phase of an embedded migration. A marker that does not parse counts
+/// as contract, so it never runs while old instances serve (the test in
+/// this module rejects such files anyway).
+#[must_use]
+pub fn phase_of(m: &Migration) -> MigrationPhase {
+    migration_phase(m.sql.as_str()).unwrap_or(MigrationPhase::Contract)
+}
+
+/// The embedded migrator restricted to `scope`.
+#[must_use]
+pub fn migrator_for(scope: MigrationScope) -> Migrator {
+    restrict(migrator(), scope)
+}
+
+/// `m` restricted to `scope` (contract migrations dropped for
+/// [`MigrationScope::Expand`]).
+#[must_use]
+pub fn restrict(mut m: Migrator, scope: MigrationScope) -> Migrator {
+    if scope == MigrationScope::Expand {
+        let expand: Vec<Migration> = m
+            .iter()
+            .filter(|x| phase_of(x) == MigrationPhase::Expand)
+            .cloned()
+            .collect();
+        m.migrations = Cow::Owned(expand);
+    }
+    m
+}
+
+/// An embedded migration that is not applied yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMigration {
+    /// Version.
+    pub version: i64,
+    /// Description.
+    pub description: String,
+    /// Phase.
+    pub phase: MigrationPhase,
+}
+
+/// Versions recorded as successfully applied (empty before the first run).
+pub async fn applied(pool: &PgPool) -> Result<BTreeSet<i64>, DbError> {
+    let mut conn = pool.acquire().await?;
+    Ok(applied_versions(&mut conn).await?.into_iter().collect())
+}
+
+/// Embedded migrations not applied yet, in version order.
+pub async fn pending(pool: &PgPool) -> Result<Vec<PendingMigration>, DbError> {
+    let done = applied(pool).await?;
+    Ok(migrator()
+        .iter()
+        .filter(|m| !done.contains(&m.version))
+        .map(|m| PendingMigration {
+            version: m.version,
+            description: m.description.to_string(),
+            phase: phase_of(m),
+        })
+        .collect())
+}
+
+/// What a starting instance applies: expand migrations only, unless the
+/// database has never been migrated (a fresh install has no previous
+/// release to stay compatible with, so it gets the complete schema).
+pub async fn startup_scope(pool: &PgPool) -> Result<MigrationScope, DbError> {
+    Ok(if applied(pool).await?.is_empty() {
+        MigrationScope::All
+    } else {
+        MigrationScope::Expand
+    })
+}
+
 /// Result of a migration run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -39,16 +132,35 @@ pub struct MigrationReport {
     pub applied: Vec<i64>,
 }
 
-/// Applies all pending migrations, waiting up to `lock_timeout` for other
-/// instances that are migrating concurrently.
+/// Applies all pending migrations (both phases), waiting up to
+/// `lock_timeout` for other instances that are migrating concurrently.
 pub async fn run_migrations(
     pool: &PgPool,
     lock_timeout: Duration,
 ) -> Result<MigrationReport, DbError> {
+    run_migrations_scoped(pool, lock_timeout, MigrationScope::All).await
+}
+
+/// Applies the pending migrations of `scope` under the migration lock.
+pub async fn run_migrations_scoped(
+    pool: &PgPool,
+    lock_timeout: Duration,
+    scope: MigrationScope,
+) -> Result<MigrationReport, DbError> {
     // A dedicated connection: the session-level lock dies with it, so it can
     // never leak back into the pool.
+    run_with(pool, lock_timeout, migrator_for(scope)).await
+}
+
+/// Applies `migrator`'s pending migrations under the migration lock (the
+/// embedded set normally; tests use synthetic ones).
+pub async fn run_with(
+    pool: &PgPool,
+    lock_timeout: Duration,
+    migrator: Migrator,
+) -> Result<MigrationReport, DbError> {
     let mut conn = PgConnection::connect_with(&pool.connect_options()).await?;
-    let result = migrate_locked(&mut conn, lock_timeout).await;
+    let result = migrate_locked(&mut conn, lock_timeout, migrator).await;
     // Closing releases the advisory lock even if unlocking failed.
     if let Err(e) = conn.close().await {
         tracing::debug!(error = %e, "closing migration connection failed");
@@ -59,6 +171,7 @@ pub async fn run_migrations(
 async fn migrate_locked(
     conn: &mut PgConnection,
     lock_timeout: Duration,
+    migrator: Migrator,
 ) -> Result<MigrationReport, DbError> {
     let key = LockKey::MIGRATIONS;
     let deadline = Instant::now() + lock_timeout;
@@ -84,7 +197,6 @@ async fn migrate_locked(
         tokio::time::sleep(LOCK_POLL).await;
     }
 
-    let migrator = migrator();
     let before = applied_versions(conn).await?;
     // `run_direct` instead of `run`: `run(&mut PgConnection)` hits a
     // higher-ranked `Acquire` lifetime bug that makes the future unusable in
@@ -128,7 +240,391 @@ async fn applied_versions(conn: &mut PgConnection) -> Result<HashSet<i64>, DbErr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
+
+    use kubeify_release::manifest::{MigrationPhase, migration_phase};
+
+    /// Unmarked (expand) migrations after this one must stay compatible
+    /// with the previous release (`docs/migrations.md`, "Forbidden in a
+    /// single release"): everything destructive needs the contract marker.
+    const PHASE_RULE_SINCE: &str = "20270120120000";
+
+    /// One SQL statement: its code (comments removed, string and
+    /// dollar-quoted bodies blanked, whitespace collapsed, lower case) and
+    /// the reason of a `-- kubeify:expand-safe: <reason>` comment in it.
+    #[derive(Debug, Clone, Default)]
+    struct Stmt {
+        code: String,
+        allow: Option<String>,
+    }
+
+    const ALLOW: &str = "kubeify:expand-safe:";
+
+    /// Splits `sql` into statements, respecting quotes, dollar quoting,
+    /// line and block comments.
+    fn statements(sql: &str) -> Vec<Stmt> {
+        let c: Vec<char> = sql.chars().collect();
+        let mut out = Vec::new();
+        let mut cur = Stmt::default();
+        let mut i = 0;
+        let flush = |cur: &mut Stmt, out: &mut Vec<Stmt>| {
+            let code = cur
+                .code
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !code.is_empty() {
+                out.push(Stmt {
+                    code,
+                    allow: cur.allow.take(),
+                });
+            }
+            *cur = Stmt::default();
+        };
+        while i < c.len() {
+            let ch = c[i];
+            let next = c.get(i + 1).copied();
+            if ch == '-' && next == Some('-') {
+                let end = c[i..]
+                    .iter()
+                    .position(|x| *x == '\n')
+                    .map_or(c.len(), |p| i + p);
+                let comment: String = c[i + 2..end].iter().collect();
+                if let Some(r) = comment.trim().strip_prefix(ALLOW) {
+                    cur.allow = Some(r.trim().to_owned());
+                }
+                cur.code.push(' ');
+                i = end;
+            } else if ch == '/' && next == Some('*') {
+                let rest: String = c[i + 2..].iter().collect();
+                let len = rest.find("*/").map_or(c.len() - i, |p| p + 4);
+                cur.code.push(' ');
+                i += len;
+            } else if ch == '\'' {
+                // '...' with '' escapes.
+                let mut j = i + 1;
+                while j < c.len() {
+                    if c[j] == '\'' {
+                        if c.get(j + 1) == Some(&'\'') {
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                cur.code.push_str("''");
+                i = j + 1;
+            } else if ch == '$' {
+                // $tag$ ... $tag$
+                let tag_end = c[i + 1..]
+                    .iter()
+                    .position(|x| !(x.is_alphanumeric() || *x == '_'))
+                    .map(|p| i + 1 + p);
+                match tag_end {
+                    Some(t) if c[t] == '$' => {
+                        let tag: String = c[i..=t].iter().collect();
+                        let rest: String = c[t + 1..].iter().collect();
+                        let len = rest.find(&tag).map_or(rest.len(), |p| p + tag.len());
+                        cur.code.push_str(" $$ ");
+                        i = t + 1 + rest[..len].chars().count();
+                    }
+                    _ => {
+                        cur.code.push(ch);
+                        i += 1;
+                    }
+                }
+            } else if ch == ';' {
+                flush(&mut cur, &mut out);
+                i += 1;
+            } else {
+                cur.code.push(ch);
+                i += 1;
+            }
+        }
+        flush(&mut cur, &mut out);
+        out
+    }
+
+    /// Splits an `ALTER TABLE` action list at top-level commas.
+    fn actions(list: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth = 0_i32;
+        let mut cur = String::new();
+        for ch in list.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(cur.trim().to_owned());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(ch);
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim().to_owned());
+        }
+        out
+    }
+
+    fn strip_name(s: &str) -> String {
+        s.trim_matches('"')
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_owned()
+    }
+
+    /// The table an `ALTER TABLE [IF EXISTS] [ONLY] t ...` statement names
+    /// and its action list.
+    fn alter_table(code: &str) -> Option<(String, String)> {
+        let rest = code.strip_prefix("alter table ")?;
+        let rest = rest.strip_prefix("if exists ").unwrap_or(rest);
+        let rest = rest.strip_prefix("only ").unwrap_or(rest);
+        let (name, actions) = rest.split_once(' ')?;
+        Some((strip_name(name), actions.to_owned()))
+    }
+
+    /// Why an expand migration statement is not safe for the previous
+    /// release still running against the database (`None`: it is).
+    /// `created`: tables this migration creates (anything on them is new).
+    fn unsafe_reason(code: &str, created: &BTreeSet<String>) -> Option<&'static str> {
+        let starts = |p: &str| code.starts_with(p);
+        if starts("drop table")
+            || starts("drop type")
+            || starts("drop view")
+            || starts("drop materialized view")
+            || starts("truncate")
+        {
+            return Some("drops or empties an object the previous release uses");
+        }
+        if starts("drop function") || starts("drop procedure") || starts("drop trigger") {
+            return Some("drops a function or trigger the previous release relies on");
+        }
+        if starts("do ") || code == "do" {
+            return Some("a DO block can change anything; review it and mark it");
+        }
+        if starts("update ") || starts("delete ") {
+            return Some("rewrites data the previous release reads");
+        }
+        if starts("create unique index") {
+            let table = code
+                .split_once(" on ")
+                .map(|(_, r)| r.strip_prefix("only ").unwrap_or(r))
+                .and_then(|r| r.split([' ', '(']).next())
+                .map(strip_name)
+                .unwrap_or_default();
+            if !created.contains(&table) {
+                return Some(
+                    "a unique index on an existing table can reject the previous release's writes",
+                );
+            }
+            return None;
+        }
+        let (table, list) = alter_table(code)?;
+        if created.contains(&table) {
+            return None;
+        }
+        for a in actions(&list) {
+            let a = format!(" {a} ");
+            if a.contains(" drop column ")
+                || a.contains(" rename ")
+                || a.contains(" set not null")
+                || a.contains(" type ")
+                || a.contains(" drop constraint ")
+            {
+                return Some("drops, renames or retypes something the previous release uses");
+            }
+            if a.contains(" drop default") {
+                return Some("drops a default the previous release's inserts rely on");
+            }
+            if a.trim_start().starts_with("add constraint")
+                || a.trim_start().starts_with("add check")
+                || a.trim_start().starts_with("add unique")
+                || a.trim_start().starts_with("add primary key")
+                || a.trim_start().starts_with("add foreign key")
+                || a.trim_start().starts_with("add exclude")
+            {
+                return Some(
+                    "a new constraint on an existing table can reject the previous release's writes",
+                );
+            }
+            if a.trim_start().starts_with("add ")
+                && a.contains(" not null")
+                && !a.contains(" is not null")
+                && !a.contains(" default ")
+                && !a.contains(" generated ")
+            {
+                return Some(
+                    "a NOT NULL column without a default breaks the previous release's inserts",
+                );
+            }
+        }
+        None
+    }
+
+    /// Statements an expand migration must not contain without the contract
+    /// marker or a `-- kubeify:expand-safe: <reason>` comment (reason
+    /// required): `(statement, why)`.
+    fn destructive_statements(sql: &str) -> Vec<String> {
+        let stmts = statements(sql);
+        let created: BTreeSet<String> = stmts
+            .iter()
+            .filter_map(|s| {
+                let r = s.code.strip_prefix("create table ")?;
+                let r = r.strip_prefix("if not exists ").unwrap_or(r);
+                r.split([' ', '(']).next().map(strip_name)
+            })
+            .collect();
+        stmts
+            .iter()
+            .filter_map(|s| {
+                let why = unsafe_reason(&s.code, &created)?;
+                match &s.allow {
+                    Some(r) if r.len() >= 10 => None,
+                    Some(_) => Some(format!(
+                        "{} ({why}; the expand-safe comment needs a reason)",
+                        s.code
+                    )),
+                    None => Some(format!("{} ({why})", s.code)),
+                }
+            })
+            .collect()
+    }
+
+    /// Statements of migrations written before the stricter rules that
+    /// were reviewed as safe for the previous release: `(file, part of the
+    /// statement, why)`. Listed here instead of an expand-safe comment in
+    /// the file so applied migrations keep their checksums; new migrations
+    /// use the comment.
+    const REVIEWED: &[(&str, &str, &str)] = &[
+        (
+            "20270130090000_kubernetes_backups.sql",
+            "add constraint backup_policies_snapshot_volume_check",
+            "checks the `method` column added in the same statement with default 'archive', \
+             which every row of the previous release satisfies",
+        ),
+        (
+            "20270130090000_kubernetes_backups.sql",
+            "add constraint backups_snapshot_volume_check",
+            "same: `method` is new with default 'archive', so the previous release's inserts \
+             always pass",
+        ),
+    ];
+
+    #[test]
+    fn every_migration_has_a_valid_phase_and_expand_ones_are_backward_compatible() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut contract = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let sql = std::fs::read_to_string(&path).unwrap();
+            let phase = migration_phase(&sql)
+                .unwrap_or_else(|e| panic!("{name}: invalid phase marker: {e}"));
+            if phase == MigrationPhase::Contract {
+                contract += 1;
+                continue;
+            }
+            let version = name.split('_').next().unwrap_or_default();
+            if version < PHASE_RULE_SINCE {
+                continue;
+            }
+            let bad: Vec<String> = destructive_statements(&sql)
+                .into_iter()
+                .filter(|stmt| {
+                    !REVIEWED
+                        .iter()
+                        .any(|(file, needle, _)| *file == name && stmt.contains(needle))
+                })
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{name}: an expand migration must stay usable by the previous release; move \
+                 these into a later migration marked `-- kubeify:phase=contract` \
+                 (docs/migrations.md): {bad:?}"
+            );
+        }
+        // The embedded migrator agrees with the files.
+        let all = super::migrator();
+        let expand = super::migrator_for(super::MigrationScope::Expand);
+        assert_eq!(all.iter().count() - expand.iter().count(), contract);
+        assert!(
+            expand
+                .iter()
+                .all(|m| super::phase_of(m) == MigrationPhase::Expand)
+        );
+        // The rule itself.
+        assert_eq!(
+            destructive_statements("ALTER TABLE a DROP COLUMN b;").len(),
+            1
+        );
+        assert_eq!(
+            destructive_statements("ALTER TABLE a ALTER COLUMN b SET NOT NULL;").len(),
+            1
+        );
+        assert_eq!(
+            destructive_statements("ALTER TABLE a RENAME COLUMN b TO c;").len(),
+            1
+        );
+        assert_eq!(
+            destructive_statements("ALTER TABLE a ALTER COLUMN b TYPE text;").len(),
+            1
+        );
+        assert_eq!(destructive_statements("DROP TABLE a;").len(), 1);
+        assert!(
+            destructive_statements("ALTER TABLE a ADD COLUMN b text; -- DROP TABLE a").is_empty()
+        );
+        assert!(
+            destructive_statements("CREATE TABLE a (b int); DROP INDEX IF EXISTS x;").is_empty()
+        );
+        // M7: the newer rules.
+        for bad in [
+            "ALTER TABLE a ADD COLUMN c int NOT NULL;",
+            "ALTER TABLE a ADD CONSTRAINT a_c CHECK (c > 0);",
+            "ALTER TABLE a ADD CHECK (c > 0);",
+            "ALTER TABLE a ADD UNIQUE (c);",
+            "ALTER TABLE a ADD COLUMN x int, ADD CONSTRAINT y FOREIGN KEY (x) REFERENCES b (id);",
+            "CREATE UNIQUE INDEX a_c ON a (c);",
+            "CREATE UNIQUE INDEX CONCURRENTLY a_c ON ONLY a (c);",
+            "ALTER TABLE a ALTER COLUMN c DROP DEFAULT;",
+            "DROP FUNCTION f();",
+            "DROP TRIGGER t ON a;",
+            "DO $$ BEGIN UPDATE a SET c = 1; END $$;",
+            "DO $body$ BEGIN PERFORM 1; END $body$;",
+            "UPDATE a SET c = 1;",
+            "DELETE FROM a WHERE c = 1;",
+            "-- kubeify:expand-safe: x\nUPDATE a SET c = 1;",
+        ] {
+            assert_eq!(destructive_statements(bad).len(), 1, "{bad}");
+        }
+        for ok in [
+            "ALTER TABLE a ADD COLUMN c int NOT NULL DEFAULT 0;",
+            "ALTER TABLE a ADD COLUMN c int CHECK (c IS NOT NULL OR true);",
+            "ALTER TABLE a ADD COLUMN c int;",
+            "CREATE TABLE a (b int); ALTER TABLE a ADD CONSTRAINT x UNIQUE (b); \
+             CREATE UNIQUE INDEX y ON a (b);",
+            "CREATE TABLE IF NOT EXISTS public.a (b int); CREATE UNIQUE INDEX y ON public.a (b);",
+            "COMMENT ON TABLE a IS 'we drop column b later; update a set';",
+            "INSERT INTO a (b) VALUES (1);",
+            "-- kubeify:expand-safe: backfills a new column the old release ignores\n\
+             UPDATE a SET c = 1 WHERE c IS NULL;",
+            "CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN DELETE FROM x; RETURN NULL; END $$ \
+             LANGUAGE plpgsql;",
+        ] {
+            assert!(
+                destructive_statements(ok).is_empty(),
+                "{ok}: {:?}",
+                destructive_statements(ok)
+            );
+        }
+    }
 
     /// Migrations after this one must build indexes on large, hot tables
     /// without blocking writes (`docs/migrations.md`).

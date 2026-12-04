@@ -311,13 +311,14 @@
 }
 
 /* Pages are a topbar (from PageHeader) plus content on one left edge, capped at the page width. */
-/* Margins, not padding, so a ruled block's border stops at the content edge. */
-.main > :not([data-topbar]) {
+/* Margins, not padding, so a ruled block's border stops at the content edge. Dialogs, drawers and their
+   backdrops (`data-layer`) float above the page and are left alone, wherever a screen renders them. */
+.main > :not([data-topbar], [data-layer]) {
   max-width: calc(var(--page-max) - 2 * var(--space-6));
   margin-inline: var(--space-6);
 }
 
-.main > :not([data-topbar], [data-page-head]) + :not([data-topbar]) {
+.main > :not([data-topbar], [data-page-head], [data-layer]) + :not([data-topbar], [data-layer]) {
   margin-top: var(--space-7);
 }
 
@@ -354,7 +355,7 @@
     padding-bottom: var(--space-8);
   }
 
-  .main > :not([data-topbar]) {
+  .main > :not([data-topbar], [data-layer]) {
     margin-inline: max(var(--space-4), env(safe-area-inset-left)) max(var(--space-4), env(safe-area-inset-right));
   }
 }
@@ -439,4 +440,17 @@
 .placeholder {
   min-height: 100dvh;
   background: var(--color-bg);
+}
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .menuItem,
+  .navLink,
+  .subLink {
+    height: var(--control-height);
+  }
+
+  .mobileBar .brand {
+    min-height: var(--control-height);
+  }
 }

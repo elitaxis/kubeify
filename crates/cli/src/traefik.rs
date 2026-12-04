@@ -399,4 +399,26 @@ mod tests {
         assert!(!t.contains("relay"));
         assert!(static_config().contains("address: \":8441\""));
     }
+
+    #[test]
+    fn dynamic_files_contain_no_template_actions() {
+        // Traefik renders dynamic files as Go templates; the installer's
+        // files are constants and must never contain an action.
+        let mut files = vec![bootstrap_routes(&Upstreams {
+            server: "http://server:8080".into(),
+            web: "http://web:3000".into(),
+        })];
+        for r in [
+            AgentRouting::Public,
+            AgentRouting::Mesh { relay: true },
+            AgentRouting::Mesh { relay: false },
+            AgentRouting::Transition { relay: true },
+            AgentRouting::Transition { relay: false },
+        ] {
+            files.push(agent_routes("server", r));
+        }
+        for f in files {
+            assert!(!f.contains("{{"), "{f}");
+        }
+    }
 }

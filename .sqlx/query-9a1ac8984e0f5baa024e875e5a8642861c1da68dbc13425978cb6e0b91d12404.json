@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backups SET kubernetes = COALESCE(kubernetes, '{}'::jsonb) || $2 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a1ac8984e0f5baa024e875e5a8642861c1da68dbc13425978cb6e0b91d12404"
+}

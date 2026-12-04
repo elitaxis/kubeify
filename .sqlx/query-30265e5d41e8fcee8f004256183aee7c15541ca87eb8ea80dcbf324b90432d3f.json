@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_runs SET state = $2, error = $3, finished_at = now(),\n                current_step = NULL\n         WHERE id = $1 AND state IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30265e5d41e8fcee8f004256183aee7c15541ca87eb8ea80dcbf324b90432d3f"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backups SET pruning_at = NULL WHERE id = $1 AND pruned_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8cbae64d13ae6f0b5b17392e3ff68221d7b5a1a56c55c63e62d904acff158322"
+}

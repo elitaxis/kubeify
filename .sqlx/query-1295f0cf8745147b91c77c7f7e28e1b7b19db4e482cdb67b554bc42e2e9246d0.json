@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_releases SET announced_at = now()\n         WHERE version = $1 AND announced_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1295f0cf8745147b91c77c7f7e28e1b7b19db4e482cdb67b554bc42e2e9246d0"
+}

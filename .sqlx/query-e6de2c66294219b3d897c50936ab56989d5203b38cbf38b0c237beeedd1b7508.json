@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_runs SET contract_applied_at = COALESCE(contract_applied_at, now())\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6de2c66294219b3d897c50936ab56989d5203b38cbf38b0c237beeedd1b7508"
+}

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use kubeify_cli::manifest::{
-    self, Artifact, Channel, DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, IMAGE_WEB, ImageRef,
-    Manifest, SCHEMA_VERSION,
+    self, Artifact, Channel, ChannelPointer, DEP_POSTGRES, DEP_TRAEFIK, IMAGE_SERVER, IMAGE_WEB,
+    ImageRef, Manifest, MigrationInfo, SCHEMA_VERSION,
 };
 use semver::Version;
 use serde::Deserialize;
@@ -20,6 +20,9 @@ use crate::{Context, XError, XResult, workspace_root};
 pub(crate) const PUBKEY_PATH: &str = "deploy/release/minisign.pub";
 /// Committed release settings (third-party image pins, compatibility floor).
 pub(crate) const RELEASE_CONFIG: &str = "deploy/release/release.json";
+/// The server's embedded migrations (listed in the manifest with their
+/// expand/contract phase).
+pub(crate) const MIGRATIONS_DIR: &str = "crates/db/migrations";
 /// Binaries in every release.
 pub(crate) const BINARIES: [&str; 3] = ["kubeify", "kubeify-server", "kubeify-agent"];
 /// Targets in every release.
@@ -120,6 +123,60 @@ pub(crate) struct ManifestArgs {
     /// Output path.
     #[arg(long, default_value = "dist/manifest.json")]
     pub(crate) out: PathBuf,
+    /// Release notes page (default: the GitHub release of the version).
+    #[arg(long)]
+    pub(crate) release_notes_url: Option<String>,
+}
+
+/// Lists the migrations in `dir` with their phases (`docs/migrations.md`).
+pub(crate) fn read_migrations(dir: &Path) -> XResult<Vec<MigrationInfo>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).ctx(dir.display())? {
+        let path = entry.ctx(dir.display())?.path();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(stem) = name.strip_suffix(".sql") else {
+            continue;
+        };
+        let Some((version, description)) = stem.split_once('_') else {
+            continue;
+        };
+        let Ok(version) = version.parse::<i64>() else {
+            continue;
+        };
+        let sql = fs::read_to_string(&path).ctx(path.display())?;
+        let phase = manifest::migration_phase(&sql).map_err(|e| XError(format!("{name}: {e}")))?;
+        out.push(MigrationInfo {
+            version,
+            description: description.replace('_', " "),
+            phase,
+        });
+    }
+    out.sort_by_key(|m| m.version);
+    Ok(out)
+}
+
+/// `cargo xtask channel-pointer`: writes `<out>/<channel>.json` naming
+/// `version` (uploaded to the `channel` release only when the version is
+/// the channel head, see `channel-head`).
+pub(crate) fn write_channel_pointer(version: &str, out: &Path) -> XResult<()> {
+    let version = Version::parse(version.trim().trim_start_matches('v'))
+        .ctx(format!("'{version}' is not a semver version"))?;
+    let channel = Channel::for_version(&version);
+    let p = ChannelPointer {
+        schema: 1,
+        channel,
+        version,
+    };
+    fs::create_dir_all(out).ctx(out.display())?;
+    let path = out.join(manifest::channel_pointer_file(channel));
+    let mut json = serde_json::to_vec_pretty(&p).ctx("serialize pointer")?;
+    json.push(b'\n');
+    fs::write(&path, json).ctx(path.display())?;
+    eprintln!("wrote {} ({} -> {})", path.display(), p.channel, p.version);
+    Ok(())
 }
 
 fn image(arg: &str, tag: &str) -> XResult<ImageRef> {
@@ -187,6 +244,8 @@ pub(crate) fn build_manifest(a: &ManifestArgs, config_path: &Path) -> XResult<Ma
             (IMAGE_WEB.to_owned(), image(&a.web_image, &tag)?),
         ]),
         dependencies: config.dependencies,
+        migrations: read_migrations(&workspace_root().join(MIGRATIONS_DIR))?,
+        release_notes_url: a.release_notes_url.clone(),
         version,
     };
     for dep in [DEP_POSTGRES, DEP_TRAEFIK] {
@@ -385,6 +444,7 @@ mod tests {
             commit: "deadbeef".into(),
             allow_missing: false,
             out: dir.path().join("m.json"),
+            release_notes_url: None,
         };
         let m = build_manifest(&a, &workspace_root().join(RELEASE_CONFIG)).unwrap();
         assert_eq!(m.channel, Channel::Beta);
@@ -399,8 +459,46 @@ mod tests {
         );
         assert!(m.dependency(DEP_POSTGRES).unwrap().tag.starts_with("16"));
 
+        assert!(!m.migrations.is_empty());
+        assert!(m.migrations.windows(2).all(|w| w[0].version < w[1].version));
+
         fs::remove_file(dir.path().join("kubeify-agent-x86_64-unknown-linux-musl")).unwrap();
         assert!(build_manifest(&a, &workspace_root().join(RELEASE_CONFIG)).is_err());
+    }
+
+    #[test]
+    fn channel_pointers_and_migration_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        write_channel_pointer("v1.3.0-rc.1", dir.path()).unwrap();
+        let p = ChannelPointer::parse(
+            &fs::read(dir.path().join("beta.json")).unwrap(),
+            Channel::Beta,
+        )
+        .unwrap();
+        assert_eq!(p.version.to_string(), "1.3.0-rc.1");
+        let mig = dir.path().join("migrations");
+        fs::create_dir_all(&mig).unwrap();
+        fs::write(
+            mig.join("20270101000000_add_x.sql"),
+            "ALTER TABLE t ADD COLUMN x int;",
+        )
+        .unwrap();
+        fs::write(
+            mig.join("20270102000000_drop_y.sql"),
+            "-- kubeify:phase=contract\nALTER TABLE t DROP COLUMN y;",
+        )
+        .unwrap();
+        fs::write(mig.join("README"), "not a migration").unwrap();
+        let list = read_migrations(&mig).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].phase, manifest::MigrationPhase::Contract);
+        assert_eq!(list[0].description, "add x");
+        fs::write(
+            mig.join("20270103000000_bad.sql"),
+            "-- kubeify:phase=later\nSELECT 1;",
+        )
+        .unwrap();
+        assert!(read_migrations(&mig).is_err());
     }
 
     #[test]

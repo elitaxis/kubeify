@@ -381,16 +381,29 @@ pub async fn provider_for(
     identifier: &str,
 ) -> Result<Arc<dyn DnsProvider>, IssueError> {
     let fqdn = dns::challenge_name(identifier);
+    // Instance providers answer for instance certificates, and for org
+    // certificates only under the instance's wildcard base (generated and
+    // preview names); every other org name uses the org's own providers
+    // (or HTTP-01), so one org cannot make the instance's DNS credentials
+    // validate names it picks.
+    let instance_ok = cert.org_id.is_none()
+        || kubeify_db::routing::settings(&state.pool)
+            .await?
+            .preview_base_domain
+            .is_some_and(|b| under_base(identifier, &b));
     let row = match cert.dns_provider_id {
         Some(id) => db::get_dns_provider(&state.pool, id)
             .await?
-            .filter(|p| p.org_id.is_none() || p.org_id == cert.org_id)
+            .filter(|p| {
+                (p.org_id.is_none() && instance_ok)
+                    || (p.org_id.is_some() && p.org_id == cert.org_id)
+            })
             .ok_or_else(|| {
                 IssueError::Config("the certificate's DNS provider was deleted".into())
             })?,
         None => {
             let mut all = db::list_dns_providers(&state.pool, cert.org_id).await?;
-            if cert.org_id.is_some() {
+            if cert.org_id.is_some() && instance_ok {
                 all.extend(db::list_dns_providers(&state.pool, None).await?);
             }
             pick_provider(&fqdn, &all).cloned().ok_or_else(|| {
@@ -401,6 +414,14 @@ pub async fn provider_for(
         }
     };
     build_provider(state, &row).await
+}
+
+/// Whether `identifier` (`name` or `*.name`) is the wildcard base `base`
+/// or under it.
+#[must_use]
+pub fn under_base(identifier: &str, base: &str) -> bool {
+    let id = identifier.strip_prefix("*.").unwrap_or(identifier);
+    id == base || id.ends_with(&format!(".{base}"))
 }
 
 /// The provider whose zones hold `fqdn` (longest match), else the only one

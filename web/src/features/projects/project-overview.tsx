@@ -6,24 +6,24 @@ import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
-import { ActivityFeed, type ActivityDay, type ActivityEntry } from "@/components/ui/activity"
 import { Button } from "@/components/ui/button"
 import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
 import { EmptyState } from "@/components/ui/empty-state"
 import { EnvironmentBand, type EnvironmentSummary } from "@/components/ui/environment-band"
 import { Section } from "@/components/ui/section"
-import { SkeletonLines } from "@/components/ui/skeleton"
-import { Status, type Tone } from "@/components/ui/status"
+import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { useFreezeStatus } from "@/features/deploy-controls/freeze"
-import { environmentSettingsHref, formatWhen, projectPolicyHref, requestHref } from "@/features/deploy-controls/model"
+import { activityHref } from "@/features/activity/model"
+import { ActivityPreview } from "@/features/activity/project-activity"
+import { environmentSettingsHref, formatWhen, projectPolicyHref } from "@/features/deploy-controls/model"
 import { ProjectRequests } from "@/features/deploy-controls/requests"
 import { kindLabel, resourceHref, resourceStatus, sourceSummary } from "@/features/resources/model"
 import { LoadError } from "@/features/shared/load-error"
 import { api, apiFetch } from "@/lib/api"
 import { errorMessage } from "@/lib/api/messages"
-import type { ActivityItem, ActivityPage, Environment, ItemList, Project, Resource } from "@/lib/api/types"
-import { apiKey, invalidate, useApi, useNow, usePolling } from "@/lib/data"
+import type { Environment, ItemList, Project, Resource } from "@/lib/api/types"
+import { apiKey, invalidate, useApi, usePolling } from "@/lib/data"
 import { formatRelative, plural } from "@/lib/format"
 import { usePermissions } from "@/lib/workspace"
 import styles from "@/features/resources/resources.module.css"
@@ -86,7 +86,6 @@ function useAllResources(environments: readonly Environment[]) {
 
 export function ProjectOverview({ project, environments, selected, actions }: { project: Project; environments: Environment[]; selected: Environment; actions?: ReactNode }) {
   const perms = usePermissions({ orgId: project.org_id, projectId: project.id, environmentId: selected.id })
-  const orgPerms = usePermissions({ orgId: project.org_id })
   const router = useRouter()
   const key = `/environments/${selected.id}/resources`
   const resources = useApi<ItemList<Resource>>(key)
@@ -130,6 +129,7 @@ export function ProjectOverview({ project, environments, selected, actions }: { 
         ...(canCreate ? [{ kind: "link" as const, id: "new-resource", label: `New resource in ${selected.name}`, href: newResourceHref(project.id, selected), icon: Plus, keywords: ["create", "app", "add"] }] : []),
         { kind: "link" as const, id: "deploy-controls", label: `Deploy controls of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id), icon: ShieldCheck, keywords: ["protection", "approvals", "freeze", "allowed sources", "quota"] },
         { kind: "link" as const, id: "previews", label: `Pull request previews of ${selected.name}`, href: environmentSettingsHref(project.id, selected.id, "previews"), keywords: ["github", "preview", "pull request"] },
+        { kind: "link" as const, id: "project-activity", label: `Activity of ${project.name}`, href: activityHref(project.id), keywords: ["history", "events", "changes", "who"] },
         { kind: "link" as const, id: "project-policy", label: `Runtime policy and quota of ${project.name}`, href: projectPolicyHref(project.id), icon: ShieldCheck, keywords: ["policy", "quota", "limits"] },
         ...(canCreate ? [{ kind: "link" as const, id: "new-database", label: `New database in ${selected.name}`, href: newResourceHref(project.id, selected, "database"), icon: Database, keywords: ["postgres", "mysql", "redis"] }] : []),
       ],
@@ -229,155 +229,9 @@ export function ProjectOverview({ project, environments, selected, actions }: { 
         </div>
         <div className={styles.stack}>
           <ProjectRequests orgId={project.org_id} projectId={project.id} />
-          <ProjectActivity project={project} canAudit={orgPerms.can("audit:read")} environments={environments} />
+          <ActivityPreview project={project} environments={environments} />
         </div>
       </div>
     </>
-  )
-}
-
-const verbs: Record<string, string> = {
-  "deployment.deploy": "deployed",
-  "deployment.redeploy": "redeployed",
-  "deployment.rollback": "rolled back",
-  "deployment.restart": "restarted",
-  "deployment.stop": "stopped",
-  "deployment.start": "started",
-  "deployment.scale": "scaled",
-  "deployment.cancel": "cancelled a deploy of",
-  "deployment.succeeded": "finished deploying",
-  "deployment.failed": "failed to deploy",
-  "resource.create": "created",
-  "resource.update": "changed the settings of",
-  "resource.delete": "deleted",
-  "resource.restore": "restored",
-  "resource.scale": "scaled",
-  "resource.variable_groups": "changed the shared groups of",
-  "variable.create": "added the variable",
-  "variable.update": "changed the variable",
-  "variable.delete": "deleted the variable",
-  "variable.import": "imported variables into",
-  "variable.reveal": "revealed the secret",
-  "database.create": "created the database",
-  "database.expose": "made public:",
-  "database.unexpose": "made private:",
-  "environment.create": "created the environment",
-  "environment.update": "changed the environment",
-  "environment.delete": "deleted the environment",
-  "environment.restore": "restored the environment",
-  "project.create": "created the project",
-  "project.update": "changed the project",
-  "cron_job.create": "added the scheduled job",
-  "cron_job.update": "changed the scheduled job",
-  "cron_job.delete": "deleted the scheduled job",
-  "cron_job.run": "ran the scheduled job",
-  "terminal.open": "opened a terminal in",
-  "secret.read": "revealed the connection details of",
-  "deployment_request.create": "opened",
-  "deployment_request.approve": "approved",
-  "deployment_request.approved": "completed the approvals of",
-  "deployment_request.reject": "rejected",
-  "deployment_request.cancel": "cancelled",
-  "deployment_request.supersede": "replaced",
-  "deployment_request.expire": "expired",
-  "deployment_request.wait": "is holding (freeze or running deploy)",
-  "deployment_request.fail": "couldn’t start",
-  "environment.protection.update": "changed the protection of",
-  "environment.allowed_sources.update": "changed the allowed sources of",
-  "environment.preview_settings": "changed pull request previews of",
-  "freeze_window.create": "added the freeze window",
-  "freeze_window.update": "changed the freeze window",
-  "freeze_window.delete": "deleted the freeze window",
-  "quota.update": "changed the quota of",
-  "runtime_policy.update": "changed the runtime policy of",
-}
-
-const tones: Record<string, Tone> = {
-  "deployment_request.create": "pending",
-  "deployment_request.reject": "warning",
-  "deployment_request.expire": "warning",
-  "deployment_request.fail": "warning", "database.expose": "warning", "deployment.cancel": "warning", "deployment.failed": "warning", "resource.delete": "warning" }
-
-const dayFormat = new Intl.DateTimeFormat("en-US", { weekday: "long", month: "short", day: "numeric" })
-const timeFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })
-
-function dayLabel(date: Date, now: number): string {
-  const today = new Date(now)
-  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
-  if (date.getTime() >= start) return "Today"
-  if (date.getTime() >= start - 86_400_000) return "Yesterday"
-  return dayFormat.format(date)
-}
-
-export function activityDays(events: readonly ActivityItem[], now: number, environments: readonly Environment[]): ActivityDay[] {
-  const days: ActivityDay[] = []
-  for (const event of events) {
-    const at = new Date(event.occurred_at)
-    const label = dayLabel(at, now)
-    let day = days.at(-1)
-    if (!day || day.label !== label) {
-      day = { label, entries: [] }
-      days.push(day)
-    }
-    const env = environments.find((item) => item.id === event.environment_id)
-    const number = typeof event.metadata === "object" && event.metadata && "number" in event.metadata ? (event.metadata as { number?: number }).number : undefined
-    const entry: ActivityEntry = {
-      id: event.id,
-      tone: tones[event.action],
-      actor: event.actor.type === "system" ? "Kubeify" : event.actor.label.split("@")[0] || event.actor.label,
-      action: (
-        <>
-          {verbs[event.action] ?? <span className="mono">{event.action}</span>} <b>{event.target.label}</b>
-          {number ? ` (#${number})` : ""}
-          {env && !event.action.startsWith("environment.") ? ` in ${env.name}` : ""}
-        </>
-      ),
-      time: event.occurred_at,
-      timeLabel: timeFormat.format(at),
-      detail:
-        event.target.type === "deployment_request" && event.target.id ? (
-          <Link href={requestHref(event.target.id)} className="link">
-            Request
-          </Link>
-        ) : event.target.type === "resource" && event.target.id && event.action.startsWith("deployment.") ? (
-          <Link href={resourceHref(event.target.id, "deployments")} className="link">
-            Deployments
-          </Link>
-        ) : undefined,
-    }
-    ;(day.entries as ActivityEntry[]).push(entry)
-  }
-  return days
-}
-
-// Readable with project:read (GET /projects/{id}/activity); the full audit log needs audit:read.
-function ProjectActivity({ project, canAudit, environments }: { project: Project; canAudit: boolean; environments: readonly Environment[] }) {
-  const key = apiKey(`/projects/${project.id}/activity`, { limit: 40 })
-  const page = useApi<ActivityPage>(key)
-  usePolling(key, 30_000)
-  const now = useNow(60_000)
-  const days = useMemo(() => activityDays(page.data?.items ?? [], now || Date.parse(page.data?.items[0]?.occurred_at ?? "1970-01-01"), environments), [page.data, now, environments])
-  return (
-    <Section
-      id="activity"
-      title="Activity"
-      actions={
-        canAudit ? (
-          <Link href={"/settings/audit" as Route} className="link muted">
-            Audit log
-          </Link>
-        ) : undefined
-      }
-    >
-      {page.error ? (
-        <LoadError error={page.error} onRetry={() => page.reload()} what="activity" />
-      ) : !page.data ? (
-        <SkeletonLines lines={5} label="Loading activity…" />
-      ) : days.length === 0 ? (
-        <p className={styles.muted}>Nothing has happened here yet.</p>
-      ) : (
-        <ActivityFeed days={days} />
-      )}
-    </Section>
   )
 }

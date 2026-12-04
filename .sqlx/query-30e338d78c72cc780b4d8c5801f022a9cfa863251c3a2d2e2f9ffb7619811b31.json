@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.cluster_id AS \"cluster_id: ClusterId\", c.secret_hash\n           FROM cluster_registry_credentials c\n           JOIN clusters k ON k.id = c.cluster_id\n           WHERE c.username = $1 AND k.deleted_at IS NULL AND k.kind = 'k3s'\n             AND (c.expires_at IS NULL OR c.expires_at > now())",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_registry_credentials",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cluster_id: ClusterId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_registry_credentials",
+            "name": "cluster_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "secret_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "cluster_registry_credentials",
+            "name": "secret_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "30e338d78c72cc780b4d8c5801f022a9cfa863251c3a2d2e2f9ffb7619811b31"
+}

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pruned_at, pruning_at, restore_test_status FROM backups\n           WHERE id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pruned_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "pruned_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pruning_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "pruning_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "restore_test_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "restore_test_status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "50466b037928a25588fef244f24eea393d13e8711d9c2a6058dcc4c2fccb6ef7"
+}

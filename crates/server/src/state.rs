@@ -49,6 +49,8 @@ pub struct Inner {
     pub agents: Option<AgentHub>,
     /// Operations (live log tails, relayed terminals).
     pub ops: crate::ops::Ops,
+    /// Kubernetes mode (cluster access, reconciler wake-ups).
+    pub k8s: crate::k8s::Kube,
     migrations_ok: AtomicBool,
 }
 
@@ -84,6 +86,7 @@ impl AppState {
             mail,
             agents,
             ops: crate::ops::Ops::new(),
+            k8s: crate::k8s::Kube::new(),
             migrations_ok: AtomicBool::new(false),
         }))
     }

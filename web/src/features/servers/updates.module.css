@@ -1,0 +1,157 @@
+/* Server Updates tab: updates, history, maintenance windows, disk and prune. */
+
+.stack {
+  display: grid;
+  gap: var(--space-5);
+}
+
+.stack > :global(section) + :global(section) {
+  margin-top: var(--space-3);
+}
+
+.actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.content {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.version {
+  white-space: nowrap;
+}
+
+.muted {
+  color: var(--color-text-2);
+}
+
+.hint {
+  margin: 0;
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}
+
+.note {
+  margin: 0;
+  color: var(--color-text-2);
+}
+
+.error {
+  margin: 0;
+  color: var(--color-bad-text);
+  font-size: var(--text-xs);
+}
+
+.available {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+/* Kept quiet: a plain secondary line, not a badge. */
+.security {
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+}
+
+.steps,
+.planList {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  column-gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.planList li {
+  padding-block: var(--space-1);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.stepTitle {
+  font-weight: var(--weight-medium);
+}
+
+.stepState {
+  color: var(--color-text-3);
+  font-size: var(--text-xs);
+}
+
+.stepDetail {
+  grid-column: 2 / -1;
+  color: var(--color-text-2);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.packages,
+.days {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.legend {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  font-weight: var(--weight-medium);
+}
+
+.packageList {
+  display: grid;
+  gap: var(--space-2);
+  max-height: 16rem;
+  overflow: auto;
+  padding: var(--space-2) 0 0 var(--space-5);
+}
+
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.days .legend {
+  flex-basis: 100%;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: var(--space-4);
+}
+
+.kept {
+  color: var(--color-text-2);
+}
+
+.kept summary {
+  cursor: pointer;
+  font-weight: var(--weight-medium);
+  color: var(--color-text);
+}
+
+.kept ul {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+}
+
+.kept li {
+  overflow-wrap: anywhere;
+}

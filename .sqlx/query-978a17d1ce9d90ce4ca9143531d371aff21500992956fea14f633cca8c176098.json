@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH names AS (\n               SELECT org_id, hostname AS name FROM domains\n               UNION ALL\n               SELECT org_id, 'www.' || hostname FROM domains WHERE www_redirect = 'www_to_apex'\n               UNION ALL\n               SELECT org_id, substr(hostname, 5) FROM domains WHERE www_redirect = 'apex_to_www'\n           )\n           SELECT name AS \"name!\" FROM names\n           WHERE org_id <> $2\n             AND name NOT LIKE '*.%'\n             AND length(name) > length($1) + 1\n             AND right(name, length($1) + 1) = '.' || $1\n             AND strpos(left(name, length(name) - length($1) - 1), '.') = 0\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "978a17d1ce9d90ce4ca9143531d371aff21500992956fea14f633cca8c176098"
+}

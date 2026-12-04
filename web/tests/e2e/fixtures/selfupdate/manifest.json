@@ -1,0 +1,205 @@
+{
+  "schema": 1,
+  "version": "0.2.0",
+  "channel": "stable",
+  "released_at": "2026-12-03T18:01:25.916818366Z",
+  "min_compatible_version": "0.0.1",
+  "git_commit": "0e2e0e2e",
+  "binaries": {},
+  "images": {
+    "server": {
+      "repository": "ghcr.io/elitaxis/kubeify-server",
+      "tag": "0.2.0",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "web": {
+      "repository": "ghcr.io/elitaxis/kubeify-web",
+      "tag": "0.2.0",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "dependencies": {
+    "postgres": {
+      "repository": "docker.io/library/postgres",
+      "tag": "16.16-alpine",
+      "digest": "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+    },
+    "traefik": {
+      "repository": "docker.io/library/traefik",
+      "tag": "v3.8.0",
+      "digest": "sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17"
+    }
+  },
+  "migrations": [
+    {
+      "version": 20261201000001,
+      "description": "job queue",
+      "phase": "expand"
+    },
+    {
+      "version": 20261201000002,
+      "description": "leader terms",
+      "phase": "expand"
+    },
+    {
+      "version": 20261202120000,
+      "description": "tenancy",
+      "phase": "expand"
+    },
+    {
+      "version": 20261202120001,
+      "description": "audit log",
+      "phase": "expand"
+    },
+    {
+      "version": 20261202120002,
+      "description": "encryption and mail",
+      "phase": "expand"
+    },
+    {
+      "version": 20261202130000,
+      "description": "authentication",
+      "phase": "expand"
+    },
+    {
+      "version": 20261203120000,
+      "description": "setup completed",
+      "phase": "expand"
+    },
+    {
+      "version": 20261204120000,
+      "description": "servers and agents",
+      "phase": "expand"
+    },
+    {
+      "version": 20261204130000,
+      "description": "identity groups",
+      "phase": "expand"
+    },
+    {
+      "version": 20261205120000,
+      "description": "mesh",
+      "phase": "expand"
+    },
+    {
+      "version": 20261206120000,
+      "description": "mesh keys and command sessions",
+      "phase": "expand"
+    },
+    {
+      "version": 20261208120000,
+      "description": "auth groups known and reauth passkey",
+      "phase": "expand"
+    },
+    {
+      "version": 20261210120000,
+      "description": "resources and deployments",
+      "phase": "expand"
+    },
+    {
+      "version": 20261211120000,
+      "description": "cert ack and pending expiry",
+      "phase": "expand"
+    },
+    {
+      "version": 20261215120000,
+      "description": "operations",
+      "phase": "expand"
+    },
+    {
+      "version": 20261216120000,
+      "description": "builds and registry",
+      "phase": "expand"
+    },
+    {
+      "version": 20261218120000,
+      "description": "deploy controls",
+      "phase": "expand"
+    },
+    {
+      "version": 20261218130000,
+      "description": "github",
+      "phase": "expand"
+    },
+    {
+      "version": 20261219153000,
+      "description": "activity and control route",
+      "phase": "expand"
+    },
+    {
+      "version": 20261220093100,
+      "description": "certificates",
+      "phase": "expand"
+    },
+    {
+      "version": 20261221120000,
+      "description": "routing",
+      "phase": "expand"
+    },
+    {
+      "version": 20261222090000,
+      "description": "phase4 review fixes",
+      "phase": "expand"
+    },
+    {
+      "version": 20261223090000,
+      "description": "clusters",
+      "phase": "expand"
+    },
+    {
+      "version": 20261225120000,
+      "description": "phase5 review fixes",
+      "phase": "expand"
+    },
+    {
+      "version": 20261226120000,
+      "description": "k8s workloads",
+      "phase": "expand"
+    },
+    {
+      "version": 20261228120000,
+      "description": "p4p2 council fixes",
+      "phase": "expand"
+    },
+    {
+      "version": 20261230090000,
+      "description": "backups",
+      "phase": "expand"
+    },
+    {
+      "version": 20261231120000,
+      "description": "self backups",
+      "phase": "expand"
+    },
+    {
+      "version": 20270101120000,
+      "description": "cluster registry and tls",
+      "phase": "expand"
+    },
+    {
+      "version": 20270120120000,
+      "description": "self update",
+      "phase": "expand"
+    },
+    {
+      "version": 20270125120000,
+      "description": "host maintenance",
+      "phase": "expand"
+    },
+    {
+      "version": 20270130090000,
+      "description": "kubernetes backups",
+      "phase": "expand"
+    },
+    {
+      "version": 30000101000001,
+      "description": "add update probe",
+      "phase": "expand"
+    },
+    {
+      "version": 30000101000002,
+      "description": "drop legacy column",
+      "phase": "contract"
+    }
+  ]
+}

@@ -20,6 +20,7 @@
 //! across segments; everything else is literal.
 
 use kubeify_core::FieldError;
+use kubeify_core::deploy::origin::authority_host;
 use kubeify_core::deploy::spec::{Repository, ResourceSpec, Source};
 use kubeify_core::deploy::{DeployOrigin, OriginKind};
 use kubeify_core::validate::ImageRef;
@@ -119,20 +120,23 @@ pub fn normalize_repository_pattern(p: &str) -> String {
 }
 
 /// `host/owner/name` of a Git URL (`https://`, `ssh://`, `git@host:path`).
+/// An `http(s)` URL keeps a non-default port in the host (two GitHub
+/// Enterprise Servers on one host are different servers; see
+/// [`authority_host`]); SSH ports are dropped.
 #[must_use]
 pub fn repository_of_url(url: &str) -> Option<String> {
     let url = url.trim();
-    let rest = match url.split_once("://") {
-        Some((_, r)) => r.to_owned(),
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            (authority_host(scheme, authority), path)
+        }
         // scp-like: user@host:path
         None => {
             let (host, path) = url.split_once(':')?;
-            format!("{host}/{path}")
+            (authority_host("ssh", host), path)
         }
     };
-    let rest = rest.rsplit_once('@').map_or(rest.as_str(), |(_, r)| r);
-    let (host, path) = rest.split_once('/')?;
-    let host = host.split(':').next()?.to_ascii_lowercase();
     let path = path.trim_matches('/').to_ascii_lowercase();
     let path = path.strip_suffix(".git").unwrap_or(&path);
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}"))
@@ -549,6 +553,38 @@ mod tests {
         };
         let cand = candidate(&ghes, None, Some(&dotcom));
         assert_eq!(cand.repository.as_deref(), Some("github.com/acme/api"));
+        // P4 R1: a GHES on a non-default port: the clone URL and the event
+        // agree on `host:port`, and a rule for another port does not match.
+        let ported: ResourceSpec = serde_json::from_value(json!({
+            "source": {"type": "dockerfile", "repository": {"type": "github",
+                "installation_id": "00000000-0000-0000-0000-000000000001",
+                "repository": "acme/api", "ref": "main",
+                "url": "https://ghe.example.com:8443/acme/api.git"}}
+        }))
+        .unwrap();
+        let on_8443 = DeployOrigin {
+            web_url: Some("https://ghe.example.com:8443".into()),
+            ..dotcom.clone()
+        };
+        let cand = candidate(&ported, None, Some(&on_8443));
+        assert_eq!(
+            cand.repository.as_deref(),
+            Some("ghe.example.com:8443/acme/api")
+        );
+        assert_eq!(candidate(&ported, None, None).repository, cand.repository);
+        let r8443 = controls(
+            json!([{"repository": "ghe.example.com:8443/acme/*"}]),
+            json!([]),
+        );
+        let r9443 = controls(
+            json!([{"repository": "ghe.example.com:9443/acme/*"}]),
+            json!([]),
+        );
+        assert!(evaluate(&r8443, &cand, None).is_ok());
+        assert_eq!(
+            evaluate(&r9443, &cand, None).unwrap_err().kind,
+            "repository"
+        );
         // A github.com source without a stored clone URL stays github.com.
         let plain: ResourceSpec = serde_json::from_value(json!({
             "source": {"type": "dockerfile", "repository": {"type": "github",
@@ -587,6 +623,19 @@ mod tests {
         assert_eq!(
             repository_of_url("https://tok:x@host.io/a/b/").as_deref(),
             Some("host.io/a/b")
+        );
+        // P4 R1: GHES ports tell servers apart (default ports do not).
+        assert_eq!(
+            repository_of_url("https://GHE:8443/acme/api.git").as_deref(),
+            Some("ghe:8443/acme/api")
+        );
+        assert_ne!(
+            repository_of_url("https://ghe:8443/acme/api.git"),
+            repository_of_url("https://ghe:9443/acme/api.git")
+        );
+        assert_eq!(
+            repository_of_url("https://ghe:443/acme/api").as_deref(),
+            Some("ghe/acme/api")
         );
         assert_eq!(normalize_image_pattern("nginx"), "docker.io/library/nginx");
         assert_eq!(normalize_image_pattern("acme/*"), "docker.io/acme/*");

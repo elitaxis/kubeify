@@ -10,7 +10,8 @@ tag is pushed. Nothing is signed or published from a developer machine.
 |---|---|---|
 | `kubeify`, `kubeify-server`, `kubeify-agent` for `x86_64`/`aarch64` (static musl) | GitHub Release, named `<bin>-<target>` | cosign keyless (`<file>.sigstore.json`) and SLSA provenance |
 | `install.sh` | GitHub Release | cosign keyless and SLSA provenance |
-| `manifest.json`: version, channel, date, binary URLs + SHA-256, images by digest, `min_compatible_version` | GitHub Release | **minisign** (`manifest.json.minisig`, decision D6), cosign keyless |
+| `manifest.json`: version, channel, date, binary URLs + SHA-256, images by digest, `min_compatible_version`, every database migration with its expand/contract phase, release notes URL | GitHub Release | **minisign** (`manifest.json.minisig`, decision D6), cosign keyless |
+| `stable.json` / `beta.json`: the channel pointer (newest version on the channel) | the fixed `channel` pre-release (replaced on each channel-head release) | not signed (see "Releases that self-update cleanly") |
 | `SHA256SUMS` (every file above) | GitHub Release | cosign keyless (`SHA256SUMS.sigstore.json`) |
 | `sbom-server.spdx.json`, `sbom-web.spdx.json` | GitHub Release | (also attached to the images) |
 | `ghcr.io/elitaxis/kubeify-server`, `ghcr.io/elitaxis/kubeify-web` (`linux/amd64` + `linux/arm64`) | ghcr.io: immutable `X.Y.Z` tag, moving `stable` or `beta` tag | cosign keyless signature, SPDX SBOM attestation (syft), SLSA provenance (GitHub attestations, also pushed to the registry) |
@@ -68,6 +69,9 @@ release build starts from a clean runner.
      and signed.
    - The GitHub Release is created and, if it is the newest on its channel,
      marked "latest" (stable only) and the `stable`/`beta` image tags move.
+   - Then (channel head only) `cargo xtask channel-pointer` writes
+     `<channel>.json` and it replaces the asset on the `channel`
+     pre-release, which installs read to discover the release.
 
 ## One-time setup (repository owner)
 
@@ -154,6 +158,7 @@ cargo xtask release-manifest --allow-missing \
 MINISIGN_SECRET_KEY="$(cat target/devkey/minisign.key)" \
   cargo xtask sign-manifest --pubkey target/devkey/minisign.pub
 cargo xtask verify-manifest --pubkey target/devkey/minisign.pub
+cargo xtask channel-pointer --version 0.2.0-rc.1 --out dist/channel   # beta.json
 ```
 
 The CI job **Images and installer end-to-end** runs
@@ -204,6 +209,49 @@ gh attestation verify "oci://$IMG" --repo elitaxis/kubeify
 gh attestation verify kubeify-x86_64-unknown-linux-musl --repo elitaxis/kubeify
 ```
 
+## Releases that self-update cleanly (Phase 8)
+
+Installs find new releases through the **channel pointer**
+`<base>/download/channel/<stable|beta>.json` (`{"schema":1,"channel":…,
+"version":…}`), then fetch `download/v<version>/manifest.json` and its
+signature and verify them with the key compiled into their binaries. The
+pointer is not signed: it only says which signed manifest to fetch. A
+source that lies about it can at worst hide a release (an install never
+updates to an older or equal version, and never to anything the key did
+not sign). Mirrors copy `download/channel/` along with the release
+directories.
+
+An update replaces control-plane instances one at a time while the old and
+new releases share the database, then rolls agents in batches. Before
+tagging:
+
+1. **Migrations** (`docs/migrations.md`): everything the previous release
+   still uses stays; destructive changes go into a later migration marked
+   `-- kubeify:phase=contract` (the test in `kubeify_db::migrate` refuses
+   unmarked destructive statements). Contract migrations of release N
+   should remove only what release N-1 stopped using.
+2. **APIs between components**: agent protocol changes stay additive (new
+   command kinds; old agents answer `UNSUPPORTED`); job payloads only gain
+   optional fields; the dashboard talks to the API of either release during
+   the update.
+3. **`min_compatible_version`** in `deploy/release/release.json`: raise it
+   when a release needs an intermediate one (for example a contract
+   migration that assumes a backfill a later release did). `kubeify update`,
+   the dashboard and `kubeify install` refuse to skip past it.
+4. **Postgres major**: never changes in a self-update (refused); it needs a
+   data-migration path first.
+5. **CLI and installer**: the new release's own CLI performs the host side
+   (`kubeify update` downloads it, verified by SHA-256 from the signed
+   manifest, and runs its `update-stage expand` and `install`), so changes
+   to the stack (new environment, mounts) arrive with the release itself.
+   The previous release's CLI is kept for an automatic rollback, so a
+   release must be able to *install* itself over the next one's
+   containers while the next one's contract migrations have not run.
+
+Rehearse on a disposable server with `deploy/test/remote-selfupdate.sh`
+(three locally built releases, a throwaway key, a file:// mirror: an
+update, then a broken release that rolls back on its own).
+
 ## Rotating the minisign key
 
 1. Generate a new pair and commit the new `minisign.pub`.
@@ -211,7 +259,8 @@ gh attestation verify kubeify-x86_64-unknown-linux-musl --repo elitaxis/kubeify
 3. Cut a release.
 
 Binaries from older releases trust only the old key, so they cannot verify
-manifests signed with the new one. Users must install the new release with
-`install.sh`, which still checks SHA-256 and cosign. The self-updater (Phase 8)
-will support a signed key-transition record so installed systems can follow a
-rotation automatically.
+manifests signed with the new one: the self-updater reports the new
+release as untrusted. Users install the new release with `install.sh`, which
+still checks SHA-256 and cosign; from then on `kubeify update` and the
+dashboard trust the new key. A signed key-transition record (so installs
+follow a rotation on their own) is not built yet (`docs/decisions.md`).

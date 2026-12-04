@@ -300,6 +300,196 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/backup-destinations/{destination_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A destination. */
+        get: operations["getBackupDestination"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a destination (`provider:manage`; type its name as `confirm`;
+         *     audited). Schedules stop writing to it; backups stored there are **not**
+         *     deleted from the storage but are forgotten by Kubeify.
+         */
+        delete: operations["deleteBackupDestination"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes a destination (`provider:manage`, instance scope
+         *     `instance:settings`; audited). The kind and server stay; omitted
+         *     secrets are kept. Changing it clears the last test.
+         */
+        patch: operations["updateBackupDestination"];
+        trace?: never;
+    };
+    "/api/v1/backup-destinations/{destination_id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests a destination where it is used (`provider:manage`): writes,
+         *     reads back and deletes a probe object. SFTP without a pinned host key
+         *     only reports the key and its fingerprint.
+         */
+        post: operations["testBackupDestination"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backup-policies/{policy_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A backup schedule (`backup:read`). */
+        get: operations["getBackupPolicy"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a backup schedule (`backup:manage`; audited). Its backups stay
+         *     (and are no longer pruned).
+         */
+        delete: operations["deleteBackupPolicy"];
+        options?: never;
+        head?: never;
+        /** Changes a backup schedule (`backup:manage`; audited). */
+        patch: operations["updateBackupPolicy"];
+        trace?: never;
+    };
+    "/api/v1/backup-policies/{policy_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Runs a schedule now (`backup:create`; audited). */
+        post: operations["runBackupPolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backup-restores/{restore_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A restore (`backup:read` on its backup). */
+        get: operations["getBackupRestore"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backups/{backup_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A backup with its copies, artifacts and checksums (`backup:read`). */
+        get: operations["getBackup"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a backup from every destination (`backup:manage`; type the
+         *     resource name as `confirm`; audited). The history row stays, marked
+         *     pruned.
+         */
+        delete: operations["deleteBackup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backups/{backup_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restores a backup (`backup:restore` on the target and, for `other` and
+         *     `new`, also on the backup's own resource/environment; audited). Restoring
+         *     over existing data (`same`, `other`) requires typing the target's name
+         *     as `confirm` and takes a safety backup of it first unless
+         *     `safety_backup: false`. The agent verifies the backup completely
+         *     (manifest MAC, checksums, decryption) before it changes anything.
+         *     `new` creates a database (same engine and version; needs
+         *     `resource:create` and `deploy:create` in the environment) and restores
+         *     into it once it runs.
+         */
+        post: operations["restoreBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backups/{backup_id}/restore-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore-tests a backup now (`backup:create`): restores it into a
+         *     throwaway container on the server it ran on and verifies it.
+         */
+        post: operations["testBackupRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backups/{backup_id}/restores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Restores of a backup (`backup:read`). */
+        get: operations["listBackupRestores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/certificates/{id}": {
         parameters: {
             query?: never;
@@ -336,6 +526,361 @@ export interface paths {
          *     the backoff. At most once a minute per certificate.
          */
         post: operations["renewCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists clusters. */
+        get: operations["listClusters"];
+        put?: never;
+        /**
+         * Provisions a k3s cluster (`instance:servers`): queues the `provision`
+         *     operation (`202`). Every server must be online, on the mesh and in no
+         *     cluster; the API server, kubelet, etcd and flannel bind to the mesh.
+         */
+        post: operations["provisionCluster"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Imports an existing cluster (`instance:servers`): the kubeconfig is
+         *     validated, the API server address checked (no loopback, link-local or
+         *     metadata addresses, no control-plane internal network), connectivity,
+         *     version and permissions verified, then it is stored encrypted. Nodes
+         *     are read-only; Kubeify installs only its Traefik (optional).
+         */
+        post: operations["importCluster"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads one cluster with its nodes. */
+        get: operations["getCluster"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a cluster (`instance:servers`; type its name). k3s clusters are
+         *     uninstalled from every node (`202`, operation `uninstall`); imported
+         *     clusters are forgotten at once (`204`; nothing in the cluster is
+         *     touched). Refused while environments deploy there (`409`, `reason:
+         *     cluster_in_use`).
+         */
+        delete: operations["deleteCluster"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes settings (`instance:servers`); installs follow through the
+         *     `addons` operation when needed (`202` then, else `200`).
+         */
+        patch: operations["updateCluster"];
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/addons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Re-applies Kubeify's installs (`instance:servers`). */
+        post: operations["reinstallClusterAddons"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent events, newest first. */
+        get: operations["listClusterEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/kubeconfig": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replaces an imported cluster's credentials (`instance:servers`), e.g.
+         *     before a client certificate expires. Checked like an import.
+         */
+        put: operations["replaceClusterKubeconfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/maintenance-windows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Windows of a cluster (they apply to its nodes without own windows). */
+        get: operations["listClusterMaintenanceWindows"];
+        put?: never;
+        /** Adds a weekly window to a cluster (`instance:servers`). */
+        post: operations["createClusterMaintenanceWindow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Joins servers to a k3s cluster (`instance:servers`, `202`). Going from
+         *     one control-plane node to HA means adding two at once.
+         */
+        post: operations["addClusterNodes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes/{node}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes a node (`instance:servers`, type its name, `202`): drain →
+         *     delete the Kubernetes node (k3s drops its etcd member) → uninstall k3s
+         *     on the server. The last control-plane node cannot go, nor one that
+         *     leaves two (no etcd quorum).
+         */
+        delete: operations["removeClusterNode"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes whether a node answers for the cluster's ingress
+         *     (`instance:servers`; ServiceLB clusters).
+         */
+        patch: operations["updateClusterNode"];
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes/{node}/cordon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cordons a node: no new pods are scheduled there (`instance:servers`). */
+        post: operations["cordonClusterNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes/{node}/drain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Drains a node: cordon, then evict its pods through the Eviction API
+         *     (PodDisruptionBudgets hold) (`instance:servers`, `202`). The node stays
+         *     cordoned; uncordon it afterwards.
+         */
+        post: operations["drainClusterNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes/{node}/drain-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What draining a node would do (dry run, `instance:servers`). */
+        get: operations["planClusterNodeDrain"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/nodes/{node}/uncordon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Uncordons a node (`instance:servers`). */
+        post: operations["uncordonClusterNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent operations, newest first. */
+        get: operations["listClusterOperations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/operations/{operation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One operation with its step log. */
+        get: operations["getClusterOperation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/operations/{operation_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a queued or running operation (`instance:servers`): it stops at
+         *     its next safe point (a node install in progress finishes).
+         */
+        post: operations["cancelClusterOperation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/upgrade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upgrades k3s node by node (`instance:servers`, `202`): control plane
+         *     first; per node drain → new binary → Ready on the new version →
+         *     uncordon. Stops at the first failure and rolls that node back.
+         */
+        post: operations["upgradeCluster"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/upgrade-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Plans an upgrade (dry run, `instance:servers`). */
+        get: operations["planClusterUpgrade"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -947,9 +1492,12 @@ export interface paths {
         get: operations["listDatabases"];
         put?: never;
         /**
-         * Creates a database (`resource:create`): generated credentials stored as
-         *     encrypted variables of the resource, a private data volume, a health
-         *     check, never public. Deploys it unless `deploy` is false.
+         * Creates a database (`resource:create`; with `deploy`, also
+         *     `deploy:create`): generated credentials stored as encrypted variables of
+         *     the resource, a private data volume, a health check, never public.
+         *     Deploys it unless `deploy` is false; when a deploy control refuses that
+         *     deploy the database is still created (`201`) and `deploy_refused` says
+         *     why.
          */
         post: operations["createDatabase"];
         delete?: never;
@@ -987,7 +1535,11 @@ export interface paths {
         get: operations["getPreviewSettings"];
         /**
          * Sets an environment's pull request preview settings
-         *     (`settings:manage`; `env:read_secret` to include secrets).
+         *     (`settings:manage`; `env:read_secret` to include secrets). Live previews
+         *     the new settings no longer allow are closed in the same transaction
+         *     (previews off: all of them; fork previews off: those of forks); with
+         *     `include_secrets` turned off, housekeeping blanks the secrets copied
+         *     into the remaining ones.
          */
         put: operations["setPreviewSettings"];
         post?: never;
@@ -1105,6 +1657,30 @@ export interface paths {
         };
         get: operations["getEnvironmentRouting"];
         put: operations["updateEnvironmentRouting"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/environments/{environment_id}/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An environment's runtime target (`project:read` on it). */
+        get: operations["getEnvironmentRuntime"];
+        /**
+         * Sets an environment's runtime target (`settings:manage` on it, plus
+         *     `server:read`): Docker mode or a cluster. Refused while the environment
+         *     has resources (`409`, `reason: environment_has_resources`): move them by
+         *     recreating them in a new environment (no in-place migration). The
+         *     namespace is fixed when bound (`<project>-<environment>-<id>`).
+         */
+        put: operations["setEnvironmentRuntime"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1416,6 +1992,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/host-maintenance/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The host-maintenance policy. */
+        get: operations["getHostMaintenancePolicy"];
+        /** Changes the host-maintenance policy (`instance:servers`). */
+        put: operations["setHostMaintenancePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/acme": {
         parameters: {
             query?: never;
@@ -1531,6 +2125,42 @@ export interface paths {
         head?: never;
         /** Changes a sign-in provider. */
         patch: operations["updateAuthProvider"];
+        trace?: never;
+    };
+    "/api/v1/instance/backup-destinations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Instance-scope destinations (Kubeify self-backups; `instance:settings`). */
+        get: operations["listInstanceBackupDestinations"];
+        put?: never;
+        /** Creates an instance-scope destination (`instance:settings`; audited). */
+        post: operations["createInstanceBackupDestination"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/backup-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Backup settings (`instance:settings`). */
+        get: operations["getBackupSettings"];
+        /** Changes the backup settings (`instance:settings`; audited). */
+        put: operations["putBackupSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/instance/certificates": {
@@ -1826,6 +2456,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instance/self-backup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Self-backup settings and status (`instance:settings`). */
+        get: operations["getSelfBackupSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes the schedule, retention and destinations (`instance:settings`). */
+        patch: operations["updateSelfBackupSettings"];
+        trace?: never;
+    };
+    "/api/v1/instance/self-backup/recovery-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Sets the recovery key (`instance:keys`). Backups taken before keep
+         *     needing the key they were sealed to (their `recovery_key_id`).
+         */
+        put: operations["setSelfBackupRecoveryKey"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/self-backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists self-backups, newest first (`instance:settings`). */
+        get: operations["listSelfBackups"];
+        put?: never;
+        /**
+         * Starts a self-backup now (`instance:settings`). `412` names what is
+         *     missing (recovery key, destination, master key); `409` while one runs;
+         *     `503` when the control-plane host's agent is offline.
+         */
+        post: operations["createSelfBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/self-backups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One self-backup (`instance:settings`). */
+        get: operations["getSelfBackup"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a self-backup from every destination it was written to
+         *     (`instance:settings`; type its ID to confirm). The history row stays,
+         *     marked pruned. A running backup is cancelled instead.
+         */
+        delete: operations["deleteSelfBackup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/settings": {
         parameters: {
             query?: never;
@@ -1854,6 +2566,217 @@ export interface paths {
         /** Host-shell sessions (`instance:audit`). */
         get: operations["listHostShellSessions"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Settings → Updates (`instance:update`). */
+        get: operations["getUpdates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every server's Kubeify agent: current vs target version
+         *     (`instance:update` or `instance:servers`).
+         */
+        get: operations["listAgentVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Checks the release channel now (`instance:update`). */
+        post: operations["checkForUpdates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The plan of an update (`instance:update`): versions, images by digest,
+         *     expand and contract migrations, control-plane hosts in order, agent
+         *     batches, the self-backup pre-flight, blockers and warnings.
+         */
+        get: operations["getUpdatePlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uploads a signed release manifest (`instance:update`). It is verified
+         *     with the trusted release key like a discovered one; binaries and images
+         *     still come from the configured mirror and registry.
+         */
+        post: operations["uploadRelease"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rolls the control plane back to the previous release (`instance:update`):
+         *     possible while the last update's contract migrations have not run.
+         */
+        post: operations["rollbackUpdate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Runs, newest first (`instance:update`). */
+        get: operations["listUpdateRuns"];
+        put?: never;
+        /** Starts a rolling update to a stored release (`instance:update`). */
+        post: operations["startUpdate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A run with its steps and logs (`instance:update`). */
+        get: operations["getUpdateRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/runs/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancels a run before the point of no return (`instance:update`). */
+        post: operations["cancelUpdateRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/runs/{id}/contract-ignore-host": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Declares an offline control-plane host permanently gone for an active
+         *     update's contract step (`instance:update`; audited with the reason).
+         *     Contract migrations otherwise wait until every control-plane host runs
+         *     the new release; a declared host must not come back on the old release
+         *     (remove it from the pool, or reinstall it).
+         */
+        post: operations["ignoreContractHost"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/instance/updates/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Changes the channel, the auto-update window, the self-backup policy
+         *     and the agent batch policy (`instance:update`).
+         */
+        put: operations["putUpdateSettings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1984,6 +2907,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/k3s-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The pinned k3s catalogue. */
+        get: operations["listK3sVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/maintenance-windows/{window_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Changes a window (`instance:servers`). */
+        put: operations["updateMaintenanceWindow"];
+        post?: never;
+        /**
+         * Deletes a window (`instance:servers`). Runs waiting for a window keep
+         *     waiting until another window applies.
+         */
+        delete: operations["deleteMaintenanceWindow"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -2067,6 +3028,45 @@ export interface paths {
         put?: never;
         /** Accepts an invite addressed to the caller's email. */
         post: operations["acceptInvite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/notification-deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your personal emails (the delivery log of your own notifications). */
+        get: operations["listMyNotificationDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your notification settings. */
+        get: operations["getMyNotificationSettings"];
+        /**
+         * Saves your notification settings. You only ever receive events about
+         *     things you can read; security alerts about your own account are always
+         *     emailed.
+         */
+        put: operations["setMyNotificationSettings"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2391,6 +3391,86 @@ export interface paths {
         patch: operations["updateMeshSettings"];
         trace?: never;
     };
+    "/api/v1/notification-channels/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A channel. */
+        get: operations["getNotificationChannel"];
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a channel (`notification:manage`); its rules and delivery log
+         *     go with it.
+         */
+        delete: operations["deleteNotificationChannel"];
+        options?: never;
+        head?: never;
+        /** Changes a channel (`notification:manage`). */
+        patch: operations["updateNotificationChannel"];
+        trace?: never;
+    };
+    "/api/v1/notification-channels/{id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The delivery log of one channel (`notification:manage`). */
+        get: operations["listNotificationChannelDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notification-channels/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sends a test message right away (`notification:manage`) and reports the
+         *     receiver's answer. Works on a channel that is turned off (to check a
+         *     fix before turning it back on).
+         */
+        post: operations["testNotificationChannel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The event catalogue: every kind Kubeify notifies about, its group,
+         *     usual severity, and whether people can choose it for personal email.
+         */
+        get: operations["notificationCatalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -2488,6 +3568,72 @@ export interface paths {
          *     NDJSON or CSV (`audit:read`). The export is itself audited.
          */
         get: operations["exportOrgAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/backup-destinations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Backup destinations of an org (`backup:read`). */
+        get: operations["listBackupDestinations"];
+        put?: never;
+        /**
+         * Creates a backup destination (`provider:manage`; audited). Credentials
+         *     are encrypted with the org's key and never returned. Endpoints pass the
+         *     SSRF guard (`GET /instance/backup-settings`). SFTP: run the connection
+         *     test, compare the reported host key fingerprint and pin it with
+         *     `PATCH`; nothing connects before that. Mesh: the server must have a
+         *     private mesh address.
+         */
+        post: operations["createBackupDestination"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/backup-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Schedules across an org (`backup:read`; only those of resources the
+         *     caller may read), by resource then name: the Backups page's schedule
+         *     list.
+         */
+        get: operations["listOrgBackupPolicies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Backups across an org (`backup:read`; only those the caller may read):
+         *     the sidebar's Backups page.
+         */
+        get: operations["listOrgBackups"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2746,6 +3892,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org_id}/notification-channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Channels of an org (members; details need `notification:manage`). */
+        get: operations["listNotificationChannels"];
+        put?: never;
+        /**
+         * Adds a channel (`notification:manage`). Credentials are encrypted and
+         *     never returned; a generic webhook without a signing secret gets a
+         *     generated one, returned once.
+         */
+        post: operations["createNotificationChannel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/notification-deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The delivery log of an org's channels (`notification:manage`). */
+        get: operations["listOrgNotificationDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org_id}/notification-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's default rules (members; `org:read`). */
+        get: operations["getOrgNotificationRules"];
+        /**
+         * Replaces the org's default rules (`notification:manage`). They apply
+         *     to every project (unless a project rule replaces them for a channel)
+         *     and to events outside projects (servers, updates, certificates,
+         *     security).
+         */
+        put: operations["setOrgNotificationRules"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org_id}/projects": {
         parameters: {
             query?: never;
@@ -2968,6 +4176,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/notification-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project's rules, with the org defaults they replace (`project:read`). */
+        get: operations["getProjectNotificationRules"];
+        /**
+         * Replaces a project's rules (`notification:manage` or `project:update`
+         *     on the project). For each channel listed, the project rule replaces
+         *     the org default for this project's events; an empty `events` list
+         *     mutes the channel for the project.
+         */
+        put: operations["setProjectNotificationRules"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/quota": {
         parameters: {
             query?: never;
@@ -3037,7 +4268,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Readiness: the database is reachable and fully migrated, and the
+         * Readiness: the database is reachable and migrated (every expand
+         *     migration of this release; contract migrations may still be pending
+         *     during a rolling update), and the
          *     instance is not shutting down. Use for load-balancer health checks.
          */
         get: operations["ready"];
@@ -3070,6 +4303,45 @@ export interface paths {
         head?: never;
         /** Updates a resource (`resource:update`). */
         patch: operations["updateResource"];
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/backup-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Backup schedules of a resource (`backup:read`). */
+        get: operations["listBackupPolicies"];
+        put?: never;
+        /** Creates a backup schedule (`backup:manage`; audited). */
+        post: operations["createBackupPolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Backups of a resource, newest first (`backup:read`): point-in-time
+         *     selection for restores.
+         */
+        get: operations["listResourceBackups"];
+        put?: never;
+        /** Backs a resource up now (`backup:create`; audited). */
+        post: operations["createBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/resources/{resource_id}/build-cache/clear": {
@@ -3127,6 +4399,11 @@ export interface paths {
          *     resource are accepted (the agent checks the labels). Removing needs the
          *     container's name in `confirm`; a removed replica is replaced at the
          *     next deploy, restart or scale.
+         * @description `start` and `restart` run a workload, so they pass the checks a start
+         *     of the resource makes: the runtime policy (against the current
+         *     release) and the quotas; on a stopped resource they are refused
+         *     (`resource_stopped`: use Start on the resource). `stop` and `remove`
+         *     are raw operations.
          */
         post: operations["containerAction"];
         delete?: never;
@@ -3361,6 +4638,255 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/resources/{resource_id}/kubernetes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Kubernetes status of a resource (`resource:read`). */
+        get: operations["getKubernetesStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/cron-jobs/{cron_job_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * History of a cron job in Kubernetes mode: the Jobs its CronJob created
+         *     (the cluster keeps the last 10 successful and 10 failed)
+         *     (`resource:read`).
+         */
+        get: operations["listCronJobRunsInCluster"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent cluster events about the resource's objects (`resource:read`). */
+        get: operations["listKubernetesEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/manifests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The YAML Kubeify generates for the resource's current release (with
+         *     its override patches applied; Secret values redacted). Before the
+         *     first deploy: what the saved spec would render, without variables
+         *     (`resource:read`).
+         */
+        get: operations["getKubernetesManifests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A resource's override patches (`resource:read`). */
+        get: operations["getKubernetesOverrides"];
+        /**
+         * Saves override patches after the same validation (`resource:update`).
+         *     They take effect with the next deploy (each release keeps the patches
+         *     it was deployed with; approvals and rollbacks cover them). Audited
+         *     (`resource.kubernetes_overrides`, with the patches).
+         */
+        put: operations["setKubernetesOverrides"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/overrides/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validates override patches without saving them (`resource:update`). */
+        post: operations["validateKubernetesOverrides"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/pods": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The resource's pods, live from the cluster (`resource:read`). */
+        get: operations["listPods"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/pods/{pod}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restarts one pod (`resource:operate`): it is deleted and its
+         *     Deployment or StatefulSet replaces it. Audited (`pod.restart`).
+         */
+        post: operations["podAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/pods/{pod}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A pod's recent log from the cluster, including a crashed container's
+         *     previous run (`log:read`). Stored history and search:
+         *     `/resources/{id}/logs`.
+         */
+        get: operations["podLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/storage-classes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * StorageClasses of the cluster the resource's environment deploys to
+         *     (the storage class picker; `resource:read`).
+         */
+        get: operations["listStorageClasses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The resource's PersistentVolumeClaims (`volume:read`). */
+        get: operations["listClaims"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/volumes/{claim}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists a directory of a claim, read-only (`volume:read`). */
+        get: operations["listClaimFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/kubernetes/volumes/{claim}/files/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads a file of a claim (up to 1 MiB; `x-kubeify-truncated: true`
+         *     when cut) (`volume:read`).
+         */
+        get: operations["readClaimFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/{resource_id}/log-settings": {
         parameters: {
             query?: never;
@@ -3494,6 +5020,23 @@ export interface paths {
          *     stopped; start or deploy it.
          */
         post: operations["restoreResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/resources/{resource_id}/restores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Restores into a resource (`backup:read`). */
+        get: operations["listResourceRestores"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3842,6 +5385,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{id}/agent-update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A server's Kubeify agent: current vs target version, the last update
+         *     and whether "update this agent" is possible (`instance:update` or
+         *     `instance:servers`). For the server's Updates tab.
+         */
+        get: operations["getAgentUpdate"];
+        put?: never;
+        /**
+         * Updates this server's agent to the control plane's release
+         *     (`instance:update`): signed manifest + SHA-256 verified on the agent,
+         *     atomic swap, restart; the agent restores its previous binary when the
+         *     new one does not reconnect.
+         */
+        post: operations["updateAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/servers/{server_id}": {
         parameters: {
             query?: never;
@@ -3884,6 +5454,71 @@ export interface paths {
         get: operations["listServerContainers"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/disk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Disk usage now: the root filesystem and Docker's images, containers,
+         *     volumes and build cache (`instance:servers`: it asks the agent to measure
+         *     Docker's data, which is not free; readers see the stored totals on the
+         *     server's metrics).
+         */
+        get: operations["getServerDisk"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/docker/prune": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Removes exactly the confirmed part of a plan (`instance:servers`).
+         *     The agent re-checks each object first; objects that became used or
+         *     protected are skipped and reported.
+         */
+        post: operations["executeDockerPrune"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/docker/prune/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Plans a Docker prune (`instance:servers`): exactly what would be
+         *     removed, what is pre-selected (Kubeify's own leftovers) and what never
+         *     is (images of retained releases and rollback targets, Kubeify's system
+         *     images, data of live resources, anything in use).
+         */
+        post: operations["planDockerPrune"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3965,6 +5600,24 @@ export interface paths {
          *     valid for one minute, and bound to this browser session.
          */
         post: operations["createHostShellTicket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/maintenance-windows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Windows of a server (its own; when empty, its cluster's apply). */
+        get: operations["listServerMaintenanceWindows"];
+        put?: never;
+        /** Adds a weekly window to a server (`instance:servers`). */
+        post: operations["createServerMaintenanceWindow"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4092,6 +5745,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/reboot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reboots a server (`instance:servers`), only with its name typed:
+         *     Kubeify never reboots on its own. Workloads stop first (apps, then
+         *     databases; a cluster node is drained), the server reboots, and after it
+         *     is back with a new boot ID they start again (databases first), the node
+         *     is uncordoned and health is verified.
+         */
+        post: operations["rebootServer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/reboot/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What a reboot would do (`instance:servers`). */
+        get: operations["planServerReboot"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/servers/{server_id}/routing": {
         parameters: {
             query?: never;
@@ -4102,6 +5795,133 @@ export interface paths {
         get: operations["getServerRouting"];
         put: operations["updateServerRouting"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The Updates section of a server: OS packages (security updates
+         *     flagged), Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale
+         *     and the Kubeify agent, each current vs latest with a changelog link;
+         *     pending reboot; the windows that apply; the unfinished run.
+         */
+        get: operations["getServerUpdates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates/detect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Detects updates now (refreshing the package lists) and returns the
+         *     Updates section (`instance:servers`). Detection also runs on its own
+         *     every `detect_interval_minutes`.
+         */
+        post: operations["detectServerUpdates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Plans an update run (dry run, `instance:servers`): the exact packages
+         *     and versions, the workloads that stop and in which order, whether a
+         *     reboot will be needed, and whether the server's name must be typed.
+         */
+        post: operations["planServerUpdate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Update and reboot history of a server (newest first, without logs). */
+        get: operations["listServerUpdateRuns"];
+        put?: never;
+        /**
+         * Starts or schedules an update run (`instance:servers`). Workload-
+         *     affecting items (Docker, containerd, k3s) need the server's name in
+         *     `confirm`. Runs execute one server at a time per cluster (or for the
+         *     Docker-mode pool) unless the policy allows more. The kernel is only
+         *     staged: a reboot is a separate, explicitly confirmed run.
+         */
+        post: operations["createServerUpdateRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One run with its steps and log. */
+        get: operations["getServerUpdateRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/servers/{server_id}/updates/runs/{run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a run (`instance:servers`): a scheduled or queued run is
+         *     cancelled at once; a running one stops before its next item (a package
+         *     operation that started always finishes; a reboot cannot be cancelled
+         *     once sent).
+         */
+        post: operations["cancelServerUpdateRun"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4379,7 +6199,8 @@ export interface components {
             /**
              * @description Action (`deployment.deploy`, `deployment.succeeded`,
              *     `deployment.failed`, `deployment.rollback`, `resource.create`,
-             *     `variable.update`, ...).
+             *     `variable.update`, `domain.create`, `certificate.issue`,
+             *     `backup.succeeded`, ...).
              */
             action: string;
             /** @description Who. */
@@ -4394,6 +6215,8 @@ export interface components {
              * @description ID (the audit event's).
              */
             id: string;
+            /** @description What it is about. */
+            kind: components["schemas"]["ActivityKind"];
             /**
              * @description A few non-secret details (`number`, `trigger`, `error_code`,
              *     `kept_previous`, ...).
@@ -4407,6 +6230,11 @@ export interface components {
             /** @description What. */
             target: components["schemas"]["ActivityTarget"];
         };
+        /**
+         * @description What an activity item is about; the `kind` filter.
+         * @enum {string}
+         */
+        ActivityKind: "deploys" | "approvals" | "config" | "domains" | "backups";
         /** @description A page of activity, newest first. */
         ActivityPage: {
             /** @description Items. */
@@ -4447,6 +6275,81 @@ export interface components {
              * @description The user, by ID...
              */
             user_id?: string | null;
+        };
+        /** @description Add nodes. */
+        AddNodesRequest: {
+            /** @description Servers to join (online, on the mesh, in no cluster). */
+            nodes: components["schemas"]["NodeSpec"][];
+        };
+        /** @description A workload affected by a run. */
+        AffectedResource: {
+            /**
+             * Format: uuid
+             * @description Resource ID.
+             */
+            id: string;
+            /** @description Kind (`app`, `database`, ...). */
+            kind: string;
+            /** @description `Project / Environment`. */
+            location: string;
+            /** @description Slug. */
+            slug: string;
+        };
+        /** @description The last update of a server's agent. */
+        AgentUpdateView: {
+            /** @description Why it failed. */
+            error?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /** @description Version before. */
+            from_version: string;
+            /**
+             * Format: uuid
+             * @description The update run, if part of one.
+             */
+            run_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at: string;
+            /** @description `updating`, `succeeded`, `failed`, `rolled_back`. */
+            state: string;
+            /** @description Target. */
+            to_version: string;
+        };
+        /** @description A server's Kubeify agent: current vs target version. */
+        AgentVersionView: {
+            /** @description Why it cannot be updated now. */
+            blocked_reason?: string | null;
+            /**
+             * @description "Update this agent" is possible now (online, behind, the release's
+             *     signed manifest is known, no update running), else why not.
+             */
+            can_update: boolean;
+            /** @description Version the agent reports (empty before its first connection). */
+            current_version: string;
+            /** @description Control-plane host (its agent is updated with the control plane). */
+            is_control_plane: boolean;
+            last_update?: components["schemas"]["AgentUpdateView"] | null;
+            /** @description Server name. */
+            name: string;
+            /** @description Connected now. */
+            online: boolean;
+            /** @description Release notes of the target. */
+            release_notes_url: string;
+            /**
+             * Format: uuid
+             * @description Server ID.
+             */
+            server_id: string;
+            /** @description Version it should run: the control plane's release. */
+            target_version: string;
+            /** @description Older than the target. */
+            update_available: boolean;
         };
         /** @description Allowed sources of an environment. */
         AllowedSources: {
@@ -4514,6 +6417,27 @@ export interface components {
             user_id: string;
             /** @description User (email at the time). */
             user_label: string;
+        };
+        /** @description One artifact of a backup. */
+        ArtifactView: {
+            /** @description MIME type of the plaintext. */
+            content_type: string;
+            /** @description Name. */
+            name: string;
+            /** @description SHA-256 of the plaintext. */
+            plaintext_sha256: string;
+            /**
+             * Format: int64
+             * @description Bytes before compression and encryption.
+             */
+            plaintext_size: number;
+            /** @description SHA-256 of the stored object (checkable without keys). */
+            stored_sha256: string;
+            /**
+             * Format: int64
+             * @description Bytes stored.
+             */
+            stored_size: number;
         };
         /** @description The groups attached to a resource. */
         AttachGroupsRequest: {
@@ -4628,6 +6552,56 @@ export interface components {
             /** @description WebAuthn relying party ID in use. */
             webauthn_rp_id?: string | null;
         };
+        /** @description Horizontal autoscaling (a HorizontalPodAutoscaler). */
+        Autoscaling: {
+            /**
+             * Format: int32
+             * @description Target average CPU use in percent of the CPU limit (1–100).
+             */
+            cpu_percent?: number | null;
+            /**
+             * @description Per-pod custom metrics (need a custom metrics adapter in the
+             *     cluster, e.g. prometheus-adapter; without one the HPA reports them
+             *     as unavailable and scales on the others).
+             */
+            custom_metrics?: components["schemas"]["CustomMetric"][];
+            /**
+             * Format: int32
+             * @description Most replicas (`min_replicas`–50). Quotas count this number.
+             */
+            max_replicas: number;
+            /**
+             * Format: int32
+             * @description Target average memory use in percent of the memory limit (1–100).
+             */
+            memory_percent?: number | null;
+            /**
+             * Format: int32
+             * @description Fewest replicas (1–50).
+             */
+            min_replicas: number;
+        };
+        /** @description A release newer than what runs. */
+        AvailableRelease: {
+            /** @description `stable` / `beta`. */
+            channel: string;
+            /**
+             * Format: date-time
+             * @description When Kubeify first saw it.
+             */
+            discovered_at: string;
+            /** @description Release notes. */
+            release_notes_url: string;
+            /**
+             * Format: date-time
+             * @description Release time.
+             */
+            released_at: string;
+            /** @description `channel` (discovered) or `upload`. */
+            source: string;
+            /** @description Version. */
+            version: string;
+        };
         /**
          * @description How Phase 7 backs a database up: a logical dump run inside the database
          *     container (`docker exec`), streamed to the backup destinations, and the
@@ -4654,6 +6628,180 @@ export interface components {
             available: boolean;
             /** @description What a backup will run. */
             hook: components["schemas"]["BackupHook"];
+        };
+        /** @description Backups. */
+        BackupList: {
+            /** @description Newest first. */
+            items: components["schemas"]["BackupView"][];
+            /**
+             * Format: date-time
+             * @description Pass as `before` for the next page.
+             */
+            next_before?: string | null;
+        };
+        /**
+         * @description How a backup is made.
+         * @enum {string}
+         */
+        BackupMethod: "archive" | "snapshot";
+        /** @description Instance-wide backup settings. */
+        BackupSettingsView: {
+            /**
+             * @description Let S3 endpoints and SFTP hosts resolve to loopback, private
+             *     (RFC 1918, CGNAT) or unique-local addresses. Cloud metadata and
+             *     link-local addresses are always refused.
+             */
+            allow_private_endpoints: boolean;
+            /**
+             * Format: int32
+             * @description TCP port of the mesh backup store on storing servers (mesh
+             *     address only).
+             */
+            mesh_store_port: number;
+        };
+        /** @description A backup in lists. */
+        BackupSummary: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description `queued`, `running`, `succeeded`, `partial`, `failed`, `cancelled`. */
+            status: string;
+            /**
+             * Format: int64
+             * @description Stored bytes (per copy).
+             */
+            stored_size?: number | null;
+            /** @description `schedule`, `manual`, `pre_restore`. */
+            trigger: string;
+        };
+        /** @description A backup. */
+        BackupView: {
+            /** @description Artifacts with checksums. */
+            artifacts: components["schemas"]["ArtifactView"][];
+            /** @description Copies per destination. */
+            copies: components["schemas"]["CopyView"][];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: int64
+             * @description Duration in milliseconds.
+             */
+            duration_ms?: number | null;
+            /** @description Database engine. */
+            engine?: string | null;
+            /**
+             * Format: uuid
+             * @description Environment.
+             */
+            environment_id: string;
+            /** @description Why it failed (or which destinations failed). */
+            error?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Holders of the content key (`org`, `recovery`). */
+            key_holders: string[];
+            kubernetes?: components["schemas"]["KubernetesBackupView"] | null;
+            /** @description `archive` or `snapshot`. */
+            method: components["schemas"]["BackupMethod"];
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: int64
+             * @description Bytes before compression and encryption.
+             */
+            plaintext_size?: number | null;
+            /**
+             * Format: uuid
+             * @description Schedule.
+             */
+            policy_id?: string | null;
+            /** @description The schedule's name (`null`: manual, or the schedule was deleted). */
+            policy_name?: string | null;
+            /**
+             * Format: uuid
+             * @description Project.
+             */
+            project_id: string;
+            /**
+             * Format: date-time
+             * @description Removed from every destination (retention or deletion).
+             */
+            pruned_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Resource (`null` once deleted).
+             */
+            resource_id?: string | null;
+            /** @description Resource slug at backup time. */
+            resource_name: string;
+            /**
+             * Format: date-time
+             * @description When it was tested.
+             */
+            restore_test_at?: string | null;
+            /** @description Restore test message. */
+            restore_test_message?: string | null;
+            /** @description Restore test verification output. */
+            restore_test_output?: string | null;
+            /** @description Restore test: `pending`, `running`, `passed`, `failed`, or `null`. */
+            restore_test_status?: string | null;
+            /**
+             * Format: date-time
+             * @description The slot it ran for.
+             */
+            scheduled_for?: string | null;
+            /**
+             * Format: uuid
+             * @description Server it ran on.
+             */
+            server_id?: string | null;
+            /** @description What was backed up. */
+            source: components["schemas"]["SourceKind"];
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `queued`, `running`, `succeeded` (every destination), `partial`
+             *     (some), `failed`, `cancelled`.
+             */
+            status: string;
+            /**
+             * Format: int64
+             * @description Bytes stored per copy.
+             */
+            stored_size?: number | null;
+            /** @description `schedule`, `manual`, `pre_restore`. */
+            trigger: string;
+            /** @description Volume (mount name). */
+            volume?: string | null;
         };
         /** @description A basic-auth user in a request. */
         BasicAuthUser: {
@@ -4712,6 +6860,41 @@ export interface components {
             name: string;
             /** @description Permissions. */
             permissions: string[];
+        };
+        /** @description Canary settings. */
+        Canary: {
+            /**
+             * Format: int32
+             * @description Roll back when the canary's share of 5xx answers in a step exceeds
+             *     this percentage (1–100). Measured from the cluster Traefik's
+             *     Prometheus metrics; when they cannot be read, only pod health gates
+             *     the steps (the deployment log says so).
+             */
+            max_error_rate_percent?: number | null;
+            /**
+             * Format: int32
+             * @description Fewest canary requests in a step before the error rate counts
+             *     (default 20): a handful of requests says little.
+             */
+            min_requests?: number;
+            /**
+             * @description Traffic steps, in increasing weight. After the last step the new
+             *     release takes all traffic (default: 10 % for 60 s, 50 % for 60 s).
+             */
+            steps?: components["schemas"]["CanaryStep"][];
+        };
+        /** @description One canary step. */
+        CanaryStep: {
+            /**
+             * Format: int32
+             * @description Seconds to hold this weight before the next step (0–3600).
+             */
+            pause_seconds: number;
+            /**
+             * Format: int32
+             * @description Share of requests sent to the new release (1–99).
+             */
+            weight_percent: number;
         };
         /** @description Cancel a request. */
         CancelRequest: {
@@ -4896,6 +7079,202 @@ export interface components {
             groups?: string | null;
             /** @description Display-name claim (default `name`, then `preferred_username`). */
             name?: string | null;
+        };
+        /** @description A cluster. */
+        Cluster: {
+            /** @description Detail for the installs. */
+            addons_message: string;
+            /**
+             * @description Kubeify's installs (Traefik, MetalLB): `pending`, `installed`,
+             *     `failed`.
+             */
+            addons_state: string;
+            /** @description API server URL (the mesh address for k3s clusters). */
+            api_url: string;
+            /** @description What Kubeify may do there (RBAC self-check). */
+            capabilities: {
+                [key: string]: boolean;
+            };
+            /** @description Pod network. */
+            cluster_cidr?: string | null;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * @description StorageClass for volumes that name none (`None`: the cluster's
+             *     default).
+             */
+            default_storage_class?: string | null;
+            /** @description Environments deploying here. */
+            environment_count: number;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Where the cluster's Traefik answers (its load balancer address). */
+            ingress_address?: string | null;
+            /** @description k3s version new nodes get (k3s clusters). */
+            k3s_version?: string | null;
+            /** @description `k3s` (provisioned by Kubeify) or `imported`. */
+            kind: components["schemas"]["ClusterKind"];
+            /** @description API server version last seen. */
+            kubernetes_version?: string | null;
+            /**
+             * Format: date-time
+             * @description Last health check.
+             */
+            last_checked_at?: string | null;
+            /** @description `servicelb`, `metallb` or `external`. */
+            load_balancer: components["schemas"]["LoadBalancer"];
+            /** @description Longhorn: `off`, `installing`, `installed`, `failed`. */
+            longhorn: string;
+            /** @description MetalLB address ranges. */
+            metallb_addresses: string[];
+            /** @description Name (DNS label). */
+            name: string;
+            /** @description Nodes (not removed). */
+            node_count: number;
+            /** @description Ready nodes. */
+            ready_nodes: number;
+            /** @description Pull-through registry mirrors. */
+            registry_mirrors: {
+                [key: string]: string[];
+            };
+            /** @description Service network. */
+            service_cidr?: string | null;
+            /**
+             * @description `provisioning`, `ready`, `degraded` (a node is not Ready),
+             *     `unreachable`, `upgrading`, `failed` (provisioning failed),
+             *     `deleting`.
+             */
+            status: string;
+            /** @description Detail for the status in plain language. */
+            status_message: string;
+        };
+        /** @description A cluster with its nodes and the operation in progress. */
+        ClusterDetail: {
+            active_operation?: components["schemas"]["ClusterOperation"] | null;
+            /** @description The cluster. */
+            cluster: components["schemas"]["Cluster"];
+            /** @description Node lifecycle is Kubeify's (k3s) or read-only (imported). */
+            manages_nodes: boolean;
+            /** @description Its nodes (control plane first). */
+            nodes: components["schemas"]["ClusterNode"][];
+        };
+        /** @description A cluster event. */
+        ClusterEvent: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description `info`, `warning`, `error`. */
+            level: string;
+            /** @description Message. */
+            message: string;
+            /** @description Node, when about one. */
+            node?: string | null;
+        };
+        /**
+         * @description How a cluster came to Kubeify.
+         * @enum {string}
+         */
+        ClusterKind: "k3s" | "imported";
+        /** @description A node. */
+        ClusterNode: {
+            /** @description Capacity (`cpu`, `memory`, `pods`, `ephemeral-storage`). */
+            capacity: {
+                [key: string]: string;
+            };
+            /** @description Conditions. */
+            conditions: components["schemas"]["NodeCondition"][];
+            /** @description Runs ServiceLB's pods (answers on 80/443). */
+            ingress: boolean;
+            /** @description Internal IP (the mesh address for provisioned nodes). */
+            internal_ip?: string | null;
+            /** @description Kubelet version. */
+            kubelet_version?: string | null;
+            /** @description Labels. */
+            labels: {
+                [key: string]: string;
+            };
+            /** @description Kubernetes node name. */
+            name: string;
+            /**
+             * Format: date-time
+             * @description Last observation.
+             */
+            observed_at?: string | null;
+            /** @description `server` (control plane) or `agent` (worker). */
+            role: components["schemas"]["NodeRole"];
+            /**
+             * Format: uuid
+             * @description The Kubeify server (provisioned clusters).
+             */
+            server_id?: string | null;
+            /** @description Its name. */
+            server_name?: string | null;
+            /**
+             * @description Kubeify's lifecycle: `pending`, `installing`, `active`, `upgrading`,
+             *     `removing`, `failed`.
+             */
+            state: string;
+            /** @description Detail for the state. */
+            state_message: string;
+            /**
+             * @description Health and a plain-language label ("Ready", "Memory pressure",
+             *     "Not ready", "Ready, cordoned").
+             */
+            status: components["schemas"]["NodeStatus"];
+            /** @description Taints (`{key, value, effect}`). */
+            taints: Record<string, never>[];
+            /** @description Cordoned. */
+            unschedulable: boolean;
+        };
+        /** @description An operation on a cluster. */
+        ClusterOperation: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Why it stopped. */
+            error?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * @description `provision`, `add_nodes`, `remove_node`, `drain`, `upgrade`,
+             *     `addons`, `reconfigure` (the nodes' registry credential and HTTP-01
+             *     relay settings; queued by Kubeify itself), `uninstall`.
+             */
+            kind: string;
+            /** @description What was asked (and the planned steps of an upgrade). */
+            request: Record<string, never>;
+            /**
+             * Format: uuid
+             * @description Who asked.
+             */
+            requested_by?: string | null;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /** @description `queued`, `running`, `succeeded`, `failed`, `cancelled`. */
+            state: string;
+            /** @description Step log (`{at, node, message}`). */
+            steps: Record<string, never>[];
         };
         /** @description Commit statuses of a deployment. */
         CommitStatusList: {
@@ -5135,6 +7514,27 @@ export interface components {
             /** @description `running`, `exited`, `restarting`, ... */
             state: string;
         };
+        /** @description One copy of a backup. */
+        CopyView: {
+            /**
+             * Format: uuid
+             * @description Destination.
+             */
+            destination_id: string;
+            /** @description Its kind. */
+            destination_kind?: string | null;
+            /** @description Its name (`null` once deleted). */
+            destination_name?: string | null;
+            /** @description Why it failed. */
+            error: string;
+            /** @description `pending`, `stored`, `failed`, `pruned`. */
+            status: string;
+            /**
+             * Format: int64
+             * @description Bytes stored.
+             */
+            stored_bytes: number;
+        };
         /** @description Order an ACME certificate. */
         CreateAcmeCertificate: {
             /** @description `http-01` (default; wildcards always use `dns-01`) or `dns-01`. */
@@ -5150,6 +7550,17 @@ export interface components {
             key_type?: string | null;
             /** @description Display name (default: the first name). */
             name?: string | null;
+        };
+        /** @description Starts a backup now. */
+        CreateBackupRequest: {
+            /** @description Destinations (at least one for archives; none for snapshots). */
+            destination_ids?: string[];
+            method?: components["schemas"]["BackupMethod"] | null;
+            /** @description Restore-test the backup afterwards (archives). */
+            restore_test?: boolean;
+            source?: components["schemas"]["SourceKind"] | null;
+            /** @description Volume mount name (volume backups). */
+            volume?: string | null;
         };
         /** @description Create a database. */
         CreateDatabaseRequest: {
@@ -5167,6 +7578,19 @@ export interface components {
             slug?: string | null;
             /** @description Version from the catalogue (default: the engine's default). */
             version?: string | null;
+        };
+        /** @description Creates a destination. */
+        CreateDestinationRequest: {
+            /** @description Configuration. */
+            config: components["schemas"]["DestinationInput"];
+            /** @description Name (unique in the org). */
+            name: string;
+            /**
+             * Format: uuid
+             * @description `local`: the server whose disk holds the backups; `mesh`: the
+             *     server whose agent stores them.
+             */
+            server_id?: string | null;
         };
         /** @description Create a DNS provider. */
         CreateDnsProvider: {
@@ -5267,6 +7691,20 @@ export interface components {
              * @description Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).
              */
             ttl_seconds?: number | null;
+        };
+        /** @description A new channel. */
+        CreateNotificationChannel: {
+            /** @description Kind. */
+            kind: components["schemas"]["NotificationChannelKind"];
+            /** @description Name (unique in the org). */
+            name: string;
+            /**
+             * Format: int32
+             * @description Most messages per minute (1–600, default 30).
+             */
+            rate_limit_per_minute?: number | null;
+            /** @description Where and how it sends. */
+            settings?: components["schemas"]["NotificationChannelSettings"];
         };
         /** @description Create an organization. */
         CreateOrgRequest: {
@@ -5590,6 +8028,16 @@ export interface components {
              */
             number: number;
         };
+        /** @description A per-pod custom metric target. */
+        CustomMetric: {
+            /** @description Metric name as the metrics adapter serves it. */
+            name: string;
+            /**
+             * @description Target average value per pod (a Kubernetes quantity, e.g. `100` or
+             *     `500m`).
+             */
+            target_average_value: string;
+        };
         /** @description Databases of an environment. */
         DatabaseList: {
             /** @description Databases. */
@@ -5606,6 +8054,7 @@ export interface components {
              * @description Created.
              */
             created_at: string;
+            deploy_refused?: components["schemas"]["DeployRefusal"] | null;
             /** @description Engine. */
             engine: components["schemas"]["Engine"];
             /**
@@ -5650,6 +8099,11 @@ export interface components {
              */
             org_id: string;
         };
+        /** @description Delete a cluster. */
+        DeleteClusterRequest: {
+            /** @description Must equal the cluster's name. */
+            confirm: string;
+        };
         /** @description Delete an organization. */
         DeleteOrgRequest: {
             /** @description Must equal the org's slug. */
@@ -5660,6 +8114,11 @@ export interface components {
              *     (needs `instance:orgs`). Refused (`422`) for any other org.
              */
             new_default_org_id?: string | null;
+        };
+        /** @description Confirms a delete. */
+        DeleteSelfBackupRequest: {
+            /** @description The backup's ID, typed again. */
+            confirm: string;
         };
         /** @description Delivery to one Traefik that routes the name. */
         Delivery: {
@@ -5775,6 +8234,19 @@ export interface components {
              *     the commit the ref points to now).
              */
             diff: unknown;
+        };
+        /**
+         * @description Why the deploy requested with a create did not start (a deploy control
+         *     refused it: freeze, allowed sources, runtime policy, quota, ...).
+         */
+        DeployRefusal: {
+            /**
+             * @description Machine-readable reason (`frozen`, `quota_exceeded`,
+             *     `policy_violation`, ...).
+             */
+            code: string;
+            /** @description What the deploy endpoint would have said. */
+            message: string;
         };
         /** @description A deployment. */
         Deployment: {
@@ -6127,6 +8599,165 @@ export interface components {
             /** @enum {string} */
             type: "progress";
         };
+        /**
+         * @description A destination's configuration as written by clients. Secret fields
+         *     are write-only: omit them on update to keep the stored value.
+         */
+        DestinationInput: {
+            /** @description Access key ID. */
+            access_key_id: string;
+            /** @description Bucket. */
+            bucket: string;
+            /** @description Extra trusted CA certificates (PEM), for a private CA. */
+            ca_pem?: string | null;
+            /** @description `https://s3.us-east-1.amazonaws.com`, `https://<account>.r2.cloudflarestorage.com`, ... */
+            endpoint: string;
+            /** @enum {string} */
+            kind: "s3";
+            /** @description Path-style addressing (MinIO). */
+            path_style?: boolean;
+            /** @description Key prefix. */
+            prefix?: string;
+            /** @description Signing region (`us-east-1`; R2: `auto`). */
+            region: string;
+            /** @description Secret access key (write-only). */
+            secret_access_key?: string | null;
+        } | {
+            /** @description Host. */
+            host: string;
+            /** @description Pinned host key (`ssh-ed25519 AAAA...`). */
+            host_key?: string | null;
+            /** @enum {string} */
+            kind: "sftp";
+            /** @description Password (write-only). */
+            password?: string | null;
+            /** @description Remote directory. */
+            path: string;
+            /**
+             * Format: int32
+             * @description Port (22).
+             */
+            port?: number | null;
+            /** @description OpenSSH private key, unencrypted (write-only). */
+            private_key?: string | null;
+            /** @description User. */
+            username: string;
+        } | {
+            /** @enum {string} */
+            kind: "local";
+            /** @description Absolute directory (system directories are refused). */
+            path: string;
+        } | {
+            /** @enum {string} */
+            kind: "mesh";
+        };
+        /** @description Destinations. */
+        DestinationList: {
+            /** @description By name. */
+            items: components["schemas"]["DestinationView"][];
+        };
+        /** @description Outcome per destination (stored in `self_backups.destinations`). */
+        DestinationOutcome: {
+            /** @description Why not. */
+            error?: string;
+            /**
+             * Format: uuid
+             * @description Destination ID.
+             */
+            id: string;
+            /** @description Written completely (manifest included). */
+            ok: boolean;
+            /**
+             * Format: int64
+             * @description Bytes stored there.
+             */
+            stored_bytes?: number;
+        };
+        /** @description A schedule that writes to a destination. */
+        DestinationSchedule: {
+            /**
+             * Format: uuid
+             * @description Schedule ID.
+             */
+            id: string;
+            /** @description Schedule name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Its resource.
+             */
+            resource_id: string;
+            /** @description The resource's name. */
+            resource_name: string;
+        };
+        /** @description How a destination is used. */
+        DestinationUsage: {
+            /**
+             * Format: int64
+             * @description Schedules writing to it.
+             */
+            policies: number;
+            /**
+             * @description The schedules writing to it (for the delete confirmation; at most
+             *     50, by resource then name).
+             */
+            schedules: components["schemas"]["DestinationSchedule"][];
+            /** @description Kubeify self-backups write to it (instance destinations). */
+            self_backups: boolean;
+            /**
+             * Format: int64
+             * @description Backups stored there.
+             */
+            stored_backups: number;
+        };
+        /** @description A destination (secrets never included). */
+        DestinationView: {
+            /**
+             * @description Configuration without secrets; secret fields appear as
+             *     `<field>_set: true|false`.
+             */
+            config: Record<string, never>;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description `s3`, `sftp`, `local`, `mesh`. */
+            kind: string;
+            /**
+             * Format: date-time
+             * @description Last connection test.
+             */
+            last_test_at?: string | null;
+            /** @description Its message. */
+            last_test_message?: string | null;
+            /** @description Its outcome. */
+            last_test_ok?: boolean | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org (`null`: instance scope, used by Kubeify self-backups).
+             */
+            org_id?: string | null;
+            /**
+             * Format: uuid
+             * @description `local`/`mesh`: the server.
+             */
+            server_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Updated.
+             */
+            updated_at: string;
+            /** @description Usage. */
+            usage: components["schemas"]["DestinationUsage"];
+        };
         /** @description Result of a DNS check. */
         DnsCheck: {
             /** @description Addresses of the server it is routed on (empty: unknown). */
@@ -6187,6 +8818,34 @@ export interface components {
             /** @description Zones it serves (suffix match; empty: any). */
             zones: string[];
         };
+        /** @description Docker disk usage. */
+        DockerDiskUsage: {
+            /**
+             * Format: int64
+             * @description Build cache.
+             */
+            build_cache_bytes: number;
+            /**
+             * Format: int64
+             * @description Containers' writable layers.
+             */
+            containers_bytes: number;
+            /**
+             * Format: int64
+             * @description Images.
+             */
+            images_bytes: number;
+            /**
+             * Format: int64
+             * @description What the Engine reports as reclaimable.
+             */
+            reclaimable_bytes: number;
+            /**
+             * Format: int64
+             * @description Volumes.
+             */
+            volumes_bytes: number;
+        };
         /** @description Docker Engine facts. */
         DockerFactsView: {
             /** @description API version. */
@@ -6218,6 +8877,82 @@ export interface components {
             storage_driver: string;
             /** @description Engine version. */
             version: string;
+        };
+        /** @description What was removed. */
+        DockerPruneItem: {
+            /** @description ID or name. */
+            id: string;
+            /** @description `image`, `container`, `volume`, `build_cache`. */
+            kind: string;
+            /** @description Why it was skipped (empty: removed). */
+            reason: string;
+            /**
+             * Format: int64
+             * @description Bytes.
+             */
+            size: number;
+        };
+        /** @description A prune plan (exactly what can be removed, and what never is). */
+        DockerPrunePlan: {
+            /** @description Removable objects (`default_selected`: Kubeify's own leftovers). */
+            candidates: components["schemas"]["PruneCandidate"][];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: int64
+             * @description Bytes the pre-selected candidates free.
+             */
+            default_bytes: number;
+            /**
+             * Format: date-time
+             * @description Expires.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description Plan ID (needed to execute it; valid 30 minutes).
+             */
+            id: string;
+            /** @description Unused objects that stay, with the reason. */
+            protected: components["schemas"]["PruneProtected"][];
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /** @description Docker disk usage now. */
+            usage: components["schemas"]["DockerDiskUsage"];
+        };
+        /** @description A prune to execute. */
+        DockerPruneRequest: {
+            /** @description The server's name, typed. */
+            confirm: string;
+            /** @description With volumes: `delete N volume(s)` typed (N = the number listed). */
+            confirm_volumes?: string | null;
+            /** @description Candidate IDs to remove (default: the plan's pre-selected ones). */
+            ids?: string[] | null;
+            /**
+             * Format: uuid
+             * @description The plan shown.
+             */
+            plan_id: string;
+            /** @description Volumes to remove, each by name (never implied). */
+            volumes?: string[];
+        };
+        /** @description Result of an executed prune. */
+        DockerPruneResult: {
+            /**
+             * Format: int64
+             * @description Bytes freed.
+             */
+            reclaimed_bytes: number;
+            /** @description Removed objects. */
+            removed: components["schemas"]["DockerPruneItem"][];
+            /** @description Objects skipped at the last check (now in use, protected, gone). */
+            skipped: components["schemas"]["DockerPruneItem"][];
         };
         /**
          * @description Docker Engine state.
@@ -6357,6 +9092,37 @@ export interface components {
             /** @description `none`, `www_to_apex`, `apex_to_www`. */
             www_redirect: string;
         };
+        /** @description A pod and why it is listed. */
+        DrainNote: {
+            /** @description `namespace/name`. */
+            pod: string;
+            /** @description Plain-language reason. */
+            reason: string;
+        };
+        /** @description What a drain does. */
+        DrainPlan: {
+            /** @description Pods that stop the drain unless it is forced. */
+            blockers: components["schemas"]["DrainNote"][];
+            /** @description Pods to evict (`namespace/name`). */
+            evict: string[];
+            /** @description Pods left alone, with the reason. */
+            skipped: components["schemas"]["DrainNote"][];
+            /**
+             * @description Pods evicted although something is lost (emptyDir data, bare pods
+             *     of a forced drain).
+             */
+            warnings: components["schemas"]["DrainNote"][];
+        };
+        /** @description Drain options. */
+        DrainRequest: {
+            /** @description Also delete pods no controller recreates (they are lost). */
+            force?: boolean;
+            /**
+             * Format: int64
+             * @description Give up after this many seconds (default 600, 30–3600).
+             */
+            timeout_secs?: number | null;
+        };
         /** @description An email address. */
         EmailRequest: {
             /** @description Email. */
@@ -6402,6 +9168,11 @@ export interface components {
              */
             org_id: string;
             /**
+             * @description A pull request preview Kubeify created (GitHub): an ephemeral copy
+             *     of its template environment, removed with the pull request.
+             */
+            preview: boolean;
+            /**
              * Format: uuid
              * @description Project.
              */
@@ -6441,6 +9212,25 @@ export interface components {
              *     wildcard base, or an sslip.io-style name when enabled).
              */
             auto_domains: boolean;
+        };
+        /** @description Where an environment's resources run. */
+        EnvironmentRuntime: {
+            /**
+             * Format: uuid
+             * @description The cluster (Kubernetes mode).
+             */
+            cluster_id?: string | null;
+            /** @description Its name. */
+            cluster_name?: string | null;
+            /** @description `docker` (each resource on one server, Phase 3) or `kubernetes`. */
+            mode: string;
+            /** @description The namespace Kubeify manages for the environment there. */
+            namespace?: string | null;
+            /**
+             * Format: int64
+             * @description Live resources (the target can change only while there are none).
+             */
+            resource_count: number;
         };
         /**
          * @description Stable machine-readable error code.
@@ -6619,6 +9409,16 @@ export interface components {
             error: string;
             /** @description Whether Kubeify manages the firewall on this host. */
             managed: boolean;
+            /**
+             * @description An apply is not confirmed yet: it reverts at `pending_deadline`
+             *     unless `kubeify-agent firewall confirm` runs on the host.
+             */
+            pending?: boolean;
+            /**
+             * Format: date-time
+             * @description When the unconfirmed apply reverts.
+             */
+            pending_deadline?: string | null;
             /** @description The applied rule set, as text. */
             ruleset: string;
         };
@@ -7154,6 +9954,25 @@ export interface components {
              */
             port: number;
         };
+        /** @description The instance's host-maintenance policy. */
+        HostMaintenancePolicy: {
+            /**
+             * Format: int32
+             * @description Servers of one cluster (or of the Docker-mode pool) updated at the
+             *     same time (default 1).
+             */
+            concurrency: number;
+            /**
+             * Format: int32
+             * @description Detect updates on every online server this often (minutes).
+             */
+            detect_interval_minutes: number;
+            /**
+             * Format: int32
+             * @description `disk.low` below this share of free disk (percent).
+             */
+            disk_low_percent: number;
+        };
         /**
          * @description A host directory or file bind-mounted into the container. Blocked by the
          *     default runtime policy (`block_host_path_mounts`).
@@ -7185,6 +10004,166 @@ export interface components {
         HostStatusList: {
             /** @description Items, in the order asked. */
             items: components["schemas"]["HostCertStatus"][];
+        };
+        /** @description One item of a run. */
+        HostUpdateItem: {
+            /** @description Component (`os`, `docker`, ..., or `reboot`). */
+            component: string;
+            /** @description Version before (non-package items). */
+            from?: string | null;
+            /** @description Display name. */
+            label: string;
+            /** @description Packages (package items). */
+            packages: components["schemas"]["UpdatePackageTarget"][];
+            /** @description Target version (k3s) or image (Traefik). */
+            to?: string | null;
+        };
+        /** @description What a run will do to workloads. */
+        HostUpdatePlan: {
+            /** @description A k3s cluster upgrade runs (every node, one at a time). */
+            cluster_upgrade?: string | null;
+            /** @description Typing the server's name is required. */
+            confirm_required: boolean;
+            /** @description Plain-language notes (control-plane host, outage, …). */
+            notes: string[];
+            /** @description The kernel is staged: a reboot (confirmed separately) is needed. */
+            reboot_after: boolean;
+            /** @description The server reboots (reboot runs). */
+            reboots: boolean;
+            /** @description The Docker Engine restarts (Docker or containerd item). */
+            restarts_docker: boolean;
+            /**
+             * @description Resources stopped, in this order (apps first, databases last);
+             *     they start again in reverse order.
+             */
+            stop_order: components["schemas"]["AffectedResource"][];
+        };
+        /** @description A planned run (dry run). */
+        HostUpdatePlanView: {
+            /** @description Type this to confirm (when `plan.confirm_required`). */
+            confirm_text: string;
+            /** @description Items with the exact packages and versions. */
+            items: components["schemas"]["HostUpdateItem"][];
+            /** @description What happens to workloads. */
+            plan: components["schemas"]["HostUpdatePlan"];
+        };
+        /** @description Items to update. */
+        HostUpdateRequest: {
+            /** @description The server's name, typed, when the plan says `confirm_required`. */
+            confirm?: string | null;
+            /**
+             * @description Components (`os`, `kernel`, `docker`, `containerd`, `k3s`,
+             *     `traefik`, `wireguard`, `tailscale`), or `["all"]` for every item
+             *     with an update.
+             */
+            items: string[];
+            /** @description Only these OS packages (default: all of the `os` item's). */
+            os_packages?: string[] | null;
+            /** @description `now` (default) or `window` (the next maintenance window). */
+            when?: string | null;
+        };
+        /** @description An update or reboot run. */
+        HostUpdateRun: {
+            /**
+             * Format: date-time
+             * @description Cancellation requested.
+             */
+            cancel_requested_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The k3s upgrade operation it started.
+             */
+            cluster_operation_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Error code. */
+            error_code?: string | null;
+            /** @description Error message. */
+            error_message?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Items with the confirmed versions. */
+            items: components["schemas"]["HostUpdateItem"][];
+            /** @description `update` or `reboot`. */
+            kind: string;
+            /** @description Log (only on `GET .../runs/{run_id}`). */
+            log?: string | null;
+            /** @description What happens to workloads. */
+            plan: components["schemas"]["HostUpdatePlan"];
+            /** @description A reboot is pending after it. */
+            reboot_required: boolean;
+            /**
+             * Format: uuid
+             * @description Who asked.
+             */
+            requested_by?: string | null;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `scheduled` (waiting for its window), `queued` (waiting for a slot:
+             *     one server at a time per cluster or pool by default), `running`,
+             *     `succeeded`, `failed`, `rolled_back`, `cancelled`.
+             */
+            state: string;
+            /** @description Steps. */
+            steps: components["schemas"]["HostUpdateStep"][];
+            /** @description `now` or `window`. */
+            timing: string;
+            /**
+             * Format: date-time
+             * @description End of that window.
+             */
+            window_end?: string | null;
+            /**
+             * Format: date-time
+             * @description The window it may start in.
+             */
+            window_start?: string | null;
+        };
+        /** @description One step of a run. */
+        HostUpdateStep: {
+            /** @description Step data (baseline, boot ID). */
+            data?: Record<string, never>;
+            /** @description What happened. */
+            detail: string;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /** @description Stable key (`baseline`, `os`, `docker`, `drain`, `reboot`, ...). */
+            key: string;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `pending`, `running`, `succeeded`, `failed`, `rolled_back`,
+             *     `skipped`, `cancelled`.
+             */
+            state: string;
+            /** @description Display name. */
+            title: string;
         };
         /** @description An HTTPS token for a repository. */
         HttpsTokenRequest: {
@@ -7219,6 +10198,39 @@ export interface components {
             provider: string;
             /** @description Provider name. */
             provider_name: string;
+        };
+        /** @description Declares a host gone for the contract step. */
+        IgnoreContractHostRequest: {
+            /** @description Why it is gone for good (audited; 1–500 characters). */
+            reason: string;
+            /**
+             * Format: uuid
+             * @description The control-plane server (must be offline).
+             */
+            server_id: string;
+        };
+        /**
+         * @description A control-plane host declared permanently gone for a run's contract
+         *     step.
+         */
+        IgnoredHostView: {
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /**
+             * Format: uuid
+             * @description Who.
+             */
+            by?: string | null;
+            /** @description Why. */
+            reason: string;
+            /**
+             * Format: uuid
+             * @description Server ID.
+             */
+            server_id: string;
         };
         /** @description Registers an existing GitHub App. */
         ImportAppRequest: {
@@ -7280,6 +10292,23 @@ export interface components {
              * @description Last change.
              */
             updated_at: string;
+        };
+        /** @description A live control-plane instance. */
+        InstanceView: {
+            /** @description Container host name. */
+            hostname: string;
+            /**
+             * Format: uuid
+             * @description Instance ID.
+             */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at: string;
+            /** @description Kubeify version it runs. */
+            version: string;
         };
         /** @description An invite (the token is only returned once, at creation). */
         Invite: {
@@ -7506,11 +10535,328 @@ export interface components {
          * @enum {string}
          */
         JoinTokenState: "active" | "used" | "expired" | "revoked";
+        /** @description The k3s versions Kubeify installs. */
+        K3sVersions: {
+            /** @description The default for new clusters. */
+            default: string;
+            /** @description Versions, oldest first. */
+            versions: string[];
+        };
         /**
          * @description Provider kinds.
          * @enum {string}
          */
         Kind: "cloudflare" | "route53" | "rfc2136";
+        /** @description Replace an imported cluster's kubeconfig. */
+        KubeconfigRequest: {
+            /** @description Context (default: `current-context`). */
+            context?: string | null;
+            /** @description The new kubeconfig (same rules as an import). */
+            kubeconfig: string;
+        };
+        /** @description Kubernetes-mode details of a backup. */
+        KubernetesBackupView: {
+            /** @description Claim (volume backups). */
+            claim?: string | null;
+            /**
+             * Format: uuid
+             * @description Cluster it ran in.
+             */
+            cluster_id?: string | null;
+            /** @description Namespace. */
+            namespace?: string | null;
+            /** @description Size a restore from the snapshot needs (`1Gi`). */
+            restore_size?: string | null;
+            /** @description VolumeSnapshot (snapshots). */
+            snapshot?: string | null;
+            /** @description Its VolumeSnapshotClass. */
+            snapshot_class?: string | null;
+        };
+        /** @description A PersistentVolumeClaim. */
+        KubernetesClaim: {
+            /** @description Access modes. */
+            access_modes: string[];
+            /** @description Claim name. */
+            name: string;
+            /** @description `Pending`, `Bound`, `Lost`. */
+            phase?: string | null;
+            /** @description Requested size. */
+            size?: string | null;
+            /** @description StorageClass. */
+            storage_class?: string | null;
+        };
+        /** @description A directory entry. */
+        KubernetesClaimEntry: {
+            /**
+             * Format: int64
+             * @description Modified (Unix seconds).
+             */
+            modified: number;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Size in bytes.
+             */
+            size: number;
+            /** @description `file`, `directory`, `symlink`, `other`. */
+            type: string;
+        };
+        /** @description Claims. */
+        KubernetesClaimList: {
+            /** @description Claims. */
+            items: components["schemas"]["KubernetesClaim"][];
+        };
+        /** @description A directory listing. */
+        KubernetesClaimListing: {
+            /** @description Entries (directories first). */
+            entries: components["schemas"]["KubernetesClaimEntry"][];
+            /** @description Normalized path. */
+            path: string;
+        };
+        /** @description One run of a CronJob. */
+        KubernetesCronRun: {
+            /** @description Finished (RFC 3339). */
+            finished_at?: string | null;
+            /** @description Why it failed. */
+            message?: string | null;
+            /** @description Job name. */
+            name: string;
+            /** @description Started (RFC 3339). */
+            started_at?: string | null;
+            /** @description `running`, `succeeded`, `failed`. */
+            state: string;
+        };
+        /** @description Runs. */
+        KubernetesCronRunList: {
+            /** @description Newest first. */
+            items: components["schemas"]["KubernetesCronRun"][];
+        };
+        /** @description Events. */
+        KubernetesEventList: {
+            /**
+             * @description Newest first: `type` (`Normal`/`Warning`), `reason`, `message`,
+             *     `object`, `count`, `at`.
+             */
+            items: Record<string, never>[];
+        };
+        /** @description One generated object. */
+        KubernetesManifest: {
+            /** @description Kind. */
+            kind: string;
+            /** @description Name. */
+            name: string;
+            /** @description `environment` (shared by the environment) or `resource`. */
+            scope: string;
+            /** @description `Kind/name` (override patch target). */
+            target: string;
+            /** @description The object as YAML (Secret values redacted). */
+            yaml: string;
+        };
+        /** @description The generated objects. */
+        KubernetesManifests: {
+            /** @description Namespace. */
+            namespace: string;
+            /** @description Objects in apply order: environment first, then the resource's. */
+            objects: components["schemas"]["KubernetesManifest"][];
+        };
+        /** @description One override patch. */
+        KubernetesOverridePatch: {
+            /** @description The patch. */
+            patch: Record<string, never>;
+            /** @description The object: `Kind/name` (e.g. `Deployment/web`). */
+            target: string;
+            /** @description Patch format. */
+            type: components["schemas"]["KubernetesPatchType"];
+        };
+        /** @description Stored override patches. */
+        KubernetesOverrides: {
+            /** @description Patches. */
+            patches: components["schemas"]["KubernetesOverridePatch"][];
+            /**
+             * Format: int64
+             * @description Revision (0: none saved).
+             */
+            revision: number;
+            /**
+             * Format: date-time
+             * @description Saved at.
+             */
+            updated_at?: string | null;
+        };
+        /** @description Override patches to validate or save. */
+        KubernetesOverridesInput: {
+            /** @description Patches (empty: remove all). */
+            patches: components["schemas"]["KubernetesOverridePatch"][];
+        };
+        /** @description What validation found. */
+        KubernetesOverridesValidation: {
+            /** @description The patched objects (only those a patch changed), as YAML. */
+            objects: components["schemas"]["KubernetesManifest"][];
+            /**
+             * @description Whether the cluster accepted them (`dryRun=All`); `false` when the
+             *     namespace does not exist yet (validated by Kubeify only).
+             */
+            server_validated: boolean;
+        };
+        /**
+         * @description How a patch is written.
+         * @enum {string}
+         */
+        KubernetesPatchType: "json" | "merge";
+        /** @description One pod, summarized. */
+        KubernetesPod: {
+            /** @description Severity of `state`: `ok`, `progress`, `warning`, `error`. */
+            level: string;
+            /** @description Pod name. */
+            name: string;
+            /** @description Node it runs on. */
+            node?: string | null;
+            /** @description `Pending` / `Running` / `Succeeded` / `Failed` / `Unknown`. */
+            phase: string;
+            /** @description Ready (readiness probe passing). */
+            ready: boolean;
+            /** @description Release (deployment ID) it runs. */
+            release_id?: string | null;
+            /**
+             * Format: int32
+             * @description Container restarts.
+             */
+            restarts: number;
+            /** @description `app`, `hook`, `cron`. */
+            role: string;
+            /** @description Started (RFC 3339). */
+            started_at?: string | null;
+            /** @description Plain-language state ("Running", "Keeps crashing (exit code 1)"). */
+            state: string;
+            /** @description Workload (`web`, `web-blue`, `web-canary`; empty for hooks/cron). */
+            workload: string;
+        };
+        /** @description A pod action. */
+        KubernetesPodAction: {
+            /** @description `restart` (delete the pod; its controller starts a fresh one). */
+            action: string;
+        };
+        /** @description Pods of a resource. */
+        KubernetesPodList: {
+            /** @description Pods (app pods, hook and cron job pods, file browser helpers). */
+            items: components["schemas"]["KubernetesPod"][];
+            /** @description `ok`, `progress`, `warning`, `error`, `neutral`. */
+            level: string;
+            /** @description One line ("Running, 2 of 2 ready"). */
+            summary: string;
+        };
+        /** @description Lines straight from the cluster. */
+        KubernetesPodLogs: {
+            /** @description Lines (`<RFC 3339> <text>`, secret values replaced by `[redacted]`). */
+            lines: string[];
+        };
+        /** @description Kubernetes-mode settings (ignored in Docker mode). */
+        KubernetesSettings: {
+            autoscaling?: components["schemas"]["Autoscaling"] | null;
+            /**
+             * @description A PodDisruptionBudget keeping all but one replica up during node
+             *     drains, for workloads with 2+ replicas (default on).
+             */
+            disruption_budget?: boolean;
+            /**
+             * @description Mount the container's root filesystem read-only (writable paths need
+             *     volumes; `/tmp` gets an in-memory volume).
+             */
+            read_only_root_filesystem?: boolean;
+            /** @description Rollout strategy (default rolling). */
+            rollout?: components["schemas"]["RolloutStrategy"];
+            /** @description Scheduling. */
+            scheduling?: components["schemas"]["Scheduling"];
+            /**
+             * @description Mount a Kubernetes API token into pods (off: workloads do not talk
+             *     to the cluster API).
+             */
+            service_account_token?: boolean;
+            /**
+             * @description Send a client to the same pod (Service `ClientIP` affinity and a
+             *     Traefik sticky cookie).
+             */
+            session_affinity?: boolean;
+            /**
+             * @description StorageClass of the resource's volumes (the cluster default when
+             *     absent). Fixed once a volume exists: Kubernetes cannot move a claim.
+             */
+            storage_class?: string | null;
+            /** @description Access mode of the resource's volumes. */
+            volume_access_mode?: components["schemas"]["VolumeAccessMode"];
+        };
+        /** @description How a resource runs in Kubernetes. */
+        KubernetesStatus: {
+            /** @description Blue-green: the serving color. */
+            active_color?: string | null;
+            /**
+             * Format: date-time
+             * @description Last apply.
+             */
+            applied_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Cluster (Kubernetes mode).
+             */
+            cluster_id?: string | null;
+            /**
+             * Format: int64
+             * @description Drift corrections by the reconciler so far.
+             */
+            drift_corrections: number;
+            /**
+             * Format: date-time
+             * @description Last drift correction.
+             */
+            last_drift_at?: string | null;
+            /** @description Last reconcile error. */
+            last_error?: string | null;
+            /** @description `kubernetes` or `docker`. */
+            mode: string;
+            /** @description Namespace. */
+            namespace?: string | null;
+            /**
+             * Format: uuid
+             * @description The serving release (deployment ID).
+             */
+            release_id?: string | null;
+            /**
+             * Format: int32
+             * @description Desired replicas.
+             */
+            replicas?: number | null;
+            /**
+             * @description Observed status: `summary` ("Running, 2 of 2 ready"), `level`,
+             *     `ready`, `pods`, `restarts`, `node_pressure`, `warnings`.
+             */
+            status: Record<string, never>;
+            /**
+             * Format: date-time
+             * @description When it was observed.
+             */
+            status_at?: string | null;
+            /** @description Stopped. */
+            stopped: boolean;
+            /** @description Rollout strategy of the serving release. */
+            strategy?: string | null;
+        };
+        /** @description A StorageClass of the cluster. */
+        KubernetesStorageClass: {
+            /** @description Claims can grow. */
+            allow_expansion: boolean;
+            /** @description The cluster's default class. */
+            default: boolean;
+            /** @description Name. */
+            name: string;
+            /** @description Provisioner. */
+            provisioner: string;
+        };
+        /** @description StorageClasses. */
+        KubernetesStorageClassList: {
+            /** @description Classes. */
+            items: components["schemas"]["KubernetesStorageClass"][];
+        };
         /** @description The latest deployment of a resource (any trigger). */
         LatestDeploymentView: {
             /**
@@ -7569,6 +10915,12 @@ export interface components {
             /** @description `tcp` or `udp`. */
             protocol: string;
         };
+        /**
+         * @description How `LoadBalancer` Services (Kubeify's Traefik among them) get
+         *     addresses.
+         * @enum {string}
+         */
+        LoadBalancer: "servicelb" | "metallb" | "external";
         /** @description Log limits of a resource. */
         LogSettings: {
             /**
@@ -7664,6 +11016,59 @@ export interface components {
             /** @description Whether a Resend API key is stored (provider `resend`). */
             resend_api_key_set?: boolean | null;
             smtp?: components["schemas"]["SmtpSettingsView"] | null;
+        };
+        /** @description A maintenance window. */
+        MaintenanceWindow: {
+            /**
+             * Format: uuid
+             * @description Cluster it belongs to.
+             */
+            cluster_id?: string | null;
+            /**
+             * Format: int32
+             * @description Length in minutes.
+             */
+            duration_minutes: number;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * Format: date-time
+             * @description Its end.
+             */
+            next_end?: string | null;
+            /**
+             * Format: date-time
+             * @description Next (or current) occurrence start.
+             */
+            next_start?: string | null;
+            /**
+             * Format: uuid
+             * @description Server it belongs to.
+             */
+            server_id?: string | null;
+            /** @description Local start `HH:MM`. */
+            start_time: string;
+            /** @description IANA time zone. */
+            timezone: string;
+            /** @description ISO weekdays (1 = Monday .. 7 = Sunday). */
+            weekdays: number[];
+        };
+        /** @description A window's schedule. */
+        MaintenanceWindowRequest: {
+            /**
+             * Format: int32
+             * @description Length in minutes (30–1440).
+             */
+            duration_minutes: number;
+            /** @description Local start `HH:MM`. */
+            start_time: string;
+            /** @description IANA time zone (e.g. `Europe/Berlin`). */
+            timezone: string;
+            /** @description ISO weekdays (1 = Monday .. 7 = Sunday). */
+            weekdays: number[];
         };
         /** @description Managed registry placement. */
         ManagedRegistryRequest: {
@@ -8029,6 +11434,343 @@ export interface components {
              */
             user_id: string;
         };
+        /** @description The new resource of a `new` restore. */
+        NewTarget: {
+            /**
+             * Format: uuid
+             * @description Environment (same org).
+             */
+            environment_id: string;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Server (default: auto-placed).
+             */
+            server_id?: string | null;
+        };
+        /** @description One node condition as Kubernetes reports it. */
+        NodeCondition: {
+            /** @description Human message from the node. */
+            message?: string;
+            /** @description Machine reason. */
+            reason?: string;
+            /** @description `True`, `False` or `Unknown`. */
+            status: string;
+            /**
+             * @description `Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure`,
+             *     `NetworkUnavailable`, ...
+             */
+            type: string;
+        };
+        /**
+         * @description Overall health of a node.
+         * @enum {string}
+         */
+        NodeHealth: "healthy" | "warning" | "failing";
+        /**
+         * @description Role of a k3s node.
+         * @enum {string}
+         */
+        NodeRole: "server" | "agent";
+        /** @description A node to add (provisioning, adding nodes). */
+        NodeSpec: {
+            /**
+             * @description Runs ServiceLB's pods: answers on 80/443 for the cluster's Traefik
+             *     (ServiceLB clusters; never on a control-plane host, whose 443
+             *     belongs to the installer's Traefik). Default: true except on
+             *     control-plane hosts.
+             */
+            ingress?: boolean | null;
+            /** @description Extra node labels. */
+            labels?: {
+                [key: string]: string;
+            };
+            /** @description `server` (control plane, embedded etcd) or `agent` (worker). */
+            role: components["schemas"]["NodeRole"];
+            /**
+             * Format: uuid
+             * @description The Kubeify server (must be online, on the mesh, in no cluster).
+             */
+            server_id: string;
+            /** @description Node taints (`key[=value]:Effect`). */
+            taints?: string[];
+        };
+        /**
+         * @description A node's status: health and a short label ("Ready", "Memory
+         *     pressure", "Not ready", "Ready, cordoned").
+         */
+        NodeStatus: {
+            /** @description Health. */
+            health: components["schemas"]["NodeHealth"];
+            /** @description Plain-language label. */
+            label: string;
+        };
+        /** @description The catalogue for the API. */
+        NotificationCatalog: {
+            /** @description Groups. */
+            groups: components["schemas"]["NotificationEventGroup"][];
+            /** @description Kinds. */
+            kinds: components["schemas"]["NotificationEventKind"][];
+            /**
+             * Format: int32
+             * @description Schema version of events and webhook payloads.
+             */
+            version: number;
+        };
+        /**
+         * @description A notification channel. Where it sends (address, chat, host) and its
+         *     last error are shown only to people with `notification:manage`;
+         *     credentials never.
+         */
+        NotificationChannel: {
+            /** @description Email: the address. */
+            address?: string | null;
+            /** @description Telegram: the chat ID. */
+            chat_id?: string | null;
+            /**
+             * Format: int32
+             * @description Failed deliveries in a row.
+             */
+            consecutive_failures: number;
+            /** @description Created (RFC 3339). */
+            created_at: string;
+            /** @description Whether credentials are stored. */
+            credentials_set: boolean;
+            /** @description Why Kubeify turned it off. */
+            disabled_reason?: string | null;
+            /** @description Whether it sends. */
+            enabled: boolean;
+            /**
+             * @description Slack, Discord, webhook: the receiving host (the URL itself is a
+             *     credential and never shown).
+             */
+            host?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["NotificationChannelKind"];
+            /** @description Last error (no secrets). */
+            last_error?: string | null;
+            /** @description Last failed delivery (RFC 3339). */
+            last_failure_at?: string | null;
+            /** @description Last successful delivery (RFC 3339). */
+            last_success_at?: string | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Org.
+             */
+            org_id: string;
+            /**
+             * Format: int32
+             * @description Most messages per minute.
+             */
+            rate_limit_per_minute: number;
+            /** @description Last change (RFC 3339). */
+            updated_at: string;
+        };
+        /**
+         * @description A kind of channel.
+         * @enum {string}
+         */
+        NotificationChannelKind: "email" | "slack" | "discord" | "telegram" | "webhook";
+        /** @description Channels of an org. */
+        NotificationChannelList: {
+            /** @description Whether the caller may manage them (and sees where they send). */
+            can_manage: boolean;
+            /** @description By name. */
+            channels: components["schemas"]["NotificationChannel"][];
+        };
+        /**
+         * @description A created or changed channel. `signing_secret` is present only when one
+         *     was generated or rotated by this request: store it now, it is never
+         *     shown again.
+         */
+        NotificationChannelSaved: {
+            /** @description The channel. */
+            channel: components["schemas"]["NotificationChannel"];
+            /** @description Generic webhooks: the new signing secret (shown once). */
+            signing_secret?: string | null;
+        };
+        /**
+         * @description Input for a channel's settings (create, or the changed fields of an
+         *     update). Credentials are write-only.
+         */
+        NotificationChannelSettings: {
+            /** @description Email: the address messages go to. */
+            address?: string | null;
+            /**
+             * @description Telegram: the bot token from @BotFather (stored encrypted, never
+             *     returned).
+             */
+            bot_token?: string | null;
+            /** @description Telegram: the chat ID (a number, or `@channelname`). */
+            chat_id?: string | null;
+            /**
+             * @description Generic webhook: a signing secret of your own (at least 24
+             *     characters). Omit it on create to have Kubeify generate one (shown
+             *     once).
+             */
+            signing_secret?: string | null;
+            /**
+             * @description Generic webhook: the receiver URL (stored encrypted, never
+             *     returned).
+             */
+            url?: string | null;
+            /**
+             * @description Slack/Discord: the webhook URL (a credential: stored encrypted,
+             *     never returned).
+             */
+            webhook_url?: string | null;
+        };
+        /** @description One message in the delivery log. */
+        NotificationDelivery: {
+            /**
+             * Format: int32
+             * @description Attempts made.
+             */
+            attempts: number;
+            /**
+             * Format: uuid
+             * @description Channel (`None`: a personal email).
+             */
+            channel_id?: string | null;
+            /** @description Channel name. */
+            channel_name?: string | null;
+            /**
+             * Format: int32
+             * @description Similar events held back before this one.
+             */
+            coalesced: number;
+            /** @description Planned (RFC 3339). */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Event ID.
+             */
+            event_id: string;
+            /**
+             * Format: uuid
+             * @description Delivery ID (`X-Kubeify-Delivery` for webhooks).
+             */
+            id: string;
+            /** @description Event kind. */
+            kind: string;
+            /** @description Last error (no secrets). */
+            last_error?: string | null;
+            /** @description Dashboard path. */
+            link?: string | null;
+            /** @description When the event happened (RFC 3339). */
+            occurred_at: string;
+            /** @description Delivered (RFC 3339). */
+            sent_at?: string | null;
+            /** @description Event severity. */
+            severity: components["schemas"]["NotificationSeverity"];
+            /**
+             * @description `pending` (being sent or waiting to retry), `sent`, `failed`,
+             *     `suppressed` (a repeat held back) or `skipped` (channel off).
+             */
+            status: string;
+            /** @description Event title. */
+            title: string;
+        };
+        /** @description A page of the delivery log. */
+        NotificationDeliveryList: {
+            /** @description Newest first. */
+            deliveries: components["schemas"]["NotificationDelivery"][];
+            /** @description Pass as `before` for the next page. */
+            next_before?: string | null;
+        };
+        /** @description A group for the API. */
+        NotificationEventGroup: {
+            /** @description Group (`deploy`). */
+            group: string;
+            /** @description Label. */
+            label: string;
+        };
+        /** @description A catalogue entry for the API. */
+        NotificationEventKind: {
+            /** @description When it is emitted. */
+            description: string;
+            /** @description Group (`deploy`). */
+            group: string;
+            /** @description Kind (`deploy.failed`). */
+            kind: string;
+            /** @description Short label. */
+            label: string;
+            /**
+             * @description Security alerts about the reader's own account are always emailed
+             *     and cannot be turned off; this kind cannot be chosen for personal
+             *     email.
+             */
+            personal: boolean;
+            /** @description Usual severity. */
+            severity: components["schemas"]["NotificationSeverity"];
+        };
+        /** @description A stored rule. */
+        NotificationRule: {
+            /** @description Whether the channel is on. */
+            channel_enabled: boolean;
+            /**
+             * Format: uuid
+             * @description Channel.
+             */
+            channel_id: string;
+            /** @description Channel kind. */
+            channel_kind: components["schemas"]["NotificationChannelKind"];
+            /** @description Channel name. */
+            channel_name: string;
+            /** @description Event kinds or groups. */
+            events: string[];
+            /** @description Lowest severity sent. */
+            min_severity: components["schemas"]["NotificationSeverity"];
+        };
+        /** @description A routing rule: which events go to a channel. */
+        NotificationRuleInput: {
+            /**
+             * Format: uuid
+             * @description Channel (of the same org).
+             */
+            channel_id: string;
+            /**
+             * @description Event kinds (`deploy.failed`), groups (`deploy.*`) or `*`. Empty: in
+             *     a project, mutes the channel's org default for the project.
+             */
+            events: string[];
+            /** @description Lowest severity sent. */
+            min_severity?: components["schemas"]["NotificationSeverity"];
+        };
+        /** @description Rules of the org (defaults) or of a project. */
+        NotificationRules: {
+            /** @description Whether the caller may change them. */
+            can_edit: boolean;
+            /** @description Projects: the org defaults a project rule replaces (per channel). */
+            org_defaults: components["schemas"]["NotificationRule"][];
+            /** @description The rules at this level. */
+            rules: components["schemas"]["NotificationRule"][];
+        };
+        /** @description New rules (replace every rule at this level). */
+        NotificationRulesInput: {
+            /** @description One rule per channel. */
+            rules: components["schemas"]["NotificationRuleInput"][];
+        };
+        /**
+         * @description How serious an event is (ordered).
+         * @enum {string}
+         */
+        NotificationSeverity: "info" | "warning" | "error" | "critical";
+        /** @description What a test send did. */
+        NotificationTestResult: {
+            /** @description What happened (the receiver's answer on failure; never credentials). */
+            message: string;
+            /** @description Whether the receiver accepted the message. */
+            ok: boolean;
+        };
         /** @description Start an OAuth/OIDC flow. */
         OAuthStartRequest: {
             /**
@@ -8050,6 +11792,19 @@ export interface components {
         OAuthStartResponse: {
             /** @description Set `window.location` to this URL. */
             authorize_url: string;
+        };
+        /** @description A queued operation. */
+        OperationAccepted: {
+            /**
+             * Format: uuid
+             * @description The cluster.
+             */
+            cluster_id: string;
+            /**
+             * Format: uuid
+             * @description The operation (poll `GET .../operations/{operation_id}`).
+             */
+            operation_id: string;
         };
         /** @description Instance operations settings. */
         OperationsSettings: {
@@ -8278,6 +12033,33 @@ export interface components {
             /** @description Only the Owner role can hold it. */
             owner_only: boolean;
         };
+        /** @description Your own notification settings: what is emailed to your address. */
+        PersonalNotificationSettings: {
+            /** @description True while you have not saved settings (these are the defaults). */
+            defaults: boolean;
+            /** @description Where email goes (your account's address). */
+            email: string;
+            /** @description Event kinds or groups emailed to you. */
+            email_events: string[];
+            /** @description Whether the instance can send email at all. */
+            mail_configured: boolean;
+            /** @description Lowest severity emailed. */
+            min_severity: components["schemas"]["NotificationSeverity"];
+            /** @description Projects you hear nothing about. */
+            muted_projects: string[];
+        };
+        /** @description New personal settings. */
+        PersonalNotificationSettingsInput: {
+            /**
+             * @description Event kinds or groups to email (security kinds are always emailed
+             *     and can't be chosen).
+             */
+            email_events: string[];
+            /** @description Lowest severity emailed. */
+            min_severity?: components["schemas"]["NotificationSeverity"];
+            /** @description Projects to hear nothing about. */
+            muted_projects?: string[];
+        };
         /** @description Result of a round trip to the agent. */
         PingResult: {
             /**
@@ -8304,6 +12086,93 @@ export interface components {
              */
             server_id?: string | null;
         };
+        /** @description An agent in the rollout. */
+        PlanAgent: {
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: uuid
+             * @description Server ID.
+             */
+            server_id: string;
+            /** @description Agent version now. */
+            version: string;
+        };
+        /** @description The agent part of the plan. */
+        PlanAgents: {
+            /**
+             * Format: int32
+             * @description Batch size, pause and failure threshold.
+             */
+            batch_size: number;
+            /** @description Batches in order (the first is a single canary). */
+            batches: components["schemas"]["PlanAgent"][][];
+            /**
+             * Format: int32
+             * @description Stop after more failures than this.
+             */
+            failure_threshold: number;
+            /** @description Behind but offline (not updated by this run). */
+            offline: components["schemas"]["PlanAgent"][];
+            /**
+             * Format: int32
+             * @description Seconds between batches.
+             */
+            pause_seconds: number;
+            /** @description Already on the target. */
+            up_to_date: number;
+        };
+        /** @description Self-backup state for the pre-flight. */
+        PlanBackup: {
+            /** @description It is recent enough. */
+            fresh: boolean;
+            /**
+             * Format: date-time
+             * @description Newest successful self-backup.
+             */
+            last_success_at?: string | null;
+            /**
+             * Format: int32
+             * @description How recent (hours).
+             */
+            max_age_hours: number;
+            /** @description Settings require a recent self-backup. */
+            required: boolean;
+        };
+        /** @description A control-plane host, replaced one at a time. */
+        PlanHost: {
+            /** @description Name. */
+            name: string;
+            /** @description Its agent is connected (required). */
+            online: boolean;
+            /**
+             * Format: uuid
+             * @description Server ID.
+             */
+            server_id: string;
+        };
+        /** @description One image of the release, pinned by digest. */
+        PlanImage: {
+            /** @description `server`, `web`, `postgres`, `traefik`. */
+            name: string;
+            /** @description `repository@sha256:…` (after the registry mirror, if any). */
+            reference: string;
+        };
+        /** @description A migration the update runs. */
+        PlanMigration: {
+            /** @description Description. */
+            description: string;
+            /**
+             * Format: int64
+             * @description Version (timestamp).
+             */
+            version: number;
+        };
+        /** @description Schedules of a resource. */
+        PolicyList: {
+            /** @description By name. */
+            items: components["schemas"]["PolicyView"][];
+        };
         /** @description Project overrides of the org's runtime policy (`null` = inherit). */
         PolicyOverrides: {
             /** @description Block container runtime socket mounts. */
@@ -8318,6 +12187,92 @@ export interface components {
             block_root_user?: boolean | null;
             /** @description Require images pinned by digest. */
             require_pinned_digest?: boolean | null;
+        };
+        /**
+         * @description Create or change a backup schedule (omitted fields keep their value on
+         *     change).
+         */
+        PolicyRequest: {
+            /**
+             * @description Destinations (at least one for archives; none for snapshots; same
+             *     org).
+             */
+            destination_ids?: string[] | null;
+            /** @description Enabled (default true). */
+            enabled?: boolean | null;
+            method?: components["schemas"]["BackupMethod"] | null;
+            /**
+             * Format: int32
+             * @description A slot not started within this many seconds is reported missed
+             *     (60–86400, default 3600).
+             */
+            missed_after_seconds?: number | null;
+            /** @description Name (unique per resource; required on create). */
+            name?: string | null;
+            /** @description Restore-test every backup in a throwaway container (default false). */
+            restore_test?: boolean | null;
+            retention?: components["schemas"]["Retention"] | null;
+            /** @description Cron expression (5 fields or `@daily`, ...); `null` = on demand only. */
+            schedule?: string | null;
+            source?: components["schemas"]["SourceKind"] | null;
+            /** @description IANA time zone (default `UTC`). */
+            timezone?: string | null;
+            /**
+             * @description Volume: the mount name (apps/services, databases: `data`); `volume`
+             *     resources need none.
+             */
+            volume?: string | null;
+        };
+        /** @description A backup schedule. */
+        PolicyView: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Destinations. */
+            destination_ids: string[];
+            /** @description Enabled. */
+            enabled: boolean;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            last_backup?: components["schemas"]["BackupSummary"] | null;
+            /** @description How. */
+            method: components["schemas"]["BackupMethod"];
+            /**
+             * Format: int32
+             * @description Missed-slot grace.
+             */
+            missed_after_seconds: number;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: date-time
+             * @description Next slot.
+             */
+            next_run_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Resource.
+             */
+            resource_id: string;
+            /** @description The resource's name (empty when it cannot be read). */
+            resource_name: string;
+            /** @description Restore test after every backup. */
+            restore_test: boolean;
+            /** @description Retention. */
+            retention: components["schemas"]["Retention"];
+            /** @description Cron expression (`null`: on demand only). */
+            schedule?: string | null;
+            /** @description What it backs up. */
+            source: components["schemas"]["SourceKind"];
+            /** @description IANA time zone. */
+            timezone: string;
+            /** @description Volume (volume backups). */
+            volume?: string | null;
         };
         /** @description A port the container listens on. */
         PortConfig: {
@@ -8722,6 +12677,77 @@ export interface components {
              */
             updated_at: string;
         };
+        /** @description Provision a k3s cluster on servers of the pool. */
+        ProvisionRequest: {
+            /** @description Pod network (default 10.42.0.0/16). */
+            cluster_cidr?: string | null;
+            /** @description StorageClass for volumes that name none. */
+            default_storage_class?: string | null;
+            load_balancer?: components["schemas"]["LoadBalancer"] | null;
+            /** @description Install Longhorn (replicated storage; nodes need open-iscsi). */
+            longhorn?: boolean;
+            /** @description MetalLB: address ranges (`10.0.0.200-10.0.0.220` or CIDRs). */
+            metallb_addresses?: string[];
+            /** @description Name (lowercase letters, digits, `-`; at most 40). */
+            name: string;
+            /**
+             * @description Nodes: 1 or 3+ servers (embedded etcd; 3+ is highly available),
+             *     any number of agents. The first server initialises the cluster.
+             */
+            nodes: components["schemas"]["NodeSpec"][];
+            /**
+             * @description Pull-through mirrors per registry host (`{"docker.io":
+             *     ["https://mirror.gcr.io"]}`).
+             */
+            registry_mirrors?: {
+                [key: string]: string[];
+            };
+            /** @description Service network (default 10.43.0.0/16). */
+            service_cidr?: string | null;
+            /** @description k3s version (default: the catalogue's default). */
+            version?: string | null;
+        };
+        /** @description One removable object. */
+        PruneCandidate: {
+            /** @description Pre-selected (Kubeify's own leftovers). */
+            default_selected: boolean;
+            /** @description ID (image/container ID, volume name, `build-cache`). */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["PruneObjectKind"];
+            /** @description Created by Kubeify. */
+            kubeify: boolean;
+            /** @description Display name (tag, container or volume name). */
+            name: string;
+            /** @description Why it is removable, in plain words. */
+            reason: string;
+            /**
+             * Format: int64
+             * @description Bytes it frees (0 when unknown).
+             */
+            size: number;
+        };
+        /**
+         * @description Object kinds a prune can remove.
+         * @enum {string}
+         */
+        PruneObjectKind: "image" | "container" | "volume" | "build_cache";
+        /** @description An object a prune will never remove, and why. */
+        PruneProtected: {
+            /** @description ID. */
+            id: string;
+            /** @description Kind. */
+            kind: components["schemas"]["PruneObjectKind"];
+            /** @description Display name. */
+            name: string;
+            /** @description Why it stays. */
+            reason: string;
+            /**
+             * Format: int64
+             * @description Size in bytes.
+             */
+            size: number;
+        };
         /** @description A sign-in provider shown on the sign-in page. */
         PublicProvider: {
             /** @description Kind. */
@@ -8775,6 +12801,40 @@ export interface components {
             provider: components["schemas"]["MailProviderKind"];
             resend?: components["schemas"]["ResendInput"] | null;
             smtp?: components["schemas"]["SmtpInput"] | null;
+        };
+        /**
+         * @description Change update settings (every field; the dashboard sends the whole
+         *     form).
+         */
+        PutUpdateSettings: {
+            /**
+             * Format: int32
+             * @description Pause between batches (0–3600 s).
+             */
+            agent_batch_pause_seconds: number;
+            /**
+             * Format: int32
+             * @description Agents per batch (1–100).
+             */
+            agent_batch_size: number;
+            /**
+             * Format: int32
+             * @description Failure threshold (0–1000).
+             */
+            agent_failure_threshold: number;
+            /** @description Automatic updates in the window. */
+            auto_update: boolean;
+            /**
+             * Format: int32
+             * @description Its maximum age (hours, 1–720).
+             */
+            backup_max_age_hours: number;
+            /** @description `stable` or `beta`. */
+            channel: string;
+            /** @description Require a recent self-backup. */
+            require_backup: boolean;
+            /** @description The window. */
+            window: components["schemas"]["UpdateWindow"];
         };
         /** @description A queued job. */
         QueuedJob: {
@@ -8876,12 +12936,44 @@ export interface components {
             /** @description A current TOTP code. */
             totp_code?: string | null;
         };
+        /** @description Reboot request. */
+        RebootRequest: {
+            /** @description The server's name, typed. */
+            confirm: string;
+            /** @description `now` (default) or `window`. */
+            when?: string | null;
+        };
         /** @description Recovery codes (shown once). */
         RecoveryCodes: {
             /** @description The new CSRF token (the session was rotated), if rotated. */
             csrf_token?: string | null;
             /** @description Single-use codes; store them somewhere safe. */
             recovery_codes: string[];
+        };
+        /** @description The recovery key (public half; the private half is never stored). */
+        RecoveryKeyView: {
+            /**
+             * @description Its ID (`rk-` + 16 hex), printed by `kubeify backup recovery-key
+             *     export` so the holder can match it.
+             */
+            key_id?: string | null;
+            /**
+             * @description The manifest verify key (`kubeify-sv1-…`) generated with it:
+             *     `kubeify backup recovery-key export` puts it into the exported key
+             *     text; for a key generated elsewhere, keep this line with the private
+             *     key (the key file may hold both lines). Null for a key set before
+             *     self-backups were signed (export a new one).
+             */
+            manifest_verify_key?: string | null;
+            /** @description The public half (`kubeify-rk1-…`). */
+            public_key?: string | null;
+            /** @description A recovery key is set (self-backups refuse to run without one). */
+            set: boolean;
+            /**
+             * Format: date-time
+             * @description When it was set.
+             */
+            set_at?: string | null;
         };
         /** @description Finish registering a passkey. */
         RegisterPasskeyRequest: {
@@ -8929,6 +13021,13 @@ export interface components {
         ReleaseSummaryView: {
             current?: components["schemas"]["CurrentReleaseView"] | null;
             latest?: components["schemas"]["LatestDeploymentView"] | null;
+        };
+        /** @description Remove a node. */
+        RemoveNodeRequest: {
+            /** @description Must equal the node's name. */
+            confirm: string;
+            /** @description Delete pods no controller recreates while draining. */
+            force?: boolean;
         };
         /** @description Rename a passkey. */
         RenameRequest: {
@@ -9209,6 +13308,11 @@ export interface components {
              */
             keep_images?: number;
             /**
+             * @description Kubernetes-mode settings (rollout strategy, autoscaling, scheduling,
+             *     storage class; ignored in Docker mode). Omitted when default.
+             */
+            kubernetes?: components["schemas"]["KubernetesSettings"];
+            /**
              * @description Extra container labels (`kubeify.*`, `com.docker.*` and `traefik.*`
              *     are reserved).
              */
@@ -9282,6 +13386,134 @@ export interface components {
          * @enum {string}
          */
         RestartPolicy: "no" | "always" | "unless_stopped" | "on_failure";
+        /** @description Restores. */
+        RestoreList: {
+            /** @description Newest first. */
+            items: components["schemas"]["RestoreView"][];
+        };
+        /**
+         * @description Where to restore.
+         * @enum {string}
+         */
+        RestoreMode: "same" | "new" | "other";
+        /** @description Restores a backup. */
+        RestoreRequest: {
+            /** @description `same`/`other`: the target resource's name (slug), typed by the user. */
+            confirm?: string | null;
+            /**
+             * Format: uuid
+             * @description Read from this destination (default: the best copy the target's
+             *     server can read).
+             */
+            destination_id?: string | null;
+            /** @description `same`, `new` or `other`. */
+            mode: components["schemas"]["RestoreMode"];
+            new?: components["schemas"]["NewTarget"] | null;
+            /** @description Back the target up first (default true; `same`/`other` only). */
+            safety_backup?: boolean | null;
+            /**
+             * Format: uuid
+             * @description `other`: the target resource.
+             */
+            target_resource_id?: string | null;
+            /** @description Volume backups into another resource: its mount name. */
+            target_volume?: string | null;
+        };
+        /** @description A step of a restore. */
+        RestoreStepView: {
+            /** @description `prepare`, `safety_backup`, `restore`. */
+            key: string;
+            /** @description `pending`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`. */
+            state: string;
+            /** @description Title. */
+            title: string;
+        };
+        /** @description A restore. */
+        RestoreView: {
+            /**
+             * Format: uuid
+             * @description The agent command that verifies and writes the data (its log).
+             */
+            agent_command_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The backup.
+             */
+            backup_id: string;
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description Destination read from.
+             */
+            destination_id?: string | null;
+            /** @description Why it failed. */
+            error?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description The durable job (progress: `GET /jobs/{id}`).
+             */
+            job_id?: string | null;
+            /** @description `same`, `new`, `other`. */
+            mode: components["schemas"]["RestoreMode"];
+            /**
+             * Format: uuid
+             * @description Backup of the target taken first.
+             */
+            safety_backup_id?: string | null;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /** @description `queued`, `running`, `succeeded`, `failed`, `cancelled`. */
+            status: string;
+            /** @description Where it is: `prepare`, `safety_backup`, `restore`. */
+            steps: components["schemas"]["RestoreStepView"][];
+            /**
+             * Format: uuid
+             * @description Target resource.
+             */
+            target_resource_id?: string | null;
+            /** @description Target name. */
+            target_resource_name: string;
+        };
+        /** @description Retention rules. */
+        Retention: {
+            /**
+             * Format: int32
+             * @description Keep the newest backup per day for N days.
+             */
+            keep_daily: number;
+            /**
+             * Format: int32
+             * @description Keep the newest N.
+             */
+            keep_last: number;
+            /**
+             * Format: int32
+             * @description Keep the newest backup per month for N months.
+             */
+            keep_monthly: number;
+            /**
+             * Format: int32
+             * @description Keep the newest backup per ISO week for N weeks.
+             */
+            keep_weekly: number;
+        };
         /** @description Which file to reveal. */
         RevealFileRequest: {
             /** @description Path of a secret file mount. */
@@ -9408,6 +13640,38 @@ export interface components {
             /** @description Why (required with `emergency` or `override_freeze`). */
             reason?: string | null;
         };
+        /** @description Rollback to the previous release. */
+        RollbackView: {
+            /** @description A rollback can start now. */
+            available: boolean;
+            /** @description Why not. */
+            reason?: string | null;
+            /** @description The release it returns to. */
+            target_version?: string | null;
+        };
+        /** @description How a new release replaces the running one. */
+        RolloutStrategy: {
+            /**
+             * Format: int32
+             * @description Extra pods allowed above the desired count during the rollout,
+             *     in percent of it (0–100, default 25).
+             */
+            max_surge_percent?: number;
+            /**
+             * Format: int32
+             * @description Pods allowed to be unavailable during the rollout, in percent
+             *     (0–100, default 0: capacity never drops).
+             */
+            max_unavailable_percent?: number;
+            /** @enum {string} */
+            type: "rolling";
+        } | {
+            /** @enum {string} */
+            type: "blue_green";
+        } | (components["schemas"]["Canary"] & {
+            /** @enum {string} */
+            type: "canary";
+        });
         /** @description New credentials for an app (each optional). */
         RotateCredentialsRequest: {
             /** @description A new private key (PEM), after generating one on GitHub. */
@@ -9457,7 +13721,12 @@ export interface components {
             confirm?: string | null;
             /**
              * @description Panel domain ("" to remove; removing it re-enables the bootstrap
-             *     port).
+             *     port). While the bootstrap port is closed a new name replaces the
+             *     current one only once it passes the panel check (DNS, a valid
+             *     certificate on every control-plane Traefik, HTTPS answering);
+             *     until then it is kept as `panel_domain_pending` (served and
+             *     certified next to the current name) and the request fails with
+             *     `412`. Sending the current name cancels a pending change.
              */
             panel_domain?: string | null;
             /** @description Wildcard base ("" to remove). */
@@ -9477,6 +13746,13 @@ export interface components {
              *     bootstrap port.
              */
             panel_domain?: string | null;
+            /**
+             * @description A new panel domain being prepared while the bootstrap port is
+             *     closed: served next to the current one (its certificate is ordered)
+             *     until it passes the readiness check; save it again to switch. Null:
+             *     none.
+             */
+            panel_domain_pending?: string | null;
             /**
              * @description Wildcard base for generated names (`apps.example.com` → names like
              *     `web-production-shop.apps.example.com`; needs a `*.apps.example.com`
@@ -9537,6 +13813,23 @@ export interface components {
              */
             replicas: number;
         };
+        /** @description Where pods may run. */
+        Scheduling: {
+            /** @description Node labels every pod's node must carry. */
+            node_selector?: {
+                [key: string]: string;
+            };
+            /** @description Node labels preferred (soft affinity). */
+            preferred_node_labels?: {
+                [key: string]: string;
+            };
+            /** @description Spreading replicas over nodes (anti-affinity). */
+            spread?: components["schemas"]["Spread"];
+            /** @description Tolerated taints. */
+            tolerations?: components["schemas"]["Toleration"][];
+            /** @description Also spread evenly over zones (`topology.kubernetes.io/zone`). */
+            zone_spread?: boolean;
+        };
         /**
          * @description Scope level.
          * @enum {string}
@@ -9577,6 +13870,180 @@ export interface components {
          * @enum {string}
          */
         SecretVisibilityDto: "masked" | "revealed";
+        /** @description Self-backup runs, newest first. */
+        SelfBackupList: {
+            /** @description Runs. */
+            items: components["schemas"]["SelfBackupView"][];
+        };
+        /** @description A reason a self-backup cannot run now. */
+        SelfBackupProblem: {
+            /**
+             * @description Stable code: `no_recovery_key`, `invalid_recovery_key`,
+             *     `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`.
+             */
+            code: string;
+            /** @description What to do about it. */
+            message: string;
+        };
+        /** @description Retention: a backup is kept when any rule keeps it. */
+        SelfBackupRetention: {
+            /**
+             * Format: int32
+             * @description Also keep the newest of each of the last N days with a backup (0–1000).
+             */
+            keep_daily: number;
+            /**
+             * Format: int32
+             * @description Keep the newest N (1–1000; the newest is never removed).
+             */
+            keep_last: number;
+            /**
+             * Format: int32
+             * @description … of each of the last N months (0–1000).
+             */
+            keep_monthly: number;
+            /**
+             * Format: int32
+             * @description … of each of the last N ISO weeks (0–1000).
+             */
+            keep_weekly: number;
+        };
+        /** @description Self-backup settings and status. */
+        SelfBackupSettingsView: {
+            /** @description Instance-scoped backup destinations every self-backup is written to. */
+            destination_ids: string[];
+            /** @description Scheduled backups on/off (run-now works either way). */
+            enabled: boolean;
+            /**
+             * Format: date-time
+             * @description When the installer last recorded the host's install settings (null:
+             *     never; a restore then needs the install flags again).
+             */
+            install_settings_recorded_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Installation ID (written into every backup's manifest).
+             */
+            installation_id: string;
+            /**
+             * Format: date-time
+             * @description Last failed, partial or missed run.
+             */
+            last_failure_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Last successful backup (the "last success" indicator).
+             */
+            last_success_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Next scheduled run (null while disabled).
+             */
+            next_run_at?: string | null;
+            /**
+             * @description What still blocks a backup (empty = ready), each with a stable
+             *     code: `no_recovery_key`, `invalid_recovery_key`, `no_signing_key`,
+             *     `no_destination`, `no_master_key`, `agent_offline`.
+             */
+            problems: components["schemas"]["SelfBackupProblem"][];
+            /** @description Recovery key. */
+            recovery_key: components["schemas"]["RecoveryKeyView"];
+            /** @description Retention. */
+            retention: components["schemas"]["SelfBackupRetention"];
+            /**
+             * Format: uuid
+             * @description The backup running now, if any.
+             */
+            running?: string | null;
+            /** @description 5-field cron expression. */
+            schedule: string;
+            /** @description IANA time zone of the schedule. */
+            timezone: string;
+            /**
+             * Format: date-time
+             * @description Last change.
+             */
+            updated_at: string;
+        };
+        /** @description A self-backup run (or a missed slot). */
+        SelfBackupView: {
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Outcome per destination. */
+            destinations: components["schemas"]["DestinationOutcome"][];
+            /** @description Why it failed (or, for `missed`, why it did not run). */
+            error: string;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Backup ID (also its directory `self/<id>/` on every destination and
+             *     what `kubeify restore --backup` takes).
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Queue job (progress: `GET /jobs/{id}` stream).
+             */
+            job_id?: string | null;
+            /** @description Kubeify version that took it. */
+            kubeify_version: string;
+            /**
+             * Format: int32
+             * @description `missed`: how many slots were skipped.
+             */
+            missed_count: number;
+            /**
+             * Format: int64
+             * @description Bytes before compression and encryption.
+             */
+            plaintext_size: number;
+            /**
+             * Format: date-time
+             * @description Removed from its destinations (retention or delete).
+             */
+            pruned_at?: string | null;
+            /** @description Recovery key it is sealed to. */
+            recovery_key_id: string;
+            /**
+             * Format: date-time
+             * @description A `kubeify restore` rebuilt the control plane from it.
+             */
+            restored_at?: string | null;
+            /**
+             * Format: date-time
+             * @description The scheduled slot.
+             */
+            scheduled_for?: string | null;
+            /**
+             * Format: int64
+             * @description Schema version (newest migration) of the dump.
+             */
+            schema_version: number;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `queued`, `running`, `succeeded`, `partial` (some destinations
+             *     failed), `failed`, `cancelled`, `missed`.
+             */
+            status: string;
+            /**
+             * Format: int64
+             * @description Bytes stored (one copy).
+             */
+            stored_size: number;
+            /** @description `schedule`, `manual` (API) or `cli`. */
+            trigger: string;
+        };
         /** @description A managed server. */
         Server: {
             /** @description Agent version. */
@@ -9704,6 +14171,27 @@ export interface components {
              * @description Sampled at.
              */
             sampled_at: string;
+        };
+        /** @description Disk usage of a server. */
+        ServerDisk: {
+            /**
+             * Format: int64
+             * @description Root filesystem free.
+             */
+            disk_available_bytes: number;
+            /**
+             * Format: int32
+             * @description `disk.low` threshold (percent free).
+             */
+            disk_low_percent: number;
+            /**
+             * Format: int64
+             * @description Root filesystem size.
+             */
+            disk_total_bytes: number;
+            docker?: components["schemas"]["DockerDiskUsage"] | null;
+            /** @description Below the threshold. */
+            low: boolean;
         };
         /** @description A server lifecycle event. */
         ServerEventView: {
@@ -9909,6 +14397,46 @@ export interface components {
          * @enum {string}
          */
         ServerState: "pending" | "online" | "offline" | "removed";
+        /** @description The Updates section of a server. */
+        ServerUpdates: {
+            active_run?: components["schemas"]["HostUpdateRun"] | null;
+            /**
+             * Format: uuid
+             * @description The cluster this server is a node of (its windows apply when the
+             *     server has none).
+             */
+            cluster_id?: string | null;
+            /** @description The items: current vs latest, security counts, changelog links. */
+            items: components["schemas"]["UpdateItem"][];
+            /** @description Newest installed kernel. */
+            newest_kernel: string;
+            /** @description `apt`, `dnf` or empty. */
+            package_manager: string;
+            /** @description Why. */
+            reboot_reasons: string[];
+            /** @description A reboot is pending (new kernel or libraries). */
+            reboot_required: boolean;
+            /** @description Running kernel. */
+            running_kernel: string;
+            /** @description Why the last detection failed (the list is then the previous one). */
+            scan_error?: string | null;
+            /**
+             * Format: date-time
+             * @description Last detection (none yet: `null`).
+             */
+            scanned_at?: string | null;
+            /**
+             * Format: uuid
+             * @description Server.
+             */
+            server_id: string;
+            /** @description Detection problems. */
+            warnings: string[];
+            /** @description Where they come from: `server`, `cluster` or `none`. */
+            window_source: string;
+            /** @description The maintenance windows that apply. */
+            windows: components["schemas"]["MaintenanceWindow"][];
+        };
         /** @description A signed-in session. */
         SessionInfo: {
             /** @description How the user signed in (`password`, `totp`, `passkey`, `oauth:<slug>`, ...). */
@@ -9981,6 +14509,22 @@ export interface components {
              */
             two_factor_setup_required: boolean;
             user?: components["schemas"]["SessionUser"] | null;
+        };
+        /** @description Change an environment's runtime target. */
+        SetEnvironmentRuntime: {
+            /**
+             * Format: uuid
+             * @description A cluster, or `null` for Docker mode.
+             */
+            cluster_id?: string | null;
+        };
+        /** @description Set the recovery key's public half. */
+        SetRecoveryKeyRequest: {
+            /**
+             * @description `kubeify-rk1-…` (from `kubeify backup recovery-key export`, which
+             *     sets it itself; this endpoint is for keys generated elsewhere).
+             */
+            public_key: string;
         };
         /** @description Create the first admin. */
         SetupRequest: {
@@ -10126,6 +14670,16 @@ export interface components {
             /** @enum {string} */
             type: "git";
         });
+        /**
+         * @description What a policy backs up.
+         * @enum {string}
+         */
+        SourceKind: "database" | "volume";
+        /**
+         * @description How replicas spread over nodes.
+         * @enum {string}
+         */
+        Spread: "preferred" | "required" | "none";
         /** @description One pipeline stage. */
         StageView: {
             /** @description Finished. */
@@ -10153,6 +14707,16 @@ export interface components {
             /** @description GitHub Enterprise Server URL (default github.com). */
             web_url?: string | null;
         };
+        /** @description Start an update. */
+        StartUpdate: {
+            /**
+             * @description Start although the self-backup policy is not met; the reason is
+             *     audited.
+             */
+            backup_override_reason?: string | null;
+            /** @description Target version (a stored release). */
+            version: string;
+        };
         /** @description Status reply. */
         StatusReply: {
             /** @description What happened. */
@@ -10167,6 +14731,11 @@ export interface components {
             /** @description ACL tags nodes advertise. */
             tags: string[];
         };
+        /**
+         * @description Taint effect.
+         * @enum {string}
+         */
+        TaintEffect: "no_schedule" | "prefer_no_schedule" | "no_execute";
         /**
          * @description Control messages from the browser (text frames). Keystrokes go as
          *     binary frames. OpenAPI: `TerminalClientMessage`.
@@ -10315,6 +14884,25 @@ export interface components {
             /** @description Always `sent` (failures are problem responses). */
             status: string;
         };
+        /** @description Result of a connection test. */
+        TestOutcome: {
+            /**
+             * Format: int64
+             * @description Round trip in milliseconds.
+             */
+            latency_ms: number;
+            /** @description Plain-language outcome. */
+            message: string;
+            /**
+             * @description SFTP: the host key the server presented (pin it to use the
+             *     destination).
+             */
+            observed_host_key?: string | null;
+            /** @description SFTP: its SHA-256 fingerprint. */
+            observed_host_key_fingerprint?: string | null;
+            /** @description Write, read back and delete succeeded. */
+            ok: boolean;
+        };
         /**
          * @description Clock synchronisation.
          * @enum {string}
@@ -10328,6 +14916,26 @@ export interface components {
              */
             token: string;
         };
+        /** @description A toleration of node taints. */
+        Toleration: {
+            effect?: components["schemas"]["TaintEffect"] | null;
+            /** @description Taint key (empty with `exists`: every taint). */
+            key?: string;
+            /** @description Operator. */
+            operator?: components["schemas"]["TolerationOperator"];
+            /**
+             * Format: int32
+             * @description With `no_execute`: seconds the pod stays after the taint appears.
+             */
+            toleration_seconds?: number | null;
+            /** @description Value (with `equal`). */
+            value?: string;
+        };
+        /**
+         * @description Toleration operator.
+         * @enum {string}
+         */
+        TolerationOperator: "equal" | "exists";
         /** @description A TOTP code. */
         TotpConfirmRequest: {
             /** @description The 6-digit code. */
@@ -10403,6 +15011,24 @@ export interface components {
             /** @description New name. */
             name?: string | null;
         };
+        /** @description Change a cluster's settings (omitted fields unchanged). */
+        UpdateClusterRequest: {
+            /** @description StorageClass for volumes that name none (`""` clears it). */
+            default_storage_class?: string | null;
+            /**
+             * @description Install Longhorn (k3s; turning it off is not supported — removing
+             *     Longhorn deletes its volumes).
+             */
+            longhorn?: boolean | null;
+            /** @description MetalLB address ranges (MetalLB clusters). */
+            metallb_addresses?: string[] | null;
+        };
+        /** @description Changes a destination. */
+        UpdateDestinationRequest: {
+            config?: components["schemas"]["DestinationInput"] | null;
+            /** @description New name. */
+            name?: string | null;
+        };
         /** @description Change a DNS provider. Omitted `credentials` keep the stored ones. */
         UpdateDnsProvider: {
             /** @description Settings (replaces). */
@@ -10458,6 +15084,47 @@ export interface components {
              */
             soft_delete_retention_days?: number | null;
         };
+        /** @description One row of the Updates list. */
+        UpdateItem: {
+            /** @description How it is updated. */
+            action: components["schemas"]["UpdateItemAction"];
+            /**
+             * @description Applying it stops or restarts workloads (Docker, containerd, k3s) or
+             *     needs a reboot (kernel).
+             */
+            affects_workloads: boolean;
+            /** @description Release notes or advisories. */
+            changelog_url?: string | null;
+            /**
+             * @description `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`,
+             *     `wireguard`, `tailscale`, `agent`.
+             */
+            component: string;
+            /** @description Installed version (OS packages: none; see `packages`). */
+            current?: string | null;
+            /** @description Display name. */
+            label: string;
+            /** @description Newest version offered. */
+            latest?: string | null;
+            /** @description Plain-language detail (e.g. why it cannot be updated here). */
+            note?: string | null;
+            /** @description The packages it updates (package items). */
+            packages: components["schemas"]["UpdatePackage"][];
+            /**
+             * Format: int32
+             * @description Security updates in it.
+             */
+            security_updates: number;
+            /** @description For k3s: the version an upgrade goes to now (one minor at a time). */
+            target?: string | null;
+            /** @description An update can be applied. */
+            update_available: boolean;
+        };
+        /**
+         * @description How an item is updated.
+         * @enum {string}
+         */
+        UpdateItemAction: "update" | "self_update" | "none";
         /** @description Changes to the mesh settings. Omitted fields stay as they are. */
         UpdateMeshSettingsRequest: {
             /** @description New overlay CIDR (WireGuard; only while no node has an address). */
@@ -10482,12 +15149,96 @@ export interface components {
             /** @description ACL tags (`tag:name`). */
             tailscale_tags?: string[] | null;
         };
+        /** @description Change a node. */
+        UpdateNodeRequest: {
+            /** @description Run ServiceLB's pods here (ServiceLB clusters). */
+            ingress: boolean;
+        };
+        /**
+         * @description Changes to a channel (omitted fields stay). Turning a channel back on
+         *     clears its failure count.
+         */
+        UpdateNotificationChannel: {
+            /** @description On/off. */
+            enabled?: boolean | null;
+            /** @description Name. */
+            name?: string | null;
+            /**
+             * Format: int32
+             * @description Most messages per minute (1–600).
+             */
+            rate_limit_per_minute?: number | null;
+            /** @description Generic webhooks: generate a new signing secret (returned once). */
+            rotate_signing_secret?: boolean;
+            settings?: components["schemas"]["NotificationChannelSettings"] | null;
+        };
         /** @description Update an organization (omitted fields are unchanged). */
         UpdateOrgRequest: {
             /** @description New display name. */
             name?: string | null;
             /** @description New slug. */
             slug?: string | null;
+        };
+        /** @description A package in an item. */
+        UpdatePackage: {
+            /** @description Advisory IDs (dnf). */
+            advisories: string[];
+            /** @description Installed version. */
+            current: string;
+            /** @description Candidate version. */
+            latest: string;
+            /** @description Name. */
+            name: string;
+            /** @description From a security repository or named by a security advisory. */
+            security: boolean;
+            /** @description Package tracker or advisory page. */
+            url?: string | null;
+        };
+        /** @description A package with the versions confirmed. */
+        UpdatePackageTarget: {
+            /** @description Installed version when planned. */
+            from: string;
+            /** @description Name. */
+            name: string;
+            /** @description Version to install. */
+            to: string;
+        };
+        /** @description What an update to a release does. */
+        UpdatePlan: {
+            /** @description Agents. */
+            agents: components["schemas"]["PlanAgents"];
+            /** @description Self-backup pre-flight. */
+            backup: components["schemas"]["PlanBackup"];
+            /** @description Why the update cannot run (empty: it can). */
+            blockers: string[];
+            /** @description The release's channel. */
+            channel: string;
+            /**
+             * @description Contract migrations (run after every instance is updated; a
+             *     rollback is impossible after them).
+             */
+            contract_migrations: components["schemas"]["PlanMigration"][];
+            /** @description Control-plane hosts in order. */
+            control_plane: components["schemas"]["PlanHost"][];
+            /** @description Expand migrations (run while the current release serves). */
+            expand_migrations: components["schemas"]["PlanMigration"][];
+            /** @description Version now. */
+            from_version: string;
+            /** @description Source commit. */
+            git_commit: string;
+            /** @description Images of the release by digest. */
+            images: components["schemas"]["PlanImage"][];
+            /** @description Release notes. */
+            release_notes_url: string;
+            /**
+             * Format: date-time
+             * @description Release time.
+             */
+            released_at: string;
+            /** @description Target. */
+            to_version: string;
+            /** @description Things to know. */
+            warnings: string[];
         };
         /** @description Update a project (omitted fields unchanged). */
         UpdateProjectRequest: {
@@ -10534,6 +15285,80 @@ export interface components {
             slug?: string | null;
             spec?: components["schemas"]["ResourceSpec"] | null;
         };
+        /** @description A run in lists. */
+        UpdateRunSummary: {
+            /** @description Started although the self-backup was too old: the reason given. */
+            backup_override_reason?: string | null;
+            /**
+             * @description Cancel is no longer possible (a control-plane host is being
+             *     replaced).
+             */
+            cancellable: boolean;
+            /**
+             * Format: date-time
+             * @description Contract migrations ran (rollback impossible after).
+             */
+            contract_applied_at?: string | null;
+            /** @description Control-plane hosts declared permanently gone for the contract step. */
+            contract_ignored_hosts: components["schemas"]["IgnoredHostView"][];
+            /**
+             * Format: date-time
+             * @description Created.
+             */
+            created_at: string;
+            /** @description Step running now. */
+            current_step?: string | null;
+            /** @description Why it failed. */
+            error?: string | null;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /** @description Version before. */
+            from_version: string;
+            /**
+             * Format: uuid
+             * @description ID.
+             */
+            id: string;
+            /** @description `update`, `rollback` or `agents`. */
+            kind: string;
+            /**
+             * Format: uuid
+             * @description Who started it.
+             */
+            requested_by?: string | null;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /** @description `queued`, `running`, `succeeded`, `failed`, `rolled_back`, `cancelled`. */
+            state: string;
+            /** @description Version after. */
+            to_version: string;
+            /** @description `manual`, `auto` or `cli`. */
+            trigger: string;
+        };
+        /** @description A run with its steps. */
+        UpdateRunView: components["schemas"]["UpdateRunSummary"] & {
+            plan?: components["schemas"]["UpdatePlan"] | null;
+            /** @description Steps in order. */
+            steps: components["schemas"]["UpdateStepView"][];
+        };
+        /** @description Change self-backup settings (omitted fields unchanged). */
+        UpdateSelfBackupSettings: {
+            /** @description Instance-scoped destination IDs (replaces the list; at most 8). */
+            destination_ids?: string[] | null;
+            /** @description Scheduled backups on/off. */
+            enabled?: boolean | null;
+            retention?: components["schemas"]["SelfBackupRetention"] | null;
+            /** @description 5-field cron expression (e.g. `0 3 * * *`). */
+            schedule?: string | null;
+            /** @description IANA time zone (e.g. `UTC`, `Europe/Berlin`). */
+            timezone?: string | null;
+        };
         /** @description Change a server's name or labels (omitted fields unchanged). */
         UpdateServerRequest: {
             /** @description Replaces all labels. */
@@ -10542,6 +15367,74 @@ export interface components {
             } | null;
             /** @description New name (1–63 letters, digits, `.`, `-`, `_`; unique in the pool). */
             name?: string | null;
+        };
+        /** @description Update settings. */
+        UpdateSettingsView: {
+            /**
+             * Format: int32
+             * @description Seconds between agent batches (0–3600).
+             */
+            agent_batch_pause_seconds: number;
+            /**
+             * Format: int32
+             * @description Agents per batch after the canary (1–100).
+             */
+            agent_batch_size: number;
+            /**
+             * Format: int32
+             * @description Stop the agent rollout after more failures than this (0–1000).
+             */
+            agent_failure_threshold: number;
+            /** @description Install offered releases automatically inside the window. */
+            auto_update: boolean;
+            /**
+             * Format: int32
+             * @description How recent (hours, 1–720).
+             */
+            backup_max_age_hours: number;
+            /** @description `stable` or `beta` (beta also gets stable releases). */
+            channel: string;
+            /**
+             * @description Refuse to start without a recent self-backup (an administrator may
+             *     override it with a reason; automatic updates take one first).
+             */
+            require_backup: boolean;
+            /**
+             * Format: date-time
+             * @description Last change.
+             */
+            updated_at: string;
+            /** @description The window. */
+            window: components["schemas"]["UpdateWindow"];
+        };
+        /** @description A step of a run. */
+        UpdateStepView: {
+            /** @description One-line status. */
+            detail: string;
+            /**
+             * Format: date-time
+             * @description Finished.
+             */
+            finished_at?: string | null;
+            /**
+             * @description Stable key (`preflight`, `control_plane:<server>`, `contract`,
+             *     `agents`, `rollback:<server>`).
+             */
+            key: string;
+            /** @description Output (the newest 64 KiB). */
+            log: string;
+            /**
+             * Format: date-time
+             * @description Started.
+             */
+            started_at?: string | null;
+            /**
+             * @description `pending`, `running`, `succeeded`, `failed`, `skipped`,
+             *     `rolled_back`, `cancelled`.
+             */
+            state: string;
+            /** @description Title. */
+            title: string;
         };
         /** @description Change a variable (omitted fields unchanged). */
         UpdateVariableRequest: {
@@ -10556,6 +15449,80 @@ export interface components {
             /** @description New value (required when turning a secret into a non-secret). */
             value?: string | null;
         };
+        /** @description The weekly automatic-update window. */
+        UpdateWindow: {
+            /**
+             * Format: int32
+             * @description Length in minutes (15–1440).
+             */
+            minutes: number;
+            /** @description Local start time `HH:MM`. */
+            start: string;
+            /** @description IANA time zone. */
+            timezone: string;
+            /** @description ISO weekdays (1 = Monday … 7 = Sunday); empty = every day. */
+            weekdays: number[];
+        };
+        /** @description Settings → Updates. */
+        UpdatesOverview: {
+            active_run?: components["schemas"]["UpdateRunSummary"] | null;
+            available?: components["schemas"]["AvailableRelease"] | null;
+            /** @description `release` (verifies with the embedded release key) or `development`. */
+            build_kind: string;
+            /** @description The version of the instance answering. */
+            current_version: string;
+            /** @description Release discovery is enabled (`updates.enabled`). */
+            discovery_enabled: boolean;
+            /** @description Commit it was built from. */
+            git_commit: string;
+            /** @description Recent runs, newest first. */
+            history: components["schemas"]["UpdateRunSummary"][];
+            /**
+             * @description Live control-plane instances (several versions during a rolling
+             *     update).
+             */
+            instances: components["schemas"]["InstanceView"][];
+            /** @description Why the last check failed. */
+            last_check_error?: string | null;
+            /**
+             * Format: date-time
+             * @description Last check of the channel.
+             */
+            last_checked_at?: string | null;
+            /** @description Rollback to the previous release. */
+            rollback: components["schemas"]["RollbackView"];
+            /** @description Settings. */
+            settings: components["schemas"]["UpdateSettingsView"];
+            /** @description Where releases come from. */
+            source_url: string;
+            /** @description The automatic-update window is open now. */
+            window_open: boolean;
+        };
+        /** @description An upgrade plan. */
+        UpgradePlan: {
+            /** @description Nodes in order (control plane first, one at a time). */
+            steps: components["schemas"]["UpgradeStep"][];
+            /** @description Target. */
+            version: string;
+        };
+        /** @description Upgrade query / request. */
+        UpgradeRequest: {
+            /** @description Upgrade although a node is not Ready. */
+            allow_not_ready?: boolean;
+            /** @description Target k3s version (from `GET /k3s-versions`). */
+            version: string;
+        };
+        /** @description One node to upgrade. */
+        UpgradeStep: {
+            /** @description Version before the step (`v1.35.10+k3s1`), if known. */
+            from?: string | null;
+            /** @description Node name. */
+            node: string;
+            /** @description Role. */
+            role: components["schemas"]["NodeRole"];
+            /** @description Version after the step. */
+            to: string;
+        };
         /** @description Upload a certificate. */
         UploadCertificate: {
             /** @description PEM chain (leaf and intermediates; any order). */
@@ -10569,6 +15536,13 @@ export interface components {
             key_pem: string;
             /** @description Display name. */
             name: string;
+        };
+        /** @description An uploaded release manifest (air-gapped installs). */
+        UploadRelease: {
+            /** @description The exact contents of `manifest.json`. */
+            manifest: string;
+            /** @description The exact contents of `manifest.json.minisig`. */
+            signature: string;
         };
         /** @description Usage in every dimension. */
         Usage: {
@@ -10777,6 +15751,11 @@ export interface components {
              */
             version: string;
         };
+        /**
+         * @description Access mode of the resource's PersistentVolumeClaims.
+         * @enum {string}
+         */
+        VolumeAccessMode: "read_write_once" | "read_write_many";
         /** @description Volumes of a resource. */
         VolumeList: {
             /** @description Volumes the file browser can open. */
@@ -10848,12 +15827,18 @@ export type SchemaAcmePreset = components['schemas']['AcmePreset'];
 export type SchemaAcmeSettingsView = components['schemas']['AcmeSettingsView'];
 export type SchemaActivityActor = components['schemas']['ActivityActor'];
 export type SchemaActivityItem = components['schemas']['ActivityItem'];
+export type SchemaActivityKind = components['schemas']['ActivityKind'];
 export type SchemaActivityPage = components['schemas']['ActivityPage'];
 export type SchemaActivityTarget = components['schemas']['ActivityTarget'];
 export type SchemaAddMemberRequest = components['schemas']['AddMemberRequest'];
+export type SchemaAddNodesRequest = components['schemas']['AddNodesRequest'];
+export type SchemaAffectedResource = components['schemas']['AffectedResource'];
+export type SchemaAgentUpdateView = components['schemas']['AgentUpdateView'];
+export type SchemaAgentVersionView = components['schemas']['AgentVersionView'];
 export type SchemaAllowedSources = components['schemas']['AllowedSources'];
 export type SchemaApiTokenView = components['schemas']['ApiTokenView'];
 export type SchemaApprovalView = components['schemas']['ApprovalView'];
+export type SchemaArtifactView = components['schemas']['ArtifactView'];
 export type SchemaAttachGroupsRequest = components['schemas']['AttachGroupsRequest'];
 export type SchemaAttachedGroups = components['schemas']['AttachedGroups'];
 export type SchemaAuditActorView = components['schemas']['AuditActorView'];
@@ -10861,11 +15846,20 @@ export type SchemaAuditEvent = components['schemas']['AuditEvent'];
 export type SchemaAuditPage = components['schemas']['AuditPage'];
 export type SchemaAuditTargetView = components['schemas']['AuditTargetView'];
 export type SchemaAuthSettingsView = components['schemas']['AuthSettingsView'];
+export type SchemaAutoscaling = components['schemas']['Autoscaling'];
+export type SchemaAvailableRelease = components['schemas']['AvailableRelease'];
 export type SchemaBackupHook = components['schemas']['BackupHook'];
 export type SchemaBackupInfo = components['schemas']['BackupInfo'];
+export type SchemaBackupList = components['schemas']['BackupList'];
+export type SchemaBackupMethod = components['schemas']['BackupMethod'];
+export type SchemaBackupSettingsView = components['schemas']['BackupSettingsView'];
+export type SchemaBackupSummary = components['schemas']['BackupSummary'];
+export type SchemaBackupView = components['schemas']['BackupView'];
 export type SchemaBasicAuthUser = components['schemas']['BasicAuthUser'];
 export type SchemaBuildSettings = components['schemas']['BuildSettings'];
 export type SchemaBuiltinRoleInfo = components['schemas']['BuiltinRoleInfo'];
+export type SchemaCanary = components['schemas']['Canary'];
+export type SchemaCanaryStep = components['schemas']['CanaryStep'];
 export type SchemaCancelRequest = components['schemas']['CancelRequest'];
 export type SchemaCancelResponse = components['schemas']['CancelResponse'];
 export type SchemaCancelResult = components['schemas']['CancelResult'];
@@ -10880,6 +15874,12 @@ export type SchemaChangePasswordRequest = components['schemas']['ChangePasswordR
 export type SchemaChangeRoleRequest = components['schemas']['ChangeRoleRequest'];
 export type SchemaCheckStatus = components['schemas']['CheckStatus'];
 export type SchemaClaimMapping = components['schemas']['ClaimMapping'];
+export type SchemaCluster = components['schemas']['Cluster'];
+export type SchemaClusterDetail = components['schemas']['ClusterDetail'];
+export type SchemaClusterEvent = components['schemas']['ClusterEvent'];
+export type SchemaClusterKind = components['schemas']['ClusterKind'];
+export type SchemaClusterNode = components['schemas']['ClusterNode'];
+export type SchemaClusterOperation = components['schemas']['ClusterOperation'];
 export type SchemaCommitStatusList = components['schemas']['CommitStatusList'];
 export type SchemaCommitStatusView = components['schemas']['CommitStatusView'];
 export type SchemaCompleteManifestRequest = components['schemas']['CompleteManifestRequest'];
@@ -10896,14 +15896,18 @@ export type SchemaContainerActionRequest = components['schemas']['ContainerActio
 export type SchemaContainerActionResult = components['schemas']['ContainerActionResult'];
 export type SchemaContainerList = components['schemas']['ContainerList'];
 export type SchemaContainerView = components['schemas']['ContainerView'];
+export type SchemaCopyView = components['schemas']['CopyView'];
 export type SchemaCreateAcmeCertificate = components['schemas']['CreateAcmeCertificate'];
+export type SchemaCreateBackupRequest = components['schemas']['CreateBackupRequest'];
 export type SchemaCreateDatabaseRequest = components['schemas']['CreateDatabaseRequest'];
+export type SchemaCreateDestinationRequest = components['schemas']['CreateDestinationRequest'];
 export type SchemaCreateDnsProvider = components['schemas']['CreateDnsProvider'];
 export type SchemaCreateEnvironmentRequest = components['schemas']['CreateEnvironmentRequest'];
 export type SchemaCreateFreezeWindow = components['schemas']['CreateFreezeWindow'];
 export type SchemaCreateGroupRequest = components['schemas']['CreateGroupRequest'];
 export type SchemaCreateInviteRequest = components['schemas']['CreateInviteRequest'];
 export type SchemaCreateJoinTokenRequest = components['schemas']['CreateJoinTokenRequest'];
+export type SchemaCreateNotificationChannel = components['schemas']['CreateNotificationChannel'];
 export type SchemaCreateOrgRequest = components['schemas']['CreateOrgRequest'];
 export type SchemaCreateProjectRequest = components['schemas']['CreateProjectRequest'];
 export type SchemaCreateProviderRequest = components['schemas']['CreateProviderRequest'];
@@ -10921,16 +15925,20 @@ export type SchemaCronRunList = components['schemas']['CronRunList'];
 export type SchemaCronRunLogs = components['schemas']['CronRunLogs'];
 export type SchemaCronRunView = components['schemas']['CronRunView'];
 export type SchemaCurrentReleaseView = components['schemas']['CurrentReleaseView'];
+export type SchemaCustomMetric = components['schemas']['CustomMetric'];
 export type SchemaDatabaseList = components['schemas']['DatabaseList'];
 export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
+export type SchemaDeleteClusterRequest = components['schemas']['DeleteClusterRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
+export type SchemaDeleteSelfBackupRequest = components['schemas']['DeleteSelfBackupRequest'];
 export type SchemaDelivery = components['schemas']['Delivery'];
 export type SchemaDemoJobRequest = components['schemas']['DemoJobRequest'];
 export type SchemaDeployKeyView = components['schemas']['DeployKeyView'];
 export type SchemaDeployOrigin = components['schemas']['DeployOrigin'];
 export type SchemaDeployPreview = components['schemas']['DeployPreview'];
+export type SchemaDeployRefusal = components['schemas']['DeployRefusal'];
 export type SchemaDeployment = components['schemas']['Deployment'];
 export type SchemaDeploymentDetail = components['schemas']['DeploymentDetail'];
 export type SchemaDeploymentDiff = components['schemas']['DeploymentDiff'];
@@ -10941,17 +15949,31 @@ export type SchemaDeploymentRequestList = components['schemas']['DeploymentReque
 export type SchemaDeploymentRequestView = components['schemas']['DeploymentRequestView'];
 export type SchemaDeploymentState = components['schemas']['DeploymentState'];
 export type SchemaDeploymentStreamMessage = components['schemas']['DeploymentStreamMessage'];
+export type SchemaDestinationInput = components['schemas']['DestinationInput'];
+export type SchemaDestinationList = components['schemas']['DestinationList'];
+export type SchemaDestinationOutcome = components['schemas']['DestinationOutcome'];
+export type SchemaDestinationSchedule = components['schemas']['DestinationSchedule'];
+export type SchemaDestinationUsage = components['schemas']['DestinationUsage'];
+export type SchemaDestinationView = components['schemas']['DestinationView'];
 export type SchemaDnsCheck = components['schemas']['DnsCheck'];
 export type SchemaDnsCheckRequest = components['schemas']['DnsCheckRequest'];
 export type SchemaDnsProviderList = components['schemas']['DnsProviderList'];
 export type SchemaDnsProviderView = components['schemas']['DnsProviderView'];
+export type SchemaDockerDiskUsage = components['schemas']['DockerDiskUsage'];
 export type SchemaDockerFactsView = components['schemas']['DockerFactsView'];
+export type SchemaDockerPruneItem = components['schemas']['DockerPruneItem'];
+export type SchemaDockerPrunePlan = components['schemas']['DockerPrunePlan'];
+export type SchemaDockerPruneRequest = components['schemas']['DockerPruneRequest'];
+export type SchemaDockerPruneResult = components['schemas']['DockerPruneResult'];
 export type SchemaDockerState = components['schemas']['DockerState'];
 export type SchemaDockerfileSource = components['schemas']['DockerfileSource'];
 export type SchemaDomainConfig = components['schemas']['DomainConfig'];
 export type SchemaDomainList = components['schemas']['DomainList'];
 export type SchemaDomainRequest = components['schemas']['DomainRequest'];
 export type SchemaDomainView = components['schemas']['DomainView'];
+export type SchemaDrainNote = components['schemas']['DrainNote'];
+export type SchemaDrainPlan = components['schemas']['DrainPlan'];
+export type SchemaDrainRequest = components['schemas']['DrainRequest'];
 export type SchemaEmailRequest = components['schemas']['EmailRequest'];
 export type SchemaEngine = components['schemas']['Engine'];
 export type SchemaEnqueueResponse = components['schemas']['EnqueueResponse'];
@@ -10959,6 +15981,7 @@ export type SchemaEnvironment = components['schemas']['Environment'];
 export type SchemaEnvironmentBuildSettings = components['schemas']['EnvironmentBuildSettings'];
 export type SchemaEnvironmentList = components['schemas']['EnvironmentList'];
 export type SchemaEnvironmentRouting = components['schemas']['EnvironmentRouting'];
+export type SchemaEnvironmentRuntime = components['schemas']['EnvironmentRuntime'];
 export type SchemaErrorCode = components['schemas']['ErrorCode'];
 export type SchemaExportFormat = components['schemas']['ExportFormat'];
 export type SchemaExportResult = components['schemas']['ExportResult'];
@@ -11003,15 +16026,25 @@ export type SchemaHostCertStatus = components['schemas']['HostCertStatus'];
 export type SchemaHostFactsView = components['schemas']['HostFactsView'];
 export type SchemaHostKeyList = components['schemas']['HostKeyList'];
 export type SchemaHostKeyView = components['schemas']['HostKeyView'];
+export type SchemaHostMaintenancePolicy = components['schemas']['HostMaintenancePolicy'];
 export type SchemaHostMount = components['schemas']['HostMount'];
 export type SchemaHostShellTicket = components['schemas']['HostShellTicket'];
 export type SchemaHostStatusList = components['schemas']['HostStatusList'];
+export type SchemaHostUpdateItem = components['schemas']['HostUpdateItem'];
+export type SchemaHostUpdatePlan = components['schemas']['HostUpdatePlan'];
+export type SchemaHostUpdatePlanView = components['schemas']['HostUpdatePlanView'];
+export type SchemaHostUpdateRequest = components['schemas']['HostUpdateRequest'];
+export type SchemaHostUpdateRun = components['schemas']['HostUpdateRun'];
+export type SchemaHostUpdateStep = components['schemas']['HostUpdateStep'];
 export type SchemaHttpsTokenRequest = components['schemas']['HttpsTokenRequest'];
 export type SchemaIdentityView = components['schemas']['IdentityView'];
+export type SchemaIgnoreContractHostRequest = components['schemas']['IgnoreContractHostRequest'];
+export type SchemaIgnoredHostView = components['schemas']['IgnoredHostView'];
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
+export type SchemaInstanceView = components['schemas']['InstanceView'];
 export type SchemaInvite = components['schemas']['Invite'];
 export type SchemaInviteList = components['schemas']['InviteList'];
 export type SchemaInviteStatus = components['schemas']['InviteStatus'];
@@ -11020,11 +16053,37 @@ export type SchemaJobState = components['schemas']['JobState'];
 export type SchemaJobStreamMessage = components['schemas']['JobStreamMessage'];
 export type SchemaJoinToken = components['schemas']['JoinToken'];
 export type SchemaJoinTokenState = components['schemas']['JoinTokenState'];
+export type SchemaK3sVersions = components['schemas']['K3sVersions'];
 export type SchemaKind = components['schemas']['Kind'];
+export type SchemaKubeconfigRequest = components['schemas']['KubeconfigRequest'];
+export type SchemaKubernetesBackupView = components['schemas']['KubernetesBackupView'];
+export type SchemaKubernetesClaim = components['schemas']['KubernetesClaim'];
+export type SchemaKubernetesClaimEntry = components['schemas']['KubernetesClaimEntry'];
+export type SchemaKubernetesClaimList = components['schemas']['KubernetesClaimList'];
+export type SchemaKubernetesClaimListing = components['schemas']['KubernetesClaimListing'];
+export type SchemaKubernetesCronRun = components['schemas']['KubernetesCronRun'];
+export type SchemaKubernetesCronRunList = components['schemas']['KubernetesCronRunList'];
+export type SchemaKubernetesEventList = components['schemas']['KubernetesEventList'];
+export type SchemaKubernetesManifest = components['schemas']['KubernetesManifest'];
+export type SchemaKubernetesManifests = components['schemas']['KubernetesManifests'];
+export type SchemaKubernetesOverridePatch = components['schemas']['KubernetesOverridePatch'];
+export type SchemaKubernetesOverrides = components['schemas']['KubernetesOverrides'];
+export type SchemaKubernetesOverridesInput = components['schemas']['KubernetesOverridesInput'];
+export type SchemaKubernetesOverridesValidation = components['schemas']['KubernetesOverridesValidation'];
+export type SchemaKubernetesPatchType = components['schemas']['KubernetesPatchType'];
+export type SchemaKubernetesPod = components['schemas']['KubernetesPod'];
+export type SchemaKubernetesPodAction = components['schemas']['KubernetesPodAction'];
+export type SchemaKubernetesPodList = components['schemas']['KubernetesPodList'];
+export type SchemaKubernetesPodLogs = components['schemas']['KubernetesPodLogs'];
+export type SchemaKubernetesSettings = components['schemas']['KubernetesSettings'];
+export type SchemaKubernetesStatus = components['schemas']['KubernetesStatus'];
+export type SchemaKubernetesStorageClass = components['schemas']['KubernetesStorageClass'];
+export type SchemaKubernetesStorageClassList = components['schemas']['KubernetesStorageClassList'];
 export type SchemaLatestDeploymentView = components['schemas']['LatestDeploymentView'];
 export type SchemaLevel = components['schemas']['Level'];
 export type SchemaLimits = components['schemas']['Limits'];
 export type SchemaListeningPortView = components['schemas']['ListeningPortView'];
+export type SchemaLoadBalancer = components['schemas']['LoadBalancer'];
 export type SchemaLogSettings = components['schemas']['LogSettings'];
 export type SchemaLogStreamMessage = components['schemas']['LogStreamMessage'];
 export type SchemaLogUsage = components['schemas']['LogUsage'];
@@ -11032,6 +16091,8 @@ export type SchemaLoginRequest = components['schemas']['LoginRequest'];
 export type SchemaLooseningApproval = components['schemas']['LooseningApproval'];
 export type SchemaMailProviderKind = components['schemas']['MailProviderKind'];
 export type SchemaMailSettingsView = components['schemas']['MailSettingsView'];
+export type SchemaMaintenanceWindow = components['schemas']['MaintenanceWindow'];
+export type SchemaMaintenanceWindowRequest = components['schemas']['MaintenanceWindowRequest'];
 export type SchemaManagedRegistryRequest = components['schemas']['ManagedRegistryRequest'];
 export type SchemaManagedRegistryView = components['schemas']['ManagedRegistryView'];
 export type SchemaManifestFlow = components['schemas']['ManifestFlow'];
@@ -11046,8 +16107,31 @@ export type SchemaMfaMethod = components['schemas']['MfaMethod'];
 export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
 export type SchemaMfaRequest = components['schemas']['MfaRequest'];
 export type SchemaMyPermissions = components['schemas']['MyPermissions'];
+export type SchemaNewTarget = components['schemas']['NewTarget'];
+export type SchemaNodeCondition = components['schemas']['NodeCondition'];
+export type SchemaNodeHealth = components['schemas']['NodeHealth'];
+export type SchemaNodeRole = components['schemas']['NodeRole'];
+export type SchemaNodeSpec = components['schemas']['NodeSpec'];
+export type SchemaNodeStatus = components['schemas']['NodeStatus'];
+export type SchemaNotificationCatalog = components['schemas']['NotificationCatalog'];
+export type SchemaNotificationChannel = components['schemas']['NotificationChannel'];
+export type SchemaNotificationChannelKind = components['schemas']['NotificationChannelKind'];
+export type SchemaNotificationChannelList = components['schemas']['NotificationChannelList'];
+export type SchemaNotificationChannelSaved = components['schemas']['NotificationChannelSaved'];
+export type SchemaNotificationChannelSettings = components['schemas']['NotificationChannelSettings'];
+export type SchemaNotificationDelivery = components['schemas']['NotificationDelivery'];
+export type SchemaNotificationDeliveryList = components['schemas']['NotificationDeliveryList'];
+export type SchemaNotificationEventGroup = components['schemas']['NotificationEventGroup'];
+export type SchemaNotificationEventKind = components['schemas']['NotificationEventKind'];
+export type SchemaNotificationRule = components['schemas']['NotificationRule'];
+export type SchemaNotificationRuleInput = components['schemas']['NotificationRuleInput'];
+export type SchemaNotificationRules = components['schemas']['NotificationRules'];
+export type SchemaNotificationRulesInput = components['schemas']['NotificationRulesInput'];
+export type SchemaNotificationSeverity = components['schemas']['NotificationSeverity'];
+export type SchemaNotificationTestResult = components['schemas']['NotificationTestResult'];
 export type SchemaOAuthStartRequest = components['schemas']['OAuthStartRequest'];
 export type SchemaOAuthStartResponse = components['schemas']['OAuthStartResponse'];
+export type SchemaOperationAccepted = components['schemas']['OperationAccepted'];
 export type SchemaOperationsSettings = components['schemas']['OperationsSettings'];
 export type SchemaOrg = components['schemas']['Org'];
 export type SchemaOrgList = components['schemas']['OrgList'];
@@ -11064,9 +16148,20 @@ export type SchemaPasskeyView = components['schemas']['PasskeyView'];
 export type SchemaPeerReport = components['schemas']['PeerReport'];
 export type SchemaPermissionCatalog = components['schemas']['PermissionCatalog'];
 export type SchemaPermissionInfo = components['schemas']['PermissionInfo'];
+export type SchemaPersonalNotificationSettings = components['schemas']['PersonalNotificationSettings'];
+export type SchemaPersonalNotificationSettingsInput = components['schemas']['PersonalNotificationSettingsInput'];
 export type SchemaPingResult = components['schemas']['PingResult'];
 export type SchemaPlacement = components['schemas']['Placement'];
+export type SchemaPlanAgent = components['schemas']['PlanAgent'];
+export type SchemaPlanAgents = components['schemas']['PlanAgents'];
+export type SchemaPlanBackup = components['schemas']['PlanBackup'];
+export type SchemaPlanHost = components['schemas']['PlanHost'];
+export type SchemaPlanImage = components['schemas']['PlanImage'];
+export type SchemaPlanMigration = components['schemas']['PlanMigration'];
+export type SchemaPolicyList = components['schemas']['PolicyList'];
 export type SchemaPolicyOverrides = components['schemas']['PolicyOverrides'];
+export type SchemaPolicyRequest = components['schemas']['PolicyRequest'];
+export type SchemaPolicyView = components['schemas']['PolicyView'];
 export type SchemaPortConfig = components['schemas']['PortConfig'];
 export type SchemaPortRangeRequest = components['schemas']['PortRangeRequest'];
 export type SchemaPortView = components['schemas']['PortView'];
@@ -11088,10 +16183,15 @@ export type SchemaProviderKindView = components['schemas']['ProviderKindView'];
 export type SchemaProviderSettings = components['schemas']['ProviderSettings'];
 export type SchemaProviderTestResult = components['schemas']['ProviderTestResult'];
 export type SchemaProviderView = components['schemas']['ProviderView'];
+export type SchemaProvisionRequest = components['schemas']['ProvisionRequest'];
+export type SchemaPruneCandidate = components['schemas']['PruneCandidate'];
+export type SchemaPruneObjectKind = components['schemas']['PruneObjectKind'];
+export type SchemaPruneProtected = components['schemas']['PruneProtected'];
 export type SchemaPublicProvider = components['schemas']['PublicProvider'];
 export type SchemaPublish = components['schemas']['Publish'];
 export type SchemaPutAcmeSettings = components['schemas']['PutAcmeSettings'];
 export type SchemaPutMailRequest = components['schemas']['PutMailRequest'];
+export type SchemaPutUpdateSettings = components['schemas']['PutUpdateSettings'];
 export type SchemaQueuedJob = components['schemas']['QueuedJob'];
 export type SchemaQuotaLimitsView = components['schemas']['QuotaLimitsView'];
 export type SchemaQuotaView = components['schemas']['QuotaView'];
@@ -11100,7 +16200,9 @@ export type SchemaRateLimitView = components['schemas']['RateLimitView'];
 export type SchemaReadyChecks = components['schemas']['ReadyChecks'];
 export type SchemaReadyResponse = components['schemas']['ReadyResponse'];
 export type SchemaReauth = components['schemas']['Reauth'];
+export type SchemaRebootRequest = components['schemas']['RebootRequest'];
 export type SchemaRecoveryCodes = components['schemas']['RecoveryCodes'];
+export type SchemaRecoveryKeyView = components['schemas']['RecoveryKeyView'];
 export type SchemaRegisterPasskeyRequest = components['schemas']['RegisterPasskeyRequest'];
 export type SchemaRegisteredPasskey = components['schemas']['RegisteredPasskey'];
 export type SchemaRegistrationMode = components['schemas']['RegistrationMode'];
@@ -11108,6 +16210,7 @@ export type SchemaRegistryCredentials = components['schemas']['RegistryCredentia
 export type SchemaRegistryGcPlan = components['schemas']['RegistryGcPlan'];
 export type SchemaRegistryView = components['schemas']['RegistryView'];
 export type SchemaReleaseSummaryView = components['schemas']['ReleaseSummaryView'];
+export type SchemaRemoveNodeRequest = components['schemas']['RemoveNodeRequest'];
 export type SchemaRenameRequest = components['schemas']['RenameRequest'];
 export type SchemaRepository = components['schemas']['Repository'];
 export type SchemaRepositoryRule = components['schemas']['RepositoryRule'];
@@ -11126,6 +16229,12 @@ export type SchemaResourceLogPage = components['schemas']['ResourceLogPage'];
 export type SchemaResourceSpec = components['schemas']['ResourceSpec'];
 export type SchemaResourceStatusView = components['schemas']['ResourceStatusView'];
 export type SchemaRestartPolicy = components['schemas']['RestartPolicy'];
+export type SchemaRestoreList = components['schemas']['RestoreList'];
+export type SchemaRestoreMode = components['schemas']['RestoreMode'];
+export type SchemaRestoreRequest = components['schemas']['RestoreRequest'];
+export type SchemaRestoreStepView = components['schemas']['RestoreStepView'];
+export type SchemaRestoreView = components['schemas']['RestoreView'];
+export type SchemaRetention = components['schemas']['Retention'];
 export type SchemaRevealFileRequest = components['schemas']['RevealFileRequest'];
 export type SchemaRevealedFile = components['schemas']['RevealedFile'];
 export type SchemaRevealedVariable = components['schemas']['RevealedVariable'];
@@ -11136,6 +16245,8 @@ export type SchemaRoleList = components['schemas']['RoleList'];
 export type SchemaRoleRequest = components['schemas']['RoleRequest'];
 export type SchemaRoleSummary = components['schemas']['RoleSummary'];
 export type SchemaRollbackRequest = components['schemas']['RollbackRequest'];
+export type SchemaRollbackView = components['schemas']['RollbackView'];
+export type SchemaRolloutStrategy = components['schemas']['RolloutStrategy'];
 export type SchemaRotateCredentialsRequest = components['schemas']['RotateCredentialsRequest'];
 export type SchemaRotateKeysResponse = components['schemas']['RotateKeysResponse'];
 export type SchemaRotatedKey = components['schemas']['RotatedKey'];
@@ -11146,14 +16257,21 @@ export type SchemaRoutingSettingsView = components['schemas']['RoutingSettingsVi
 export type SchemaRuntimePolicy = components['schemas']['RuntimePolicy'];
 export type SchemaScaleRequest = components['schemas']['ScaleRequest'];
 export type SchemaScaleResponse = components['schemas']['ScaleResponse'];
+export type SchemaScheduling = components['schemas']['Scheduling'];
 export type SchemaScopeLevelDto = components['schemas']['ScopeLevelDto'];
 export type SchemaScopeType = components['schemas']['ScopeType'];
 export type SchemaScopeView = components['schemas']['ScopeView'];
 export type SchemaSecretEnvMode = components['schemas']['SecretEnvMode'];
 export type SchemaSecretVisibilityDto = components['schemas']['SecretVisibilityDto'];
+export type SchemaSelfBackupList = components['schemas']['SelfBackupList'];
+export type SchemaSelfBackupProblem = components['schemas']['SelfBackupProblem'];
+export type SchemaSelfBackupRetention = components['schemas']['SelfBackupRetention'];
+export type SchemaSelfBackupSettingsView = components['schemas']['SelfBackupSettingsView'];
+export type SchemaSelfBackupView = components['schemas']['SelfBackupView'];
 export type SchemaServer = components['schemas']['Server'];
 export type SchemaServerContainerView = components['schemas']['ServerContainerView'];
 export type SchemaServerContainers = components['schemas']['ServerContainers'];
+export type SchemaServerDisk = components['schemas']['ServerDisk'];
 export type SchemaServerEventView = components['schemas']['ServerEventView'];
 export type SchemaServerFirewallView = components['schemas']['ServerFirewallView'];
 export type SchemaServerMeshView = components['schemas']['ServerMeshView'];
@@ -11162,9 +16280,12 @@ export type SchemaServerPorts = components['schemas']['ServerPorts'];
 export type SchemaServerRoutingRequest = components['schemas']['ServerRoutingRequest'];
 export type SchemaServerRoutingView = components['schemas']['ServerRoutingView'];
 export type SchemaServerState = components['schemas']['ServerState'];
+export type SchemaServerUpdates = components['schemas']['ServerUpdates'];
 export type SchemaSessionInfo = components['schemas']['SessionInfo'];
 export type SchemaSessionUser = components['schemas']['SessionUser'];
 export type SchemaSessionView = components['schemas']['SessionView'];
+export type SchemaSetEnvironmentRuntime = components['schemas']['SetEnvironmentRuntime'];
+export type SchemaSetRecoveryKeyRequest = components['schemas']['SetRecoveryKeyRequest'];
 export type SchemaSetupRequest = components['schemas']['SetupRequest'];
 export type SchemaSetupStatusView = components['schemas']['SetupStatusView'];
 export type SchemaSignInOptions = components['schemas']['SignInOptions'];
@@ -11174,18 +16295,25 @@ export type SchemaSmtpInput = components['schemas']['SmtpInput'];
 export type SchemaSmtpSecurity = components['schemas']['SmtpSecurity'];
 export type SchemaSmtpSettingsView = components['schemas']['SmtpSettingsView'];
 export type SchemaSource = components['schemas']['Source'];
+export type SchemaSourceKind = components['schemas']['SourceKind'];
+export type SchemaSpread = components['schemas']['Spread'];
 export type SchemaStageView = components['schemas']['StageView'];
 export type SchemaStartManifestRequest = components['schemas']['StartManifestRequest'];
+export type SchemaStartUpdate = components['schemas']['StartUpdate'];
 export type SchemaStatusReply = components['schemas']['StatusReply'];
 export type SchemaTailscaleSettingsView = components['schemas']['TailscaleSettingsView'];
+export type SchemaTaintEffect = components['schemas']['TaintEffect'];
 export type SchemaTerminalClientMessage = components['schemas']['TerminalClientMessage'];
 export type SchemaTerminalServerMessage = components['schemas']['TerminalServerMessage'];
 export type SchemaTerminalSessionView = components['schemas']['TerminalSessionView'];
 export type SchemaTerminalSessions = components['schemas']['TerminalSessions'];
 export type SchemaTestMailRequest = components['schemas']['TestMailRequest'];
 export type SchemaTestMailResponse = components['schemas']['TestMailResponse'];
+export type SchemaTestOutcome = components['schemas']['TestOutcome'];
 export type SchemaTimeSyncState = components['schemas']['TimeSyncState'];
 export type SchemaTokenRequest = components['schemas']['TokenRequest'];
+export type SchemaToleration = components['schemas']['Toleration'];
+export type SchemaTolerationOperator = components['schemas']['TolerationOperator'];
 export type SchemaTotpConfirmRequest = components['schemas']['TotpConfirmRequest'];
 export type SchemaTotpEnrollment = components['schemas']['TotpEnrollment'];
 export type SchemaTrigger = components['schemas']['Trigger'];
@@ -11194,19 +16322,39 @@ export type SchemaTwoFactorView = components['schemas']['TwoFactorView'];
 export type SchemaUpdateAccountRequest = components['schemas']['UpdateAccountRequest'];
 export type SchemaUpdateAuthSettingsRequest = components['schemas']['UpdateAuthSettingsRequest'];
 export type SchemaUpdateCertificate = components['schemas']['UpdateCertificate'];
+export type SchemaUpdateClusterRequest = components['schemas']['UpdateClusterRequest'];
+export type SchemaUpdateDestinationRequest = components['schemas']['UpdateDestinationRequest'];
 export type SchemaUpdateDnsProvider = components['schemas']['UpdateDnsProvider'];
 export type SchemaUpdateEnvironmentRequest = components['schemas']['UpdateEnvironmentRequest'];
 export type SchemaUpdateFreezeWindow = components['schemas']['UpdateFreezeWindow'];
 export type SchemaUpdateGroupRequest = components['schemas']['UpdateGroupRequest'];
 export type SchemaUpdateInstanceSettingsRequest = components['schemas']['UpdateInstanceSettingsRequest'];
+export type SchemaUpdateItem = components['schemas']['UpdateItem'];
+export type SchemaUpdateItemAction = components['schemas']['UpdateItemAction'];
 export type SchemaUpdateMeshSettingsRequest = components['schemas']['UpdateMeshSettingsRequest'];
+export type SchemaUpdateNodeRequest = components['schemas']['UpdateNodeRequest'];
+export type SchemaUpdateNotificationChannel = components['schemas']['UpdateNotificationChannel'];
 export type SchemaUpdateOrgRequest = components['schemas']['UpdateOrgRequest'];
+export type SchemaUpdatePackage = components['schemas']['UpdatePackage'];
+export type SchemaUpdatePackageTarget = components['schemas']['UpdatePackageTarget'];
+export type SchemaUpdatePlan = components['schemas']['UpdatePlan'];
 export type SchemaUpdateProjectRequest = components['schemas']['UpdateProjectRequest'];
 export type SchemaUpdateProviderRequest = components['schemas']['UpdateProviderRequest'];
 export type SchemaUpdateResourceRequest = components['schemas']['UpdateResourceRequest'];
+export type SchemaUpdateRunSummary = components['schemas']['UpdateRunSummary'];
+export type SchemaUpdateRunView = components['schemas']['UpdateRunView'];
+export type SchemaUpdateSelfBackupSettings = components['schemas']['UpdateSelfBackupSettings'];
 export type SchemaUpdateServerRequest = components['schemas']['UpdateServerRequest'];
+export type SchemaUpdateSettingsView = components['schemas']['UpdateSettingsView'];
+export type SchemaUpdateStepView = components['schemas']['UpdateStepView'];
 export type SchemaUpdateVariableRequest = components['schemas']['UpdateVariableRequest'];
+export type SchemaUpdateWindow = components['schemas']['UpdateWindow'];
+export type SchemaUpdatesOverview = components['schemas']['UpdatesOverview'];
+export type SchemaUpgradePlan = components['schemas']['UpgradePlan'];
+export type SchemaUpgradeRequest = components['schemas']['UpgradeRequest'];
+export type SchemaUpgradeStep = components['schemas']['UpgradeStep'];
 export type SchemaUploadCertificate = components['schemas']['UploadCertificate'];
+export type SchemaUploadRelease = components['schemas']['UploadRelease'];
 export type SchemaUsage = components['schemas']['Usage'];
 export type SchemaVarSource = components['schemas']['VarSource'];
 export type SchemaVariable = components['schemas']['Variable'];
@@ -11217,6 +16365,7 @@ export type SchemaVariableList = components['schemas']['VariableList'];
 export type SchemaVariableOwnerView = components['schemas']['VariableOwnerView'];
 export type SchemaVariableWriteResult = components['schemas']['VariableWriteResult'];
 export type SchemaVersionResponse = components['schemas']['VersionResponse'];
+export type SchemaVolumeAccessMode = components['schemas']['VolumeAccessMode'];
 export type SchemaVolumeList = components['schemas']['VolumeList'];
 export type SchemaVolumeMount = components['schemas']['VolumeMount'];
 export type SchemaVolumeView = components['schemas']['VolumeView'];
@@ -11763,6 +16912,432 @@ export interface operations {
             };
         };
     };
+    getBackupDestination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination ID */
+                destination_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The destination. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationView"];
+                };
+            };
+            /** @description Not found (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteBackupDestination: {
+        parameters: {
+            query?: {
+                /** @description The object's name, typed by the user. */
+                confirm?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Destination ID */
+                destination_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Confirmation missing. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateBackupDestination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination ID */
+                destination_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDestinationRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationView"];
+                };
+            };
+            /** @description Invalid configuration (or another kind). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    testBackupDestination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination ID */
+                destination_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Outcome (also when the test failed). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestOutcome"];
+                };
+            };
+        };
+    };
+    getBackupPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy ID */
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The schedule. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyView"];
+                };
+            };
+        };
+    };
+    deleteBackupPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy ID */
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    updateBackupPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy ID */
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyView"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    runBackupPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy ID */
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description A backup of the resource is already running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBackupRestore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Restore ID */
+                restore_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The restore. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreView"];
+                };
+            };
+        };
+    };
+    getBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The backup. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description Not found (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteBackup: {
+        parameters: {
+            query?: {
+                /** @description The object's name, typed by the user. */
+                confirm?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted (or partly: see copies). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description The backup is still running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreView"];
+                };
+            };
+            /** @description The backup is not restorable, the target is busy or of another kind. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation or target missing. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    testBackupRestore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description The backup did not succeed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listBackupRestores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restores. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreList"];
+                };
+            };
+        };
+    };
     getCertificate: {
         parameters: {
             query?: never;
@@ -11924,6 +17499,870 @@ export interface operations {
             };
             /** @description Renewed less than a minute ago. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listClusters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Clusters. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Cluster"][];
+                };
+            };
+            /** @description Missing `server:read` / `instance:servers`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    provisionCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProvisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Provisioning queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Name taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (nodes, control-plane size, networks). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    importCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterDetail"];
+                };
+            };
+            /** @description Name taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Refused kubeconfig (`invalid_kubeconfig`, `api_server_not_allowed`, `cluster_unreachable`, `insufficient_permissions`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cluster. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterDetail"];
+                };
+            };
+            /** @description Unknown cluster. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteClusterRequest"];
+            };
+        };
+        responses: {
+            /** @description Uninstall queued (k3s). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Forgotten (imported). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description In use or busy. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateClusterRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterDetail"];
+                };
+            };
+            /** @description Busy, or not possible for this cluster. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    reinstallClusterAddons: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Busy. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listClusterEvents: {
+        parameters: {
+            query?: {
+                /** @description At most this many (default 50, max 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterEvent"][];
+                };
+            };
+        };
+    };
+    replaceClusterKubeconfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KubeconfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Replaced. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterDetail"];
+                };
+            };
+            /** @description Not an imported cluster. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Refused kubeconfig. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listClusterMaintenanceWindows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Windows. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceWindow"][];
+                };
+            };
+        };
+    };
+    createClusterMaintenanceWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenanceWindowRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceWindow"];
+                };
+            };
+            /** @description Invalid schedule. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    addClusterNodes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddNodesRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Imported cluster, or busy. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid nodes. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    removeClusterNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoveNodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Imported cluster, busy, or control-plane size. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateClusterNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateNodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterNode"];
+                };
+            };
+            /** @description Imported cluster or not ServiceLB. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A control-plane host. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cordonClusterNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cordoned. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterNode"];
+                };
+            };
+            /** @description Imported cluster. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    drainClusterNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DrainRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Imported cluster, or busy. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planClusterNodeDrain: {
+        parameters: {
+            query?: {
+                /** @description Also delete pods no controller recreates (they are lost). */
+                force?: boolean;
+                /** @description Give up after this many seconds (default 600, 30–3600). */
+                timeout_secs?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DrainPlan"];
+                };
+            };
+        };
+    };
+    uncordonClusterNode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Node name. */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uncordoned. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterNode"];
+                };
+            };
+            /** @description Imported cluster. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listClusterOperations: {
+        parameters: {
+            query?: {
+                /** @description At most this many (default 50, max 200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterOperation"][];
+                };
+            };
+        };
+    };
+    getClusterOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Operation ID. */
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterOperation"];
+                };
+            };
+            /** @description Unknown operation. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelClusterOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+                /** @description Operation ID. */
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterOperation"];
+                };
+            };
+            /** @description Already finished. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    upgradeCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpgradeRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationAccepted"];
+                };
+            };
+            /** @description Imported cluster, or busy. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Refused by the planner. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planClusterUpgrade: {
+        parameters: {
+            query: {
+                /** @description Target k3s version (from `GET /k3s-versions`). */
+                version: string;
+                /** @description Upgrade although a node is not Ready. */
+                allow_not_ready?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpgradePlan"];
+                };
+            };
+            /** @description Imported cluster. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Refused (a node not Ready, a skipped minor version, nothing to do). */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13448,7 +19887,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Created (and deploying). */
+            /** @description Created (and deploying, or with `deploy_refused`). */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -13457,7 +19896,7 @@ export interface operations {
                     "application/json": components["schemas"]["DatabaseView"];
                 };
             };
-            /** @description Missing resource:create. */
+            /** @description Missing resource:create (or deploy:create with `deploy`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -14033,6 +20472,74 @@ export interface operations {
             };
             /** @description No such environment (or no access). */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getEnvironmentRuntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID. */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Target. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentRuntime"];
+                };
+            };
+        };
+    };
+    setEnvironmentRuntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Environment ID. */
+                environment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetEnvironmentRuntime"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentRuntime"];
+                };
+            };
+            /** @description Missing settings:manage or server:read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment has resources, or the cluster cannot run workloads. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14854,6 +21361,59 @@ export interface operations {
             };
         };
     };
+    getHostMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The policy. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostMaintenancePolicy"];
+                };
+            };
+        };
+    };
+    setHostMaintenancePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostMaintenancePolicy"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostMaintenancePolicy"];
+                };
+            };
+            /** @description Out of range. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getAcmeSettings: {
         parameters: {
             query?: never;
@@ -15311,6 +21871,112 @@ export interface operations {
                 };
             };
             /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listInstanceBackupDestinations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Destinations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationList"];
+                };
+            };
+        };
+    };
+    createInstanceBackupDestination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDestinationRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationView"];
+                };
+            };
+            /** @description Invalid configuration. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBackupSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupSettingsView"];
+                };
+            };
+        };
+    };
+    putBackupSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupSettingsView"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupSettingsView"];
+                };
+            };
+            /** @description Invalid port. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -16138,7 +22804,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `panel_not_ready`: the panel domain does not work yet over HTTPS with a valid certificate; the bootstrap port stays. */
+            /** @description The panel domain does not work yet over HTTPS with a valid certificate: the bootstrap port stays open, or (bootstrap port closed) the new name is kept as `panel_domain_pending` next to the current one. */
             412: {
                 headers: {
                     [name: string]: unknown;
@@ -16187,6 +22853,325 @@ export interface operations {
             };
             /** @description No panel domain set. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSelfBackupSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings and status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateSelfBackupSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSelfBackupSettings"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input (cron, time zone, retention, unknown or org-scoped destination). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setSelfBackupRecoveryKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetRecoveryKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Set. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupSettingsView"];
+                };
+            };
+            /** @description Not allowed (`instance:keys`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a recovery public key. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listSelfBackups: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /**
+                 * @description Only runs created before this time (RFC 3339): pass the last item's
+                 *     `created_at` for the next page.
+                 */
+                before?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupList"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid paging. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createSelfBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A self-backup is already running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not ready (no recovery key or destination). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The control-plane agent is offline. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSelfBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such backup. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteSelfBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteSelfBackupRequest"];
+            };
+        };
+        responses: {
+            /** @description Deleted (or cancelled). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelfBackupView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such backup. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The control-plane agent is offline. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16294,6 +23279,526 @@ export interface operations {
             };
             /** @description Missing instance:audit. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current release, settings, available release, runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesOverview"];
+                };
+            };
+            /** @description Not allowed (`instance:update`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAgentVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Agents. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentVersionView"][];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    checkForUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked (a failure is in `last_check_error`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesOverview"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getUpdatePlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target version (default: the newest offered release). */
+                version: string | null;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatePlan"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such release (or none offered). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    uploadRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UploadRelease"];
+            };
+        };
+        responses: {
+            /** @description Verified and stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesOverview"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This build trusts no key (development build without a development key). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a valid manifest, or its signature does not verify. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rollbackUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rollback started. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another run is in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No rollback possible (see `rollback.reason` of the overview). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listUpdateRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunSummary"][];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    startUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartUpdate"];
+            };
+        };
+        responses: {
+            /** @description Started. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown release. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another run is in progress. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Blocked (incompatible, agents offline, self-backup too old without a reason). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getUpdateRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelUpdateRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already past the point of no return, or finished. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ignoreContractHost: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IgnoreContractHostRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateRunView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The run is not waiting for its contract migrations. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an offline control-plane host. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Reason missing. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putUpdateSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutUpdateSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateSettingsView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16609,6 +24114,101 @@ export interface operations {
             };
         };
     };
+    listK3sVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalogue. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["K3sVersions"];
+                };
+            };
+        };
+    };
+    updateMaintenanceWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Window ID. */
+                window_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenanceWindowRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceWindow"];
+                };
+            };
+            /** @description Unknown window. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid schedule. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteMaintenanceWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Window ID. */
+                window_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown window. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getAccount: {
         parameters: {
             query?: never;
@@ -16801,6 +24401,95 @@ export interface operations {
             };
             /** @description Expired, revoked, used, or for another email. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listMyNotificationDeliveries: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /** @description `next_before` of the previous page. */
+                before?: string;
+                /** @description Only this status. */
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deliveries, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliveryList"];
+                };
+            };
+        };
+    };
+    getMyNotificationSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Settings (defaults until saved). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalNotificationSettings"];
+                };
+            };
+            /** @description API tokens of no user. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setMyNotificationSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalNotificationSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalNotificationSettings"];
+                };
+            };
+            /** @description Unknown event. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17618,6 +25307,249 @@ export interface operations {
             };
         };
     };
+    getNotificationChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannel"];
+                };
+            };
+            /** @description No such channel (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteNotificationChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such channel. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateNotificationChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateNotificationChannel"];
+            };
+        };
+        responses: {
+            /** @description Changed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelSaved"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such channel. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listNotificationChannelDeliveries: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /** @description `next_before` of the previous page. */
+                before?: string;
+                /** @description Only this status. */
+                status?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Channel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deliveries, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliveryList"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such channel. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    testNotificationChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Channel ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What happened (`ok: false` with the receiver's answer when it failed). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestResult"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such channel. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    notificationCatalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The catalogue. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationCatalog"];
+                };
+            };
+        };
+    };
     openapi: {
         parameters: {
             query?: never;
@@ -17974,6 +25906,131 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listBackupDestinations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Destinations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationList"];
+                };
+            };
+        };
+    };
+    createBackupDestination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDestinationRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DestinationView"];
+                };
+            };
+            /** @description Name taken, or the mesh server has no mesh address. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid configuration. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listOrgBackupPolicies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Schedules. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyList"];
+                };
+            };
+        };
+    };
+    listOrgBackups: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /** @description Only backups older than this (RFC 3339; `next_before` of a page). */
+                before?: string;
+                /** @description Only this status. */
+                status?: string;
+                /** @description Only this schedule. */
+                policy_id?: string;
+                /** @description Include backups retention removed (default false). */
+                include_pruned?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backups. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupList"];
                 };
             };
         };
@@ -18699,6 +26756,208 @@ export interface operations {
             };
         };
     };
+    listNotificationChannels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Channels. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelList"];
+                };
+            };
+            /** @description No such org (or not a member). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createNotificationChannel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateNotificationChannel"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationChannelSaved"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Name in use. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid settings (`settings/<field>`), e.g. a URL that is not an official Slack/Discord webhook. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listOrgNotificationDeliveries: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /** @description `next_before` of the previous page. */
+                before?: string;
+                /** @description Only this status. */
+                status?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deliveries, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliveryList"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getOrgNotificationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rules. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRules"];
+                };
+            };
+            /** @description No such org. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setOrgNotificationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID */
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationRulesInput"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRules"];
+                };
+            };
+            /** @description Missing notification:manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown channel or event. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listProjects: {
         parameters: {
             query?: {
@@ -19010,6 +27269,15 @@ export interface operations {
             };
             /** @description Missing settings:manage on the org. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Names under this base are used by another organization or the instance. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -19388,8 +27656,14 @@ export interface operations {
                 limit?: number;
                 /** @description `next_cursor` of the previous page. */
                 cursor?: string;
-                /** @description Only this environment. */
+                /** @description Only this environment (project-wide events are left out). */
                 environment_id?: string;
+                /** @description Only this kind. */
+                kind?: components["schemas"]["ActivityKind"];
+                /** @description Only this kind of actor. */
+                actor?: "user" | "api_token" | "system";
+                /** @description Only what this user did (directly or with one of their API tokens). */
+                actor_id?: string;
             };
             header?: never;
             path: {
@@ -19508,6 +27782,92 @@ export interface operations {
                 };
             };
             /** @description Invalid input. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getProjectNotificationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rules. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRules"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setProjectNotificationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationRulesInput"];
+            };
+        };
+        responses: {
+            /** @description Stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRules"];
+                };
+            };
+            /** @description Missing notification:manage / project:update. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such project (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown channel or event. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -19873,6 +28233,153 @@ export interface operations {
             };
         };
     };
+    listBackupPolicies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Schedules. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyList"];
+                };
+            };
+        };
+    };
+    createBackupPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyView"];
+                };
+            };
+            /** @description Name taken. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid schedule, retention, source or destinations. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listResourceBackups: {
+        parameters: {
+            query?: {
+                /** @description Page size (1–200, default 50). */
+                limit?: number;
+                /** @description Only backups older than this (RFC 3339; `next_before` of a page). */
+                before?: string;
+                /** @description Only this status. */
+                status?: string;
+                /** @description Only this schedule. */
+                policy_id?: string;
+                /** @description Include backups retention removed (default false). */
+                include_pruned?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backups. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupList"];
+                };
+            };
+        };
+    };
+    createBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateBackupRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description A backup is already running. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid source or destinations. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     clearBuildCache: {
         parameters: {
             query?: never;
@@ -19962,7 +28469,7 @@ export interface operations {
                     "application/json": components["schemas"]["ContainerActionResult"];
                 };
             };
-            /** @description Missing resource:operate, or not a container of this resource. */
+            /** @description Missing resource:operate, not a container of this resource, or refused by a runtime policy or quota (`policy_violation`, `quota_exceeded`). */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -19973,6 +28480,15 @@ export interface operations {
             };
             /** @description No such resource or container. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Start or restart of a stopped resource's container (`resource_stopped`) or of a resource without a release (`not_deployed`). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -20567,6 +29083,501 @@ export interface operations {
             };
         };
     };
+    getKubernetesStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Status (mode `docker` when the environment has no cluster). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesStatus"];
+                };
+            };
+            /** @description No such resource (or no access). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listCronJobRunsInCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Cron job ID */
+                cron_job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesCronRunList"];
+                };
+            };
+        };
+    };
+    listKubernetesEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesEventList"];
+                };
+            };
+        };
+    };
+    getKubernetesManifests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Objects. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesManifests"];
+                };
+            };
+            /** @description No such resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Docker mode. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getKubernetesOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Patches. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesOverrides"];
+                };
+            };
+        };
+    };
+    setKubernetesOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KubernetesOverridesInput"];
+            };
+        };
+        responses: {
+            /** @description Saved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesOverrides"];
+                };
+            };
+            /** @description Docker mode. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    validateKubernetesOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KubernetesOverridesInput"];
+            };
+        };
+        responses: {
+            /** @description Valid: the patched objects. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesOverridesValidation"];
+                };
+            };
+            /** @description Docker mode. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid (field errors under `patches/<i>`; `field_not_patchable` naming the JSON pointer, `annotation_reserved`, `label_reserved`, `policy_violation`, `server_rejected`, ...). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listPods: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pods. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesPodList"];
+                };
+            };
+            /** @description Docker mode. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The cluster did not answer. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    podAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Pod name */
+                pod: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KubernetesPodAction"];
+            };
+        };
+        responses: {
+            /** @description Done. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such pod of this resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown action. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    podLogs: {
+        parameters: {
+            query?: {
+                /** @description Last lines (1–5000, default 200). */
+                tail?: number;
+                /** @description The previous (crashed) container's log. */
+                previous?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Pod name */
+                pod: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lines. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesPodLogs"];
+                };
+            };
+            /** @description No such pod of this resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listStorageClasses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Classes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesStorageClassList"];
+                };
+            };
+            /** @description Docker mode. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listClaims: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Claims. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesClaimList"];
+                };
+            };
+        };
+    };
+    listClaimFiles: {
+        parameters: {
+            query?: {
+                /** @description Path relative to the claim's root (default: the root). */
+                path?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Claim name */
+                claim: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Listing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KubernetesClaimListing"];
+                };
+            };
+            /** @description No such claim of this resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid path. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    readClaimFile: {
+        parameters: {
+            query?: {
+                /** @description Path relative to the claim's root (default: the root). */
+                path?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+                /** @description Claim name */
+                claim: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Content (application/octet-stream). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such claim. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getLogSettings: {
         parameters: {
             query?: never;
@@ -21051,6 +30062,29 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listResourceRestores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource ID */
+                resource_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restores. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreList"];
                 };
             };
         };
@@ -22208,6 +31242,97 @@ export interface operations {
             };
         };
     };
+    getAgentUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The agent. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentVersionView"];
+                };
+            };
+            /** @description Not allowed. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Update started (`last_update.state = updating`). */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentVersionView"];
+                };
+            };
+            /** @description Not allowed (`instance:update`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not possible now (`blocked_reason`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getServer: {
         parameters: {
             query?: never;
@@ -22387,6 +31512,124 @@ export interface operations {
             };
         };
     };
+    getServerDisk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Usage. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerDisk"];
+                };
+            };
+            /** @description The agent is unreachable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    executeDockerPrune: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DockerPruneRequest"];
+            };
+        };
+        responses: {
+            /** @description What was removed and skipped. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DockerPruneResult"];
+                };
+            };
+            /** @description Unknown plan. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The plan expired or was already executed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Selection outside the plan, or confirmation mismatch. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planDockerPrune: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The plan (valid 30 minutes). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DockerPrunePlan"];
+                };
+            };
+            /** @description The agent is unreachable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listServerEvents: {
         parameters: {
             query?: {
@@ -22545,6 +31788,65 @@ export interface operations {
             };
             /** @description Too many open sessions. */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listServerMaintenanceWindows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Windows. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceWindow"][];
+                };
+            };
+        };
+    };
+    createServerMaintenanceWindow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaintenanceWindowRequest"];
+            };
+        };
+        responses: {
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceWindow"];
+                };
+            };
+            /** @description Invalid schedule. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -22818,6 +32120,92 @@ export interface operations {
             };
         };
     };
+    rebootServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebootRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued or scheduled. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdateRun"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another run is active. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Confirmation does not match, or no maintenance window. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planServerReboot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdatePlanView"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getServerRouting: {
         parameters: {
             query?: never;
@@ -22904,6 +32292,308 @@ export interface operations {
             };
             /** @description Not an IP address. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The Updates section. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerUpdates"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    detectServerUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Detected. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerUpdates"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The agent is unreachable or the detection failed. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    planServerUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description The plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdatePlanView"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No detection yet. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown, up-to-date or self-updated items. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listServerUpdateRuns: {
+        parameters: {
+            query?: {
+                /** @description Most runs (default 20, max 100). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdateRun"][];
+                };
+            };
+            /** @description Unknown server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createServerUpdateRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued or scheduled. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdateRun"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another run is active (`reason: run_active`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No detection yet. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid items, missing confirmation or no maintenance window. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getServerUpdateRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+                /** @description Run ID. */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdateRun"];
+                };
+            };
+            /** @description Unknown run. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelServerUpdateRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+                /** @description Run ID. */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled or cancelling. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostUpdateRun"];
+                };
+            };
+            /** @description Unknown run. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already finished. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

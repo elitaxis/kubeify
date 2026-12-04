@@ -8,8 +8,13 @@
 //!                                    │  └─ newer request (supersede) ─▶ superseded    │
 //!                                    └──── past expires_at ─▶ expired ◀───────────────┘ (approved, never started)
 //!  approved, dispatch blocked: frozen / another deployment running → waits (retried by
-//!  housekeeping until it expires); policy or quota no longer satisfied → failed
+//!  housekeeping until it expires); policy or quota no longer satisfied → failed;
+//!  the running release changed (`base_changed`) or a rollback's target image was
+//!  retired (`image_retired`) → stale
 //! ```
+//!
+//! A finished request (anything but pending or approved) keeps its metadata
+//! for the audit trail; housekeeping drops its sealed secret bundle.
 //!
 //! The snapshot (configuration, sealed secrets, image, release, pinned
 //! commit) is fixed when the request is made; approval starts exactly
@@ -259,6 +264,11 @@ pub async fn create(
             "exposure": request.pending_exposure,
         })),
     );
+    crate::notify::emit(
+        m.conn(),
+        crate::notify::sources::approval_requested(&request, &locked.slug),
+    )
+    .await?;
     m.commit_many(entries).await?;
     Ok(request)
 }
@@ -524,9 +534,11 @@ enum Blocked {
     Wait(&'static str, String),
     /// Never (policy, quota, resource gone).
     Fail(String, String),
-    /// The release it was approved against is no longer current: it has to
-    /// be requested (and approved) again.
-    Stale(String),
+    /// It cannot run as approved (code, message): the release it was
+    /// approved against is no longer current (`base_changed`), or a
+    /// rollback's target image was removed meanwhile (`image_retired`). It
+    /// has to be requested (and approved) again.
+    Stale(&'static str, String),
     /// No longer approved (cancelled, superseded or expired meanwhile):
     /// nothing to do.
     Gone,
@@ -564,20 +576,20 @@ pub async fn dispatch(
             drop(tx);
             let (code, message, fail) = match blocked {
                 Blocked::Gone => return Ok(None),
-                Blocked::Stale(m) => {
+                Blocked::Stale(code, m) => {
                     let mut tx = state
                         .pool
                         .begin()
                         .await
                         .map_err(kubeify_db::DbError::from)?;
                     dc::lock_request(&mut tx, id).await?;
-                    if dc::mark_stale(&mut tx, id, "base_changed", &m).await? {
+                    if dc::mark_stale(&mut tx, id, code, &m).await? {
                         let slug = resource.as_ref().map_or("resource", |x| x.slug.as_str());
                         record(
                             &mut tx,
                             actor,
                             AuditEntry::new("deployment_request.stale", audit_target(&r, slug))
-                                .metadata(json!({"code": "base_changed", "message": m})),
+                                .metadata(json!({"code": code, "message": m})),
                         )
                         .await?;
                     }
@@ -693,12 +705,28 @@ async fn try_dispatch(
     .map_err(db_fail)?
     {
         return Err(Blocked::Stale(
+            "base_changed",
             "the running release changed since this request was approved; request the deploy again"
                 .into(),
         ));
     }
     let trigger = Trigger::parse(&r.trigger)
         .ok_or_else(|| Blocked::Fail("invalid_trigger".into(), r.trigger.clone()))?;
+    // A rollback's target may have left the rollback window while the
+    // request waited (its image removed from the server and the registry).
+    if trigger == Trigger::Rollback
+        && let Some(target) = r.rollback_to
+        && !crate::deploy::retention::rollback_available(state, &locked)
+            .await
+            .map_err(db_fail)?
+            .contains(&target)
+    {
+        return Err(Blocked::Stale(
+            "image_retired",
+            "the rollback target's image was removed from the server and the registry since this request was approved (keep_images); deploy that version again instead"
+                .into(),
+        ));
+    }
     let spec = snapshot::spec_of(&r.config)
         .map_err(|e| Blocked::Fail("invalid_snapshot".into(), e.to_string()))?;
     // Allowed sources may have been tightened since the request was made.
@@ -884,5 +912,8 @@ pub async fn housekeeping(state: &AppState) -> Result<(), kubeify_db::DbError> {
             tracing::warn!(request = %id, error = ?e, "cannot start an approved deployment request");
         }
     }
+    // Finished requests keep their metadata (audit), not their sealed
+    // secret bundle.
+    dc::prune_request_secrets(&state.pool).await?;
     Ok(())
 }

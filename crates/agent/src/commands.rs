@@ -93,6 +93,14 @@ pub struct Executor {
     channels: Arc<Mutex<HashMap<String, ops::ChannelSlot>>>,
     /// Acknowledgements of shipped log batches.
     log_acks: Arc<Mutex<Option<mpsc::UnboundedSender<u64>>>>,
+    /// k3s on this host (Phase 6).
+    k3s: Option<crate::k3s::K3sHost>,
+    /// Backups (Phase 7).
+    backup: Option<Arc<crate::backup::BackupAgent>>,
+    /// Host maintenance (Phase 8).
+    hostmaint: Option<crate::hostmaint::HostMaint>,
+    /// Kubeify self-update (Phase 8).
+    selfupdate: Option<crate::selfupdate::SelfUpdater>,
 }
 
 /// How long a cooperative command (Docker rollouts) may keep running after
@@ -194,7 +202,40 @@ impl Executor {
             docker: None,
             channels: Arc::new(Mutex::new(HashMap::new())),
             log_acks: Arc::new(Mutex::new(None)),
+            k3s: None,
+            backup: None,
+            hostmaint: None,
+            selfupdate: None,
         }
+    }
+
+    /// Kubeify self-update (Phase 8): release files, control-plane host
+    /// updates, agent updates.
+    #[must_use]
+    pub fn with_selfupdate(mut self, updater: crate::selfupdate::SelfUpdater) -> Self {
+        self.selfupdate = Some(updater);
+        self
+    }
+
+    /// Host maintenance (Phase 8): updates, reboots, prune.
+    #[must_use]
+    pub fn with_hostmaint(mut self, hostmaint: crate::hostmaint::HostMaint) -> Self {
+        self.hostmaint = Some(hostmaint);
+        self
+    }
+
+    /// Backups (Phase 7): pipelines, restores and the mesh backup store.
+    #[must_use]
+    pub fn with_backup(mut self, paths: crate::config::Paths) -> Self {
+        self.backup = Some(crate::backup::BackupAgent::new(paths));
+        self
+    }
+
+    /// k3s management (Phase 6).
+    #[must_use]
+    pub fn with_k3s(mut self, k3s: crate::k3s::K3sHost) -> Self {
+        self.k3s = Some(k3s);
+        self
     }
 
     /// The Docker runtime for workload commands.
@@ -296,8 +337,17 @@ impl Executor {
                     | Some(pb::command::Kind::OpenChannel(_))
                     | Some(pb::command::Kind::BuildImage(_))
                     | Some(pb::command::Kind::GitResolve(_))
+                    | Some(pb::command::Kind::K3sInstall(_))
+                    | Some(pb::command::Kind::BackupRun(_))
+                    | Some(pb::command::Kind::BackupRestore(_))
             );
-            let grace = if cooperative {
+            // A package operation that started is never interrupted (a
+            // half-run dpkg/rpm breaks the host): it finishes even past
+            // cancellation or its timeout.
+            let host_update = matches!(command.kind, Some(pb::command::Kind::HostUpdateApply(_)));
+            let grace = if host_update {
+                crate::hostmaint::NEVER_INTERRUPT
+            } else if cooperative {
                 CLEANUP_GRACE
             } else {
                 Duration::ZERO
@@ -485,9 +535,223 @@ impl Executor {
                 | Kind::DockerRunJob(_)),
             ) => self.execute_ops(request_id, k, cancel).await,
             Some(Kind::ApplyCertificates(c)) => self.apply_certificates(&c).await,
+            Some(k @ (Kind::K3sInstall(_) | Kind::K3sUninstall(_) | Kind::K3sStatus(_))) => {
+                self.execute_k3s(request_id, k, cancel).await
+            }
+            Some(
+                k @ (Kind::BackupRun(_)
+                | Kind::BackupRestore(_)
+                | Kind::BackupStoreConfigure(_)
+                | Kind::BackupPrune(_)
+                | Kind::BackupDestinationTest(_)),
+            ) => self.execute_backup(request_id, k, cancel).await,
+            Some(
+                k @ (Kind::HostUpdatesScan(_)
+                | Kind::HostUpdateApply(_)
+                | Kind::HostHealthCheck(_)
+                | Kind::HostWorkloads(_)
+                | Kind::HostReboot(_)
+                | Kind::DockerInventory(_)
+                | Kind::DockerPruneExecute(_)),
+            ) => self.execute_hostmaint(request_id, k, cancel).await,
+            Some(
+                k @ (Kind::ReleaseFetch(_)
+                | Kind::SelfUpdateHost(_)
+                | Kind::SelfUpdateHostStatus(_)
+                | Kind::SelfUpdateAgent(_)
+                | Kind::SelfUpdateAgentRollback(_)),
+            ) => self.execute_selfupdate(k).await,
             None => result(
                 Status::Unsupported,
                 "this agent does not support the command (update the agent)",
+                "unsupported_command",
+            ),
+        }
+    }
+
+    /// Kubeify self-update (Phase 8).
+    async fn execute_selfupdate(&self, kind: pb::command::Kind) -> pb::CommandResult {
+        use pb::command::Kind;
+        use pb::command_result::{Output, Status};
+        let Some(u) = self.selfupdate.clone() else {
+            return result(
+                Status::Unsupported,
+                "self-update is not enabled on this agent",
+                "unsupported_command",
+            );
+        };
+        let out = match kind {
+            Kind::ReleaseFetch(c) => u.release_fetch(&c).await.map(Output::ReleaseFile),
+            Kind::SelfUpdateHost(c) => u.host(&c).await.map(Output::SelfUpdateHost),
+            Kind::SelfUpdateHostStatus(c) => Ok(Output::SelfUpdateHost(u.host_status(&c.run_id))),
+            Kind::SelfUpdateAgent(c) => u.agent(&c).await.map(Output::SelfUpdateAgent),
+            Kind::SelfUpdateAgentRollback(_) => u.rollback().map(Output::SelfUpdateAgent),
+            _ => {
+                return result(
+                    Status::Unsupported,
+                    "not a self-update command",
+                    "unsupported_command",
+                );
+            }
+        };
+        match out {
+            Ok(o) => pb::CommandResult {
+                status: Status::Succeeded.into(),
+                error_message: String::new(),
+                error_code: String::new(),
+                output: Some(o),
+            },
+            Err(e) => result(Status::Failed, &e.message, e.code),
+        }
+    }
+
+    /// Host maintenance (Phase 8).
+    async fn execute_hostmaint(
+        &self,
+        request_id: &str,
+        kind: pb::command::Kind,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        let Some(hm) = self.hostmaint.clone() else {
+            return result(
+                pb::command_result::Status::Unsupported,
+                "host maintenance is not enabled on this agent",
+                "unsupported_command",
+            );
+        };
+        let report = ExecReport {
+            exec: self.clone(),
+            request_id: request_id.to_owned(),
+            offset: Mutex::new(0),
+        };
+        let docker = self.docker.as_ref().and_then(|rt| rt.client().ok());
+        let k3s_version = match (&kind, &self.k3s) {
+            (pb::command::Kind::HostUpdatesScan(_), Some(k)) => k.status().await.version,
+            _ => String::new(),
+        };
+        crate::hostmaint::execute(&hm, docker.as_ref(), kind, &report, &cancel, k3s_version).await
+    }
+
+    /// Backups (Phase 7). Never logs keys or credentials.
+    async fn execute_backup(
+        &self,
+        request_id: &str,
+        kind: pb::command::Kind,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        use pb::command::Kind;
+        use pb::command_result::{Output, Status};
+        let Some(backup) = self.backup.clone() else {
+            return result(
+                Status::Unsupported,
+                "backups are not enabled on this agent",
+                "unsupported_command",
+            );
+        };
+        let report = ExecReport {
+            exec: self.clone(),
+            request_id: request_id.to_owned(),
+            offset: Mutex::new(0),
+        };
+        let docker = self.docker.as_ref().and_then(|rt| rt.client().ok());
+        let out = match kind {
+            Kind::BackupRun(c) => match &docker {
+                Some(d) => backup
+                    .run(d, &c, &report, &cancel)
+                    .await
+                    .map(Output::BackupRun),
+                None => Err(crate::docker::RuntimeError::new(
+                    "docker_unavailable",
+                    "Docker is not available on this agent",
+                )),
+            },
+            Kind::BackupRestore(c) => backup
+                .restore(docker.as_ref(), &c, &report, &cancel)
+                .await
+                .map(Output::BackupRestore),
+            Kind::BackupStoreConfigure(c) => {
+                backup.configure_store(&c).await.map(Output::BackupStore)
+            }
+            Kind::BackupPrune(c) => backup.prune(&c).await.map(Output::BackupPrune),
+            Kind::BackupDestinationTest(c) => {
+                backup.test(&c).await.map(Output::BackupDestinationTest)
+            }
+            _ => Err(crate::docker::RuntimeError::new(
+                "unsupported_command",
+                "not a backup command",
+            )),
+        };
+        match out {
+            Ok(o) => pb::CommandResult {
+                status: Status::Succeeded.into(),
+                error_message: String::new(),
+                error_code: String::new(),
+                output: Some(o),
+            },
+            Err(e) => pb::CommandResult {
+                status: if e.code == "cancelled" {
+                    Status::Cancelled
+                } else {
+                    Status::Failed
+                }
+                .into(),
+                error_message: e.message,
+                error_code: e.code.to_owned(),
+                output: None,
+            },
+        }
+    }
+
+    /// k3s (Phase 6). Never logs tokens or the kubeconfig.
+    async fn execute_k3s(
+        &self,
+        request_id: &str,
+        kind: pb::command::Kind,
+        cancel: CancellationToken,
+    ) -> pb::CommandResult {
+        use pb::command::Kind;
+        use pb::command_result::{Output, Status};
+        let Some(k3s) = &self.k3s else {
+            return result(
+                Status::Failed,
+                "k3s is not managed by this agent",
+                "k3s_unavailable",
+            );
+        };
+        let report = K3sReport {
+            exec: self.clone(),
+            request_id: request_id.to_owned(),
+        };
+        let ok = |output| pb::CommandResult {
+            status: Status::Succeeded.into(),
+            error_message: String::new(),
+            error_code: String::new(),
+            output: Some(output),
+        };
+        let failed = |e: crate::k3s::K3sError| {
+            result(
+                if e.code == "cancelled" {
+                    Status::Cancelled
+                } else {
+                    Status::Failed
+                },
+                &e.message,
+                e.code,
+            )
+        };
+        match kind {
+            Kind::K3sInstall(c) => match k3s.install(&c, &report, &cancel).await {
+                Ok(out) => ok(Output::K3sInstalled(out)),
+                Err(e) => failed(e),
+            },
+            Kind::K3sUninstall(c) => match k3s.uninstall(&c, &report).await {
+                Ok(out) => ok(Output::K3sStatus(out)),
+                Err(e) => failed(e),
+            },
+            Kind::K3sStatus(_) => ok(Output::K3sStatus(k3s.status().await)),
+            _ => result(
+                Status::Unsupported,
+                "not a k3s command",
                 "unsupported_command",
             ),
         }
@@ -711,6 +975,19 @@ impl Executor {
                 "unsupported_command",
             ),
         }
+    }
+}
+
+/// Routes k3s progress to the control plane.
+struct K3sReport {
+    exec: Executor,
+    request_id: String,
+}
+
+impl crate::k3s::Progress for K3sReport {
+    fn step(&self, percent: u32, message: &str) {
+        self.exec
+            .progress(&self.request_id, Some(percent), message.to_owned());
     }
 }
 

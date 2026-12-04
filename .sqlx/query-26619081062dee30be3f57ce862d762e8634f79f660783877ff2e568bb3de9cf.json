@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO self_update_releases\n               (version, channel, manifest, signature, released_at, source, uploaded_by)\n           VALUES ($1, $2, $3, $4, $5, $6, $7)\n           ON CONFLICT (version) DO UPDATE\n               SET manifest = EXCLUDED.manifest, signature = EXCLUDED.signature,\n                   channel = EXCLUDED.channel, released_at = EXCLUDED.released_at\n           RETURNING (xmax = 0) AS \"inserted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "inserted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "26619081062dee30be3f57ce862d762e8634f79f660783877ff2e568bb3de9cf"
+}

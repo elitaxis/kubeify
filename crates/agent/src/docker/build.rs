@@ -2023,6 +2023,7 @@ pub async fn clear_cache(
                 containers: 0,
                 volumes: 1,
                 images: 0,
+                ..Default::default()
             }),
             Err(e) if docker_status(&e) == Some(404) => Ok(pb::DockerRemoved::default()),
             Err(e) => Err(RuntimeError::docker(
@@ -2059,6 +2060,7 @@ pub async fn clear_cache(
             containers: 0,
             volumes: 0,
             images: 0,
+            ..Default::default()
         }),
         Ok(r) => Err(RuntimeError::new("build_failed", r.stderr)),
         Err(e) => Err(e),

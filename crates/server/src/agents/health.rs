@@ -89,6 +89,12 @@ pub async fn sweep(hub: &AgentHub) {
         }
         Err(e) => tracing::warn!(error = %e, "cannot mark stale servers offline"),
     }
+    // Phase 9: `server.offline` once a server has stayed offline as long.
+    crate::notify::sources::announce_offline_servers(
+        pool,
+        hub.config().heartbeat_interval * 3 + Duration::from_secs(5),
+    )
+    .await;
     match db::expire_commands(
         pool,
         time::Duration::seconds(30),

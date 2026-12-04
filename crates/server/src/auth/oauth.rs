@@ -1208,6 +1208,18 @@ async fn notify_identity_linked(
     p: &Provider,
     user: &User,
 ) -> Result<(), ApiError> {
+    crate::notify::emit(
+        &mut *conn,
+        crate::notify::sources::security(
+            "security.factor_added",
+            user.id.as_uuid(),
+            &user.email,
+            "Sign-in factor added",
+            &format!("Added: sign-in with {}.", p.row.name),
+            serde_json::json!({"factor": "identity", "provider": p.row.name}),
+        ),
+    )
+    .await?;
     super::notify(
         state,
         conn,

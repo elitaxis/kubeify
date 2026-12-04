@@ -504,9 +504,18 @@ pub struct QuotaResource {
     pub deployed: bool,
     /// Compose services of the current release (JSON array), if any.
     pub compose_services: Option<Value>,
+    /// The spec of a deployment in flight (queued, building, pushing or
+    /// deploying; not a stop), from its snapshot.
+    pub inflight_spec: Option<Value>,
+    /// Its replicas.
+    pub inflight_replicas: Option<i32>,
+    /// Its compose services (once its build rendered them).
+    pub inflight_compose_services: Option<Value>,
 }
 
-/// Live resources of a project, for quota accounting.
+/// Live resources of a project, for quota accounting, with the deployment
+/// each one has in flight (it counts before it lands: a first deploy has
+/// no current release yet, a rollback runs its own snapshot).
 pub async fn quota_resources<'e>(
     e: impl PgExecutor<'e>,
     project: ProjectId,
@@ -516,10 +525,20 @@ pub async fn quota_resources<'e>(
         r#"SELECT r.id AS "id: ResourceId", r.environment_id AS "environment_id: EnvironmentId",
                   r.kind, r.spec, r.desired_state,
                   (r.current_deployment_id IS NOT NULL) AS "deployed!",
-                  d.config -> 'compose' -> 'services' AS "compose_services?"
+                  d.config -> 'compose' -> 'services' AS "compose_services?",
+                  f.config -> 'spec' AS "inflight_spec?",
+                  f.replicas AS "inflight_replicas?",
+                  f.config -> 'compose' -> 'services' AS "inflight_compose_services?"
            FROM resources r
            JOIN environments e ON e.id = r.environment_id AND e.deleted_at IS NULL
            LEFT JOIN deployments d ON d.id = r.current_deployment_id
+           LEFT JOIN LATERAL (
+               SELECT x.config, x.replicas FROM deployments x
+               WHERE x.resource_id = r.id
+                 AND x.state IN ('queued', 'building', 'pushing', 'deploying')
+                 AND x.trigger <> 'stop'
+               ORDER BY x.number DESC LIMIT 1
+           ) f ON TRUE
            WHERE r.project_id = $1 AND r.deleted_at IS NULL"#,
         project as ProjectId,
     )
@@ -789,6 +808,34 @@ pub async fn request_by_key<'e>(
     )
     .fetch_optional(e)
     .await?)
+}
+
+/// Frees a finished request's idempotency key (a replay of the key after
+/// the request was rejected, expired, superseded, cancelled or failed is a
+/// fresh attempt). Live requests keep their key.
+pub async fn release_request_key<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"UPDATE deployment_requests SET idempotency_key = NULL
+           WHERE id = $1 AND state NOT IN ('pending', 'approved')"#,
+        id,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Drops the sealed secret bundles of finished requests (rejected,
+/// expired, superseded, cancelled, failed or dispatched — a dispatched
+/// request's deployment holds its own copy). The rest of the row stays for
+/// the audit trail. Returns how many were pruned.
+pub async fn prune_request_secrets<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE deployment_requests SET secrets_ciphertext = NULL
+           WHERE secrets_ciphertext IS NOT NULL AND state NOT IN ('pending', 'approved')"#,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }
 
 /// Filters for [`list_requests`].

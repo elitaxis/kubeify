@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use kubeify_core::{AuditEventId, DeploymentId, EnvironmentId, OrgId, ProjectId, ResourceId};
+use kubeify_core::{
+    AuditEventId, DeploymentId, EnvironmentId, OrgId, ProjectId, ResourceId, UserId,
+};
 use sqlx::PgExecutor;
 use time::OffsetDateTime;
 
@@ -35,29 +37,69 @@ pub struct ActivityRow {
     pub metadata: serde_json::Value,
 }
 
-/// A project's events whose action family (the part before the first
-/// dot) is in `families`, minus the actions in `excluded`; newest first,
-/// after `cursor`.
+/// Which of a project's events to read.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityFilter<'a> {
+    /// Action families (the part before the first dot) to include.
+    pub families: &'a [&'a str],
+    /// Actions of those families to leave out (reads of secrets).
+    pub excluded: &'a [&'a str],
+    /// Only this environment (project-wide events are left out).
+    pub environment: Option<EnvironmentId>,
+    /// Only this actor type (`user`, `api_token`, `system`).
+    pub actor_type: Option<&'a str>,
+    /// Only this acting user.
+    pub actor_user: Option<UserId>,
+}
+
+/// A project's events matching `filter`, newest first, after `cursor`.
+///
+/// Certificates belong to the org, not a project: events on an org
+/// certificate are included when every name it covers is a domain of this
+/// project (so no other project's hostnames show up here); they carry no
+/// environment.
 pub async fn project_activity<'e>(
     e: impl PgExecutor<'e>,
     org: OrgId,
     project: ProjectId,
-    families: &[&str],
-    excluded: &[&str],
+    filter: &ActivityFilter<'_>,
     cursor: Option<AuditCursor>,
     limit: i64,
 ) -> Result<Vec<ActivityRow>, DbError> {
-    let families: Vec<String> = families.iter().map(|f| (*f).to_owned()).collect();
-    let excluded: Vec<String> = excluded.iter().map(|f| (*f).to_owned()).collect();
+    let families: Vec<String> = filter.families.iter().map(|f| (*f).to_owned()).collect();
+    let excluded: Vec<String> = filter.excluded.iter().map(|f| (*f).to_owned()).collect();
+    let certificates = families.iter().any(|f| f == "certificate") && filter.environment.is_none();
     let rows = sqlx::query!(
-        r#"SELECT id AS "id: AuditEventId", occurred_at,
-                  environment_id AS "environment_id: EnvironmentId", actor_type, actor_label,
-                  action, target_type, target_id, target_label, metadata
-           FROM audit_log
-           WHERE project_id = $2 AND org_id = $1
-             AND split_part(action, '.', 1) = ANY($3::text[])
+        r#"WITH project_certs AS (
+               SELECT c.id::text AS id FROM certificates c
+               WHERE $8::bool AND c.org_id = $1 AND cardinality(c.domains) > 0
+                 AND NOT EXISTS (
+                     SELECT 1 FROM unnest(c.domains) AS n(name)
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM domains d WHERE d.project_id = $2 AND d.hostname = n.name
+                     )
+                 )
+           ), events AS (
+               SELECT a.* FROM audit_log a
+               WHERE a.project_id = $2 AND a.org_id = $1
+               UNION ALL
+               SELECT a.* FROM audit_log a
+               WHERE $8::bool AND a.org_id = $1 AND a.project_id IS NULL
+                 AND a.target_type = 'certificate'
+                 AND a.target_id IN (SELECT id FROM project_certs)
+           )
+           SELECT id AS "id!: AuditEventId", occurred_at AS "occurred_at!",
+                  environment_id AS "environment_id: EnvironmentId",
+                  actor_type AS "actor_type!", actor_label AS "actor_label!",
+                  action AS "action!", target_type AS "target_type!", target_id,
+                  target_label AS "target_label!", metadata AS "metadata!"
+           FROM events
+           WHERE split_part(action, '.', 1) = ANY($3::text[])
              AND NOT (action = ANY($4::text[]))
              AND ($5::timestamptz IS NULL OR (occurred_at, id) < ($5, $6::uuid))
+             AND ($9::uuid IS NULL OR environment_id = $9)
+             AND ($10::text IS NULL OR actor_type = $10)
+             AND ($11::uuid IS NULL OR actor_user_id = $11)
            ORDER BY occurred_at DESC, id DESC
            LIMIT $7"#,
         org as OrgId,
@@ -67,6 +109,10 @@ pub async fn project_activity<'e>(
         cursor.map(|c| c.occurred_at),
         cursor.map(|c| c.id.as_uuid()),
         limit,
+        certificates,
+        filter.environment.map(|e| e.as_uuid()),
+        filter.actor_type,
+        filter.actor_user.map(|u| u.as_uuid()),
     )
     .fetch_all(e)
     .await?;

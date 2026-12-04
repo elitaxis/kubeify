@@ -1,0 +1,61 @@
+[package]
+name = "kubeify-backup"
+description = "Kubeify backup destinations (S3, SFTP, local disk, mesh) and the encrypted artifact format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "kubeify_backup"
+
+[dependencies]
+kubeify-core.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }
+tokio-util = { workspace = true, features = ["io"] }
+futures.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+async-compression = { version = "0.4.54", default-features = false, features = ["tokio", "zstd"] }
+chacha20poly1305.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+hkdf = "0.13.0"
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+webpki-roots = "1.0.12"
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+url.workspace = true
+x509-parser.workspace = true
+percent-encoding = "2.3.2"
+russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "4.0.0"
+
+[features]
+default = []
+# Test builds only: local destinations may live below the system temporary
+# directory (test fixtures). Never enabled in release builds.
+test-local-roots = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

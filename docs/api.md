@@ -156,21 +156,50 @@ Deployment outcomes are audited too: besides the request
 `kept_previous`).
 
 **Project activity** — `GET /api/v1/projects/{project_id}/activity`
-(`project:read`, *not* `audit:read`) reads the same log for one project:
-deploys and their outcomes, rollbacks, restarts/scales, resource
-create/update/delete/restore, variable and shared-group changes,
-databases, scheduled jobs, environments and the project itself, and
-(Phase 4) deploy requests and approvals (`deployment_request.*`,
-`deployment_approval.*`, `approval.*`). Reads of secrets
-(`variable.reveal`, `secret.read`) and terminals are not activity. Items
-(`ActivityItem`) carry `id`, `occurred_at`, `action`, `actor {type,
-label}`, `target {type, id, label}`, `environment_id` and a `metadata`
-object limited to non-secret keys (`deployment_id`, `number`, `trigger`,
-`error_code`, `kept_previous`, `replicas`, `source_deployment_id`, `name`,
-`kind`, `count`) — no IP, user agent, request ID or diff. Events in
-environments the caller cannot read are left out (an environment-scoped
-member sees only theirs). Paging: `limit` (1–100, default 40), opaque
-`cursor` (`next_cursor`), optional `environment_id`.
+(`project:read`, *not* `audit:read`) reads the same log for one project.
+Each item has a `kind`:
+
+| `kind` | Action families |
+|---|---|
+| `deploys` | `deployment.*` (deploy, redeploy, rollback, restart, stop, start, scale, cancel, succeeded, failed — Docker and Kubernetes), `pod.restart` |
+| `approvals` | `deployment_request.*`, `deployment_approval.*`, `approval.*` |
+| `config` | `resource.*` (including Kubernetes overrides and drift corrections), `variable.*` (never `variable.reveal`), `variable_group.*`, `database.*`, `cron_job.*`, `cron_run.*`, `environment.*` (protection, allowed sources, previews, routing, runtime; preview environments opened and closed), `project.*`, `freeze_window.*`, `quota.*`, `runtime_policy.*`, `notification_rules.*`, `github.preview.secrets_withdrawn` |
+| `domains` | `domain.*`, `certificate.*` (see below) |
+| `backups` | `backup.*`, `backup_policy.*`, `restore.*` |
+
+Reads of secrets (`variable.reveal`, `secret.read`) and terminals are never
+activity. Certificates belong to the org, not a project: events on an org
+certificate appear in a project's feed when **every** name the certificate
+covers is a domain of that project (so no other project's hostnames show
+up); they carry no environment, so only callers who can read the whole
+project see them. Items (`ActivityItem`) carry `id`, `occurred_at`,
+`action`, `kind`, `actor {type, label}`, `target {type, id, label}`,
+`environment_id` and a `metadata` object limited to non-secret keys
+(`deployment_id`, `number`, `trigger`, `error_code`, `kept_previous`,
+`replicas`, `source_deployment_id`, `name`, `kind`, `count`, backup keys
+(`backup_id`, `restore_id`, `policy_id`, `missed`, `reason`,
+`mode`, `stored_size`, `pruned`), and for links and context `resource_id`,
+`hostname`, `preview`, `pull_request`, `freeze_window_id`, `run_id` and
+`variable` — a variable's name, never its value) — no IP, user agent,
+request ID or diff. A failed or cancelled backup or restore carries only a
+stable `error_code` category — `cancelled`, `timeout`, `interrupted`,
+`resource_deleted`, `destination_refused` (the SSRF guard), `destination_auth`
+(credentials or SFTP host key), `destination_unreachable`,
+`destination_failed`, `integrity_failed` (checksum or decryption: a
+damaged or tampered artifact), `source_failed` or `failed` — never the raw error
+text, which can name destination hosts, buckets and paths; that text stays
+in the audit log (`audit:read`) and on the backup or restore
+(`backup:read`). Events in environments the caller cannot read are left
+out (an environment-scoped member sees only theirs, and asking for another
+environment returns an empty page).
+
+Filters: `kind`, `environment_id` (project-wide events are left out),
+`actor` (`user`, `api_token`, `system`) and `actor_id` (what one user did,
+directly or with their API tokens). Paging: `limit` (1–100, default 40),
+opaque `cursor` (`next_cursor`). The dashboard's feed is
+`/projects/{id}/activity` (filters in the query string: `kind`,
+`environment` slug, `actor` = `me` | `user` | `api_token` | `system`); the
+project overview shows the latest eight events with a link to it.
 
 ## Route overview (Phase 1–2)
 
@@ -196,6 +225,11 @@ member sees only theirs). Paging: `limit` (1–100, default 40), opaque
 | Mesh and firewall (Phase 2b) | `GET/PATCH /mesh`, `GET /servers/{id}/mesh`, `POST /servers/{id}/mesh/rotate`, `GET /servers/{id}/firewall` |
 
 All under `/api/v1`; the OpenAPI document has the schemas. Notes:
+
+- Environment views carry `preview` (`true` for a pull request preview
+  Kubeify created). Environment slugs starting with `pr-` are reserved for
+  previews: creating or renaming one to such a slug is `422`
+  `name_reserved`.
 
 - Creating an invite returns the single-use `token` and an `accept_url`
   (`{server.public_base_url}/invite#token=kbi_...`; the token is in the URL
@@ -484,7 +518,7 @@ All need `instance:servers`; changes are audited.
 | `PATCH /mesh` | Change `rotation_interval_secs` (0 or 3600–31622400), `overlay_cidr` (only while `cidr_locked` is false; `409` after), Tailscale `tailscale_login_server`/`tailscale_tags`/`tailscale_auth_key` (write-only; `""` clears). A different `provider` is `409`. Audited as `mesh.update` (the key only as `auth_key_changed`). |
 | `GET /servers/{id}/mesh` | One server: `overlay_ip`, `public_key`, `rotation_stage` (`prepared`/`committed`/`null`), `last_rotated_at`, `endpoints`, `observed_ips`, `revision` vs `applied_revision` (`in_sync`), `relay_in_use`, `reported_at`, `peers[]` (`name`, `endpoint`, `last_handshake`, `handshake_age_secs`, `relayed`, `allowed_ips`, bytes), `control_endpoint_public`, `control_route_healthy` / `control_route_problem` (as in `GET /mesh`) and the raw `report` (its `error` says why the node's mesh is down). Agents report every metrics interval. |
 | `POST /servers/{id}/mesh/rotate` | `202`. WireGuard: rotate the server's key at the next leader tick (staged, no dropped tunnels). Tailscale: no key is rotated (Tailscale manages node keys); the node's recorded tailnet address is released so it may report a new one, and for an hour it may receive the stored auth key again (e.g. to re-join after a logout). `409` for a server outside the mesh. Audited as `server.mesh_rotate`. |
-| `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`, `error`; `last_error` (why the last apply failed — the agent kept the previous rules and retries every 30 s; `null` when fine); `control_endpoint_public`; `reported_at`. Reported every five metrics intervals. |
+| `GET /servers/{id}/firewall` | `report`: `managed`, `backend` (`nftables`/`ufw`/`firewalld`), `ruleset` (text), `applied_at`, `drift` + `drift_detail`, `error`, `pending` + `pending_deadline` (an apply not confirmed yet: it reverts at the deadline unless `kubeify-agent firewall confirm` runs on the host); `last_error` (why the last apply failed — the agent kept the previous rules and retries every 30 s; `null` when fine); `control_endpoint_public`; `reported_at`. Reported every five metrics intervals. |
 
 UI notes: show per server the overlay IP, a peer table with handshake age
 (stale > 3 minutes is a problem) and a "relay" badge, `in_sync`, and the
@@ -720,14 +754,14 @@ All authenticated, authorized through the central policy, validated and
 | `GET /terminal-sessions/{id}/recording` | asciicast v2 (`application/x-asciicast`) when the session was recorded [`audit:read` / `instance:audit`; audited as `terminal.recording_read`] |
 | `GET`/`PUT /instance/operations` | host shells on/off, terminal recording on/off (default off) and its retention, log retention and default size cap [`instance:settings`] |
 | `GET /servers/{id}/containers` | every Kubeify-managed container on the server (role, resource, state, health, restarts, CPU, memory), asked from the agent now [pool read] |
-| `POST /resources/{id}/containers/{name}/actions` | `{"action": "start"\|"stop"\|"restart"\|"remove"}`; `remove` needs `"confirm": "<container name>"` [`resource:operate`] |
+| `POST /resources/{id}/containers/{name}/actions` | `{"action": "start"\|"stop"\|"restart"\|"remove"}`; `remove` needs `"confirm": "<container name>"`. `start`/`restart` run the checks a start of the resource makes: runtime policy against the current release (`403 policy_violation`), quotas (`403 quota_exceeded`), `409 resource_stopped` on a stopped resource (use Start on the resource), `409 not_deployed` without a release; `stop`/`remove` are raw [`resource:operate`] |
 | `GET /resources/{id}/volumes` | volumes the file browser can open (+ `writable`) [`volume:read`] |
 | `GET /resources/{id}/volumes/{volume}/files?path=` | list a directory (≤ 1000 entries; `kind` `file`/`dir`/`symlink`/`other`; symlink `target` shown, never followed) [`volume:read`] |
 | `GET …/files/content?path=[&download=true]` | file bytes: preview ≤ 1 MiB (`x-kubeify-truncated`), download ≤ 4 MiB (`413` above) [`volume:read`] |
 | `PUT …/files/content?path=` | write a file (raw body ≤ 1 MiB, parents created) [`volume:write`] |
 | `DELETE …/files?path=`, `POST …/directories?path=` | delete (recursive) / create a directory [`volume:write`] |
 | `GET /databases/catalogue` | engines and versions (images pinned by digest) |
-| `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy`) [`resource:read` / `resource:create`] |
+| `GET`/`POST /environments/{id}/databases` | list / create (`engine`, `version`, `placement`, `limits`, `deploy` default `true`) [`resource:read` / `resource:create`, + `deploy:create` with `deploy`]. A deploy refused by a deploy control still creates the database: `201` with `deploy_refused: {code, message}` |
 | `GET /databases/{id}` | engine, version, status, connection (password `****`), `reference` (`${{ slug.DATABASE_URL }}`), backup hook [`resource:read`] |
 | `POST /databases/{id}/connection/reveal` | the same with password and URLs in clear [`env:read_secret`; audited `secret.read`] |
 | `PUT /databases/{id}/exposure` | `{"public": true, "confirm": "<slug>", "host_port"?}` / `{"public": false}`; answers with the deployment applying it (`deployment_id`) or, in a protected environment, the deployment request (`deployment_request_id`) and, when public, a warning; a refused deploy (`409` in flight, `412` frozen, policy, quota) leaves the exposure unchanged [`resource:update` + `deploy:create`] |
@@ -825,7 +859,7 @@ container table, server Workloads and Terminal tabs).
 | `POST /github/apps/{id}/installations/sync` | `provider:manage` | re-list installations and repositories from GitHub |
 | `GET /github/installations/{id}/repositories` · `POST …/repositories/sync` | members · `provider:manage` | cached list; sync asks GitHub |
 | `GET /github/apps/{id}/deliveries[?before=&limit=]` · `GET /github/deliveries/{id}` · `POST /github/deliveries/{id}/redeliver` | `provider:manage` | state `queued`/`processed`/`ignored`/`failed` with a `result` line; the single-delivery read includes `payload`; redeliver → `202` |
-| `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment |
+| `GET/PUT /environments/{id}/github/preview-settings` | `project:read` · `settings:manage` (+ `env:read_secret` for `include_secrets`) | `{enabled, include_secrets, fork_previews, max_previews 1–50, ttl_hours 1–720}`; `409` on a preview environment. Saving closes the live previews the new settings no longer allow (previews off: all; fork previews off: the forks'); with `include_secrets` off, housekeeping blanks the copied secrets |
 | `GET /environments/{id}/github/previews` | `project:read` | previews of a template: `state` `active`/`closed`/`expired`/`skipped`, `note` (why a preview was skipped, e.g. quotas), `environment_id`, `pull_request_url` (on the app's GitHub host) |
 | `GET /deployments/{id}/commit-statuses` | `resource:read` | the commit statuses Kubeify reports for the deployment: `state`, `description`, `reported_state`/`reported_at` (what GitHub last accepted), `last_error`, `commit_url` |
 
@@ -992,13 +1026,13 @@ edge).
 | Route | Purpose |
 |---|---|
 | `GET /resources/{id}/domains` | `{domains: [DomainView], ports, compose, routing}`: the resource's domains, the container ports a domain may target (empty for compose: any port of the chosen service), and the routing state of its server (`revision`, `applied_revision`, `in_sync`, `last_error`, `front_door`, `published`, `warnings`, `public_address`). |
-| `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it). `201` + `DomainView`; `409` name/path taken (also by another org's domain, a www alias, or the panel domain); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
+| `POST /resources/{id}/domains` | `DomainRequest`: `hostname` (exact or `*.base`), `path_prefix` (`/`), `strip_prefix`, `target_port` (default: the first port), `component` (compose service, required for compose), `https_redirect` (default `true`), `www_redirect` (`none`, `www_to_apex` on the apex, `apex_to_www` on the www name), `request_headers`/`response_headers` (`{name: value}`, empty value removes), `ip_allowlist` (IPs/CIDRs), `rate_limit` (`{average, burst}` or `null`), `basic_auth: [{username, password?}]` (replaces the list; omit a stored user's password to keep it). `201` + `DomainView`; `409` name/path taken (also by another org's domain, a www alias, or the panel domain), a wildcard covering another org's name (or the panel domain or the instance's wildcard base), a name under another org's wildcard or wildcard base, or a name directly under the instance's wildcard base; header values may not contain `{`, `}` or backticks (`header_value_invalid`); `422` per-field codes (`domain_reserved`, `path_prefix_invalid`, `port_not_exposed`, `header_forbidden`, `header_value_invalid`, `cidr_invalid`, `rate_limit_invalid`, `www_redirect_invalid`, `username_invalid`, `password_length`, …; nested fields like `ip_allowlist/2`, `basic_auth/0/password`). |
 | `GET/PUT/DELETE /domains/{id}` | One domain; PUT replaces it (same body as POST). DELETE `204`. Views never contain password hashes (`basic_auth_users` only); `url` is the domain's URL, `www_alias` the name that redirects to it, `kind` `custom`/`generated`/`preview`. |
 | `GET /domains/{id}/dns` | DNS hint: `{hostname, resolved, expected, status, message}` with `status` `ok` / `mismatch` / `unresolved` / `unknown`. A hint only; nothing blocks on it. Wildcards are probed with `kubeify-dns-check.<base>`. |
 | `POST /resources/{id}/domains/dns-check` | Same for a name not saved yet (`{hostname}`). |
-| `GET/PUT /instance/routing` | `panel_domain`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`. PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. |
+| `GET/PUT /instance/routing` | `panel_domain`, `panel_domain_pending`, `bootstrap_disabled`, `preview_base_domain`, `sslip_enabled`, `sslip_suffix`. PUT: omitted fields unchanged, `""` clears a name (clearing the panel domain re-enables the bootstrap port). `bootstrap_disabled: true` needs `confirm` (the panel domain) and a passing panel check, else `422` / `412 precondition_failed`. While the bootstrap port is closed a new `panel_domain` must pass the same check: otherwise it is saved as `panel_domain_pending` (routed and certified next to the current name) and the PUT answers `412`; sending it again switches once it passes, sending the current name cancels it. |
+| `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). `409` when names under the base are used by another org or the instance. |
 | `POST /instance/routing/panel-check` | `{panel_domain, dns, certificate, https_ok, ready, message}`: DNS hint against the control-plane hosts, the certificate state (`valid` counts only when delivered to every control-plane Traefik) and `GET https://<panel>/api/v1/ready` from the control plane. |
-| `GET/PUT /orgs/{id}/routing` | `{preview_base_domain}`: the org's wildcard base for generated names (`null`: the instance's). |
 | `GET/PUT /environments/{id}/routing` | `{auto_domains}`: every app and service with a TCP port gets a generated name. Turning it off keeps existing names. |
 | `GET/PUT /servers/{id}/routing` | The server's routing state (as in the domain list); PUT `{public_address}` overrides the address used for DNS hints and sslip.io-style names (`null`: detected). |
 
@@ -1087,6 +1121,509 @@ Unauthenticated, outside `/api`: `GET /.well-known/acme-challenge/{token}`
   (`web/src/components/certs/cert-status.tsx`) shows one name's status;
   `CertStatusView` renders an already loaded status.
 
+### Kubernetes (Phase 6, workloads): routes
+
+A resource whose environment is bound to a cluster (clusters half:
+`PUT /environments/{id}/runtime`) deploys through the same endpoints as in
+Docker mode (`/resources/{id}/deploy`, `redeploy`, `rollback`, `restart`,
+`stop`, `start`, `scale`; approvals, freeze windows, allowed sources,
+runtime policies and quotas unchanged). It has no server (`server_id:
+null`); its deployments record the server that pinned the image (and built
+it). Kubernetes settings live in `spec.kubernetes` (omitted when default):
+
+```json
+{"kubernetes": {
+  "rollout": {"type": "rolling", "max_surge_percent": 25, "max_unavailable_percent": 0}
+           | {"type": "blue_green"}
+           | {"type": "canary", "steps": [{"weight_percent": 10, "pause_seconds": 60}],
+              "max_error_rate_percent": 5, "min_requests": 20},
+  "autoscaling": {"min_replicas": 2, "max_replicas": 6, "cpu_percent": 70,
+                  "memory_percent": null, "custom_metrics": [{"name": "rps", "target_average_value": "100"}]},
+  "disruption_budget": true,
+  "scheduling": {"node_selector": {"disktype": "ssd"}, "preferred_node_labels": {},
+                 "tolerations": [{"key": "dedicated", "operator": "equal", "value": "web", "effect": "no_schedule"}],
+                 "spread": "preferred", "zone_spread": false},
+  "storage_class": "longhorn", "volume_access_mode": "read_write_once",
+  "session_affinity": false, "read_only_root_filesystem": false, "service_account_token": false
+}}
+```
+
+Validation codes: `strategy_not_supported` (blue-green/canary on databases),
+`weights_not_increasing`, `steps_count`, `canary_needs_port`,
+`autoscaling_not_supported`, `no_metric`, `limit_required` (a utilization
+target needs the matching limit), `quantity_invalid`, `label_key_invalid`,
+`label_value_invalid`, `value_with_exists`, `needs_no_execute`,
+`storage_class_invalid`, `rollout_stuck`.
+
+| Method and path | Permission | What |
+|---|---|---|
+| `GET /resources/{id}/kubernetes` | `resource:read` | mode (`kubernetes`/`docker`), cluster, namespace, strategy, serving color, release, replicas, drift corrections, last apply and error, observed status (`summary`, `level`, `ready`, `pods`, `restarts`, `node_pressure`, `warnings`) |
+| `GET /resources/{id}/kubernetes/manifests` | `resource:read` | every object as YAML (`scope`: `environment`/`resource`, `target` = `Kind/name`), Secret values redacted |
+| `GET`, `PUT /resources/{id}/kubernetes/overrides` | read / `resource:update` | override patches `[{target, type: json|merge, patch}]` limited to an allow-list of fields per kind (annotations and labels without reserved prefixes; workloads: container `resources`, probe timing, `terminationGracePeriodSeconds`, `affinity`, `topologySpreadConstraints`, `tolerations`, rollout and history settings; HPA `metrics`/`behavior`; claim storage increases — the table in `security.md`); `PUT` validates (422 with `patches/<i>/…` errors: `target_unknown`, `target_secret`, `target_namespace`, `target_not_patchable`, `field_not_patchable` (the message names the JSON pointer), `annotation_reserved`, `label_reserved`, `toleration_refused`, `affinity_refused`, `metric_refused`, `storage_shrink`, `policy_violation`, `patch_failed`, `server_rejected`) then saves; effective at the next deploy |
+| `POST /resources/{id}/kubernetes/overrides/validate` | `resource:update` | the same validation, no save; returns the patched objects and whether the cluster checked them (`server_validated`) |
+| `GET /resources/{id}/kubernetes/pods` | `resource:read` | pods with plain-language state, ready, restarts, node, release, role (`app`, `hook`, `cron`, `files`) |
+| `POST /resources/{id}/kubernetes/pods/{pod}/actions` `{"action": "restart"}` | `resource:operate` | deletes the pod; its workload starts a new one (audited `pod.restart`) |
+| `GET /resources/{id}/kubernetes/pods/{pod}/logs?tail=&previous=` | `log:read` | the pod's recent log from the cluster (`previous`: the crashed run), scrubbed |
+| `GET /resources/{id}/kubernetes/events` | `resource:read` | recent events of the resource's objects, newest first |
+| `GET /resources/{id}/kubernetes/volumes` | `volume:read` | claims (class, size, phase, access modes) |
+| `GET /resources/{id}/kubernetes/volumes/{claim}/files?path=` | `volume:read` | read-only listing (helper pod) |
+| `GET /resources/{id}/kubernetes/volumes/{claim}/files/content?path=` | `volume:read` | file content, ≤ 1 MiB (`x-kubeify-truncated`) |
+| `GET /resources/{id}/kubernetes/cron-jobs/{cron_job_id}/runs` | `resource:read` | runs of the CronJob (the cluster keeps 10 succeeded, 10 failed) |
+| `GET /resources/{id}/kubernetes/storage-classes` | `resource:read` | the cluster's StorageClasses (the picker) |
+
+Terminals into pods: `GET /resources/{id}/terminal?container=<pod>` (same
+WebSocket protocol; default: the first ready app pod). Stored pod logs,
+search and the live tail: `/resources/{id}/logs` (lines carry the pod name
+as `container`). Deployment failures in Kubernetes mode use the codes
+`pre_deploy_failed`, `post_deploy_failed`, `rollout_failed`, `canary_failed`,
+`canary_error_rate`, `kubernetes_apply_failed`, `compose_not_supported`,
+`no_release`.
+
+### Kubernetes resource screens (Phase 6)
+
+The resource screens are the same for both modes; Kubernetes mode changes
+what some sections show.
+
+- **Overview**: *Pods* replaces *Replicas* (state in plain language —
+  "Keeps crashing (exit code 1, restarted 5 times)", "Waiting for a node: …"
+  — restarts, node, started; row menu: *Recent log* with the previous
+  container, *Restart pod*). The right column shows *Cluster* (namespace,
+  strategy and serving color, last apply, drift corrections, the last
+  reconcile error, nodes under memory/disk/process pressure) and *Events*.
+- **Settings**: *Placement* shows the cluster and namespace. New sections:
+  *Rollout* (rolling / blue-green / canary; canary steps with traffic % and
+  hold time, error-rate threshold), *Autoscaling* (floor, ceiling, CPU and
+  memory targets), *Scheduling* (node labels, spread over nodes, zones,
+  disruption budget, session affinity), *Storage* (StorageClass picker,
+  access mode, read-only root filesystem), *Volume claims* (claims with a
+  read-only file browser) and, at the end, *Generated YAML* (pick an object,
+  copy it) and *Override patches* (JSON, *Validate* and *Save patches*;
+  errors per patch naming the refused field, the patched YAML after
+  validation; the panel lists the patchable fields).
+- **Logs** and **Terminal** work unchanged (pods instead of containers).
+
+### Clusters (Phase 6): routes
+
+All under `/api/v1`, tag `clusters`. Reads need `instance:servers` or an
+org-level `server:read`; everything else `instance:servers`. Long work is
+an **operation** (`202 {cluster_id, operation_id}`): one queued or running
+per cluster (`409` otherwise); poll `GET /clusters/{id}` (`active_operation`)
+or the operation itself.
+
+| Route | Purpose |
+|---|---|
+| `GET /clusters` | `[Cluster]`: name, `kind` (`k3s`/`imported`), `status` (`provisioning`, `ready`, `degraded`, `unreachable`, `upgrading`, `failed`, `deleting`) + `status_message`, versions, `api_url`, `load_balancer`, `longhorn`, `addons_state`, `ingress_address`, `capabilities`, `node_count`, `ready_nodes`, `environment_count`. |
+| `POST /clusters` | Provision k3s: `{name, version?, nodes: [{server_id, role: server\|agent, ingress?, labels?, taints?}], load_balancer?: servicelb\|metallb, metallb_addresses?, longhorn?, default_storage_class?, cluster_cidr?, service_cidr?, registry_mirrors?}`. `202`. `422` codes: `invalid_cluster_name`, `unknown_k3s_version`, `control_plane_size` (0 or 2 servers), `server_in_cluster`, `server_offline`, `unsupported_arch`, `control_plane_host_ingress`, `reserved_label`, `invalid_node`, `invalid_cidr`, `overlapping_networks`, `invalid_address_range`, `invalid_mirror`. |
+| `POST /clusters/import` | `{name, kubeconfig, context?, default_storage_class?, install_ingress?}` → `201 ClusterDetail`. `422` field codes on `kubeconfig.*`: `invalid_kubeconfig` (field names the offending key, e.g. `kubeconfig.users[admin].user.exec`), `api_server_not_allowed`, `cluster_unreachable`, `insufficient_permissions`. The kubeconfig is never returned. |
+| `GET /k3s-versions` | `{versions, default}`: the pinned catalogue. |
+| `GET/PATCH/DELETE /clusters/{id}` | `ClusterDetail` (`cluster`, `nodes`, `active_operation`, `manages_nodes`). PATCH `{default_storage_class?, longhorn?, metallb_addresses?}` (installs follow as an `addons` operation). DELETE `{confirm: name}`: k3s → `202` uninstall; imported → `204` (forgotten, cluster untouched); `409 reason: cluster_in_use` while environments are bound. |
+| `PUT /clusters/{id}/kubeconfig` | Imported clusters: replace the credentials (checked like an import). |
+| `POST /clusters/{id}/addons` | Re-apply Kubeify's installs (`202`). |
+| `GET /clusters/{id}/operations`, `GET .../operations/{op}`, `POST .../operations/{op}/cancel` | Operations with their step log (`{at, node, message}`); cancel stops at the next safe point. |
+| `GET /clusters/{id}/events` | Plain-language events, newest first. |
+| `POST /clusters/{id}/nodes` | Add nodes `{nodes: [NodeSpec]}` (`202`). |
+| `PATCH/DELETE /clusters/{id}/nodes/{node}` | PATCH `{ingress}` (ServiceLB). DELETE `{confirm: node, force?}`: drain → delete → uninstall (`202`); `409 reason: control_plane_size`. |
+| `POST /clusters/{id}/nodes/{node}/cordon`, `.../uncordon` | Immediate; `200 ClusterNode`. |
+| `GET /clusters/{id}/nodes/{node}/drain-plan?force=` | Dry run: `{evict, skipped, blockers, warnings}`. |
+| `POST /clusters/{id}/nodes/{node}/drain` | `{force?, timeout_secs?}` (`202`); the node stays cordoned. |
+| `GET /clusters/{id}/upgrade-plan?version=` | `{version, steps: [{node, role, from, to}]}`; `412` with the planner's reason (a node not Ready, a skipped minor, a downgrade, nothing to do). |
+| `POST /clusters/{id}/upgrade` | `{version, allow_not_ready?}` (`202`). |
+| `GET/PUT /environments/{id}/runtime` | `{mode: docker\|kubernetes, cluster_id, cluster_name, namespace, resource_count}`; PUT `{cluster_id \| null}` needs `settings:manage` on the environment; the namespace is unique on the cluster (a longer environment-ID suffix when the short one is taken); `409 reason: environment_has_resources` / `cluster_not_ready` / `namespace_taken`. |
+
+Imported clusters answer node changes with `409 reason: imported_cluster`.
+`DELETE /servers/{id}` answers `409 reason: server_in_cluster` for a cluster
+node.
+
+### Clusters screens (Phase 6)
+
+Servers lists **Clusters** under the server table (sidebar unchanged):
+name and kind, status in words ("Ready, 3 of 3 nodes", "Degraded, 2 of 3
+nodes ready"), version, environments; **Import cluster** (kubeconfig,
+context, ingress switch; refusals name the field) and **Create cluster**
+(name, version, servers with Control plane / Worker, the quorum rule shown
+before submitting, ServiceLB or MetalLB, Longhorn). The cluster page
+(`/servers/clusters/{id}`): the operation in progress with its last step
+and Cancel; Nodes (role, status in words — "Ready", "Not ready, Memory
+pressure", "Ready, cordoned" —, version, mesh address, capacity) with
+Cordon/Uncordon, Drain… (plan preview: pods evicted, left alone, blockers;
+force only by choice) and Remove… (type the name); Add nodes; k3s version
+with Upgrade… (choose a version, see the node order, confirm); Kubeify's
+components (Traefik, load balancer and address, Longhorn, storage, API
+server); Activity; remove/forget the cluster (type the name). Imported
+clusters show nodes read-only.
+
+### Backups (Phase 7, workloads): routes
+
+All under `/api/v1`, tag `backups`, authenticated; every change is audited.
+
+| Route | Permission | What |
+|---|---|---|
+| `GET/PUT /instance/backup-settings` | `instance:settings` | `allow_private_endpoints` (SSRF guard opt-in for loopback/private endpoints), `mesh_store_port` |
+| `GET/POST /orgs/{org}/backup-destinations` | `backup:read` / `provider:manage` (+ `instance:servers` for `local`/`mesh`) | list / create (`{name, server_id?, config: {kind: s3\|sftp\|local\|mesh, ...}}`). `local` and `mesh` store files on a server of the shared pool (servers are not owned by orgs), so creating one — or changing its `config` — also needs the instance permission `instance:servers`. `local` paths refuse system directories and sensitive roots (`/root`, `/home`, `/tmp`, `/var/tmp`, `/var/log`, `/var/lib/postgresql`, other services' data); the agent also refuses a path with a symlink or a world-writable directory on the way |
+| `GET/POST /instance/backup-destinations` | `instance:settings` | instance-scope destinations (self-backups) |
+| `GET/PATCH/DELETE /backup-destinations/{id}` | read / `provider:manage` | `config` shows no secrets (`secret_access_key_set`, `password_set`, `private_key_set`, `token_set`); `usage {policies, stored_backups, schedules [{id, name, resource_id, resource_name}] (≤ 50), self_backups}` for the delete confirmation; PATCH keeps omitted secrets; DELETE needs `?confirm=<name>` |
+| `POST /backup-destinations/{id}/test` | `provider:manage` | write/read/delete probe → `{ok, message, observed_host_key?, observed_host_key_fingerprint?, latency_ms}` |
+| `GET /orgs/{org}/backup-policies` | `backup:read` (filtered) | every schedule in the org the caller may read, by resource then name (each with `resource_name` and `last_backup`) |
+| `GET/POST /resources/{id}/backup-policies` | `backup:read` / `backup:manage` | schedules: `{name, source: database\|volume, volume?, method?: archive\|snapshot, schedule: "0 3 * * *"\|null, timezone, enabled, retention: {keep_last, keep_daily, keep_weekly, keep_monthly}, restore_test, missed_after_seconds, destination_ids}` (`snapshot`: Kubernetes-mode volumes with a CSI VolumeSnapshotClass, no destinations, no restore test; `422` `method` `snapshot_unavailable` with the reason otherwise) |
+| `GET/PATCH/DELETE /backup-policies/{id}` | read / `backup:manage` | (`schedule: null` = on demand only) |
+| `POST /backup-policies/{id}/run` | `backup:create` | run now → `202` backup |
+| `GET/POST /resources/{id}/backups` | `backup:read` / `backup:create` | history (`?limit&before&status&policy_id&include_pruned`, `next_before` pages) / back up now (`{source?, volume?, method?: archive\|snapshot, destination_ids, restore_test?}`; `destination_ids` omitted for snapshots; `409` while one runs) |
+| `GET /orgs/{org}/backups` | `backup:read` (filtered) | org-wide history (the sidebar page) |
+| `GET/DELETE /backups/{id}` | read / `backup:manage` | details: `policy_name` (the schedule's name), `method` (`archive`\|`snapshot`), `kubernetes` (`{cluster_id, namespace, claim, snapshot, snapshot_class, restore_size}`, Kubernetes mode), copies, artifacts with both SHA-256s, key holders, restore test; DELETE removes it from every destination, or deletes the VolumeSnapshot (`?confirm=<resource slug>`); `409` while a restore or restore test of it is queued or running |
+| `POST /backups/{id}/restore-test` | `backup:create` | restore into a throwaway container (Kubernetes mode: a pod in a throwaway namespace) now; `409` for snapshots and for a backup retention is removing |
+| `POST /backups/{id}/restore` | `backup:restore` on the target; for `other` and `new` also `backup:restore` on the backup's own resource (or environment once it was deleted) | `{mode: same\|new\|other, confirm?, target_resource_id?, new?: {environment_id, name, server_id?}, destination_id?, safety_backup?, target_volume?}` → `202` restore. `new`: a database of the same engine, or for volume backups a new `volume` resource with its own claim (Kubernetes environments only). Snapshots restore within their own environment (`422` `snapshot_other_namespace`). Copying a backup elsewhere discloses its data there, so a Viewer of production who administers staging cannot restore production data into staging. `409` while retention is removing the backup |
+| `GET /backups/{id}/restores`, `GET /resources/{id}/restores`, `GET /backup-restores/{id}` | `backup:read` | restore history and state: also `job_id` (progress: `GET /jobs/{id}`), `agent_command_id`, and `steps [{key: prepare\|safety_backup\|restore, title, state: pending\|running\|succeeded\|failed\|skipped\|cancelled}]` |
+
+Statuses — backup: `queued`, `running`, `succeeded` (every destination),
+`partial` (some), `failed`, `cancelled`; copy: `pending`, `stored`,
+`failed`, `pruned`; restore: `queued`, `running`, `succeeded`, `failed`,
+`cancelled`; restore test: `pending`, `running`, `passed`, `failed`.
+Errors use the usual problem documents (`422` field errors such as
+`config/endpoint`, `destination_ids`, `confirm` `confirmation_mismatch`;
+`409` for busy resources or non-restorable backups).
+
+### Backups screens: workloads (Phase 7)
+
+Guide for the dashboard (sidebar **Backups**; design option 01). One
+place per action:
+
+- **Backups page** (sidebar): `GET /orgs/{org}/backups` as a table —
+  resource, when, trigger, status dot + plain label ("Stored in 3 of 3",
+  "Stored in 1 of 2 — sftp unreachable"), size, restore test result.
+  Filters: status, schedule. Row → backup detail. A "Destinations" tab on
+  the same page lists `GET /orgs/{org}/backup-destinations` with the last
+  test result and usage ("2 schedules, 14 backups").
+- **Destination form**: kind switch (S3-compatible, SFTP, Local disk,
+  Another server); S3 fields with a path-style toggle and an optional CA;
+  SFTP with password *or* private key; local: server + absolute path;
+  mesh: server only. Secrets are write-only: show "Set" with a "Replace"
+  action instead of the value. **Test connection** after saving; for SFTP
+  the first test shows "Host key SHA256:… — compare it with the server's
+  fingerprint" with a **Pin this key** button (PATCH with
+  `observed_host_key`). Explain refused private endpoints with a link to
+  the instance setting (instance admins only).
+- **Resource → Backups** (a section of the resource's Settings tab or its
+  own tab for databases): schedules (`GET /resources/{id}/backup-policies`)
+  with next run, retention in words ("Keep the last 7, 7 daily, 4 weekly,
+  6 monthly"), destinations, restore test toggle; **Back up now**
+  (choose destinations); the point-in-time list
+  `GET /resources/{id}/backups` (newest first, pruned hidden).
+- **Backup detail**: copies per destination with status/errors, the
+  artifacts with their SHA-256 (monospace, copyable), duration, size,
+  key holders ("Org key, recovery key"), restore test output, restores of
+  it (`GET /backups/{id}/restores`). Actions: **Restore…**, **Test
+  restore**, **Delete** (type the resource slug).
+- **Restore dialog**: three choices — *Replace this resource's data*
+  (`same`; show what will be overwritten, the safety backup checkbox
+  (on), and a field to type the slug), *Restore into a new database*
+  (`new`, databases: environment, name, server) or *into a new volume*
+  (`new`, volume backups, Kubernetes environments: environment, name),
+  *Restore into another resource* (`other`: pick a resource of the same
+  engine; type its slug). Optional source destination. Then follow
+  `GET /backup-restores/{id}` until it ends; failures show `error`
+  verbatim ("checksum mismatch: ..."). For Kubernetes-mode targets whose
+  data is a claim (Redis/Valkey, volumes), say "The workloads using this
+  volume are scaled to zero during the restore".
+- **Kubernetes mode**: the same screens. The backup detail shows
+  "Kubernetes · <namespace>" from `kubernetes`, and the claim for volume
+  backups. **Back up now** and the schedule form offer *Method* for
+  volumes in Kubernetes environments: *Archive* (default) or *CSI
+  snapshot*; choosing the snapshot hides destinations and the restore
+  test toggle and shows: "Snapshots stay in the cluster, usually on the
+  same storage. They are quick restore points, not off-site backups." A
+  `422` `snapshot_unavailable` message is shown under the method field
+  verbatim. Snapshot rows show "Snapshot · <restore_size>" instead of
+  copies; **Test restore** is hidden for them.
+- **Activity**: the project feed already includes `backup.*` and
+  `restore.*` events (missed schedules, failures, restore tests, pruning).
+
+### Kubeify self-backups (Phase 7): routes
+
+Tag `backups`. Instance admins: `instance:settings` (reading, the
+schedule, run now, delete), `instance:keys` (the recovery key).
+Destinations are the instance-scoped backup destinations
+(`/instance/backup-destinations`, same tag).
+
+| Method and path | What |
+|---|---|
+| `GET /instance/self-backup` | Settings and status: `installation_id`, `enabled`, `schedule` (5-field cron), `timezone` (IANA), `retention {keep_last, keep_daily, keep_weekly, keep_monthly}`, `destination_ids`, `recovery_key {set, key_id, public_key, set_at, manifest_verify_key}` (`manifest_verify_key`: `kubeify-sv1-…`, generated with the key; null for a key set before self-backups were signed), `next_run_at`, `last_success_at` (the last-success indicator), `last_failure_at`, `running` (backup ID), `install_settings_recorded_at`, `problems` (`[{code, message}]`, every reason a backup cannot run: `no_recovery_key`, `invalid_recovery_key`, `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`; empty = ready), `updated_at`. |
+| `PATCH /instance/self-backup` | Change `enabled`, `schedule`, `timezone`, `retention` (`keep_last` 1–1000, the others 0–1000), `destination_ids` (≤ 8; replaces the list). `422` on the field: `schedule` (cron codes), `timezone_unknown`, `out_of_range`, `unknown_destination` (not an instance-scoped destination). Enabling or changing the schedule recomputes `next_run_at`. |
+| `PUT /instance/self-backup/recovery-key` | `{public_key: "kubeify-rk1-…"}` (`instance:keys`). For keys generated elsewhere; `kubeify backup recovery-key export` sets it itself. Generates a new manifest signing key; the response's `recovery_key.manifest_verify_key` must be kept with the private key (a restore needs both: the key file may hold the private key line and the `kubeify-sv1-…` line). `422 invalid_recovery_key` (a private key is refused too). The private key is never sent to the API. |
+| `GET /instance/self-backups?limit=&before=` | Runs, newest first (`limit` 1–200, default 50; `before` = the last item's `created_at`): `id`, `status` (`queued`, `running`, `succeeded`, `partial`, `failed`, `cancelled`, `missed`), `trigger` (`schedule`, `manual`, `cli`), `scheduled_for`, `kubeify_version`, `schema_version`, `recovery_key_id`, `plaintext_size`, `stored_size`, `destinations [{id, ok, error, stored_bytes}]`, `error`, `missed_count`, `job_id`, `created_at`, `started_at`, `finished_at`, `pruned_at`, `restored_at`. |
+| `GET /instance/self-backups/{id}` | One run. |
+| `POST /instance/self-backups` | Run now: `202` with the run (`job_id` streams progress at `GET /jobs/{id}`); `409` while one runs; `412` with the reason when not ready (no recovery key, no destination, master key from a KMS); `503` when the control-plane host's agent is offline. |
+| `DELETE /instance/self-backups/{id}` | `{"confirm": "<id>"}`: removes the backup from every destination it was written to (the row stays, `pruned_at` set); a queued or running backup is cancelled instead. `422 confirmation_mismatch`. |
+
+Host commands (root, on the control-plane host): `kubeify backup create
+[--no-wait] [--json]`, `kubeify backup list [--json]`, `kubeify backup
+recovery-key export [--out FILE] [--rotate]`, and on a new machine
+`kubeify restore --from <destination>` (`docs/install.md`).
+
+Audit actions: `self_backup.settings_update`, `.recovery_key_set`,
+`.create`, `.succeeded`, `.partial`, `.failed`, `.missed`, `.cancelled`,
+`.cancel`, `.delete`, `.pruned`, `.restored`; `server.replace` (host
+takeover after a restore). Notifications (Phase 9) subscribe to
+`succeeded`/`failed`/`partial`/`missed`.
+
+### Backups screens: Kubeify itself (Phase 7)
+
+Sidebar **Backups → Kubeify itself** (instance admins only; others don't
+see the tab).
+
+- **Status line** at the top, quiet: a dot and one sentence from
+  `last_success_at`/`last_failure_at`/`running` ("Last backup 3 hours ago",
+  "Backing up now", "Last backup failed 20 minutes ago — see below", "Never
+  backed up"). `problems` render as a single warning notice with the first
+  problem and its fix (e.g. "Set a recovery key: run `kubeify backup
+  recovery-key export` on the control-plane host"); *Back up now* stays
+  disabled while `problems` is non-empty.
+- **Recovery key** card: key ID and when it was set, the manifest verify
+  key (copyable; the exported key file already contains it, a key
+  generated elsewhere needs it next to the private key), or the empty state
+  explaining that the key is generated on the host (copyable command) and
+  is the only way to restore on a new machine. No private key is ever
+  shown in the browser. A secondary action opens "Use a key generated
+  elsewhere" (public key field → `PUT …/recovery-key`).
+- **Schedule** card: enabled switch, cron input with a plain-language
+  preview and the next run, time zone combobox, retention (number inputs:
+  keep last / daily / weekly / monthly), destinations (multi-select of
+  instance destinations with their last test status; link to manage
+  destinations). Save → `PATCH`; field errors on their fields.
+- **History** table: created, trigger, status dot + label, size, version,
+  destinations (n of m), restored marker; row expands to per-destination
+  outcomes and the error. Row menu: *Delete…* (type the ID; cancels when
+  running). *Back up now* in the page head (`POST`, then follow the job).
+- **Disaster recovery** help block: the `kubeify restore --from …` command
+  for each selected destination (S3/SFTP/local filled in, secrets
+  elided), and "Store the recovery key offline".
+
+### Host maintenance (Phase 8): routes
+
+All under `/api/v1`, tag `maintenance`. Reads need `instance:servers` or an
+org-level `server:read` (the pool is install-wide); everything that changes
+a server needs `instance:servers` (`server:manage` is not enough: a server
+runs every org's workloads). Every change is audited; plans and
+detections that change nothing are dry runs.
+
+| Route | Purpose |
+|---|---|
+| `GET /servers/{id}/updates` | `ServerUpdates`: `scanned_at`, `scan_error`, `package_manager` (`apt`/`dnf`), `items` (`UpdateItem`: `component` — `os`, `kernel`, `docker`, `containerd`, `k3s`, `traefik`, `wireguard`, `tailscale`, `agent` —, `label`, `current`, `latest`, `update_available`, `security_updates`, `changelog_url`, `affects_workloads`, `action` — `update`, `self_update` (the agent updates with Kubeify's release process), `none` —, `note`, `packages` with per-package `security`, `advisories`, `url`, and `target` for k3s), `reboot_required` + `reboot_reasons`, kernels, `warnings`, the `windows` that apply (`window_source`: `server`, `cluster`, `none`) and `active_run`. |
+| `POST /servers/{id}/updates/detect` | Detects now (refreshes the package lists on the server) → `ServerUpdates`. Audited (`host_update.detect`). `503` when the agent is unreachable. Detection also runs every `detect_interval_minutes`. |
+| `POST /servers/{id}/updates/plan` | Dry run of `{items, os_packages?}` → `{items (exact packages and versions), plan: {stop_order, restarts_docker, cluster_upgrade, reboot_after, reboots, confirm_required, notes}, confirm_text}`. `items: ["all"]` = every item with `action: update`. `412` before the first detection; `422` codes: `unknown_item`, `nothing_to_update`, `self_update_item`, `unknown_package`. |
+| `GET/POST /servers/{id}/updates/runs` | History (`?limit=`, newest first, without logs) / start or schedule: `{items, os_packages?, when?: now\|window, confirm?}` → `201 HostUpdateRun`. `confirm` (the server's name) is required when the plan says `confirm_required` (Docker, containerd, k3s). `409 reason: run_active` (one unfinished run per server); `422` `confirmation_mismatch`, `no_maintenance_window`. |
+| `GET /servers/{id}/updates/runs/{run}` | One run with `steps` (`baseline`, one per item; reboots: `cordon`, `drain`, `reboot`, `back`, `start`, `uncordon`, `verify`), `items`, `plan`, error, and `log`. States: `scheduled` (waiting for its window), `queued` (waiting for a slot), `running`, `succeeded`, `failed`, `rolled_back`, `cancelled`. |
+| `POST /servers/{id}/updates/runs/{run}/cancel` | Waiting runs end at once; a running one stops before its next step (a started package operation finishes; a sent reboot cannot be taken back). `409` when finished. |
+| `GET /servers/{id}/reboot/plan` | `{plan: {stop_order, reboots: true, confirm_required: true, notes}, confirm_text}`. |
+| `POST /servers/{id}/reboot` | `{confirm: name, when?}` → `201 HostUpdateRun` (kind `reboot`). The only way Kubeify reboots a server. |
+| `GET/POST /servers/{id}/maintenance-windows` | The server's own windows / add one: `{weekdays: [1..7], start_time: "HH:MM", duration_minutes: 30..1440, timezone}` (IANA). `422` codes: `invalid_weekdays`, `invalid_time`, `out_of_range`, `invalid_timezone`. |
+| `GET/POST /clusters/{id}/maintenance-windows` | The same for a cluster; nodes without own windows use them. |
+| `PUT/DELETE /maintenance-windows/{window}` | Change / remove a window. Runs waiting for a window keep waiting. |
+| `GET/PUT /host-maintenance/policy` | `{concurrency (1..50, default 1: one server at a time per cluster, and for the Docker-mode pool), detect_interval_minutes (15..10080, default 360), disk_low_percent (1..50, default 10)}`. |
+| `GET /servers/{id}/disk` | `instance:servers` (it asks the agent to measure Docker's data; readers see the stored totals in the server's metrics): `{disk_total_bytes, disk_available_bytes, docker: {images_bytes, containers_bytes, volumes_bytes, build_cache_bytes, reclaimable_bytes}, disk_low_percent, low}`. |
+| `POST /servers/{id}/docker/prune/plan` | Dry run → `DockerPrunePlan` (valid 30 minutes): `candidates` (`kind` image/container/volume/build_cache, `id`, `name`, `size`, `kubeify`, `default_selected`, `reason`), `protected` (what stays, with the reason), `usage`, `default_bytes`. |
+| `POST /servers/{id}/docker/prune` | `{plan_id, ids?, volumes?, confirm: name, confirm_volumes?}` → `{removed, skipped, reclaimed_bytes}`. `ids` defaults to the pre-selected candidates; volumes are never implied — each is listed under `volumes` and `confirm_volumes` must be `delete N volume(s)`. A plan executes once (`409`). `422` codes: `not_in_plan`, `volume_needs_explicit_listing`, `nothing_selected`, `confirmation_mismatch`. |
+
+Events (system audit entries on the server, for Phase 9 notifications):
+`update.available` (once per change of what is available),
+`update.succeeded`, `update.failed` (with `rolled_back`), `disk.low` (at
+most daily per server while it lasts). User actions: `host_update.detect`,
+`host_update.request`, `host_update.cancel`, `server.reboot.request`,
+`maintenance_window.create|update|delete`,
+`host_maintenance.policy.update`, `docker.prune` (with the exact objects).
+
+### Updates screens (Phase 8)
+
+The server's **Updates** tab (`/servers/{id}/updates`):
+
+- **Updates**: when it was last checked, **Check now**, and **Update all…**
+  (the view's one primary action). A notice for a run in progress or
+  waiting for its window (Details, Cancel…), for a failed check, and for a
+  pending reboot with its reason and **Reboot…** ("Kubeify never reboots on
+  its own"). The table: item (with a one-line note on what applying it
+  does), installed, available — security fixes as a quiet count ("2
+  security fixes"), not a badge —, release notes, and **Update…** per item.
+  The agent row says "With Kubeify" when a newer release exists.
+- **Update dialog**: OS packages as a checklist (all checked; each shows
+  `current → latest` and "security"), then the plan in order, the
+  workloads that stop (in order; they start in reverse) and the plan's
+  notes, **Now** or **In the maintenance window** (disabled without one),
+  and the server's name typed when the plan needs it.
+- **History**: every update and reboot with its result; a row opens a side
+  panel with the steps, packages, stopped workloads and the run log.
+- **Maintenance windows**: the server's windows (or its cluster's, marked
+  "From its cluster"), next start, **Add window** (days, start, length,
+  time zone) and Remove….
+- **Disk**: root filesystem and Docker's images, containers, volumes and
+  build cache; a low-space notice; **Review prune…** opens the exact plan
+  grouped as Kubeify leftovers (checked), build cache (checked), objects
+  Kubeify did not create (unchecked) and unused volumes (unchecked, with
+  their own typed phrase), a "Kept" list with reasons, and the server's
+  name typed to arm **Remove N objects (size)**.
+
+### Kubeify self-update (Phase 8): routes
+
+All need `instance:update` (instance admins), except reading agent
+versions, which `instance:servers` may do too.
+
+| Route | What |
+|---|---|
+| `GET /instance/updates` | The running release (`current_version`, `build_kind` release/development), live instances with their versions, settings, release source, last check and its error, the newest offered release (`available`), the active run, history, `rollback` (`available`, `target_version`, `reason`), `window_open` |
+| `POST /instance/updates/check` | Check the channel now (a failure lands in `last_check_error`) |
+| `PUT /instance/updates/settings` | `channel` (`stable`/`beta`), `auto_update`, `window` (`weekdays` ISO 1–7, `start` `HH:MM`, `minutes` 15–1440, `timezone`), `require_backup`, `backup_max_age_hours`, `agent_batch_size`, `agent_batch_pause_seconds`, `agent_failure_threshold` |
+| `POST /instance/updates/releases` | Upload `{manifest, signature}` (air-gapped); `422 release_untrusted` when the signature does not verify, `412` when this build trusts no key |
+| `GET /instance/updates/plan?version=` | `UpdatePlan`: versions, images by digest, `expand_migrations`, `contract_migrations`, `control_plane` hosts in order, `agents` (batches, up to date, offline), `backup` (required, fresh, last success), `blockers`, `warnings` |
+| `GET/POST /instance/updates/runs` | History; start `{version, backup_override_reason?}` → `202` with the run. `409` while another run is active; `412` when blocked or the self-backup is too old without a reason |
+| `GET /instance/updates/runs/{id}` | The run with its plan and steps (`preflight`, `control_plane:<server>`, `contract`, `agents`; rollback runs `rollback:<server>`), each with state, detail and log |
+| `POST /instance/updates/runs/{id}/cancel` | Before the point of no return only (`409` after) |
+| `POST /instance/updates/runs/{id}/contract-ignore-host` | `{server_id, reason}`: declares an **offline** control-plane host gone for good for this run's `contract` step (audited `self_update.contract_host_ignored` with the reason). The contract step otherwise waits (up to 30 min, then leaves the contract migrations for the next update) until every instance row and every control-plane host runs the new release. `412` for an online or non-control-plane host, `409` when the run is not waiting for its contract migrations, `422` without a reason. Runs list them in `contract_ignored_hosts` |
+| `POST /instance/updates/rollback` | Back to the previous release (`412` once its contract migrations ran) |
+| `GET /instance/updates/agents` | Every server's agent: `current_version`, `target_version` (the control plane's release), `update_available`, `can_update` + `blocked_reason`, `last_update` |
+| `GET/POST /servers/{id}/agent-update` | One server's agent (the server's Updates tab); `POST` updates it now (`202`, `last_update.state = updating`) |
+
+Run states: `queued`, `running`, `succeeded`, `failed`, `rolled_back`,
+`cancelled`. Events (audit): `self_update.available` (system, once per
+release), `self_update.update_started|rollback_started|agents_started`,
+`self_update.succeeded|failed|rolled_back|cancelled`, `self_update.start`,
+`self_update.rollback`, `self_update.cancel_requested`,
+`self_update.settings_update`, `self_update.release_uploaded`,
+`self_update.check`, `agent.update`, `agent.update.succeeded|failed`.
+
+### Settings → Updates screen (Phase 8)
+
+`/settings/instance/updates`:
+
+- **Kubeify**: version, build kind, live instances (and their versions
+  during an update), release source, last check, **Check now**.
+- **Available release** (or "the newest release on this channel"):
+  version, release date, notes link, how it was verified, and **Update to
+  X.Y.Z** (the page's primary action), which opens the plan: blockers and
+  notes, versions, self-backup, hosts and agent batches, images by digest,
+  migrations with when they run, a reason field when the self-backup is too
+  old, **Start update**.
+- While a run is active it replaces that section: status, the steps as
+  stages, the current step's output (live), **Cancel update** until the
+  first host is replaced.
+- **Rollback**: the release it returns to and **Roll back to X**, or why
+  it is not possible.
+- **Agents**: every server's agent version against the target, its state
+  (up to date, update available, updating, failed with the reason,
+  offline) and **Update agent**.
+- **Channel**, **Automatic updates** (switch, days, start, length, time
+  zone), **Self-backup before updates**, **Agent batches**, one **Save**.
+- **Offline releases**: **Upload a release** (both files pasted).
+- **History**: each run's result; a row opens the steps with their output.
+
+### Notifications (Phase 9): routes
+
+All under `/api/v1`, tag `notifications`. Channels and org rules need
+`notification:manage`; members (`org:read`) list channel names and kinds
+(`can_manage: false`, no `address`/`chat_id`/`host`/`last_error`).
+Credentials are write-only. Every change is audited.
+
+| Route | Purpose |
+|---|---|
+| `GET /notifications/catalog` | `NotificationCatalog`: `version` (1), `groups` (`deploy`, `approval`, `backup`, `certificate`, `server`, `update`, `security`, `notification`), `kinds` (`kind`, `group`, `label`, `description`, usual `severity`, `personal` — false for security kinds, which are always mailed to the account itself). |
+| `GET/POST /orgs/{id}/notification-channels` | List (`{channels, can_manage}`) / add `{kind, name, settings, rate_limit_per_minute?}` → `201 NotificationChannelSaved {channel, signing_secret}`. `settings` per kind: `email` `{address}`; `slack`/`discord` `{webhook_url}`; `telegram` `{bot_token, chat_id}`; `webhook` `{url, signing_secret?}` (omitted: generated, returned once). `422` fields are `settings/<field>`; codes `required`, `invalid_url` (Slack/Discord outside their official hosts, `http` where `https` is required, user info, fragments), `address_refused` (loopback, link-local/metadata or Kubeify's private networks), `invalid_email`, `invalid_token`, `invalid_chat_id`, `invalid_secret` (24–256 characters), `not_applicable` (a field of another kind). `409` name in use. |
+| `GET/PATCH/DELETE /notification-channels/{id}` | One channel / change `{name?, enabled?, rate_limit_per_minute?, settings?, rotate_signing_secret?}` (credentials replaced only when given; turning a channel on clears its failure count) → `NotificationChannelSaved` / delete (`204`; its rules and delivery log go with it). |
+| `POST /notification-channels/{id}/test` | Sends a test message now (also on a channel that is off) → `{ok, message}` with the receiver's answer. |
+| `GET /notification-channels/{id}/deliveries`, `GET /orgs/{id}/notification-deliveries` | The delivery log, newest first: `?limit=` (1–200, default 50), `?before=` (`next_before` of the previous page), `?status=` (`pending`, `sent`, `failed`, `suppressed`, `skipped`). Each row: delivery `id` (the webhook's `X-Kubeify-Delivery`), channel, `status`, `attempts`, `last_error`, `coalesced`, times, and the event (`kind`, `severity`, `title`, `link`, `occurred_at`). |
+| `GET/PUT /orgs/{id}/notification-rules` | Org defaults: `{rules: [{channel_id, events, min_severity}]}`, one rule per channel. `events`: kinds (`deploy.failed`), groups (`deploy.*`) or `*`; `min_severity` `info` (default), `warning`, `error`, `critical`. `422` `unknown_event`, `duplicate`, `required`, channel `not_found`. |
+| `GET/PUT /projects/{id}/notification-rules` | A project's rules (`project:read` / `notification:manage` or `project:update`), with the `org_defaults` they replace and `can_edit`. A project rule replaces the org default of that channel for the project's events; `events: []` mutes the channel for the project. |
+| `GET/PUT /me/notifications` | Your settings: `{email, email_events, min_severity, muted_projects, defaults, mail_configured}`; `PUT {email_events, min_severity?, muted_projects?}`. Defaults until saved: `approval.requested`, `notification.channel_disabled`. Security kinds are refused (`always_on`). You only ever get events about things you may read. |
+| `GET /me/notification-deliveries` | Your own emails (same shape and paging as the delivery log). |
+
+Event kinds: `deploy.started|succeeded|failed`, `approval.requested`,
+`backup.succeeded|partial|failed|missed|restore_test_failed`,
+`restore.succeeded|failed`, `certificate.expiring`, `server.offline`,
+`disk.low`, `update.available|succeeded|failed`,
+`kubeify.update_available`, `security.new_sign_in|factor_added|two_factor_disabled|token_created|brute_force`,
+`notification.channel_disabled`.
+
+### Webhook payloads and signatures
+
+A generic webhook channel POSTs JSON (`Content-Type: application/json`,
+`User-Agent: Kubeify-Notifications/<version>`), redirects not followed,
+2xx = delivered, 408/429/5xx = retried with backoff (`Retry-After`
+honored), anything else = failed:
+
+```jsonc
+{
+  "id": "0193b0c4-…",              // event ID (several deliveries share it)
+  "delivery_id": "0193b0c4-…",     // also X-Kubeify-Delivery; stable across retries
+  "type": "deploy.failed",         // also X-Kubeify-Event
+  "version": 1,
+  "severity": "error",             // info | warning | error | critical
+  "occurred_at": "2026-12-03T10:15:02Z",
+  "title": "shop-api: deploy #9 failed",
+  "detail": "health check failed after 120 s. The previous release keeps serving.",
+  "url": "https://kubeify.example.com/resources/…/deployments",
+  "org_id": "…", "project_id": "…", "environment_id": "…", "resource_id": "…", "server_id": null,
+  "actor": "ada@example.com",
+  "coalesced": 0,                  // similar events held back before this one
+  "data": { "deployment_id": "…", "number": 9, "trigger": "deploy", "error_code": "deploy_failed", "kept_previous": true }
+}
+```
+
+`data` depends on the kind and never holds secrets. Headers:
+
+| Header | Value |
+|---|---|
+| `X-Kubeify-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256(signing secret, "<t>.<raw body>")>` |
+| `X-Kubeify-Timestamp` | the same `t` |
+| `X-Kubeify-Event` | the event kind |
+| `X-Kubeify-Delivery` | the delivery ID (dedupe retries with it) |
+
+Verify on the **raw** body, compare in constant time, and reject
+timestamps more than 5 minutes away (replays):
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
+    t = int(parts.get("t", "0"))
+    if abs(time.time() - t) > tolerance:
+        return False
+    mac = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(mac, parts.get("v1", ""))
+```
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto"
+
+export function verify(secret, header, rawBody, tolerance = 300) {
+  const parts = Object.fromEntries(header.split(",").map((p) => p.split("=", 2)))
+  const t = Number(parts.t)
+  if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > tolerance) return false
+  const mac = createHmac("sha256", secret).update(`${t}.`).update(rawBody).digest()
+  const got = Buffer.from(parts.v1 ?? "", "hex")
+  return got.length === mac.length && timingSafeEqual(got, mac)
+}
+```
+
+The reference implementation is `kubeify_server::notify::sign::verify`.
+
+### Notifications screens (Phase 9)
+
+- **Settings → Notifications** (`/settings/notifications`, shown to
+  `notification:manage`): **Channels** (name and kind, where it sends —
+  address, chat or host, never the URL —, status: On, Off, "Failing, N in a
+  row", "Off after repeated failures"; last delivery; row actions Send
+  test, Edit, Turn off/on, Rotate signing secret, Delete with the name
+  typed), **Add channel** (type, name, the kind's fields; a generated
+  signing secret is shown once with a copy button), **What goes where**
+  (each channel's events as a grouped checklist — a group's checkbox
+  selects it whole — and a minimum severity), and the **Delivery log**
+  (All / Failed, the receiver's error under the event, "Sent after 3
+  attempts", "Held back (repeat)", Show older).
+- **Project → Notifications** (`/projects/{id}/notifications`, linked from
+  the project page): per channel, whether the project follows the
+  organization, chooses its own events (deploy, approval and backup kinds)
+  or sends nothing.
+- **Account → Notifications** (`/account/notifications`): the address,
+  what is emailed (security kinds are not offered: they are always on),
+  minimum severity, muted projects, and the emails sent to you.
+
 ### Reason codes
 
 `invalid_credentials`, `invalid_code`, `challenge_invalid`,
@@ -1107,7 +1644,11 @@ deploy controls (`frozen`, `source_not_allowed`, `policy_violation`,
 `request_not_pending`, `request_expired`, `already_decided`),
 certificates (`key_mismatch`, `key_invalid`, `certificate_invalid`,
 `certificate_not_valid_now`, `domain_not_covered`, `wildcard_needs_dns01`,
-`provider_invalid`, `address_not_allowed` — field codes in `errors`), plus
+`provider_invalid`, `address_not_allowed` — field codes in `errors`),
+clusters (`cluster_in_use`, `imported_cluster`, `control_plane_size`,
+`environment_has_resources`, `cluster_not_ready`, `server_in_cluster`),
+host maintenance (`run_active`),
+plus
 the OAuth redirect reasons above. Branch on `code` first, then `reason`.
 
 ## Request IDs

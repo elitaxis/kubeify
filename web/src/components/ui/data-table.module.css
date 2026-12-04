@@ -226,3 +226,22 @@
     display: none;
   }
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .sort {
+    min-height: var(--control-height);
+  }
+
+  .th:has(.sort) {
+    padding-block: 0;
+  }
+
+  .table[data-dense] .td {
+    padding-block: var(--space-3);
+  }
+
+  .sort {
+    min-width: var(--control-height);
+  }
+}

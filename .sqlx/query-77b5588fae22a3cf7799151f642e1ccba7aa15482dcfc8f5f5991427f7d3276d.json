@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM github_pending_deploys WHERE installation_ref = $1 AND state = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "77b5588fae22a3cf7799151f642e1ccba7aa15482dcfc8f5f5991427f7d3276d"
+}

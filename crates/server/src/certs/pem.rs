@@ -329,11 +329,38 @@ pub fn parse_key(pem: &str) -> Result<ParsedKey, PemError> {
         PrivateKeyDer::Pkcs1(k) => rsa_pkcs1_to_pkcs8(k.secret_pkcs1_der())?,
         _ => return Err(PemError::Key("unsupported private key format".into())),
     };
+    check_rsa_size(&pkcs8)?;
     let key_pair = key_pair_from_pkcs8(&pkcs8)?;
+    if key_pair.algorithm() == &rcgen::PKCS_ED25519 {
+        return Err(PemError::Key(
+            "Ed25519 keys are not accepted by browsers for TLS: use ECDSA P-256/P-384 or RSA"
+                .into(),
+        ));
+    }
     Ok(ParsedKey {
         pkcs8_pem: Zeroizing::new(key_pair.serialize_pem()),
         key_pair,
     })
+}
+
+/// Smallest RSA modulus accepted for uploads (bits).
+pub const MIN_RSA_BITS: usize = 2048;
+
+/// Refuses RSA keys below [`MIN_RSA_BITS`] (whatever the signing backend
+/// would accept). ECDSA keys are limited to the curves the key parser
+/// knows (P-256, P-384); Ed25519 is refused by the caller.
+fn check_rsa_size(pkcs8: &[u8]) -> Result<(), PemError> {
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::traits::PublicKeyParts;
+    if let Ok(k) = rsa::RsaPrivateKey::from_pkcs8_der(pkcs8) {
+        let bits = k.n().bits();
+        if bits < MIN_RSA_BITS {
+            return Err(PemError::Key(format!(
+                "the RSA key has {bits} bits; at least {MIN_RSA_BITS} are required"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A fresh key of `kind`.
@@ -612,6 +639,32 @@ pub(crate) mod tests {
         let pkcs1 = rk.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         let parsed = parse_key(&pkcs1).unwrap();
         assert!(parsed.pkcs8_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+    }
+
+    #[test]
+    fn weak_and_unsupported_keys_are_refused() {
+        use rsa::pkcs8::EncodePrivateKey;
+        let mut rng = rsa::rand_core::OsRng;
+        let small = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let pem = small
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let e = parse_key(&pem).unwrap_err();
+        assert!(e.to_string().contains("1024 bits"), "{e}");
+        let ok = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pem = ok
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        assert!(parse_key(&pem).is_ok());
+        let ed = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let e = parse_key(&ed.serialize_pem()).unwrap_err();
+        assert!(e.to_string().contains("Ed25519"), "{e}");
+        for k in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+            let kp = KeyPair::generate_for(k).unwrap();
+            assert!(parse_key(&kp.serialize_pem()).is_ok());
+        }
     }
 
     #[test]

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backup_settings\n           SET enabled = $1, schedule = $2, timezone = $3, keep_last = $4, keep_daily = $5,\n               keep_weekly = $6, keep_monthly = $7, next_run_at = $8,\n               updated_at = now(), updated_by = $9",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e4a229cd7a935e4084746e62ed4515dfa02916d09a5013cc79c31caec8d57637"
+}

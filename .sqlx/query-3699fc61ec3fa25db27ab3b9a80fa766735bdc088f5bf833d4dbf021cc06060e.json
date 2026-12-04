@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH x AS (\n               SELECT s.id,\n                      CASE d.state WHEN 'succeeded' THEN 'success'\n                                   WHEN 'failed' THEN 'failure'\n                                   WHEN 'cancelled' THEN 'error'\n                                   ELSE 'pending' END AS state,\n                      CASE d.state WHEN 'succeeded' THEN 'Deployed'\n                                   WHEN 'failed' THEN left('Deploy failed: ' || COALESCE(d.error_message, d.error_code, 'see Kubeify'), 140)\n                                   WHEN 'cancelled' THEN 'Deploy cancelled'\n                                   WHEN 'queued' THEN 'Deploy queued'\n                                   WHEN 'building' THEN 'Building'\n                                   WHEN 'pushing' THEN 'Pushing the image'\n                                   ELSE 'Deploying' END AS description\n               FROM github_commit_statuses s JOIN deployments d ON d.id = s.deployment_id\n               -- Recent statuses, and any still waiting for a terminal state\n               -- (a deployment may finish days after its status was created).\n               WHERE s.created_at > now() - interval '2 days' OR s.desired_state = 'pending')\n           UPDATE github_commit_statuses s\n           SET desired_state = x.state, desired_description = x.description,\n               attempts = 0, next_attempt_at = now(), updated_at = now()\n           FROM x\n           WHERE s.id = x.id\n             AND (s.desired_state <> x.state OR s.desired_description <> x.description)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3699fc61ec3fa25db27ab3b9a80fa766735bdc088f5bf833d4dbf021cc06060e"
+}

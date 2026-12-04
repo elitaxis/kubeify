@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE port_allocations p SET server_id = $2\n           WHERE p.server_id = $1\n             AND NOT EXISTS (SELECT 1 FROM port_allocations q\n                             WHERE q.server_id = $2 AND q.protocol = p.protocol\n                               AND q.host_port = p.host_port)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e767bdb2dbaee1aff7d4c5d43c71797e4df8676b2a10060eca27c77fa813b041"
+}

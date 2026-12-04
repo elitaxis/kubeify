@@ -142,7 +142,13 @@ pub async fn create_project(
         .unwrap_or_else(|| vec!["production".to_owned()]);
     let mut envs = Vec::new();
     for (i, e) in env_slugs.iter().enumerate() {
-        if let Some(s) = fields.check(&format!("environments/{i}"), Slug::parse(e.trim())) {
+        let parsed = fields.check(&format!("environments/{i}"), Slug::parse(e.trim()));
+        super::common::check_environment_slug(
+            &mut fields,
+            &format!("environments/{i}"),
+            parsed.as_ref(),
+        );
+        if let Some(s) = parsed {
             if envs.contains(&s) {
                 fields.push(&format!("environments/{i}"), "duplicate", "listed twice");
             }
@@ -221,7 +227,9 @@ pub async fn get_project(
             .is_ok()
         })
         .map(Into::into)
-        .collect();
+        .collect::<Vec<EnvironmentView>>();
+    let mut environments = environments;
+    super::common::mark_previews(&state, &mut environments).await?;
     Ok(Json(ProjectDetail {
         project: p.into(),
         environments,
@@ -411,7 +419,9 @@ pub async fn list_environments(
         .into_iter()
         .filter(|e| authz::authorize(&caller.actor, needed, &environment_target(e)).is_ok())
         .map(Into::into)
-        .collect();
+        .collect::<Vec<EnvironmentView>>();
+    let mut items = items;
+    super::common::mark_previews(&state, &mut items).await?;
     Ok(Json(EnvironmentList { items }))
 }
 
@@ -456,6 +466,7 @@ pub async fn create_environment(
     }
     let mut fields = Fields::default();
     let (name, slug) = name_and_slug(&mut fields, &req.name, req.slug.as_deref());
+    super::common::check_environment_slug(&mut fields, "slug", slug.as_ref());
     fields.finish()?;
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(missing());
@@ -494,16 +505,16 @@ pub async fn get_environment(
     caller: Caller,
     ApiPath(environment_id): ApiPath<Uuid>,
 ) -> Result<Json<EnvironmentView>, ApiError> {
-    Ok(Json(
-        load_environment(
-            &state,
-            &caller,
-            EnvironmentId::from_uuid(environment_id),
-            false,
-        )
-        .await?
-        .into(),
-    ))
+    let mut view: EnvironmentView = load_environment(
+        &state,
+        &caller,
+        EnvironmentId::from_uuid(environment_id),
+        false,
+    )
+    .await?
+    .into();
+    super::common::mark_previews(&state, std::slice::from_mut(&mut view)).await?;
+    Ok(Json(view))
 }
 
 /// Update an environment (omitted fields unchanged).
@@ -559,11 +570,17 @@ pub async fn update_environment(
         req.name.as_deref().unwrap_or(&e.name),
         Some(req.slug.as_deref().unwrap_or(&e.slug)),
     );
+    // A new slug may not enter the preview namespace (an existing one is
+    // kept as it is).
+    if slug.as_ref().is_some_and(|s| s.as_str() != e.slug) {
+        super::common::check_environment_slug(&mut fields, "slug", slug.as_ref());
+    }
     fields.finish()?;
     let (Some(name), Some(slug)) = (name, slug) else {
         return Err(missing());
     };
-    let before = EnvironmentView::from(e.clone());
+    let mut before = EnvironmentView::from(e.clone());
+    super::common::mark_previews(&state, std::slice::from_mut(&mut before)).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let updated =
         tenancy::update_environment(m.conn(), e.id, slug.as_str(), name.as_str(), protected)
@@ -575,7 +592,8 @@ pub async fn update_environment(
                     id: environment_id.to_string(),
                 })
             })?;
-    let after = EnvironmentView::from(updated);
+    let mut after = EnvironmentView::from(updated);
+    super::common::mark_previews(&state, std::slice::from_mut(&mut after)).await?;
     m.commit(
         AuditEntry::new("environment.update", environment_audit(&after))
             .diff(Some(&before), Some(&after)),
@@ -632,7 +650,8 @@ pub async fn delete_environment(
                 id: environment_id.to_string(),
             })
         })?;
-    let view = EnvironmentView::from(deleted);
+    let mut view = EnvironmentView::from(deleted);
+    super::common::mark_previews(&state, std::slice::from_mut(&mut view)).await?;
     m.commit(AuditEntry::new(
         "environment.delete",
         environment_audit(&view),
@@ -674,7 +693,8 @@ pub async fn restore_environment(
                 id: environment_id.to_string(),
             })
         })?;
-    let view = EnvironmentView::from(restored);
+    let mut view = EnvironmentView::from(restored);
+    super::common::mark_previews(&state, std::slice::from_mut(&mut view)).await?;
     m.commit(AuditEntry::new(
         "environment.restore",
         environment_audit(&view),

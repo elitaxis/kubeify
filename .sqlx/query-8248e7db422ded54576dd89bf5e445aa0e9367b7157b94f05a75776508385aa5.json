@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT destination_id FROM self_backup_destinations ORDER BY added_at, destination_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "destination_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "self_backup_destinations",
+            "name": "destination_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8248e7db422ded54576dd89bf5e445aa0e9367b7157b94f05a75776508385aa5"
+}

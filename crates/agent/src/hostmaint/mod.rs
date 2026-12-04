@@ -1,0 +1,827 @@
+//! Host maintenance (Phase 8): update detection, package updates with a
+//! Docker-mode drain, local verification and rollback, health checks,
+//! reboots (only when the control plane sends an explicitly confirmed
+//! `HostReboot`) and the Docker prune.
+//!
+//! ```text
+//!  apply:  save installed versions (package files) → drain (stop apps,
+//!          then databases) → install named packages → Docker answers?
+//!          → start (databases, then apps) and wait healthy
+//!          failure → install the saved versions → Docker → start again
+//! ```
+//!
+//! A package operation that started always runs to completion: killing
+//! dpkg or rpm half-way leaves a broken host, so cancellation and the
+//! command timeout only take effect between steps.
+
+pub mod docker;
+pub mod host;
+pub mod pkg;
+#[cfg(any(test, feature = "hostmaint-sim"))]
+pub mod sim;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use self::host::{Host, SystemHost};
+use self::pkg::{Manager, Target};
+use crate::docker::{Report, RuntimeError, stage};
+
+/// Packages whose installed version is always reported.
+const TRACKED: [&str; 6] = [
+    "docker-ce",
+    "docker-ce-cli",
+    "containerd.io",
+    "wireguard-tools",
+    "tailscale",
+    "containerd",
+];
+
+/// Grace after cancellation/timeout for a started package operation:
+/// effectively "let it finish".
+pub const NEVER_INTERRUPT: Duration = Duration::from_secs(6 * 3600);
+
+/// How long saved rollback packages are kept.
+const KEEP_SAVED: Duration = Duration::from_secs(7 * 86_400);
+/// How long the Engine may take to answer after a change.
+const ENGINE_WAIT: Duration = Duration::from_secs(120);
+/// How long each drained resource may take to become healthy.
+const START_WAIT: Duration = Duration::from_secs(180);
+
+/// Saved rollback packages of a run (`saved.json`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Saved {
+    /// name → (version, file).
+    packages: BTreeMap<String, (String, PathBuf)>,
+}
+
+/// Host maintenance on this agent.
+#[derive(Debug, Clone)]
+pub struct HostMaint {
+    host: Arc<dyn Host>,
+    state_dir: PathBuf,
+}
+
+/// The outcome of an apply.
+#[derive(Debug)]
+pub struct ApplyOutcome {
+    /// `None`: succeeded; otherwise the failure (code, message).
+    pub error: Option<RuntimeError>,
+    /// What happened (also on failure).
+    pub result: pb::HostUpdateApplied,
+}
+
+fn log_fn(report: &dyn Report) -> impl Fn(String) + Send + Sync + '_ {
+    move |line: String| report.log(pb::log_chunk::Stream::System, &line)
+}
+
+fn safe_id(s: &str) -> String {
+    let id: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    if id.is_empty() { "adhoc".into() } else { id }
+}
+
+impl HostMaint {
+    /// The real host; state (saved packages) under `state_dir/hostmaint`.
+    #[must_use]
+    pub fn new(state_dir: &Path) -> Self {
+        // Test builds (`hostmaint-sim`) only: a simulated host when
+        // `hostmaint/simulate.json` exists. Release builds lack the feature.
+        #[cfg(feature = "hostmaint-sim")]
+        {
+            let file = state_dir.join("hostmaint").join("simulate.json");
+            if file.exists()
+                && let Ok(sim) = sim::SimHost::from_file(&file)
+            {
+                tracing::warn!("host maintenance runs against a simulated host (test build)");
+                return Self::with_host(Arc::new(sim), state_dir);
+            }
+        }
+        Self::with_host(Arc::new(SystemHost), state_dir)
+    }
+
+    /// A given host (tests).
+    #[must_use]
+    pub fn with_host(host: Arc<dyn Host>, state_dir: &Path) -> Self {
+        Self {
+            host,
+            state_dir: state_dir.join("hostmaint"),
+        }
+    }
+
+    fn run_dir(&self, run_id: &str) -> PathBuf {
+        self.state_dir.join(safe_id(run_id))
+    }
+
+    fn boot_id(&self) -> String {
+        self.host
+            .read(Path::new("/proc/sys/kernel/random/boot_id"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    }
+
+    /// Detects available updates.
+    pub async fn scan(
+        &self,
+        docker: Option<&bollard::Docker>,
+        refresh: bool,
+        k3s_version: String,
+    ) -> pb::HostUpdatesReport {
+        let os = crate::facts::os_release();
+        let mut out = pb::HostUpdatesReport {
+            running_kernel: crate::facts::kernel_release(),
+            k3s_version,
+            scanned_at: Some(now()),
+            os_id: os.id,
+            ..Default::default()
+        };
+        let Some(m) = Manager::detect(self.host.as_ref()) else {
+            out.warnings
+                .push("no supported package manager (apt or dnf) on this server".into());
+            return self.with_edge(docker, out).await;
+        };
+        out.package_manager = m.as_str().into();
+        if refresh && let Err(e) = m.refresh(self.host.as_ref()).await {
+            out.warnings.push(format!(
+                "refreshing the package lists failed (results may be stale): {e}"
+            ));
+        }
+        match m.upgradable(self.host.as_ref()).await {
+            Ok(list) => {
+                out.packages = list
+                    .into_iter()
+                    .map(|u| pb::PackageUpdate {
+                        name: u.name,
+                        current: u.current,
+                        candidate: u.candidate,
+                        arch: u.arch,
+                        origin: u.origin,
+                        security: u.security,
+                        advisories: u.advisories,
+                    })
+                    .collect();
+            }
+            Err(e) => out.warnings.push(e),
+        }
+        let tracked: Vec<String> = TRACKED.iter().map(|s| (*s).to_owned()).collect();
+        out.installed = m
+            .installed(self.host.as_ref(), &tracked)
+            .await
+            .into_iter()
+            .collect();
+        let (required, reasons, newest) = m
+            .reboot_state(self.host.as_ref(), &out.running_kernel)
+            .await;
+        out.reboot_required = required;
+        out.reboot_reasons = reasons;
+        out.newest_kernel = newest;
+        self.with_edge(docker, out).await
+    }
+
+    async fn with_edge(
+        &self,
+        docker: Option<&bollard::Docker>,
+        mut out: pb::HostUpdatesReport,
+    ) -> pb::HostUpdatesReport {
+        if let Some(d) = docker
+            && let Some((image, id, digests)) = docker::edge_image(d).await
+        {
+            out.edge_image = image;
+            out.edge_image_id = id;
+            out.edge_repo_digests = digests;
+        }
+        out
+    }
+
+    fn prune_saved(&self) {
+        let Ok(rd) = std::fs::read_dir(&self.state_dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > KEEP_SAVED);
+            if old {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    fn load_saved(&self, run_id: &str) -> Saved {
+        std::fs::read(self.run_dir(run_id).join("saved.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Upgrades (or rolls back) packages with an optional drain, verifies
+    /// locally and restores the previous versions on failure.
+    pub async fn apply(
+        &self,
+        docker: Option<&bollard::Docker>,
+        cmd: &pb::HostUpdateApply,
+        report: &dyn Report,
+        cancel: &CancellationToken,
+    ) -> ApplyOutcome {
+        let log = log_fn(report);
+        let mut result = pb::HostUpdateApplied::default();
+        let fail = |code: &'static str, msg: String, result: pb::HostUpdateApplied| ApplyOutcome {
+            error: Some(RuntimeError::new(code, msg)),
+            result,
+        };
+        let Some(m) = Manager::detect(self.host.as_ref()) else {
+            return fail(
+                "no_package_manager",
+                "no supported package manager (apt or dnf) on this server".into(),
+                result,
+            );
+        };
+        let targets: Vec<Target> = cmd
+            .packages
+            .iter()
+            .map(|t| Target {
+                name: t.name.clone(),
+                version: (!t.version.is_empty()).then(|| t.version.clone()),
+            })
+            .collect();
+        if targets.is_empty() {
+            return fail("invalid_command", "no packages named".into(), result);
+        }
+        if let Some(bad) = targets.iter().find(|t| {
+            !pkg::valid_name(&t.name)
+                || t.version.as_deref().is_some_and(|v| !pkg::valid_version(v))
+        }) {
+            return fail(
+                "invalid_command",
+                format!("invalid package or version: {}", bad.name),
+                result,
+            );
+        }
+        let names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+        let before = m.installed(self.host.as_ref(), &names).await;
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|n| !before.contains_key(*n))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return fail(
+                "package_not_installed",
+                format!(
+                    "not installed (Kubeify only updates installed packages): {}",
+                    missing.join(", ")
+                ),
+                result,
+            );
+        }
+        if cancel.is_cancelled() {
+            return fail("cancelled", "cancelled before any change".into(), result);
+        }
+
+        // 1. Save the installed versions for a rollback (forward updates).
+        self.prune_saved();
+        let dir = self.run_dir(&cmd.run_id);
+        let mut saved = self.load_saved(&cmd.run_id);
+        if !cmd.allow_downgrade {
+            stage(
+                report,
+                5,
+                "saving",
+                "saving the installed versions for a rollback",
+            );
+            let files = m.save(self.host.as_ref(), &dir, &before, &log).await;
+            for (name, file) in files {
+                if let Some(v) = before.get(&name) {
+                    saved.packages.insert(name, (v.clone(), file));
+                }
+            }
+            if let Ok(json) = serde_json::to_vec_pretty(&saved) {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("saved.json"), json);
+            }
+        }
+
+        // 2. Drain.
+        let drain = !cmd.drain_resource_ids.is_empty();
+        let mut drained: Vec<String> = Vec::new();
+        if drain {
+            let Some(d) = docker else {
+                return fail(
+                    "docker_unavailable",
+                    "the drain needs Docker, which is not reachable".into(),
+                    result,
+                );
+            };
+            stage(
+                report,
+                15,
+                "draining",
+                "stopping workloads (apps first, databases last)",
+            );
+            match docker::stop_resources(d, &cmd.drain_resource_ids, &log).await {
+                Ok(stopped) => {
+                    for s in &stopped {
+                        if !drained.contains(&s.resource_id) {
+                            drained.push(s.resource_id.clone());
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Bring back whatever was stopped; nothing changed yet.
+                    let order: Vec<String> = cmd.drain_resource_ids.iter().rev().cloned().collect();
+                    result.workloads = docker::start_resources(d, &order, START_WAIT, &log).await;
+                    return fail("drain_failed", e, result);
+                }
+            }
+        }
+        // Resources come back in reverse order (databases first); only the
+        // ones this drain stopped count for verification.
+        let start_order: Vec<String> = cmd
+            .drain_resource_ids
+            .iter()
+            .rev()
+            .filter(|r| drained.contains(r))
+            .cloned()
+            .collect();
+
+        // 3. Install.
+        stage(report, 30, "installing", &names.join(", "));
+        let files_for_downgrade: Vec<PathBuf> = if cmd.allow_downgrade {
+            targets
+                .iter()
+                .filter_map(|t| {
+                    let (v, f) = saved.packages.get(&t.name)?;
+                    (t.version.as_deref() == Some(v.as_str()) && self.host.exists(f))
+                        .then(|| f.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let installed =
+            if !files_for_downgrade.is_empty() && files_for_downgrade.len() == targets.len() {
+                m.install_files(self.host.as_ref(), &files_for_downgrade, &log)
+                    .await
+            } else {
+                m.install(self.host.as_ref(), &targets, cmd.allow_downgrade, &log)
+                    .await
+            };
+        let after = m.installed(self.host.as_ref(), &names).await;
+        result.changes = changes(&before, &after, &saved, self.host.as_ref());
+        let mut failure: Option<RuntimeError> = installed
+            .err()
+            .map(|e| RuntimeError::new("package_install_failed", e));
+
+        // 4. Docker answers again, workloads come back healthy.
+        if let Some(p) = self
+            .verify(
+                docker,
+                cmd.verify_docker || drain,
+                &start_order,
+                report,
+                &log,
+                &mut result,
+            )
+            .await
+            && failure.is_none()
+        {
+            failure = Some(p);
+        }
+
+        // 5. Roll back.
+        if let Some(err) = &failure
+            && cmd.rollback_on_failure
+            && !result.changes.is_empty()
+        {
+            log(format!("{}: restoring the previous versions", err.message));
+            stage(
+                report,
+                85,
+                "rolling_back",
+                "restoring the previous versions",
+            );
+            let back: Vec<Target> = result
+                .changes
+                .iter()
+                .filter(|c| !c.from_version.is_empty())
+                .map(|c| Target {
+                    name: c.name.clone(),
+                    version: Some(c.from_version.clone()),
+                })
+                .collect();
+            let files: Vec<PathBuf> = back
+                .iter()
+                .filter_map(|t| {
+                    let (v, f) = saved.packages.get(&t.name)?;
+                    (t.version.as_deref() == Some(v.as_str()) && self.host.exists(f))
+                        .then(|| f.clone())
+                })
+                .collect();
+            let restored = if files.len() == back.len() {
+                m.install_files(self.host.as_ref(), &files, &log).await
+            } else {
+                m.install(self.host.as_ref(), &back, true, &log).await
+            };
+            match restored {
+                Ok(()) => {
+                    result.rolled_back = true;
+                    let now = m.installed(self.host.as_ref(), &names).await;
+                    log(format!(
+                        "restored: {}",
+                        back.iter()
+                            .map(|t| format!(
+                                "{} {}",
+                                t.name,
+                                now.get(&t.name).map_or("?", String::as_str)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                Err(e) => result.rollback_error = e,
+            }
+            // Whatever happened, bring the workloads back.
+            if let Some(p) = self
+                .verify(
+                    docker,
+                    cmd.verify_docker || drain,
+                    &start_order,
+                    report,
+                    &log,
+                    &mut result,
+                )
+                .await
+            {
+                log(format!("after the rollback: {}", p.message));
+            }
+        } else if failure.is_some() && drain && result.workloads.is_empty() {
+            // The verification never started them (no Docker client).
+            log("workloads were not restarted; start them from the dashboard".into());
+        }
+
+        // 6. Reboot state and health.
+        let running = crate::facts::kernel_release();
+        let (required, _, _) = m.reboot_state(self.host.as_ref(), &running).await;
+        result.reboot_required = required;
+        result.health = Some(self.health(docker, &[], Duration::ZERO).await);
+        stage(
+            report,
+            100,
+            if failure.is_some() { "failed" } else { "done" },
+            "",
+        );
+        ApplyOutcome {
+            error: failure,
+            result,
+        }
+    }
+
+    /// Docker answers again and the drained workloads come back healthy.
+    async fn verify(
+        &self,
+        docker: Option<&bollard::Docker>,
+        engine: bool,
+        start_order: &[String],
+        report: &dyn Report,
+        log: &(dyn Fn(String) + Send + Sync),
+        result: &mut pb::HostUpdateApplied,
+    ) -> Option<RuntimeError> {
+        let mut problem = None;
+        if engine {
+            stage(report, 70, "verifying", "waiting for the Docker Engine");
+            let up = match docker {
+                Some(d) => self.engine_up(d, log).await,
+                None => None,
+            };
+            if up.is_none() {
+                problem = Some(RuntimeError::new(
+                    "docker_not_running",
+                    "the Docker Engine does not answer after the change",
+                ));
+            }
+        }
+        if let Some(d) = docker
+            && !start_order.is_empty()
+        {
+            stage(
+                report,
+                80,
+                "starting",
+                "starting workloads (databases first)",
+            );
+            result.workloads = docker::start_resources(d, start_order, START_WAIT, log).await;
+            let bad: Vec<String> = result
+                .workloads
+                .iter()
+                .filter(|w| matches!(w.state.as_str(), "exited" | "missing" | "unhealthy"))
+                .map(|w| format!("{} ({})", w.container, w.state))
+                .collect();
+            if problem.is_none() && !bad.is_empty() {
+                problem = Some(RuntimeError::new(
+                    "workloads_unhealthy",
+                    format!("not healthy after the update: {}", bad.join(", ")),
+                ));
+            }
+        }
+        problem
+    }
+
+    async fn engine_up(
+        &self,
+        d: &bollard::Docker,
+        log: &(dyn Fn(String) + Send + Sync),
+    ) -> Option<String> {
+        if let Some(v) = docker::wait_engine(d, ENGINE_WAIT).await {
+            return Some(v);
+        }
+        log("the Docker Engine does not answer; restarting it".into());
+        let _ = self
+            .host
+            .run(
+                &host::Cmd::new(&["systemctl", "restart", "docker"])
+                    .timeout(Duration::from_secs(180)),
+            )
+            .await;
+        docker::wait_engine(d, Duration::from_secs(60)).await
+    }
+
+    /// Health for verification.
+    pub async fn health(
+        &self,
+        docker: Option<&bollard::Docker>,
+        resources: &[String],
+        wait: Duration,
+    ) -> pb::HostHealth {
+        let mut out = pb::HostHealth {
+            boot_id: self.boot_id(),
+            uptime: Some(prost_types::Duration {
+                seconds: i64::try_from(crate::facts::uptime()).unwrap_or(0),
+                nanos: 0,
+            }),
+            running_kernel: crate::facts::kernel_release(),
+            ..Default::default()
+        };
+        if let Some(m) = Manager::detect(self.host.as_ref()) {
+            out.reboot_required = m
+                .reboot_state(self.host.as_ref(), &out.running_kernel)
+                .await
+                .0;
+        }
+        let Some(d) = docker else {
+            out.problems
+                .push("Docker is not available to the agent".into());
+            return out;
+        };
+        match docker::wait_engine(d, Duration::from_secs(5)).await {
+            Some(v) => {
+                out.docker_running = true;
+                out.docker_version = v;
+            }
+            None => {
+                out.problems
+                    .push("the Docker Engine does not answer".into());
+                return out;
+            }
+        }
+        out.workloads = docker::wait_healthy(d, resources, wait).await;
+        for w in &out.workloads {
+            if !matches!(w.state.as_str(), "running" | "healthy") {
+                out.problems.push(format!(
+                    "{} is {}{}",
+                    if w.container.is_empty() {
+                        &w.resource_id
+                    } else {
+                        &w.container
+                    },
+                    w.state,
+                    if w.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", w.detail)
+                    }
+                ));
+            }
+        }
+        let (present, running, serving) = docker::edge_state(d).await;
+        out.edge_present = present;
+        out.edge_running = running;
+        out.edge_serving = serving;
+        if present && !serving {
+            out.problems.push(if running {
+                "the edge router does not accept connections".into()
+            } else {
+                "the edge router is not running".into()
+            });
+        }
+        out
+    }
+
+    /// Ordered stop/start of workloads (around a reboot).
+    pub async fn workloads(
+        &self,
+        docker: Option<&bollard::Docker>,
+        cmd: &pb::HostWorkloads,
+        report: &dyn Report,
+    ) -> Result<pb::HostHealth, RuntimeError> {
+        let log = log_fn(report);
+        let Some(d) = docker else {
+            return Err(RuntimeError::new(
+                "docker_unavailable",
+                "Docker is not available on this agent",
+            ));
+        };
+        let wait = cmd.wait.as_ref().map_or(START_WAIT, |w| {
+            Duration::from_secs(u64::try_from(w.seconds).unwrap_or(0))
+        });
+        let mut health = pb::HostHealth::default();
+        match pb::host_workloads::Action::try_from(cmd.action) {
+            Ok(pb::host_workloads::Action::Stop) => {
+                health.workloads = docker::stop_resources(d, &cmd.resource_ids, &log)
+                    .await
+                    .map_err(|e| RuntimeError::new("drain_failed", e))?;
+            }
+            Ok(pb::host_workloads::Action::Start) => {
+                health.workloads = docker::start_resources(d, &cmd.resource_ids, wait, &log).await;
+            }
+            _ => {
+                return Err(RuntimeError::new(
+                    "invalid_command",
+                    "unknown workload action",
+                ));
+            }
+        }
+        health.boot_id = self.boot_id();
+        health.docker_running = true;
+        Ok(health)
+    }
+
+    /// Schedules a reboot after `delay` (explicitly confirmed by an admin
+    /// on the control plane; nothing else on the agent reboots).
+    pub fn reboot(&self, cmd: &pb::HostReboot, report: &dyn Report) -> pb::HostRebootScheduled {
+        let delay = cmd
+            .delay
+            .as_ref()
+            .map_or(Duration::from_secs(10), |d| {
+                Duration::from_secs(u64::try_from(d.seconds).unwrap_or(10))
+            })
+            .clamp(Duration::from_secs(5), Duration::from_secs(300));
+        report.log(
+            pb::log_chunk::Stream::System,
+            &format!(
+                "rebooting in {} s (run {})",
+                delay.as_secs(),
+                safe_id(&cmd.run_id)
+            ),
+        );
+        tracing::warn!(run = %safe_id(&cmd.run_id), delay_s = delay.as_secs(), "host reboot requested by the control plane");
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Err(e) = host.reboot().await {
+                tracing::error!(error = %e, "reboot failed");
+            }
+        });
+        let at = time::OffsetDateTime::now_utc()
+            + time::Duration::try_from(delay).unwrap_or(time::Duration::ZERO);
+        pb::HostRebootScheduled {
+            boot_id: self.boot_id(),
+            at: Some(prost_types::Timestamp {
+                seconds: at.unix_timestamp(),
+                nanos: 0,
+            }),
+        }
+    }
+}
+
+/// Runs one host-maintenance command.
+pub async fn execute(
+    hm: &HostMaint,
+    docker: Option<&bollard::Docker>,
+    kind: pb::command::Kind,
+    report: &dyn Report,
+    cancel: &CancellationToken,
+    k3s_version: String,
+) -> pb::CommandResult {
+    use pb::command::Kind;
+    use pb::command_result::{Output, Status};
+    let ok = |output| pb::CommandResult {
+        status: Status::Succeeded.into(),
+        error_message: String::new(),
+        error_code: String::new(),
+        output: Some(output),
+    };
+    let failed = |e: RuntimeError, output: Option<Output>| pb::CommandResult {
+        status: if e.code == "cancelled" {
+            Status::Cancelled
+        } else {
+            Status::Failed
+        }
+        .into(),
+        error_message: e.message,
+        error_code: e.code.to_owned(),
+        output,
+    };
+    let need_docker = || {
+        RuntimeError::new(
+            "docker_unavailable",
+            "Docker is not available on this agent",
+        )
+    };
+    match kind {
+        Kind::HostUpdatesScan(c) => ok(Output::HostUpdates(
+            hm.scan(docker, c.refresh, k3s_version).await,
+        )),
+        Kind::HostUpdateApply(c) => {
+            let out = hm.apply(docker, &c, report, cancel).await;
+            match out.error {
+                None => ok(Output::HostUpdateApplied(out.result)),
+                Some(e) => failed(e, Some(Output::HostUpdateApplied(out.result))),
+            }
+        }
+        Kind::HostHealthCheck(c) => {
+            let wait = c
+                .wait
+                .as_ref()
+                .map_or(Duration::ZERO, |w| {
+                    Duration::from_secs(u64::try_from(w.seconds).unwrap_or(0))
+                })
+                .min(Duration::from_secs(900));
+            ok(Output::HostHealth(
+                hm.health(docker, &c.resource_ids, wait).await,
+            ))
+        }
+        Kind::HostWorkloads(c) => match hm.workloads(docker, &c, report).await {
+            Ok(h) => ok(Output::HostHealth(h)),
+            Err(e) => failed(e, None),
+        },
+        Kind::HostReboot(c) => ok(Output::HostReboot(hm.reboot(&c, report))),
+        Kind::DockerInventory(_) => match docker {
+            Some(d) => match docker::inventory(d).await {
+                Ok(inv) => ok(Output::DockerInventory(inv)),
+                Err(e) => failed(RuntimeError::new("docker_failed", e), None),
+            },
+            None => failed(need_docker(), None),
+        },
+        Kind::DockerPruneExecute(c) => match docker {
+            Some(d) => {
+                let log = log_fn(report);
+                match docker::prune(d, &c, &log).await {
+                    Ok(r) => ok(Output::DockerPrune(r)),
+                    Err(e) => failed(RuntimeError::new("docker_failed", e), None),
+                }
+            }
+            None => failed(need_docker(), None),
+        },
+        _ => failed(
+            RuntimeError::new("unsupported_command", "not a host maintenance command"),
+            None,
+        ),
+    }
+}
+
+fn now() -> prost_types::Timestamp {
+    let t = time::OffsetDateTime::now_utc();
+    prost_types::Timestamp {
+        seconds: t.unix_timestamp(),
+        nanos: 0,
+    }
+}
+
+fn changes(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    saved: &Saved,
+    host: &dyn Host,
+) -> Vec<pb::PackageChange> {
+    before
+        .iter()
+        .filter_map(|(name, from)| {
+            let to = after.get(name)?;
+            (to != from).then(|| pb::PackageChange {
+                name: name.clone(),
+                from_version: from.clone(),
+                to_version: to.clone(),
+                rollback_available: saved
+                    .packages
+                    .get(name)
+                    .is_some_and(|(v, f)| v == from && host.exists(f)),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

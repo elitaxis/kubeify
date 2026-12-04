@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_previews SET note = $2, updated_at = now() WHERE id = $1 AND state = 'active'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11ded19bd5972338640d3cdc9c79bdcc439edef95314b68c42b5a345957f6d9d"
+}

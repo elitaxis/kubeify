@@ -182,6 +182,51 @@ pub async fn alias_owners<'e>(
     .await?)
 }
 
+/// A name (domain host or www alias) of an org other than `org` exactly one
+/// label under `base` — what `*.base` would cover.
+pub async fn other_org_name_under<'e>(
+    e: impl PgExecutor<'e>,
+    base: &str,
+    org: OrgId,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH names AS (
+               SELECT org_id, hostname AS name FROM domains
+               UNION ALL
+               SELECT org_id, 'www.' || hostname FROM domains WHERE www_redirect = 'www_to_apex'
+               UNION ALL
+               SELECT org_id, substr(hostname, 5) FROM domains WHERE www_redirect = 'apex_to_www'
+           )
+           SELECT name AS "name!" FROM names
+           WHERE org_id <> $2
+             AND name NOT LIKE '*.%'
+             AND length(name) > length($1) + 1
+             AND right(name, length($1) + 1) = '.' || $1
+             AND strpos(left(name, length(name) - length($1) - 1), '.') = 0
+           LIMIT 1"#,
+        base,
+        org as OrgId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Another org whose wildcard base override is `base`.
+pub async fn other_org_with_base<'e>(
+    e: impl PgExecutor<'e>,
+    base: &str,
+    org: OrgId,
+) -> Result<Option<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT org_id AS "org_id: OrgId" FROM org_routing_settings
+           WHERE preview_base_domain = $1 AND org_id <> $2 LIMIT 1"#,
+        base,
+        org as OrgId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// Serializes changes to one host name (transaction-scoped).
 pub async fn lock_hostname(conn: &mut PgConnection, hostname: &str) -> Result<(), DbError> {
     sqlx::query!(
@@ -331,6 +376,8 @@ pub async fn servers_to_sync<'e>(e: impl PgExecutor<'e>) -> Result<Vec<ServerId>
 pub struct RoutingSettings {
     /// Panel domain.
     pub panel_domain: Option<String>,
+    /// A new panel domain prepared while the bootstrap port is closed.
+    pub panel_domain_pending: Option<String>,
     /// Bootstrap port closed for the dashboard.
     pub bootstrap_disabled: bool,
     /// Wildcard base.
@@ -345,8 +392,8 @@ pub struct RoutingSettings {
 pub async fn settings<'e>(e: impl PgExecutor<'e>) -> Result<RoutingSettings, DbError> {
     Ok(sqlx::query_as!(
         RoutingSettings,
-        r#"SELECT panel_domain, bootstrap_disabled, preview_base_domain, sslip_enabled,
-                  sslip_suffix
+        r#"SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,
+                  sslip_enabled, sslip_suffix
            FROM routing_settings WHERE singleton"#,
     )
     .fetch_one(e)
@@ -362,7 +409,7 @@ pub async fn put_settings(
     sqlx::query!(
         r#"UPDATE routing_settings SET panel_domain = $1, bootstrap_disabled = $2,
                preview_base_domain = $3, sslip_enabled = $4, sslip_suffix = $5,
-               updated_at = now(), updated_by = $6
+               updated_at = now(), updated_by = $6, panel_domain_pending = $7
            WHERE singleton"#,
         s.panel_domain,
         s.bootstrap_disabled,
@@ -370,6 +417,7 @@ pub async fn put_settings(
         s.sslip_enabled,
         s.sslip_suffix,
         by as Option<UserId>,
+        s.panel_domain_pending,
     )
     .execute(conn)
     .await?;

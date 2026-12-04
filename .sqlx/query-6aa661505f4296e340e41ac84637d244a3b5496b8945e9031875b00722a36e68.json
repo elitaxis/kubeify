@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups\n           SET status = 'failed', finished_at = now(),\n               error = 'interrupted: the control plane was restored from another backup'\n           WHERE id <> $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6aa661505f4296e340e41ac84637d244a3b5496b8945e9031875b00722a36e68"
+}

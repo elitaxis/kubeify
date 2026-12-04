@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH project_certs AS (\n               SELECT c.id::text AS id FROM certificates c\n               WHERE $8::bool AND c.org_id = $1 AND cardinality(c.domains) > 0\n                 AND NOT EXISTS (\n                     SELECT 1 FROM unnest(c.domains) AS n(name)\n                     WHERE NOT EXISTS (\n                         SELECT 1 FROM domains d WHERE d.project_id = $2 AND d.hostname = n.name\n                     )\n                 )\n           ), events AS (\n               SELECT a.* FROM audit_log a\n               WHERE a.project_id = $2 AND a.org_id = $1\n               UNION ALL\n               SELECT a.* FROM audit_log a\n               WHERE $8::bool AND a.org_id = $1 AND a.project_id IS NULL\n                 AND a.target_type = 'certificate'\n                 AND a.target_id IN (SELECT id FROM project_certs)\n           )\n           SELECT id AS \"id!: AuditEventId\", occurred_at AS \"occurred_at!\",\n                  environment_id AS \"environment_id: EnvironmentId\",\n                  actor_type AS \"actor_type!\", actor_label AS \"actor_label!\",\n                  action AS \"action!\", target_type AS \"target_type!\", target_id,\n                  target_label AS \"target_label!\", metadata AS \"metadata!\"\n           FROM events\n           WHERE split_part(action, '.', 1) = ANY($3::text[])\n             AND NOT (action = ANY($4::text[]))\n             AND ($5::timestamptz IS NULL OR (occurred_at, id) < ($5, $6::uuid))\n             AND ($9::uuid IS NULL OR environment_id = $9)\n             AND ($10::text IS NULL OR actor_type = $10)\n             AND ($11::uuid IS NULL OR actor_user_id = $11)\n           ORDER BY occurred_at DESC, id DESC\n           LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: AuditEventId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "occurred_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "environment_id: EnvironmentId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "actor_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "actor_label!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "action!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "target_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "target_id",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "target_label!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "metadata!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Timestamptz",
+        "Uuid",
+        "Int8",
+        "Bool",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d1e868c349942c013ee06d71b8dcd8a6df2d1a493fa57f86c18a40b5cd4beffb"
+}

@@ -28,12 +28,16 @@
 //!   control-plane host's own agent during `install`).
 //!
 //! `admin reset` / `admin list-admins` wrap `kubeify-server admin` inside
-//! the server container. `restore` arrives in Phase 7.
+//! the server container; `backup` wraps `kubeify-server backup`.
+//! - [`dr`]: disaster recovery (`kubeify restore --from <destination>`).
+//! - [`selfupdate`]: `kubeify update` / `kubeify rollback` host state
+//!   (Phase 8; the commands are in [`commands::update`]).
 
 pub mod agent;
 pub mod cli;
 pub mod commands;
 pub mod docker;
+pub mod dr;
 pub mod error;
 pub mod extdb;
 pub mod firewall;
@@ -47,6 +51,7 @@ pub mod prompt;
 pub mod reconcile;
 pub mod release;
 pub mod secrets;
+pub mod selfupdate;
 pub mod stack;
 pub mod state;
 pub mod tls;

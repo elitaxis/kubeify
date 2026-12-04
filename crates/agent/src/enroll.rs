@@ -131,6 +131,18 @@ pub async fn enroll(
         firewall: crate::firewall::Settings::default(),
     };
     cfg.save(paths)?;
+    // A new registration starts the control plane's routing and
+    // certificate revisions over: forget the ones applied for an earlier
+    // registration of this host (the files stay until the new ones come).
+    let edge_dir = paths.state_dir.join("edge");
+    if let Err(e) = crate::docker::edge::reset_routing_revision(&edge_dir) {
+        tracing::warn!(error = %e.message, "cannot reset the routing revision");
+    }
+    let docker = crate::docker::Runtime::new(cfg.docker_socket.clone(), paths.state_dir.clone())
+        .client()
+        .ok();
+    let cp_dir = crate::tls_store::control_plane_config_dir(docker.as_ref()).await;
+    crate::tls_store::reset_revisions(&edge_dir, cp_dir.as_deref());
     // The token is spent and the identity stored: a mesh that cannot come
     // up yet (missing WireGuard module, tailscale not installed) must not
     // strand the server. The assignment is kept and the service retries it;

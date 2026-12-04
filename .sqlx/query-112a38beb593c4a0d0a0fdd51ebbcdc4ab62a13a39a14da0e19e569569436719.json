@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backup_settings SET allow_private_endpoints = $1, mesh_store_port = $2,\n                updated_at = now(), updated_by = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "112a38beb593c4a0d0a0fdd51ebbcdc4ab62a13a39a14da0e19e569569436719"
+}

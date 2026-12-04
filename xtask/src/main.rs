@@ -6,6 +6,7 @@
 //! |--------------------|--------------|
 //! | `release-check`    | Validates a `v*` tag against the workspace version; prints `version`, `channel`, `prerelease` for `$GITHUB_OUTPUT`. |
 //! | `channel-head`     | Prints `newest=true|false`: whether a version is newer than every existing release on its channel (moves `latest` / the channel tag only then). |
+//! | `channel-pointer`  | Writes `<out>/<stable|beta>.json`, the channel pointer self-updating installs read. |
 //! | `dist`             | Reproducible static musl release binaries (`kubeify`, `kubeify-server`, `kubeify-agent`) into `dist/`. |
 //! | `release-manifest` | Writes `manifest.json` (binaries + SHA-256, images by digest, compatibility). |
 //! | `sign-manifest`    | Signs it with minisign (`MINISIGN_SECRET_KEY`, optional `MINISIGN_PASSWORD`) and verifies the result against the committed public key. |
@@ -71,6 +72,15 @@ enum Cmd {
         #[arg(long)]
         existing: PathBuf,
     },
+    /// Write the channel pointer (`<out>/<channel>.json`) for a version.
+    ChannelPointer {
+        /// The version (e.g. `1.2.3` or `v1.3.0-rc.1`).
+        #[arg(long)]
+        version: String,
+        /// Output directory.
+        #[arg(long, default_value = "dist/channel")]
+        out: PathBuf,
+    },
     /// Build static release binaries for one target into the dist directory.
     Dist {
         /// Rust target triple.
@@ -128,6 +138,7 @@ fn main() -> ExitCode {
     let result = match args.command {
         Cmd::ReleaseCheck { tag } => release::check(&tag),
         Cmd::ChannelHead { version, existing } => release::channel_head(&version, &existing),
+        Cmd::ChannelPointer { version, out } => release::write_channel_pointer(&version, &out),
         Cmd::Dist {
             target,
             out,

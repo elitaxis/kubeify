@@ -393,6 +393,28 @@ pub async fn install_into_container(
     Ok(true)
 }
 
+/// Forgets the applied revisions (keeps the installed files) of the
+/// edge's and, when `cp_config_dir` is given, the control-plane Traefik's
+/// certificate sets. Run on (re-)enrollment: a server removed and joined
+/// again starts its revisions over, and an older stored revision would make
+/// the agent ignore every new set.
+pub fn reset_revisions(edge_dir: &Path, cp_config_dir: Option<&Path>) {
+    let cp = cp_config_dir.map(|d| (d.join("certs").join("managed"), Some(CP_TRAEFIK_UID)));
+    for (dir, owner) in std::iter::once((edge_host_dir(edge_dir), None)).chain(cp) {
+        if !dir.join(STATE_FILE).exists() {
+            continue;
+        }
+        let mut st = read_state(&dir);
+        if st.revision == 0 {
+            continue;
+        }
+        st.revision = 0;
+        if let Err(e) = save_state(&dir, &st, owner) {
+            tracing::warn!(dir = %dir.display(), error = %e.message, "cannot reset the certificate revision");
+        }
+    }
+}
+
 // ---------------------------------------------------------- control plane
 
 /// Finds the host directory mounted at `/etc/traefik` in the installer's
@@ -584,6 +606,22 @@ mod tests {
             std::fs::read(host.join("aa-2.crt")).unwrap(),
             b"-----BEGIN CERTIFICATE-----\ntwo\n"
         );
+        // Removed and joined again: the control plane starts over at 1,
+        // which applies once the stored revision is forgotten.
+        let cp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cp.path().join("dynamic")).unwrap();
+        apply_control_plane(cp.path(), &cmd(9, vec![cert("cp-1", "cp")]), None).unwrap();
+        reset_revisions(dir.path(), Some(cp.path()));
+        assert_eq!(edge_state(dir.path()).revision, 0);
+        assert_eq!(edge_state(dir.path()).names, vec!["aa-2".to_owned()]);
+        let out = apply_edge(None, dir.path(), &cmd(1, vec![cert("bb-1", "new")]))
+            .await
+            .unwrap();
+        assert_eq!(out.revision, 1);
+        assert!(host.join("bb-1.key").exists());
+        let out = apply_control_plane(cp.path(), &cmd(1, vec![cert("cp-2", "cp2")]), None).unwrap();
+        assert_eq!(out.revision, 1);
+        assert_eq!(out.names, vec!["cp-2".to_owned()]);
     }
 
     #[tokio::test]

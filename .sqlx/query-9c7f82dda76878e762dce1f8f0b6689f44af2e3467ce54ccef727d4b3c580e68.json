@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cluster_nodes SET unschedulable = $3, kubelet_version = $4, internal_ip = $5,\n            labels = $6, taints = $7, conditions = $8, capacity = $9, observed_at = now(),\n            updated_at = now()\n         WHERE cluster_id = $1 AND name = $2 AND state <> 'removed'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c7f82dda76878e762dce1f8f0b6689f44af2e3467ce54ccef727d4b3c580e68"
+}

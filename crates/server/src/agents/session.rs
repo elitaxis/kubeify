@@ -981,8 +981,31 @@ async fn run(
 }
 
 /// Samples metrics every `agent.metrics_interval` and host facts every
-/// `agent.facts_interval` (and both right away).
+/// `agent.facts_interval` (and both right away), and the mesh status every
+/// `agent.metrics_interval` on its own schedule: the allocator and the
+/// control endpoints depend on it, and it must not wait behind facts and
+/// metrics, which can take minutes on a slow Docker daemon (`system df`).
 async fn collect(hub: AgentHub, handle: SessionHandle) {
+    tokio::select! {
+        () = collect_samples(&hub, &handle) => {}
+        () = collect_mesh(&hub, &handle) => {}
+    }
+}
+
+/// The mesh (and, every fifth time, firewall) status loop of [`collect`].
+async fn collect_mesh(hub: &AgentHub, handle: &SessionHandle) {
+    let mut tick = tokio::time::interval(hub.config().metrics_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut n: u64 = 0;
+    loop {
+        tick.tick().await;
+        hub.mesh_collect(handle, n).await;
+        n = n.wrapping_add(1);
+    }
+}
+
+/// The facts and metrics loop of [`collect`]; ends when the agent is gone.
+async fn collect_samples(hub: &AgentHub, handle: &SessionHandle) {
     let cfg = hub.config().clone();
     let docker_every =
         (Duration::from_secs(900).as_secs() / cfg.metrics_interval.as_secs().max(1)).max(1);
@@ -993,7 +1016,7 @@ async fn collect(hub: AgentHub, handle: SessionHandle) {
     loop {
         tick.tick().await;
         if n.is_multiple_of(facts_every)
-            && let Err(e) = refresh_facts(&hub, &handle).await
+            && let Err(e) = refresh_facts(hub, handle).await
         {
             tracing::debug!(server = %handle.server_id, error = %e, "host facts unavailable");
         }
@@ -1015,7 +1038,6 @@ async fn collect(hub: AgentHub, handle: SessionHandle) {
                 tracing::debug!(server = %handle.server_id, error = %e, "metrics unavailable")
             }
         }
-        hub.mesh_collect(&handle, n).await;
         n = n.wrapping_add(1);
     }
 }

@@ -145,6 +145,33 @@ impl AgentConfig {
         out
     }
 
+    /// Points the agent at a control plane that moved (disaster recovery
+    /// on a new machine): `server` becomes the join address and the
+    /// announced endpoints are forgotten, so the next start connects there
+    /// (and learns the new endpoints from it). The identity, the pinned CA
+    /// and everything else are kept. `server` is `host[:port]` (default
+    /// port 443).
+    pub fn repoint(&mut self, server: &str) -> Result<String, AgentError> {
+        let s = server.trim();
+        let bad = || AgentError::Config(format!("--server '{server}': expected host[:port]"));
+        if s.is_empty() || s.contains(['/', ' ', '@']) || s.len() > 260 {
+            return Err(bad());
+        }
+        let with_port = match s.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && (!h.contains(':') || h.ends_with(']')) => {
+                p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(bad)?;
+                s.to_owned()
+            }
+            // A bare IPv6 address needs brackets to carry a port.
+            Some(_) if s.starts_with('[') => return Err(bad()),
+            Some(_) => format!("[{s}]:443"),
+            None => format!("{s}:443"),
+        };
+        self.join_address.clone_from(&with_port);
+        self.control_endpoints.clear();
+        Ok(with_port)
+    }
+
     /// Loads `agent.toml`.
     pub fn load(paths: &Paths) -> Result<Self, AgentError> {
         let path = paths.config_file();
@@ -235,5 +262,24 @@ mod tests {
         assert_eq!(mode(&paths.config_dir), 0o700);
         assert_eq!(mode(&paths.config_file()), 0o600);
         assert_eq!(cfg.endpoints(), vec!["10.0.0.1:8445", "cp.example:443"]);
+        let mut moved = cfg.clone();
+        assert_eq!(
+            moved.repoint("new-cp.example").unwrap(),
+            "new-cp.example:443"
+        );
+        assert_eq!(moved.endpoints(), vec!["new-cp.example:443"]);
+        assert_eq!(moved.server_id, cfg.server_id);
+        assert_eq!(
+            moved.repoint("203.0.113.9:8443").unwrap(),
+            "203.0.113.9:8443"
+        );
+        assert_eq!(moved.repoint("2001:db8::1").unwrap(), "[2001:db8::1]:443");
+        assert_eq!(
+            moved.repoint("[2001:db8::1]:443").unwrap(),
+            "[2001:db8::1]:443"
+        );
+        for bad in ["", "https://x", "h:0", "h:x", "a b"] {
+            assert!(moved.repoint(bad).is_err(), "{bad}");
+        }
     }
 }

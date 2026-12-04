@@ -21,6 +21,7 @@ import { JoinTokensSection } from "./join-tokens"
 import { POLL_MS, serverStatus } from "./model"
 import { UpdatedAgo } from "./parts"
 import { ServersTable } from "./servers-table"
+import { ClustersSection } from "@/features/clusters/clusters-section"
 
 export const SERVERS_KEY = "/servers"
 const REMOVED_KEY = "/servers?include_removed=true"
@@ -130,6 +131,7 @@ export function ServersScreen() {
               )}
             </>
           )}
+          {view === "current" ? <ClustersSection canManage={canManage} servers={servers} /> : null}
           {canManage ? <JoinTokensSection /> : null}
         </div>
       )}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cluster_operations\n         SET steps = CASE WHEN jsonb_array_length(steps) >= 500 THEN steps\n                          ELSE steps || jsonb_build_array($2::jsonb) END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1f76df7b2ac4ef7c26cfc1dcc386ff558f486df081d26bbfae5610cb452ed6d6"
+}

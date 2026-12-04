@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_previews SET comment_id = NULL, comment_hash = NULL,\n                comment_claimed_until = NULL WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01da7a111d1c900288d008de682689600f6c2b7f3e07ecc7096ae7f788114a58"
+}

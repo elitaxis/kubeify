@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cluster_operations SET state = 'running', started_at = COALESCE(started_at, now())\n         WHERE id = $1 AND state IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5aaa88c23181ae5c10517b01b461bfef21e4c1adf6976885161b1019e832d43c"
+}

@@ -183,6 +183,8 @@ pub struct Facts {
     pub firewalls: Vec<FirewallTool>,
     /// `k3s --version`.
     pub k3s: Option<String>,
+    /// The k3s here was installed by Kubeify's agent (Phase 6).
+    pub k3s_managed: bool,
     /// `--kubeconfig` probe.
     pub kubeconfig: Option<KubeconfigFacts>,
     /// `--database-url` probe.
@@ -302,6 +304,7 @@ pub async fn gather(p: &dyn Probe, opts: &GatherOptions) -> Facts {
             .and_then(|_| p.run(&["k3s", "--version"]))
             .filter(CmdOutput::ok)
             .map(|o| o.first_line()),
+        k3s_managed: p.exists("/var/lib/kubeify-agent/k3s.json"),
         kubeconfig,
         database,
     }

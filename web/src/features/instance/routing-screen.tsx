@@ -46,7 +46,11 @@ function RoutingSettingsPanel() {
   if (!settings.data) return <SkeletonLines lines={8} label="Loading domain settings…" />
   return (
     <div>
-      <PanelDomain key={`panel-${settings.data.panel_domain ?? ""}-${settings.data.bootstrap_disabled}`} data={settings.data} />
+      <PanelDomain
+        key={`panel-${settings.data.panel_domain ?? ""}-${settings.data.panel_domain_pending ?? ""}-${settings.data.bootstrap_disabled}`}
+        data={settings.data}
+        onPending={() => settings.reload()}
+      />
       <GeneratedNames key={`names-${settings.data.preview_base_domain ?? ""}-${settings.data.sslip_enabled}`} data={settings.data} />
     </div>
   )
@@ -58,7 +62,7 @@ async function save(body: Record<string, unknown>): Promise<RoutingSettings> {
   return next
 }
 
-function PanelDomain({ data }: { data: RoutingSettings }) {
+function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: () => void }) {
   const [panel, setPanel] = useState(data.panel_domain ?? "")
   const [error, setError] = useState<string | undefined>()
   const [check, setCheck] = useState<PanelCheck | "checking" | null>(null)
@@ -91,6 +95,12 @@ function PanelDomain({ data }: { data: RoutingSettings }) {
               description: panel.trim() ? "Control-plane hosts route it within seconds; the certificate follows once DNS points at them." : "The bootstrap port serves the dashboard again.",
             })
           } catch (caught) {
+            if (caught instanceof ApiError && caught.status === 412 && data.bootstrap_disabled) {
+              // Kept as the pending name; the current one keeps serving.
+              notify.warning("The panel domain stays for now", { description: errorMessage(caught) })
+              onPending()
+              return
+            }
             const byField = fieldErrors(caught)
             setError(byField.panel_domain ?? (caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined))
             if (!byField.panel_domain && !(caught instanceof ApiError && caught.status === 409)) notify.error("Couldn’t save", { description: errorMessage(caught) })
@@ -113,6 +123,46 @@ function PanelDomain({ data }: { data: RoutingSettings }) {
           ) : null}
         </div>
       </form>
+      {data.panel_domain_pending ? (
+        <Notice
+          tone="warning"
+          title={`Switching to ${data.panel_domain_pending}`}
+          action={
+            <div className={styles.actions}>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={async () => {
+                  try {
+                    await save({ panel_domain: data.panel_domain_pending })
+                    notify.success(`Panel domain set to ${data.panel_domain_pending}`)
+                  } catch (caught) {
+                    notify.warning("Not ready yet", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Switch now
+              </Button>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await save({ panel_domain: data.panel_domain ?? "" })
+                    notify.success("Pending panel domain cancelled")
+                  } catch (caught) {
+                    notify.error("Couldn’t cancel", { description: errorMessage(caught) })
+                  }
+                }}
+              >
+                Cancel switch
+              </Button>
+            </div>
+          }
+        >
+          The bootstrap port is closed, so the dashboard stays at {data.panel_domain} until {data.panel_domain_pending} answers over HTTPS with a trusted certificate. Both names are served meanwhile; the certificate is ordered
+          once DNS points at the control plane.
+        </Notice>
+      ) : null}
       {check === "checking" ? <Status tone="progress" label="Checking DNS, certificate and HTTPS…" live /> : null}
       {check && check !== "checking" ? (
         <DetailList

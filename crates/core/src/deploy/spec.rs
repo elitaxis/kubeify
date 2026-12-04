@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::build::{
     BuildSettings, GitUrl, check_git_ref, check_repo_path, valid_arg_name, valid_target,
 };
+use super::kubernetes::KubernetesSettings;
 use crate::error::FieldError;
 use crate::validate::{DomainName, DomainPolicy, EnvVarName, ImageRef, Port, Slug};
 
@@ -756,6 +757,10 @@ pub struct ResourceSpec {
     /// Docker mode does not cap volume size on disk.
     #[serde(default)]
     pub storage_mb: Option<u32>,
+    /// Kubernetes-mode settings (rollout strategy, autoscaling, scheduling,
+    /// storage class; ignored in Docker mode). Omitted when default.
+    #[serde(default, skip_serializing_if = "KubernetesSettings::is_default")]
+    pub kubernetes: KubernetesSettings,
 }
 
 /// Storage a volume counts against quotas when its resource declares no
@@ -804,6 +809,7 @@ impl Default for ResourceSpec {
             host_mounts: Vec::new(),
             build: BuildSettings::default(),
             storage_mb: None,
+            kubernetes: KubernetesSettings::default(),
         }
     }
 }
@@ -1000,6 +1006,7 @@ impl ResourceSpec {
                 format!("between 1 and {MAX_STORAGE_MB} MiB"),
             );
         }
+        self.kubernetes.check(kind, self, &mut p);
         if kind == ResourceKind::Volume {
             self.check_volume_kind(&mut p);
             return p.into_errors();

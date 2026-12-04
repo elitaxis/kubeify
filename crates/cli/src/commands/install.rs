@@ -816,8 +816,27 @@ fn version() -> Result<Version> {
         .map_err(|e| Error::Invalid(format!("this binary has an invalid version: {e}")))
 }
 
+/// Work `kubeify restore` does after the images are pulled and before the
+/// containers start (step 8): it brings up the bundled Postgres alone and
+/// loads the backup into it, so the server never starts on an empty
+/// database.
+#[async_trait::async_trait]
+pub trait BeforeStart: Send + Sync {
+    /// Runs before step 8. `desired` is the stack step 8 creates.
+    async fn before_start(&self, docker: &dyn DockerApi, desired: &stack::Stack) -> Result<()>;
+}
+
 /// Runs `kubeify install`.
 pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
+    run_with(cli, args, None).await
+}
+
+/// Runs `kubeify install` with a [`BeforeStart`] hook (`kubeify restore`).
+pub async fn run_with(
+    cli: &Cli,
+    args: &InstallArgs,
+    hook: Option<&dyn BeforeStart>,
+) -> Result<ExitCode> {
     let total = STEPS.len();
     let layout = Layout::new(&cli.state_dir);
     let root = host::is_root();
@@ -837,7 +856,7 @@ pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
     );
 
     let prereqs_touched = Cell::new(false);
-    let result = install(cli, args, &layout, root, &prereqs_touched).await;
+    let result = install(cli, args, &layout, root, &prereqs_touched, hook).await;
     if let Err(e) = &result {
         ui::error(&e.to_string(), log_file.as_deref());
         if e.step()
@@ -965,6 +984,7 @@ async fn install(
     layout: &Layout,
     root: bool,
     touched: &Cell<bool>,
+    hook: Option<&dyn BeforeStart>,
 ) -> Result<ExitCode> {
     let total = STEPS.len();
     let now = OffsetDateTime::now_utc();
@@ -982,6 +1002,11 @@ async fn install(
         }
         Err(e) => return Err(e.in_step(s)),
     };
+    // An unfinished `kubeify restore` must finish first: installing now
+    // would start the server on an empty database.
+    if root && hook.is_none() {
+        super::restore::refuse_during_restore(layout).map_err(|e| e.in_step(s))?;
+    }
     let target = Target::resolve(&args.target, previous.as_ref(), &|| {
         super::preflight::stored_database_url(layout)
     })
@@ -1064,18 +1089,42 @@ async fn install(
         source.file_url(&target_version, MANIFEST_FILE)
     ));
     let fetch_version = target_version.clone();
+    // `kubeify update`/`rollback` hand over an already downloaded (or
+    // uploaded) signed manifest; it is verified here all the same.
     let (manifest, manifest_bytes, signature) =
-        tokio::task::spawn_blocking(move || source.fetch_manifest(&fetch_version, &key))
-            .await
-            .map_err(|e| Error::Invalid(format!("download task failed: {e}")).in_step(s))?
-            .map_err(|e| e.in_step(s))?;
+        match std::env::var_os(crate::selfupdate::ENV_MANIFEST_DIR) {
+            Some(dir) => crate::selfupdate::read_manifest_dir(
+                std::path::Path::new(&dir),
+                &key,
+                &fetch_version,
+            )
+            .map_err(|e| e.in_step(s))?,
+            None => {
+                tokio::task::spawn_blocking(move || source.fetch_manifest(&fetch_version, &key))
+                    .await
+                    .map_err(|e| Error::Invalid(format!("download task failed: {e}")).in_step(s))?
+                    .map_err(|e| e.in_step(s))?
+            }
+        };
     ui::detail(&format!(
         "signature OK: Kubeify {} ({} channel, released {})",
         manifest.version,
         manifest.channel,
         manifest.released_at.date()
     ));
-    check_compatibility(previous.as_ref(), &manifest).map_err(|e| e.in_step(s))?;
+    match std::env::var(crate::selfupdate::ENV_ROLLBACK_FROM) {
+        // `kubeify rollback` / an automatic rollback: back to the recorded
+        // previous release while the newer one's contract migrations have
+        // not run (expand/contract keeps the database usable for it).
+        Ok(from) => {
+            let from: Version = from
+                .parse()
+                .map_err(|e| Error::Invalid(format!("rollback source: {e}")).in_step(s))?;
+            crate::selfupdate::check_rollback(layout, &from, &manifest.version)
+                .map_err(|e| e.in_step(s))?;
+        }
+        Err(_) => check_compatibility(previous.as_ref(), &manifest).map_err(|e| e.in_step(s))?,
+    }
 
     // 5. Plan.
     let s = STEPS[4];
@@ -1204,6 +1253,7 @@ async fn install(
             plan_noop: kept_plan.is_noop(),
             cert_sans: &settings.cert_sans(host::hostname()),
             pending: master_key != Some(MasterKeyPlan::Keep)
+                || hook.is_some()
                 || issue_token
                 || !installed_now.is_empty()
                 || local_agent_pending(root)
@@ -1337,6 +1387,7 @@ async fn install(
             tailscale_auth_key: tailscale_key.as_deref(),
             no_firewall: skip_firewall(args),
             answer,
+            before_start: hook,
         },
         &mut st,
         now,
@@ -1344,6 +1395,20 @@ async fn install(
     .await;
     match outcome {
         Ok(token) => {
+            if root {
+                crate::selfupdate::after_install(
+                    &engine,
+                    &writer,
+                    layout,
+                    &prefix,
+                    previous.as_ref().map(|p| &p.version),
+                    &manifest,
+                    &manifest_bytes,
+                    &signature,
+                    dev_key.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
+                )
+                .await;
+            }
             print_summary(&st, cli.log_file.as_path(), token.as_ref());
             Ok(ExitCode::SUCCESS)
         }
@@ -1435,6 +1500,8 @@ struct HostChange<'a> {
     no_firewall: bool,
     /// `--yes`.
     answer: Answer,
+    /// `kubeify restore`: runs before step 8.
+    before_start: Option<&'a dyn BeforeStart>,
 }
 
 /// `--firewall=skip` (or the older `--no-firewall`).
@@ -1534,9 +1601,24 @@ async fn change_host(
 
     let s = STEPS[7];
     ui::step(8, total, s);
+    let replanned = match c.before_start {
+        Some(hook) => {
+            hook.before_start(docker, c.desired)
+                .await
+                .map_err(|e| e.in_step(s))?;
+            // The hook created part of the stack (networks, volumes, the
+            // database): plan the rest against what exists now.
+            Some(
+                reconcile::plan(docker, c.desired)
+                    .await
+                    .map_err(|e| e.in_step(s))?,
+            )
+        }
+        None => None,
+    };
     let rest = Plan {
         pulls: Vec::new(),
-        ..c.plan.clone()
+        ..replanned.unwrap_or_else(|| c.plan.clone())
     };
     reconcile::apply(docker, c.desired, &rest, ApplyOptions::default(), &|m| {
         ui::detail(m)
@@ -1580,6 +1662,11 @@ async fn change_host(
     st.previous_version = None;
     st.updated_at = OffsetDateTime::now_utc();
     state::save(writer, layout, st).map_err(|e| e.in_step(s))?;
+    // Kubeify self-backups carry these settings to a restore.
+    let pg = Images::from_manifest(c.manifest, c.settings.registry.as_deref())
+        .ok()
+        .map(|i| i.postgres);
+    super::backup::record_install(docker, st, pg).await;
     Ok(token)
 }
 
@@ -1613,7 +1700,10 @@ fn needs_network_repair(
     p.mesh_address.is_none()
         || (p.firewall.is_none() && !no_firewall)
         || live_address != p.mesh_address
-        || !super::status::live_problems(p, live).is_empty()
+        || !super::status::link_problems(p, live).is_empty()
+        // `--firewall=skip`: the firewall is the admin's; its state never
+        // makes a re-run repair anything (F3).
+        || (!no_firewall && !super::status::firewall_problems(p, live).is_empty())
 }
 
 /// Public TCP ports of the control-plane host: Traefik's 80/443 (apps and
@@ -1704,20 +1794,50 @@ async fn mesh_and_firewall(
         }
     }
     if c.no_firewall {
-        ui::detail("host firewall: not managed (--firewall=skip); you manage it");
-        if st.firewall.is_none() {
-            st.firewall = Some(false);
+        let live = crate::firewall::read_live(&al).await;
+        skip_firewall_state(st, live.as_ref());
+        if st.firewall == Some(true) {
+            ui::detail(
+                "host firewall: still managed by Kubeify (an earlier run applied it); \
+                 --firewall=skip leaves it in place (`kubeify-agent firewall revert` hands it \
+                 back to you)",
+            );
+        } else {
+            ui::detail("host firewall: not managed (--firewall=skip); you manage it");
         }
+        state::save(writer, layout, st)?;
         return Ok(());
     }
     let ports = public_tcp_ports(c.settings);
     // What the agent reports afterwards (N3): a reverted or unconfirmed
     // firewall is re-offered by the next run.
     let fw = crate::firewall::offer(&al, &ports, c.answer, st.firewall).await?;
-    st.firewall = Some(fw.managed);
-    st.firewall_pending = fw.pending;
+    record_firewall(st, fw);
     state::save(writer, layout, st)?;
     Ok(())
+}
+
+/// Records [`crate::firewall::offer`]'s outcome. Accepted but reverted
+/// before it was confirmed (F1) is neither managed nor declined: the
+/// question stays open (`firewall: None`, so the next run asks again) and
+/// `firewall_pending` makes `kubeify status` say why.
+fn record_firewall(st: &mut InstallState, fw: crate::firewall::Outcome) {
+    if fw.unsettled {
+        st.firewall = None;
+        st.firewall_pending = true;
+    } else {
+        st.firewall = Some(fw.managed);
+        st.firewall_pending = fw.pending;
+    }
+}
+
+/// `--firewall=skip` (F3): the recorded firewall state is cleared — the
+/// admin manages the firewall — unless a Kubeify firewall is still in force
+/// (applied and confirmed by an earlier run), which is kept and reported
+/// truthfully. Nothing is applied or reverted.
+fn skip_firewall_state(st: &mut InstallState, live: Option<&crate::firewall::LiveFirewall>) {
+    st.firewall_pending = false;
+    st.firewall = Some(live.is_some_and(crate::firewall::LiveFirewall::in_force));
 }
 
 /// The steps of moving the agent control route to the mesh
@@ -2326,6 +2446,7 @@ mod tests {
             }),
             firewall: Some(LiveFirewall {
                 managed: true,
+                backend: "nftables".into(),
                 ..LiveFirewall::default()
             }),
         };
@@ -2353,6 +2474,80 @@ mod tests {
         q.firewall = None;
         assert!(needs_network_repair(&q, false, &healthy()));
         assert!(!needs_network_repair(&q, true, &healthy()));
+        // F3 (P2 R5): `--firewall=skip` converges: a reverted, unconfirmed,
+        // failing or unreadable firewall never makes a skip re-run repair.
+        assert!(!needs_network_repair(&p, true, &l));
+        let mut failing = healthy();
+        failing.firewall = Some(LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            error: "nft failed".into(),
+            ..LiveFirewall::default()
+        });
+        assert!(needs_network_repair(&p, false, &failing));
+        assert!(!needs_network_repair(&p, true, &failing));
+        let mut unreadable = healthy();
+        unreadable.firewall = None;
+        assert!(!needs_network_repair(&p, true, &unreadable));
+        // ...while the mesh part still counts.
+        let mut l = healthy();
+        l.mesh = None;
+        assert!(needs_network_repair(&p, true, &l));
+    }
+
+    /// F1/F3 (P2 R5): what a run records about the firewall.
+    #[test]
+    fn firewall_outcomes_are_recorded() {
+        use crate::firewall::{LiveFirewall, Outcome};
+        let mut st = installed("1.0.0");
+        // Accepted but reverted before the confirmation: unsettled.
+        st.firewall = Some(true);
+        record_firewall(
+            &mut st,
+            Outcome {
+                unsettled: true,
+                ..Outcome::default()
+            },
+        );
+        assert_eq!((st.firewall, st.firewall_pending), (None, true));
+        // ...so the re-run asks again (the question is open).
+        st.mesh_address = Some("10.213.128.1".into());
+        assert!(needs_network_repair(
+            &st,
+            false,
+            &super::super::status::LiveChecks::default()
+        ));
+        record_firewall(
+            &mut st,
+            Outcome {
+                managed: true,
+                ..Outcome::default()
+            },
+        );
+        assert_eq!((st.firewall, st.firewall_pending), (Some(true), false));
+        record_firewall(&mut st, Outcome::default());
+        assert_eq!((st.firewall, st.firewall_pending), (Some(false), false));
+        // `--firewall=skip` clears what is not in force, keeps what is.
+        st.firewall = Some(true);
+        st.firewall_pending = true;
+        skip_firewall_state(&mut st, Some(&LiveFirewall::default()));
+        assert_eq!((st.firewall, st.firewall_pending), (Some(false), false));
+        st.firewall = None;
+        skip_firewall_state(&mut st, None);
+        assert_eq!(st.firewall, Some(false));
+        let in_force = LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        };
+        skip_firewall_state(&mut st, Some(&in_force));
+        assert_eq!((st.firewall, st.firewall_pending), (Some(true), false));
+        let pending = LiveFirewall {
+            pending: true,
+            ..in_force
+        };
+        skip_firewall_state(&mut st, Some(&pending));
+        assert_eq!(st.firewall, Some(false));
     }
 
     fn args() -> InstallArgs {

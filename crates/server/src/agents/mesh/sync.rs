@@ -154,6 +154,14 @@ pub struct FirewallReport {
     pub drift_detail: String,
     /// Error, if any.
     pub error: String,
+    /// An apply is not confirmed yet: it reverts at `pending_deadline`
+    /// unless `kubeify-agent firewall confirm` runs on the host.
+    #[serde(default)]
+    pub pending: bool,
+    /// When the unconfirmed apply reverts.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub pending_deadline: Option<OffsetDateTime>,
 }
 
 impl From<&pb::FirewallStatus> for FirewallReport {
@@ -166,6 +174,11 @@ impl From<&pb::FirewallStatus> for FirewallReport {
             drift: s.drift,
             drift_detail: s.drift_detail.chars().take(4000).collect(),
             error: s.error.chars().take(2000).collect(),
+            pending: s.pending,
+            pending_deadline: s
+                .pending
+                .then(|| time_of(s.pending_deadline.as_ref()))
+                .flatten(),
         }
     }
 }
@@ -388,5 +401,45 @@ impl AgentHub {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The agent's unconfirmed firewall apply reaches the API (P2 R5
+    /// observation); reports stored before the field existed still parse.
+    #[test]
+    fn firewall_reports_carry_the_pending_apply() {
+        let r = FirewallReport::from(&pb::FirewallStatus {
+            managed: true,
+            backend: "nftables".into(),
+            pending: true,
+            pending_deadline: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            ..pb::FirewallStatus::default()
+        });
+        assert!(r.pending);
+        assert_eq!(
+            r.pending_deadline.map(OffsetDateTime::unix_timestamp),
+            Some(1_700_000_000)
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["pending_deadline"], "2023-11-14T22:13:20Z");
+        let old: FirewallReport = serde_json::from_value(serde_json::json!({
+            "managed": true, "backend": "ufw", "ruleset": "", "applied_at": null,
+            "drift": false, "drift_detail": "", "error": "",
+        }))
+        .unwrap();
+        assert!(!old.pending && old.pending_deadline.is_none());
+        // A deadline without a pending apply is ignored.
+        let done = FirewallReport::from(&pb::FirewallStatus {
+            pending_deadline: Some(prost_types::Timestamp::default()),
+            ..pb::FirewallStatus::default()
+        });
+        assert!(done.pending_deadline.is_none());
     }
 }

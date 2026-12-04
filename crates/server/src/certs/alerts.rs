@@ -91,6 +91,11 @@ async fn raise(
         tracing::warn!(error = %e, "cannot record a certificate alert");
         return;
     }
+    let event = crate::notify::sources::certificate_expiring(c, days_left(na, now), reason);
+    if let Err(e) = crate::notify::emit(&mut tx, event).await {
+        tracing::warn!(error = %e, "cannot record a certificate alert");
+        return;
+    }
     if let Err(e) = tx.commit().await {
         tracing::warn!(error = %e, "cannot record a certificate alert");
         return;

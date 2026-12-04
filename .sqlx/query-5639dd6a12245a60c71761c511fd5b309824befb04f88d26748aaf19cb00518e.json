@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cluster_nodes (id, cluster_id, name, role, state, unschedulable,\n                kubelet_version, internal_ip, labels, taints, conditions, capacity, observed_at)\n             VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5639dd6a12245a60c71761c511fd5b309824befb04f88d26748aaf19cb00518e"
+}

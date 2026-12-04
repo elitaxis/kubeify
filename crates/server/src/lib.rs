@@ -24,6 +24,13 @@
 //!   routing across instances, server health.
 //! - [`ops`]: operations: container logs, terminals, volume files,
 //!   one-click databases, scheduled jobs.
+//! - [`selfbackup`]: Kubeify self-backups (control-plane database, sealed
+//!   master key) and the server side of `kubeify restore`.
+//! - [`notify`]: notifications (Phase 9): the event outbox, channels
+//!   (email, Slack, Discord, Telegram, signed webhooks), routing rules,
+//!   personal settings and delivery with retries.
+//! - [`k8s`]: Kubernetes mode: renderer, reconciler (server-side apply),
+//!   rollout strategies, override patches, pod operations.
 
 // Panic isolation (CatchPanicLayer for HTTP handlers, per-task isolation in
 // the job worker) needs unwinding; with `panic = "abort"` one panicking
@@ -39,23 +46,31 @@ pub mod agents;
 pub mod api;
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod build_info;
 pub mod ca;
 pub mod certs;
+pub mod clusters;
 pub mod config;
 pub mod deploy;
 pub mod error;
 pub mod events;
 pub mod github;
 pub mod healthcheck;
+pub mod hostmaint;
 pub mod http;
 pub mod jobs;
+pub mod k8s;
+pub mod kube_access;
 pub mod mail;
 pub mod maintenance;
 pub mod metrics;
+pub mod notify;
 pub mod ops;
 pub mod routing;
 pub mod secrets;
+pub mod selfbackup;
+pub mod selfupdate;
 pub mod server;
 pub mod state;
 pub mod telemetry;

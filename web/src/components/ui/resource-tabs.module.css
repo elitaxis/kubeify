@@ -69,3 +69,16 @@
 .panel:focus-visible {
   outline-offset: 4px;
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .tab {
+    min-height: var(--control-height);
+    padding-block: var(--space-2);
+  }
+
+  .tab {
+    justify-content: center;
+    min-width: var(--control-height);
+  }
+}

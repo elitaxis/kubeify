@@ -25,6 +25,10 @@ const galleryAliases: Record<string, string> = {
   "/_gallery/screens/server": "/servers",
   "/_gallery/screens/server-pool": "/servers",
   "/_gallery/screens/server-host": "/servers",
+  "/_gallery/screens/backups-sample": "/backups",
+  "/_gallery/screens/backup-sample": "/backups",
+  "/_gallery/screens/resource-backups-sample": "/backups",
+  "/_gallery/screens/self-backup-sample": "/backups",
 }
 
 export function isCurrentPath(pathname: string, href: string): boolean {

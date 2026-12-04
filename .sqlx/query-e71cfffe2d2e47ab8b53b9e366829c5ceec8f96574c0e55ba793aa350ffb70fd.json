@@ -1,0 +1,110 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT version, channel, manifest, signature, released_at, source, discovered_at,\n                  announced_at\n           FROM self_update_releases ORDER BY discovered_at DESC LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "channel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "manifest",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "manifest"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signature",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "signature"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "released_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "released_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "discovered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "discovered_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "announced_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_releases",
+            "name": "announced_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "e71cfffe2d2e47ab8b53b9e366829c5ceec8f96574c0e55ba793aa350ffb70fd"
+}

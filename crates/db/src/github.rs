@@ -663,7 +663,13 @@ pub async fn list_deliveries<'e>(
     .await?)
 }
 
-/// Records the outcome of processing a delivery.
+/// Largest payload kept after processing (bytes of its JSON text); larger
+/// ones are replaced by a marker with their size and SHA-256.
+pub const MAX_STORED_PAYLOAD: i32 = 1024 * 1024;
+
+/// Records the outcome of processing a delivery. Once processed (not when
+/// queued for a retry), a payload over [`MAX_STORED_PAYLOAD`] is replaced
+/// by `{"truncated": true, "bytes": n, "sha256": "…"}`.
 pub async fn finish_delivery<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
@@ -671,11 +677,20 @@ pub async fn finish_delivery<'e>(
     result: &str,
 ) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE github_deliveries SET state = $2, result = $3, attempts = attempts + 1,
-                processed_at = now() WHERE id = $1",
+        r#"UPDATE github_deliveries SET state = $2, result = $3, attempts = attempts + 1,
+                processed_at = now(),
+                payload = CASE
+                    WHEN $2 <> 'queued' AND octet_length(payload::text) > $4
+                    THEN jsonb_build_object(
+                        'truncated', true,
+                        'bytes', octet_length(payload::text),
+                        'sha256', encode(sha256(convert_to(payload::text, 'UTF8')), 'hex'))
+                    ELSE payload END
+           WHERE id = $1"#,
         id,
         state,
         result,
+        MAX_STORED_PAYLOAD,
     )
     .execute(e)
     .await?;
@@ -988,6 +1003,62 @@ pub async fn update_preview(
     Ok(())
 }
 
+/// Replaces the note of a preview that is still active (a closed preview
+/// is never made active again by a late write).
+pub async fn set_active_preview_note<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    note: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        "UPDATE github_previews SET note = $2, updated_at = now() WHERE id = $1 AND state = 'active'",
+        id,
+        note,
+    )
+    .execute(e)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Active previews holding copied secret values that their template's
+/// settings no longer allow (previews or secret copying turned off).
+pub async fn previews_with_withdrawn_secrets<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<Preview>, DbError> {
+    Ok(sqlx::query_as!(
+        Preview,
+        r#"SELECT p.id, p.org_id AS "org_id: OrgId", p.project_id AS "project_id: ProjectId",
+                  p.template_environment_id AS "template_environment_id: EnvironmentId",
+                  p.environment_id AS "environment_id: EnvironmentId", p.installation_ref,
+                  p.repository_id, p.repository, p.pull_request, p.head_sha, p.head_ref, p.fork,
+                  p.secrets_included, p.state, p.note, p.comment_id, p.comment_hash, p.url,
+                  p.last_event_at, p.created_at, p.updated_at, p.closed_at
+           FROM github_previews p
+           LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id
+           WHERE p.state = 'active' AND p.secrets_included
+             AND (s.environment_id IS NULL OR NOT s.enabled OR NOT s.include_secrets)
+           LIMIT 100"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Marks a preview's secrets withdrawn (`false`: already done, or the
+/// preview is no longer active). Call in the transaction that blanks them.
+pub async fn mark_secrets_withdrawn(conn: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query!(
+        r#"UPDATE github_previews SET secrets_included = FALSE, updated_at = now(),
+                  note = 'secret values withdrawn: the template no longer copies secrets'
+           WHERE id = $1 AND state = 'active' AND secrets_included"#,
+        id,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Active previews of a template environment.
 pub async fn count_active_previews<'e>(
     e: impl PgExecutor<'e>,
@@ -1099,7 +1170,43 @@ pub async fn expired_previews<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Preview>
     .await?)
 }
 
-/// Records the comment posted for a preview.
+/// Claims a preview's comment work for two minutes (one statement; no
+/// transaction stays open while GitHub is called): another instance skips
+/// it meanwhile, and a failed post is retried after the claim lapses.
+/// `None`: claimed elsewhere, or gone.
+pub async fn claim_preview_comment<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Preview>, DbError> {
+    Ok(sqlx::query_as!(
+        Preview,
+        r#"UPDATE github_previews SET comment_claimed_until = now() + interval '2 minutes'
+           WHERE id = $1
+             AND (comment_claimed_until IS NULL OR comment_claimed_until <= now())
+           RETURNING id, org_id AS "org_id: OrgId", project_id AS "project_id: ProjectId",
+                  template_environment_id AS "template_environment_id: EnvironmentId",
+                  environment_id AS "environment_id: EnvironmentId", installation_ref,
+                  repository_id, repository, pull_request, head_sha, head_ref, fork,
+                  secrets_included, state, note, comment_id, comment_hash, url, last_event_at,
+                  created_at, updated_at, closed_at"#,
+        id,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Ends a comment claim without posting (nothing changed).
+pub async fn release_preview_comment<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE github_previews SET comment_claimed_until = NULL WHERE id = $1",
+        id
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Records the comment posted for a preview (and ends the claim).
 pub async fn set_preview_comment<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
@@ -1107,7 +1214,8 @@ pub async fn set_preview_comment<'e>(
     hash: &str,
 ) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE github_previews SET comment_id = $2, comment_hash = $3 WHERE id = $1",
+        "UPDATE github_previews SET comment_id = $2, comment_hash = $3, comment_claimed_until = NULL
+         WHERE id = $1",
         id,
         comment_id,
         hash,
@@ -1283,7 +1391,9 @@ pub async fn sync_status_states<'e>(e: impl PgExecutor<'e>) -> Result<u64, DbErr
                                    WHEN 'pushing' THEN 'Pushing the image'
                                    ELSE 'Deploying' END AS description
                FROM github_commit_statuses s JOIN deployments d ON d.id = s.deployment_id
-               WHERE s.created_at > now() - interval '2 days')
+               -- Recent statuses, and any still waiting for a terminal state
+               -- (a deployment may finish days after its status was created).
+               WHERE s.created_at > now() - interval '2 days' OR s.desired_state = 'pending')
            UPDATE github_commit_statuses s
            SET desired_state = x.state, desired_description = x.description,
                attempts = 0, next_attempt_at = now(), updated_at = now()
@@ -1494,7 +1604,8 @@ pub async fn try_lock_preview(
 /// Forgets a preview's comment (deleted on GitHub; a new one is posted).
 pub async fn clear_preview_comment<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE github_previews SET comment_id = NULL, comment_hash = NULL WHERE id = $1",
+        "UPDATE github_previews SET comment_id = NULL, comment_hash = NULL,
+                comment_claimed_until = NULL WHERE id = $1",
         id
     )
     .execute(e)
@@ -1552,6 +1663,22 @@ pub async fn is_preview_environment<'e>(
     .await?)
 }
 
+/// Which of `ids` are pull request preview environments.
+pub async fn preview_environments_among<'e>(
+    e: impl PgExecutor<'e>,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar!(
+        "SELECT environment_id FROM github_preview_environments WHERE environment_id = ANY($1)",
+        ids,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Live preview environments no active preview tracks any more (their app,
 /// installation or template went away).
 pub async fn orphaned_preview_environments<'e>(
@@ -1578,6 +1705,26 @@ pub async fn previews_of_deleted_templates<'e>(
            LEFT JOIN environments t ON t.id = p.template_environment_id
            WHERE p.state = 'active' AND (t.id IS NULL OR t.deleted_at IS NOT NULL)
            LIMIT 100"#,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Active previews their template's settings no longer allow: previews
+/// turned off (or the settings gone), or a fork's preview with fork
+/// previews turned off. `template`: one template only.
+pub async fn previews_outside_settings<'e>(
+    e: impl PgExecutor<'e>,
+    template: Option<EnvironmentId>,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT p.id FROM github_previews p
+           LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id
+           WHERE p.state = 'active'
+             AND ($1::uuid IS NULL OR p.template_environment_id = $1)
+             AND (s.environment_id IS NULL OR NOT s.enabled OR (p.fork AND NOT s.fork_previews))
+           LIMIT 200"#,
+        template as Option<EnvironmentId>,
     )
     .fetch_all(e)
     .await?)
@@ -1809,6 +1956,22 @@ pub async fn finish_pending_deploy<'e>(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// Drops the waiting deploys of an installation (it was suspended: they
+/// must not deploy once it comes back). Finished rows stay: they still
+/// order later events. Returns how many.
+pub async fn delete_pending_deploys_of_installation<'e>(
+    e: impl PgExecutor<'e>,
+    installation: Uuid,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM github_pending_deploys WHERE installation_ref = $1 AND state = 'pending'",
+        installation,
+    )
+    .execute(e)
+    .await?
+    .rows_affected())
 }
 
 /// Drops finished waiting-deploy rows older than 90 days.

@@ -5,7 +5,7 @@ import { review, settledPage } from "./support/ui"
 // An Admin of one project (no organization-wide role) manages that project's members from the project page.
 test.describe.configure({ mode: "serial" })
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 const password = "amber orchard lantern ferry"
 let projectId = ""
 let projectName = ""

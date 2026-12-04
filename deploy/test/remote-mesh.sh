@@ -36,6 +36,12 @@
 #      proof re-offers it, records it as unconfirmed and `kubeify status`
 #      says so; its real revert timer fires, and the next run re-offers
 #      and confirms it (status healthy again);
+#   2d. (F1, Phase 2 council round 5) an interactive re-run (driven through a
+#      pty) accepts the re-offered firewall but answers the SSH question only
+#      after the revert timer fired: the installer says it is NOT in force
+#      (never "confirmed"), records it unsettled (install.json `firewall`
+#      null, `firewall_pending` true), `kubeify status` degrades, and the
+#      next run re-offers and confirms it;
 #   3. a Docker-published port outside the policy is unreachable from here
 #      (the forward chain drops it before Docker's rules);
 #   4. joins a second server (privileged systemd container with its own
@@ -350,6 +356,63 @@ grep -q "host firewall applied and confirmed" "$WORK/install-reoffer.out" || fai
 on "cat /etc/kubeify/install.json" | py "sys.exit(0 if d.get('firewall') and not d.get('firewall_pending') else 1)" || fail "install.json still records an unconfirmed firewall"
 on "kubeify status" >"$WORK/status-fw-back.out" 2>&1 || { cat "$WORK/status-fw-back.out"; fail "kubeify status is not healthy after the firewall was confirmed"; }
 on "rm -rf $R/nosshd"
+
+say "F1: accepted interactively, but the SSH question is answered after the revert timer fired"
+on "kubeify-agent firewall revert"
+# A pty stands in for the admin's terminal: every question is answered
+# "y", the SSH question only once the revert timer restored the rules.
+on "cat > $R/pty-driver.py" <<'EOF'
+import json, os, pty, subprocess, sys, time
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh", "-c", sys.argv[1]])
+buf = b""
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+    buf += data
+    if b"[y/N]" not in buf:
+        continue
+    if b"can you still log in" in buf:
+        deadline = time.time() + 320
+        while time.time() < deadline:
+            st = json.loads(subprocess.run(["kubeify-agent", "firewall", "status", "--json"],
+                                           capture_output=True, text=True).stdout or "{}")
+            if not st.get("managed") and not st.get("pending"):
+                break
+            time.sleep(2)
+        print("\n[pty driver] the revert timer fired; answering yes now", flush=True)
+    os.write(fd, b"y\n")
+    buf = b""
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+EOF
+on "python3 $R/pty-driver.py 'env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install $FLAGS'" | tee "$WORK/install-late-confirm.out" || fail "the interactive re-run failed"
+grep -q "Kubeify would apply this rule set" "$WORK/install-late-confirm.out" || fail "the interactive re-run did not re-offer the firewall"
+grep -q "answering yes now" "$WORK/install-late-confirm.out" || fail "the revert timer did not fire while the SSH question was open"
+grep -q "host firewall applied and confirmed" "$WORK/install-late-confirm.out" && fail "the installer claimed a reverted firewall was confirmed"
+grep -q "NOT in force" "$WORK/install-late-confirm.out" || fail "the installer did not say the accepted firewall is not in force"
+on "cat /etc/kubeify/install.json" | py "print('firewall', d.get('firewall'), 'firewall_pending', d.get('firewall_pending')); sys.exit(0 if d.get('firewall') is None and d.get('firewall_pending') else 1)" \
+  || fail "install.json does not record the accepted-but-reverted firewall as unsettled"
+set +e
+on "kubeify status" >"$WORK/status-fw-unsettled.out" 2>&1
+code=$?
+set -e
+[ "$code" = 2 ] || fail "kubeify status exited $code with an unsettled firewall (want 2)"
+grep -q "accepted but reverted" "$WORK/status-fw-unsettled.out" || fail "kubeify status does not say the firewall was accepted but reverted"
+on "env $ENV LANG=C.UTF-8 /usr/local/bin/kubeify install --yes $FLAGS 2>&1" | tee "$WORK/install-after-unsettled.out" || fail "the run after the unsettled answer failed"
+grep -q "Kubeify would apply this rule set" "$WORK/install-after-unsettled.out" || fail "the next run did not re-offer the unsettled firewall"
+grep -q "host firewall applied and confirmed" "$WORK/install-after-unsettled.out" || fail "the next run did not confirm the firewall"
+on "cat /etc/kubeify/install.json" | py "sys.exit(0 if d.get('firewall') is True and not d.get('firewall_pending') else 1)" || fail "install.json does not record the confirmed firewall"
+on "kubeify status" >"$WORK/status-fw-settled.out" 2>&1 || { cat "$WORK/status-fw-settled.out"; fail "kubeify status is not healthy after the firewall was settled"; }
+on "rm -f $R/pty-driver.py"
 CP_FW_BEFORE=$(fw_applied_at)
 
 api POST /join-tokens '{"server_name":"node-2"}' >"$WORK/join.json"
@@ -470,17 +533,17 @@ fw_json "print('pending', d['pending'], 'deadline', d['pending_deadline']); sys.
 # the boot-time `network up` (agent not running yet) re-arms it.
 node_script <<'EOF'
 systemctl stop kubeify-agent
-systemctl stop kubeify-firewall-revert.timer
-systemctl is-active kubeify-firewall-revert.timer || true
+systemctl stop "kubeify-firewall-revert*.timer"
+systemctl list-units --all --no-legend "kubeify-firewall-revert*" || true
 EOF
 node "kubeify-agent network up" | tee "$WORK/node-network-up.out"
 grep -q "re-armed the revert timer" "$WORK/node-network-up.out" || fail "network up did not re-arm the lost timer"
-node "systemctl is-active kubeify-firewall-revert.timer" || fail "no revert timer after network up"
+node "systemctl list-units --state=active --no-legend \"kubeify-firewall-revert-*.timer\" | grep -q ." || fail "no revert timer after network up"
 fw_json "sys.exit(0 if d['pending'] else 1)" || fail "the apply is no longer pending"
 # Past its deadline with the timer gone: the starting agent reverts it to
 # the confirmed policy.
 node_script <<'EOF'
-systemctl stop kubeify-firewall-revert.timer
+systemctl stop "kubeify-firewall-revert*.timer"
 sed -i 's/"pending_deadline": [0-9]*/"pending_deadline": 1000/' /var/lib/kubeify-agent/firewall.json
 grep pending /var/lib/kubeify-agent/firewall.json
 systemctl start kubeify-agent

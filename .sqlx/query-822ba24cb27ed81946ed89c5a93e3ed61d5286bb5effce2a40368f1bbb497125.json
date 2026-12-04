@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups\n           SET status = 'running', server_id = $2, kubeify_version = $3, schema_version = $4,\n               recovery_key_id = $5, started_at = COALESCE(started_at, now()), error = ''\n           WHERE id = $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "822ba24cb27ed81946ed89c5a93e3ed61d5286bb5effce2a40368f1bbb497125"
+}

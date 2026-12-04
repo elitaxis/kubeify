@@ -1,0 +1,89 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.org_id, r.project_id, r.channel_id, r.events, r.min_severity,\n                  c.enabled AS channel_enabled\n           FROM notification_rules r\n           JOIN notification_channels c ON c.id = r.channel_id\n           WHERE ($1::uuid[] IS NULL OR r.org_id = ANY($1))\n             AND (r.project_id IS NULL OR r.project_id = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "notification_rules",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "notification_rules",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "notification_rules",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "events",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "notification_rules",
+            "name": "events"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "min_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "notification_rules",
+            "name": "min_severity"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "channel_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "notification_channels",
+            "name": "enabled"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "cd3de3588f725b377e5cd7963c9fd7c8eb2c3c2267e5c13b2ffe81696560cc9c"
+}

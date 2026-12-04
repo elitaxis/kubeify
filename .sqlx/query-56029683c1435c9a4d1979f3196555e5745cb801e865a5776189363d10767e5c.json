@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT panel_domain, panel_domain_pending, bootstrap_disabled, preview_base_domain,\n                  sslip_enabled, sslip_suffix\n           FROM routing_settings WHERE singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "panel_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "panel_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "panel_domain_pending",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "panel_domain_pending"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "bootstrap_disabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "bootstrap_disabled"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "preview_base_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "preview_base_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sslip_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "sslip_enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "sslip_suffix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "routing_settings",
+            "name": "sslip_suffix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "56029683c1435c9a4d1979f3196555e5745cb801e865a5776189363d10767e5c"
+}

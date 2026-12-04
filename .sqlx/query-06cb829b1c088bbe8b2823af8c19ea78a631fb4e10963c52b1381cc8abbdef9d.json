@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO self_update_runs\n               (id, kind, from_version, to_version, trigger, requested_by,\n                backup_override_reason, plan)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n           ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "06cb829b1c088bbe8b2823af8c19ea78a631fb4e10963c52b1381cc8abbdef9d"
+}

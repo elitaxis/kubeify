@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups\n           SET status = $2, plaintext_size = $3, stored_size = $4, destinations = $5,\n               error = $6, finished_at = now()\n           WHERE id = $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6505dd1bfba2677302feadd0581ad265fce96dd0652818f67558339fef2c95a2"
+}

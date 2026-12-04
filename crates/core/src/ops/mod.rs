@@ -3,6 +3,7 @@
 //! the one-click database catalogue and connection strings, cron next-run
 //! computation and the missed-run / concurrency policies.
 
+pub mod backup;
 pub mod cron;
 pub mod database;
 pub mod files;

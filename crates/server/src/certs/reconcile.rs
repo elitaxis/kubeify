@@ -93,6 +93,19 @@ pub fn set_digest(certs: &[&Certificate]) -> String {
     hex::encode(Sha256::digest(parts.join(",").as_bytes()))
 }
 
+/// `*.<instance wildcard base>` when the base is set and an instance DNS
+/// provider holds its zone (DNS-01 for the wildcard is possible).
+pub async fn preview_base_wildcard(state: &AppState) -> Option<String> {
+    let base = kubeify_db::routing::settings(&state.pool)
+        .await
+        .ok()?
+        .preview_base_domain?;
+    let wildcard = format!("*.{base}");
+    let providers = db::list_dns_providers(&state.pool, None).await.ok()?;
+    acme::pick_provider(&super::dns::challenge_name(&wildcard), &providers)?;
+    Some(wildcard)
+}
+
 /// One reconcile pass.
 pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     let now = OffsetDateTime::now_utc();
@@ -103,31 +116,62 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         .map_or("ecdsa_p256", |e| e.key_type.as_str())
         .to_owned();
     let routed = db::list_routed_hosts(&state.pool).await?;
+    // Names routed in provisioned clusters: issued and renewed like the
+    // others; the Kubernetes renderer delivers them (TLS Secrets).
+    let cluster_routed = db::list_cluster_routed_hosts(&state.pool).await?;
     let mut certs = db::list_all_certificates(&state.pool).await?;
 
-    // 1. Names without a usable certificate or a pending order.
+    // 1. Names without a usable certificate or a pending order. Generated
+    //    and preview names under the instance's wildcard base share one
+    //    instance-owned `*.base` certificate when an instance DNS provider
+    //    can validate it (no certificate per preview: Let's Encrypt's
+    //    per-domain limits).
+    let base_wildcard = preview_base_wildcard(state).await;
     let mut wanted: BTreeSet<(Option<OrgId>, String)> = BTreeSet::new();
-    for r in &routed {
-        wanted.insert((r.org_id, r.hostname.clone()));
-    }
-    if auto_issue {
-        for (org, host) in &wanted {
-            let covered = select::best_for(host, *org, &certs, now).is_some();
-            let ordered = select::acme_for(host, *org, &certs).next().is_some();
-            if covered || ordered {
-                continue;
+    let all_routed = routed
+        .iter()
+        .map(|r| (r.org_id, &r.hostname))
+        .chain(cluster_routed.iter().map(|r| (r.org_id, &r.hostname)));
+    for (org, hostname) in all_routed {
+        match &base_wildcard {
+            Some(w) if select::covers(w, hostname) => {
+                wanted.insert((None, w.clone()));
             }
+            _ => {
+                wanted.insert((org, hostname.clone()));
+            }
+        }
+    }
+    let missing = |certs: &[Certificate]| -> Vec<(Option<OrgId>, String)> {
+        wanted
+            .iter()
+            .filter(|(org, host)| {
+                select::best_for(host, *org, certs, now).is_none()
+                    && select::acme_for(host, *org, certs).next().is_none()
+            })
+            .cloned()
+            .collect()
+    };
+    if auto_issue && !missing(&certs).is_empty() {
+        // Passes can overlap (a leader change: `kubeify_db::leader`). Order
+        // under a lock and decide again from the certificates as they are
+        // now, so no name is ordered twice.
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('kubeify.certs.order'))")
+            .execute(&mut *tx)
+            .await?;
+        certs = db::list_all_certificates(&mut *tx).await?;
+        for (org, host) in missing(&certs) {
             let id = Uuid::now_v7();
             let wildcard = host.starts_with("*.");
-            let mut tx = state.pool.begin().await?;
             let c = db::insert_certificate(
                 &mut tx,
                 &db::NewCertificate {
                     id,
-                    org_id: *org,
+                    org_id: org,
                     source: "acme",
-                    name: host,
-                    domains: std::slice::from_ref(host),
+                    name: &host,
+                    domains: std::slice::from_ref(&host),
                     auto: true,
                     challenge: Some(if wildcard { "dns-01" } else { "http-01" }),
                     dns_provider_id: None,
@@ -137,10 +181,10 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             )
             .await?;
             issue::enqueue(&state.queue, &mut tx, c.id, c.updated_at, false).await?;
-            tx.commit().await?;
             tracing::info!(hostname = %host, "ordering a certificate for a routed name");
             certs.push(c);
         }
+        tx.commit().await?;
     }
 
     // 2. Due issuance and renewals; unused automatic certificates go.
@@ -199,6 +243,11 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
         .map(|s| s.id)
         .collect();
     let mut in_use: HashSet<Uuid> = HashSet::new();
+    for r in &cluster_routed {
+        if let Some(c) = select::best_for(&r.hostname, r.org_id, &certs, now) {
+            in_use.insert(c.id);
+        }
+    }
     for ((server, target), set) in &desired {
         in_use.extend(set.iter().map(|c| c.id));
         if !servers.iter().any(|s| s.id == *server) {

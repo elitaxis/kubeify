@@ -1,0 +1,244 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, kind, from_version, to_version, state, trigger, requested_by,\n                  backup_override_reason, plan, current_step, error, point_of_no_return_at,\n                  contract_applied_at, contract_ignored_hosts, cancel_requested_at, job_id,\n                  created_at, started_at, finished_at\n           FROM self_update_runs WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "from_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "from_version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "to_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "to_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "backup_override_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "backup_override_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "plan",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "plan"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "current_step",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "current_step"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "point_of_no_return_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "point_of_no_return_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "contract_applied_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "contract_applied_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "contract_ignored_hosts",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "contract_ignored_hosts"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "cancel_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "cancel_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_runs",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "bb0e0750177f2948306f1a08663119193787b9bb0fa5783629ac258ecede7297"
+}

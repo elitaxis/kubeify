@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tls_cluster_routed_hosts (cluster_id, hostname, org_id, domain_id)\n               VALUES ($1, $2, $3, $4)\n               ON CONFLICT (cluster_id, hostname) DO UPDATE\n                   SET org_id = EXCLUDED.org_id, domain_id = EXCLUDED.domain_id, updated_at = now()\n                   WHERE tls_cluster_routed_hosts.org_id IS DISTINCT FROM EXCLUDED.org_id\n                      OR tls_cluster_routed_hosts.domain_id IS DISTINCT FROM EXCLUDED.domain_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dd973eef2529d7c2bc7c553a4ff905cd96c58423c134f0253b167834c043e80"
+}

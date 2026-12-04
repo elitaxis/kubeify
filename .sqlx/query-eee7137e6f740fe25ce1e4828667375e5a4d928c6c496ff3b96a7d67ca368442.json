@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backup_destinations SET name = $2, config_ciphertext = $3, public_config = $4,\n                updated_at = now(), last_test_at = NULL, last_test_ok = NULL, last_test_message = NULL\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eee7137e6f740fe25ce1e4828667375e5a4d928c6c496ff3b96a7d67ca368442"
+}

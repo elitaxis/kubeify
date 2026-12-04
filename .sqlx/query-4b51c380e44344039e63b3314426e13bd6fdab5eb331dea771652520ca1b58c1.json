@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n             (SELECT max(finished_at) FROM self_backups WHERE status = 'succeeded') AS last_success_at,\n             (SELECT max(COALESCE(finished_at, created_at)) FROM self_backups\n               WHERE status IN ('failed', 'partial', 'missed')) AS last_failure_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_success_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_failure_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4b51c380e44344039e63b3314426e13bd6fdab5eb331dea771652520ca1b58c1"
+}

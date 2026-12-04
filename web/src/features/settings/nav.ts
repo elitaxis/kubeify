@@ -22,6 +22,7 @@ export const orgSettings: SubnavGroup = {
     { href: "/settings/members" as Route, label: "Members", keywords: ["invite", "people", "team", "users", "leave"] },
     { href: "/settings/roles" as Route, label: "Roles", keywords: ["permissions", "custom role", "rbac"], permission: "member:read" },
     { href: "/settings/integrations/github" as Route, label: "GitHub", keywords: ["github app", "connect github", "webhooks", "installations", "integrations", "pull requests"] },
+    { href: "/settings/notifications" as Route, label: "Notifications", keywords: ["slack", "discord", "telegram", "email", "webhook", "alerts", "channels"], permission: "notification:manage" },
     { href: "/settings/runtime-policy" as Route, label: "Runtime policy", keywords: ["privileged", "host network", "docker socket", "root", "digest", "deploy controls"] },
     { href: "/settings/certificates" as Route, label: "Certificates", keywords: ["tls", "https", "ssl", "acme", "lets encrypt", "dns providers", "dns-01", "cloudflare", "route53", "wildcard", "upload certificate"] },
     { href: "/settings/registry" as Route, label: "Registry and Git", keywords: ["docker registry", "git host keys", "known hosts", "ssh"], permission: "provider:manage" },
@@ -43,6 +44,7 @@ export const instanceSettings: SubnavGroup = {
     { href: "/settings/instance/operations" as Route, label: "Terminals and logs", keywords: ["host shell", "recording", "log retention"] },
     { href: "/settings/instance/mail" as Route, label: "Mail", keywords: ["smtp", "resend", "email"] },
     { href: "/settings/instance/keys" as Route, label: "Encryption keys", keywords: ["rotate", "secrets", "master key"] },
+    { href: "/settings/instance/updates" as Route, label: "Updates", keywords: ["kubeify version", "upgrade", "self-update", "release", "channel", "beta", "rollback", "agents", "auto-update"] },
     { href: "/settings/instance/audit" as Route, label: "Instance audit log", keywords: ["history", "events"] },
   ],
 }
@@ -59,5 +61,6 @@ export const accountNav: SubnavGroup = {
     { href: "/account/security" as Route, label: "Security", keywords: ["password", "two-factor", "totp", "passkeys", "recovery codes"] },
     { href: "/account/sessions" as Route, label: "Sessions", keywords: ["devices", "sign out everywhere"] },
     { href: "/account/tokens" as Route, label: "API tokens", keywords: ["token", "cli", "automation"] },
+    { href: "/account/notifications" as Route, label: "Notifications", keywords: ["email", "alerts", "mute"] },
   ],
 }

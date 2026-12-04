@@ -98,6 +98,13 @@ impl LiveFirewall {
     pub const fn in_force(&self) -> bool {
         self.managed && !self.pending
     }
+
+    /// In force, applied by a backend, without drift and without a failed
+    /// apply: nothing for a re-run to do.
+    #[must_use]
+    pub fn healthy(&self) -> bool {
+        self.in_force() && !self.drift && self.error.is_empty() && !self.backend.is_empty()
+    }
 }
 
 /// The firewall's state after [`offer`], as the agent reports it.
@@ -107,6 +114,11 @@ pub struct Outcome {
     pub managed: bool,
     /// The apply is not confirmed yet (it reverts on its own).
     pub pending: bool,
+    /// The admin accepted the firewall, but it is not in force: the revert
+    /// timer restored the previous rules before the change was confirmed.
+    /// Neither "managed" nor "declined": the question stays open (the next
+    /// `kubeify install` asks again).
+    pub unsettled: bool,
 }
 
 /// `kubeify-agent firewall plan --json`.
@@ -153,7 +165,8 @@ fn unattended(plan: &PlanView) -> Unattended {
     }
 }
 
-async fn read_live(al: &AgentLayout) -> Option<LiveFirewall> {
+/// [`LiveFirewall::read`] off the async runtime's threads.
+pub async fn read_live(al: &AgentLayout) -> Option<LiveFirewall> {
     agent_cmd(
         al,
         vec!["firewall".into(), "status".into(), "--json".into()],
@@ -165,12 +178,21 @@ async fn read_live(al: &AgentLayout) -> Option<LiveFirewall> {
 
 /// What to record after [`offer`]: what the agent reports, else (it cannot
 /// be asked) what the installer did, marked unconfirmed so the next run
-/// checks again.
+/// checks again. An accepted change the agent no longer reports as
+/// managed was reverted before it was confirmed: unsettled, never
+/// "declined".
 fn settled(live: Option<&LiveFirewall>, assumed: Outcome) -> Outcome {
+    let unsettled = Outcome {
+        unsettled: true,
+        ..Outcome::default()
+    };
     match live {
+        _ if assumed.unsettled => unsettled,
+        Some(l) if assumed.managed && !l.managed => unsettled,
         Some(l) => Outcome {
             managed: l.managed,
             pending: l.pending,
+            unsettled: false,
         },
         None => Outcome {
             pending: assumed.managed,
@@ -197,10 +219,12 @@ pub async fn offer(
             "cannot read the host firewall state back from the agent (kubeify-agent firewall \
              status); the next `kubeify install` checks it again",
         );
-    } else if assumed.managed && !out.managed {
+    } else if out.unsettled {
         ui::warn(
-            "the agent reports that Kubeify does NOT manage the host firewall (the change was \
-             reverted); re-run `kubeify install` to be asked again",
+            "you accepted the host firewall, but it is NOT in force: the change was not \
+             confirmed in time and its revert timer restored the previous rules. Nothing is \
+             recorded as decided; re-run `kubeify install` (or `kubeify join` on a joined \
+             server) to be asked again",
         );
     }
     Ok(out)
@@ -216,8 +240,7 @@ async fn offer_inner(
     let ports = ports_arg(public_tcp);
     if previous == Some(true)
         && let Some(l) = read_live(al).await
-        && l.in_force()
-        && !l.drift
+        && l.healthy()
     {
         ui::detail(&format!(
             "host firewall: managed by Kubeify ({}), no drift",
@@ -225,7 +248,7 @@ async fn offer_inner(
         ));
         return Ok(Outcome {
             managed: true,
-            pending: false,
+            ..Outcome::default()
         });
     }
     let plan = match agent_cmd(
@@ -344,6 +367,7 @@ async fn offer_inner(
                 return Ok(Outcome {
                     managed: true,
                     pending: true,
+                    unsettled: false,
                 });
             }
         },
@@ -362,12 +386,26 @@ async fn offer_inner(
         ui::warn("the firewall change was reverted; the previous rules are back");
         return Ok(not_changed);
     }
-    agent_cmd(al, vec!["firewall".into(), "confirm".into()]).await?;
+    let confirmed = agent_cmd(al, vec!["firewall".into(), "confirm".into()]).await?;
+    if !confirmation_took(&confirmed) {
+        // The window ran out while the question was open: the revert
+        // timer already restored the previous rules ("nothing to confirm").
+        return Ok(Outcome {
+            unsettled: true,
+            ..Outcome::default()
+        });
+    }
     ui::detail("host firewall applied and confirmed (`kubeify-agent firewall status` shows it)");
     Ok(Outcome {
         managed: true,
-        pending: false,
+        ..Outcome::default()
     })
+}
+
+/// Whether `kubeify-agent firewall confirm` confirmed a pending apply (it
+/// prints `nothing to confirm` when the revert timer was faster).
+fn confirmation_took(out: &str) -> bool {
+    out.lines().any(|l| l.trim() == "firewall confirmed")
 }
 
 /// Whether a printed rule set allows TCP `port` (nft `tcp dport { ... }`,
@@ -452,10 +490,12 @@ mod tests {
     /// by the next run).
     #[test]
     fn the_recorded_state_is_read_back() {
-        let confirmed = Outcome {
-            managed: true,
-            pending: false,
+        let o = |managed, pending| Outcome {
+            managed,
+            pending,
+            unsettled: false,
         };
+        let confirmed = o(true, false);
         let live = LiveFirewall::parse(
             r#"{"managed":true,"backend":"nftables","applied_at":1,"drift":false,
                 "drift_detail":"","ruleset":"","error":"","pending":true,
@@ -464,28 +504,91 @@ mod tests {
         .unwrap();
         assert!(!live.in_force());
         assert_eq!(live.pending_deadline, Some(1_700_000_000));
-        assert_eq!(
-            settled(Some(&live), confirmed),
-            Outcome {
-                managed: true,
-                pending: true
-            }
-        );
-        // Reverted meanwhile (the timer fired): not managed.
-        let reverted = LiveFirewall::parse(r#"{"managed":false,"drift":false}"#).unwrap();
-        assert_eq!(settled(Some(&reverted), confirmed), Outcome::default());
+        assert_eq!(settled(Some(&live), confirmed), o(true, true));
         // An agent from before `pending` was reported.
         let old = LiveFirewall::parse(r#"{"managed":true,"backend":"ufw","drift":false}"#).unwrap();
         assert!(old.in_force());
-        assert_eq!(
-            settled(None, confirmed),
-            Outcome {
-                managed: true,
-                pending: true
-            }
-        );
+        assert_eq!(settled(None, confirmed), o(true, true));
         assert_eq!(settled(None, Outcome::default()), Outcome::default());
         assert!(LiveFirewall::parse("managed: true").is_none());
+        // Declined: nothing applied, nothing to read back.
+        let unmanaged = LiveFirewall::parse(r#"{"managed":false,"drift":false}"#).unwrap();
+        assert_eq!(
+            settled(Some(&unmanaged), Outcome::default()),
+            Outcome::default()
+        );
+    }
+
+    /// F1 (P2 R5): accepted, but reverted before the confirmation — by the
+    /// time the admin answered, or right after the CLI confirmed — is
+    /// unsettled (asked again), never recorded as declined, and the
+    /// confirmation is believed only when the agent says it confirmed.
+    #[test]
+    fn an_accepted_but_reverted_firewall_is_unsettled() {
+        let unsettled = Outcome {
+            unsettled: true,
+            ..Outcome::default()
+        };
+        let accepted = Outcome {
+            managed: true,
+            ..Outcome::default()
+        };
+        let reverted = LiveFirewall::parse(r#"{"managed":false,"drift":false}"#).unwrap();
+        assert_eq!(settled(Some(&reverted), accepted), unsettled);
+        assert_ne!(settled(Some(&reverted), accepted), Outcome::default());
+        // "nothing to confirm": the timer was faster. Whatever the agent
+        // reports now (a previous Kubeify policy may be back in force), the
+        // accepted change is not.
+        let restored = LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        };
+        assert_eq!(settled(Some(&restored), unsettled), unsettled);
+        assert_eq!(settled(None, unsettled), unsettled);
+        assert!(confirmation_took("firewall confirmed\n"));
+        assert!(!confirmation_took("nothing to confirm\n"));
+        assert!(!confirmation_took(""));
+    }
+
+    /// F2 (P2 R5): a firewall with a failed apply or without a backend is
+    /// not healthy (the re-run fast path does not keep it).
+    #[test]
+    fn errors_and_missing_backends_are_not_healthy() {
+        let ok = LiveFirewall {
+            managed: true,
+            backend: "nftables".into(),
+            ..LiveFirewall::default()
+        };
+        assert!(ok.healthy());
+        assert!(
+            !LiveFirewall {
+                error: "nft: syntax error".into(),
+                ..ok.clone()
+            }
+            .healthy()
+        );
+        assert!(
+            !LiveFirewall {
+                backend: String::new(),
+                ..ok.clone()
+            }
+            .healthy()
+        );
+        assert!(
+            !LiveFirewall {
+                drift: true,
+                ..ok.clone()
+            }
+            .healthy()
+        );
+        assert!(
+            !LiveFirewall {
+                pending: true,
+                ..ok
+            }
+            .healthy()
+        );
     }
 
     #[test]

@@ -1,0 +1,306 @@
+"use client"
+
+import type { Route } from "next"
+import { useRouter } from "next/navigation"
+import { useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { TaskDialog } from "@/components/ui/dialog"
+import { CheckboxField, FormField, Segmented, SelectInput, SwitchField, TextInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { Section } from "@/components/ui/section"
+import { Status } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api } from "@/lib/api"
+import { fieldErrors } from "@/lib/api/messages"
+import type { Cluster, ClusterDetail, K3sVersions, NodeRole, OperationAccepted, Server } from "@/lib/api/types"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { plural } from "@/lib/format"
+import { CLUSTERS_KEY, clusterStatus, kindLabel, POLL_MS, version } from "./model"
+import styles from "./clusters.module.css"
+
+const columns: readonly Column<Cluster>[] = [
+  {
+    key: "name",
+    header: "Cluster",
+    cell: (c) => <StackedCell primary={c.name} secondary={kindLabel(c)} />,
+    sortValue: (c) => c.name,
+  },
+  {
+    key: "status",
+    header: "Status",
+    cell: (c) => {
+      const s = clusterStatus(c)
+      return <Status tone={s.tone} label={s.label} />
+    },
+  },
+  { key: "version", header: "Version", cell: (c) => version(c) ?? "–", mono: true, hideOnNarrow: true },
+  { key: "envs", header: "Environments", cell: (c) => c.environment_count, align: "end", hideOnNarrow: true },
+]
+
+// The Clusters part of the Servers area: Kubernetes clusters Kubeify provisioned on these
+// servers, or imported.
+export function ClustersSection({ canManage, servers }: { canManage: boolean; servers: readonly Server[] }) {
+  const list = useApi<Cluster[]>(CLUSTERS_KEY)
+  usePolling(CLUSTERS_KEY, POLL_MS * 2)
+  const [dialog, setDialog] = useState<"create" | "import" | null>(null)
+  const clusters = list.data ?? []
+  return (
+    <Section
+      id="clusters"
+      title="Clusters"
+      description={clusters.length > 0 ? String(clusters.length) : undefined}
+      actions={
+        canManage ? (
+          <span className={styles.actions}>
+            <Button size="sm" onClick={() => setDialog("import")}>
+              Import cluster
+            </Button>
+            <Button size="sm" onClick={() => setDialog("create")}>
+              Create cluster
+            </Button>
+          </span>
+        ) : undefined
+      }
+    >
+      {list.error && !list.data ? (
+        <LoadError error={list.error} onRetry={() => list.reload()} what="clusters" />
+      ) : (
+        <DataTable
+          label="Clusters"
+          columns={columns}
+          rows={clusters}
+          rowKey={(c) => c.id}
+          loading={list.loading && !list.data}
+          rowHref={(c) => `/servers/clusters/${c.id}` as Route}
+          empty="No clusters. Kubernetes mode runs on a k3s cluster Kubeify creates on these servers, or one you import."
+        />
+      )}
+      {canManage ? (
+        <>
+          <ImportClusterDialog open={dialog === "import"} onOpenChange={(open) => setDialog(open ? "import" : null)} />
+          <CreateClusterDialog open={dialog === "create"} onOpenChange={(open) => setDialog(open ? "create" : null)} servers={servers} />
+        </>
+      ) : null}
+    </Section>
+  )
+}
+
+function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const router = useRouter()
+  const [name, setName] = useState("")
+  const [kubeconfig, setKubeconfig] = useState("")
+  const [context, setContext] = useState("")
+  const [ingress, setIngress] = useState(true)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const kubeconfigError = Object.entries(errors).find(([field]) => field.startsWith("kubeconfig"))?.[1]
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setErrors({})
+        onOpenChange(next)
+      }}
+      title="Import a cluster"
+      description="Kubeify checks the API server, its version and what these credentials may do, then stores the kubeconfig encrypted. Its nodes stay read-only here."
+      submitLabel="Import"
+      size="lg"
+      submitDisabled={!name.trim() || !kubeconfig.trim()}
+      onSubmit={async () => {
+        setErrors({})
+        try {
+          const created = await api.post<ClusterDetail>("/clusters/import", {
+            name: name.trim(),
+            kubeconfig,
+            context: context.trim() || null,
+            install_ingress: ingress,
+          })
+          await invalidate(CLUSTERS_KEY)
+          notify.success(`Imported ${created.cluster.name}`)
+          setKubeconfig("")
+          router.push(`/servers/clusters/${created.cluster.id}` as Route)
+        } catch (caught) {
+          const byField = fieldErrors(caught)
+          if (Object.keys(byField).length === 0) throw caught
+          setErrors(byField)
+          return false
+        }
+      }}
+    >
+      <FormField label="Name" name="name" error={errors.name} description="Lowercase letters, digits and “-”.">
+        <TextInput value={name} onValueChange={(value: string) => setName(value)} autoComplete="off" spellCheck={false} />
+      </FormField>
+      <FormField label="Kubeconfig" name="kubeconfig" error={kubeconfigError} description="A token or a client certificate, inline. Exec plugins, local files and proxies are refused.">
+        <textarea
+          className={styles.code}
+          rows={8}
+          value={kubeconfig}
+          onChange={(event) => setKubeconfig(event.target.value)}
+          spellCheck={false}
+          autoComplete="off"
+          aria-label="Kubeconfig"
+          name="kubeconfig"
+        />
+      </FormField>
+      <FormField label="Context" name="context" error={errors.context} description="Leave empty for the current context.">
+        <TextInput value={context} onValueChange={(value: string) => setContext(value)} mono autoComplete="off" spellCheck={false} />
+      </FormField>
+      <SwitchField label="Install Kubeify’s ingress controller (Traefik)" checked={ingress} onCheckedChange={(checked: boolean) => setIngress(checked)} />
+    </TaskDialog>
+  )
+}
+
+interface Pick {
+  selected: boolean
+  role: NodeRole
+}
+
+export function CreateClusterDialog({
+  open,
+  onOpenChange,
+  servers,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  servers: readonly Server[]
+}) {
+  const router = useRouter()
+  const versions = useApi<K3sVersions>(open ? "/k3s-versions" : null)
+  const clusters = useApi<Cluster[]>(open ? CLUSTERS_KEY : null)
+  const [name, setName] = useState("")
+  const [chosenVersion, setVersion] = useState<string | null>(null)
+  const [picks, setPicks] = useState<Record<string, Pick>>({})
+  const [lb, setLb] = useState<"servicelb" | "metallb">("servicelb")
+  const [ranges, setRanges] = useState("")
+  const [longhorn, setLonghorn] = useState(false)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const online = useMemo(() => servers.filter((s) => s.status === "online"), [servers])
+  const picked = online.filter((s) => picks[s.id]?.selected)
+  const controlPlane = picked.filter((s) => (picks[s.id]?.role ?? "server") === "server").length
+  const sizeProblem =
+    picked.length === 0
+      ? undefined
+      : controlPlane === 0
+        ? "Choose at least one control-plane node."
+        : controlPlane === 2
+          ? "Two control-plane nodes can’t keep etcd quorum: use one, or three or more."
+          : undefined
+  const version = chosenVersion ?? versions.data?.default ?? null
+  const inCluster = clusters.data && clusters.data.length > 0
+  return (
+    <TaskDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setErrors({})
+        onOpenChange(next)
+      }}
+      title="Create a k3s cluster"
+      description="Kubeify installs a pinned, checksum-verified k3s on the servers you choose. The API server, kubelet, etcd and pod network stay on the private mesh."
+      submitLabel="Create cluster"
+      size="lg"
+      submitDisabled={!name.trim() || picked.length === 0 || Boolean(sizeProblem)}
+      onSubmit={async () => {
+        setErrors({})
+        try {
+          const accepted = await api.post<OperationAccepted>("/clusters", {
+            name: name.trim(),
+            version,
+            nodes: picked.map((s) => ({ server_id: s.id, role: picks[s.id]?.role ?? "server" })),
+            load_balancer: lb,
+            metallb_addresses: lb === "metallb" ? ranges.split(/[\s,]+/).filter(Boolean) : [],
+            longhorn,
+          })
+          await invalidate(CLUSTERS_KEY)
+          router.push(`/servers/clusters/${accepted.cluster_id}` as Route)
+        } catch (caught) {
+          const byField = fieldErrors(caught)
+          if (Object.keys(byField).length === 0) throw caught
+          setErrors(byField)
+          return false
+        }
+      }}
+    >
+      <FormField label="Name" name="name" error={errors.name} description="Lowercase letters, digits and “-”.">
+        <TextInput value={name} onValueChange={(value: string) => setName(value)} autoComplete="off" spellCheck={false} />
+      </FormField>
+      <FormField label="k3s version" name="version" error={errors.version}>
+        <SelectInput
+          value={version}
+          onValueChange={(value) => setVersion(value)}
+          options={(versions.data?.versions ?? []).map((v) => ({ value: v, label: v === versions.data?.default ? `${v} (default)` : v }))}
+        />
+      </FormField>
+      <fieldset className={styles.fieldset}>
+        <legend className={styles.legend}>Nodes</legend>
+        {online.length === 0 ? (
+          <p className={styles.hint}>No server is online. Add a server first.</p>
+        ) : (
+          <ul className={styles.picks}>
+            {online.map((s) => {
+              const pick = picks[s.id] ?? { selected: false, role: s.is_control_plane ? "server" : "agent" }
+              return (
+                <li key={s.id} className={styles.pick}>
+                  <CheckboxField
+                    label={s.name}
+                    description={s.is_control_plane ? "Runs Kubeify’s control plane" : undefined}
+                    checked={pick.selected}
+                    onCheckedChange={(checked: boolean) => setPicks({ ...picks, [s.id]: { ...pick, selected: checked } })}
+                  />
+                  <Segmented
+                    aria-label={`Role of ${s.name}`}
+                    value={pick.role}
+                    disabled={!pick.selected}
+                    onValueChange={(value) => setPicks({ ...picks, [s.id]: { ...pick, role: value === "agent" ? "agent" : "server" } })}
+                    options={[
+                      { value: "server", label: "Control plane" },
+                      { value: "agent", label: "Worker" },
+                    ]}
+                  />
+                </li>
+              )
+            })}
+          </ul>
+        )}
+        {sizeProblem ? (
+          <p className={styles.error} role="alert">
+            {sizeProblem}
+          </p>
+        ) : picked.length > 0 ? (
+          <p className={styles.hint}>
+            {plural(picked.length, "node")}, {controlPlane >= 3 ? "highly available control plane (embedded etcd)" : "one control-plane node"}.
+          </p>
+        ) : null}
+        {errors.nodes ? (
+          <p className={styles.error} role="alert">
+            {errors.nodes}
+          </p>
+        ) : null}
+        {inCluster ? <p className={styles.hint}>Servers already in a cluster are refused.</p> : null}
+      </fieldset>
+      <FormField label="Load balancer" name="load_balancer" error={errors.load_balancer}>
+        <Segmented
+          aria-label="Load balancer"
+          value={lb}
+          onValueChange={(value) => setLb(value === "metallb" ? "metallb" : "servicelb")}
+          options={[
+            { value: "servicelb", label: "ServiceLB (node addresses)" },
+            { value: "metallb", label: "MetalLB (address pool)" },
+          ]}
+        />
+      </FormField>
+      {lb === "metallb" ? (
+        <FormField label="Address ranges" name="metallb_addresses" error={errors.metallb_addresses} description="CIDRs or ranges like 10.0.0.200-10.0.0.220, separated by commas.">
+          <TextInput value={ranges} onValueChange={(value: string) => setRanges(value)} mono autoComplete="off" spellCheck={false} />
+        </FormField>
+      ) : null}
+      <SwitchField
+        label="Install Longhorn (replicated volumes)"
+        description="Nodes need open-iscsi installed."
+        checked={longhorn}
+        onCheckedChange={(checked: boolean) => setLonghorn(checked)}
+      />
+      {errors.cluster_cidr || errors.service_cidr ? <Notice tone="danger" title="Networks">{errors.cluster_cidr ?? errors.service_cidr}</Notice> : null}
+    </TaskDialog>
+  )
+}

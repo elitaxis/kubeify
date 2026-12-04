@@ -248,11 +248,11 @@ export function DataTable<T>({
                             data-optional={column.hideOnNarrow || undefined}
                           >
                             {columnIndex === 0 && href ? (
-                              <Link href={href} className={styles.rowLink}>
+                              <Link href={href} className={styles.rowLink} data-row-link="">
                                 {content}
                               </Link>
                             ) : columnIndex === 0 && selectable ? (
-                              <button type="button" className={`${styles.rowLink} ${styles.rowButton}`} onClick={() => onRowSelect(row)}>
+                              <button type="button" className={`${styles.rowLink} ${styles.rowButton}`} data-row-link="" onClick={() => onRowSelect(row)}>
                                 {content}
                               </button>
                             ) : (

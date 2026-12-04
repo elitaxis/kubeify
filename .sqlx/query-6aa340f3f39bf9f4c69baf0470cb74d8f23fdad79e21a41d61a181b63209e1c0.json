@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n               SELECT s.id, s.name FROM servers s\n               WHERE s.status = 'offline' AND s.removed_at IS NULL AND s.updated_at < $1\n                 AND NOT EXISTS (SELECT 1 FROM host_alerts a\n                                 WHERE a.server_id = s.id AND a.kind = 'server.offline')\n               LIMIT 100\n           ), claimed AS (\n               INSERT INTO host_alerts (server_id, kind, raised_at)\n               SELECT id, 'server.offline', now() FROM due\n               ON CONFLICT (server_id, kind) DO NOTHING\n               RETURNING server_id\n           )\n           SELECT due.id AS \"id!\", due.name AS \"name!\" FROM due\n           JOIN claimed ON claimed.server_id = due.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6aa340f3f39bf9f4c69baf0470cb74d8f23fdad79e21a41d61a181b63209e1c0"
+}

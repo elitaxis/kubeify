@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! kubeify-server serve              # migrate, then run the control plane
-//! kubeify-server migrate            # apply pending migrations and exit
+//! kubeify-server migrate [--phase startup|expand|contract]  # apply migrations and exit
+//! kubeify-server update status --json                      # self-update state (JSON)
+//! kubeify-server update agents --from <v> --manifest <b64> --signature <b64>
 //! kubeify-server openapi            # print the OpenAPI document
 //! kubeify-server check-config       # validate and print the effective config (redacted)
 //! kubeify-server config-reference   # print every setting as a Markdown table
@@ -11,6 +13,11 @@
 //! kubeify-server admin list-admins  # instance admins (who to reset)
 //! kubeify-server agent issue-join-token [--control-plane] [--join-address host:port] [--json]
 //! kubeify-server agent mesh-rekey --server <id> [--json]   # Tailscale: rejoin after uninstall
+//! kubeify-server backup create [--wait <duration>]          # Kubeify self-backup (JSON)
+//! kubeify-server backup list [--limit N]
+//! kubeify-server backup set-recovery-key <kubeify-rk1-…> [--rotate]
+//! kubeify-server backup record-install --settings <json>    # install settings (no secrets)
+//! kubeify-server backup restore-fixup --backup <id> [--previous-host <id> --new-host <id>]
 //! ```
 //!
 //! Exit codes: 0 success, 1 runtime failure, 2 invalid configuration.
@@ -51,7 +58,17 @@ enum Command {
     /// leader-elected maintenance until SIGTERM/SIGINT.
     Serve,
     /// Apply pending database migrations and exit.
-    Migrate,
+    Migrate {
+        /// `startup` (expand migrations; everything on a fresh database),
+        /// `expand` (backward-compatible migrations only) or `contract`
+        /// (everything, including contract migrations: run once every
+        /// control-plane instance runs this release).
+        #[arg(long, value_enum, default_value_t = MigratePhase::Startup)]
+        phase: MigratePhase,
+    },
+    /// Kubeify self-update helpers for the `kubeify` CLI (JSON on stdout).
+    #[command(subcommand)]
+    Update(UpdateCommand),
     /// Print the OpenAPI document (JSON) to stdout.
     Openapi,
     /// Validate the configuration and print it with secrets redacted.
@@ -76,6 +93,88 @@ enum Command {
     /// agent). Audited as `system`.
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Kubeify self-backups on the host (run inside the server container;
+    /// `kubeify backup` and `kubeify restore` wrap it). Prints JSON.
+    /// Audited as `system`.
+    #[command(subcommand)]
+    Backup(BackupCommand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum MigratePhase {
+    Startup,
+    Expand,
+    Contract,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum UpdateCommand {
+    /// Self-update state: version, applied migrations, live instances,
+    /// control-plane agents, self-backup policy.
+    Status {
+        /// Accepted for symmetry (the output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+    /// After `kubeify update` on the host: store this release's signed
+    /// manifest (verified) and roll the agents in batches.
+    Agents {
+        /// The release the host updated from.
+        #[arg(long)]
+        from: String,
+        /// `manifest.json`, base64.
+        #[arg(long)]
+        manifest: String,
+        /// `manifest.json.minisig`, base64.
+        #[arg(long)]
+        signature: String,
+        /// Accepted for symmetry (the output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum BackupCommand {
+    /// Queue a self-backup now (and wait for it with `--wait`).
+    Create {
+        /// Wait up to this long for the result (e.g. `30m`).
+        #[arg(long, value_parser = config::parse_duration)]
+        wait: Option<Duration>,
+    },
+    /// Recent self-backups, newest first.
+    List {
+        /// How many.
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// Store the recovery key's public half (`kubeify-rk1-…`).
+    SetRecoveryKey {
+        /// The public key.
+        public_key: String,
+        /// Replace an existing key.
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Record this host's install settings (JSON; no secrets).
+    RecordInstall {
+        /// The settings (`kubeify install` passes them).
+        #[arg(long)]
+        settings: String,
+    },
+    /// After `kubeify restore`: bookkeeping in the restored database, and
+    /// the new control-plane host takes over the lost one.
+    RestoreFixup {
+        /// The backup the database came from.
+        #[arg(long)]
+        backup: uuid::Uuid,
+        /// Server ID of the lost control-plane host.
+        #[arg(long, requires = "new_host")]
+        previous_host: Option<uuid::Uuid>,
+        /// Server ID of this host's (newly enrolled) agent.
+        #[arg(long, requires = "previous_host")]
+        new_host: Option<uuid::Uuid>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -164,10 +263,12 @@ fn main() -> ExitCode {
         Command::ConfigReference => return out(&config::reference_markdown()),
         Command::Healthcheck { timeout } => return health(cli.config.as_deref(), *timeout),
         Command::Serve
-        | Command::Migrate
+        | Command::Migrate { .. }
+        | Command::Update(_)
         | Command::CheckConfig
         | Command::Admin(_)
-        | Command::Agent(_) => {}
+        | Command::Agent(_)
+        | Command::Backup(_) => {}
     }
 
     let loaded = match config::load(cli.config.as_deref()) {
@@ -194,7 +295,9 @@ fn main() -> ExitCode {
     // created inside it.
     // One-shot commands print machine-readable results on stdout.
     let log_target = match cli.command {
-        Command::Admin(_) | Command::Agent(_) => telemetry::LogTarget::Stderr,
+        Command::Admin(_) | Command::Agent(_) | Command::Backup(_) | Command::Update(_) => {
+            telemetry::LogTarget::Stderr
+        }
         _ => telemetry::LogTarget::Stdout,
     };
     let guard = match telemetry::init(
@@ -229,9 +332,11 @@ fn main() -> ExitCode {
     let code = runtime.block_on(async {
         match cli.command {
             Command::Serve => serve(loaded.config, instance_id).await,
-            Command::Migrate => migrate(&loaded.config).await,
+            Command::Migrate { phase } => migrate(&loaded.config, phase).await,
+            Command::Update(cmd) => update(&loaded.config, cmd).await,
             Command::Admin(cmd) => admin(&loaded.config, cmd).await,
             Command::Agent(cmd) => agent(&loaded.config, cmd).await,
+            Command::Backup(cmd) => backup(&loaded.config, cmd).await,
             Command::Openapi
             | Command::CheckConfig
             | Command::ConfigReference
@@ -296,7 +401,7 @@ async fn serve(config: Config, instance_id: kubeify_core::InstanceId) -> ExitCod
     }
 }
 
-async fn migrate(config: &Config) -> ExitCode {
+async fn migrate(config: &Config, phase: MigratePhase) -> ExitCode {
     let pool = match server::connect_with_retry(&config.database, "kubeify-server:migrate").await {
         Ok(p) => p,
         Err(e) => {
@@ -304,7 +409,16 @@ async fn migrate(config: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = server::migrate(&pool, &config.database).await;
+    let result = match phase {
+        MigratePhase::Startup => server::migrate(&pool, &config.database).await,
+        MigratePhase::Expand => {
+            server::migrate_scoped(&pool, &config.database, kubeify_db::MigrationScope::Expand)
+                .await
+        }
+        MigratePhase::Contract => {
+            server::migrate_scoped(&pool, &config.database, kubeify_db::MigrationScope::All).await
+        }
+    };
     pool.close().await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -601,6 +715,108 @@ async fn issue_join_token_cmd(
         Err(e) => {
             eprintln!("kubeify-server agent issue-join-token: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `backup ...`: self-backup helpers for the `kubeify` CLI. One JSON
+/// document on stdout; errors on stderr with exit code 1.
+async fn backup(config: &Config, cmd: BackupCommand) -> ExitCode {
+    use kubeify_server::selfbackup::admin;
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:backup").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server backup: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result: Result<serde_json::Value, kubeify_core::Error> = async {
+        let to_json = |v: &dyn erased::Json| v.to_value();
+        match cmd {
+            BackupCommand::Create { wait } => admin::create(&pool, wait).await.map(|r| to_json(&r)),
+            BackupCommand::List { limit } => admin::list(&pool, limit.clamp(1, 500))
+                .await
+                .map(|r| to_json(&r)),
+            BackupCommand::SetRecoveryKey { public_key, rotate } => {
+                admin::set_recovery_key(&pool, config, &public_key, rotate)
+                    .await
+                    .map(|r| to_json(&r))
+            }
+            BackupCommand::RecordInstall { settings } => admin::record_install(&pool, &settings)
+                .await
+                .map(|()| serde_json::json!({"recorded": true})),
+            BackupCommand::RestoreFixup {
+                backup,
+                previous_host,
+                new_host,
+            } => {
+                let hosts = previous_host.zip(new_host).map(|(o, n)| {
+                    (
+                        kubeify_core::ServerId::from_uuid(o),
+                        kubeify_core::ServerId::from_uuid(n),
+                    )
+                });
+                admin::restore_fixup(&pool, config, backup, hosts)
+                    .await
+                    .map(|r| to_json(&r))
+            }
+        }
+    }
+    .await;
+    pool.close().await;
+    match result {
+        Ok(v) => out(&format!("{v}\n")),
+        Err(e) => {
+            eprintln!("kubeify-server backup: {}", e.public_message());
+            if e.code() == kubeify_core::ErrorCode::Internal {
+                tracing::error!(error = %e, "backup command failed");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `update ...`: self-update helpers for the `kubeify` CLI. One JSON
+/// document on stdout; errors on stderr with exit code 1.
+async fn update(config: &Config, cmd: UpdateCommand) -> ExitCode {
+    use kubeify_server::selfupdate::admin;
+    let pool = match server::connect_with_retry(&config.database, "kubeify-server:update").await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeify-server update: cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result: Result<serde_json::Value, kubeify_core::Error> = match cmd {
+        UpdateCommand::Status { .. } => admin::status(&pool)
+            .await
+            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null)),
+        UpdateCommand::Agents {
+            from,
+            manifest,
+            signature,
+            ..
+        } => admin::record_cli_update(&pool, config, &from, &manifest, &signature).await,
+    };
+    pool.close().await;
+    match result {
+        Ok(v) => out(&format!("{v}\n")),
+        Err(e) => {
+            eprintln!("kubeify-server update: {}", e.public_message());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Serializes the different result types of [`backup`] alike.
+mod erased {
+    /// A serializable value.
+    pub(super) trait Json {
+        fn to_value(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
         }
     }
 }

@@ -47,14 +47,15 @@ test("the page has one main and a named navigation; phones add one banner", asyn
   await expect(page.getByRole("main")).toHaveCount(1)
 })
 
-test("empty states offer one unavailable primary action and say why", async ({ page }) => {
-  for (const [path, action] of [["/backups", "Add destination"]] as const) {
-    await page.goto(path)
-    const button = page.getByRole("button", { name: action })
-    await expect(button).toHaveCount(1)
-    await expect(button).toHaveAttribute("aria-disabled", "true")
-    await expect(button).toHaveAccessibleDescription(/later release|once accounts/)
-  }
+test("an empty Backups page offers one primary action", async ({ page }) => {
+  await page.goto("/backups")
+  const empty = page.getByRole("region", { name: "No destinations yet" })
+  const button = empty.getByRole("button", { name: "Add destination" })
+  await expect(button).toHaveCount(1)
+  await expect(button).toBeEnabled()
+  await button.click()
+  await expect(page).toHaveURL(/\/backups\/destinations\?new=1$/)
+  await expect(page.getByRole("dialog", { name: "Add destination" })).toBeVisible()
 })
 
 test("unknown routes show a not-found page with a way back", async ({ page }) => {

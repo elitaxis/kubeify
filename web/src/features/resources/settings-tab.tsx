@@ -14,7 +14,9 @@ import { errorMessage } from "@/lib/api/messages"
 import type { BuildSettings, Resource, ResourceSpec } from "@/lib/api/types"
 import { invalidate } from "@/lib/data"
 import { CronJobs } from "./cron-jobs"
+import { ResourceBackupsSettings } from "@/features/backups/resource-section"
 import { FileBrowser } from "./file-browser"
+import { AdvancedSections, AutoscalingSection, ClaimFiles, ClusterPlacement, RolloutSection, SchedulingSection, StorageSection, useKubernetes } from "./kubernetes"
 import { repositoryOf } from "./model"
 import { RepositoryAccess } from "./repository-access"
 import { useResource } from "./resource-screen"
@@ -67,6 +69,9 @@ export function SettingsTab() {
   const app = resource.kind === "app" || resource.kind === "service"
   const compose = resource.spec.source?.type === "compose"
   const builds = Boolean(resource.spec.source && resource.spec.source.type !== "image")
+  const cluster = useKubernetes(resource.id)
+  const k8s = cluster.kubernetes && cluster.status ? cluster.status : null
+  const k8sKey = `k8s-${resource.updated_at}`
   return (
     <div className={styles.panel}>
       <GeneralSection canEdit={canEdit} />
@@ -74,12 +79,18 @@ export function SettingsTab() {
       {app && repositoryOf(resource.spec.source) ? <RepositoryAccess canEdit={canEdit} /> : null}
       {app && builds ? <BuildSection key={`build-${resource.updated_at}`} canEdit={canEdit} /> : null}
       {resource.spec.source?.type === "image" && app ? <RegistrySection canEdit={canEdit} /> : null}
-      <PlacementSection key={`placement-${resource.updated_at}`} canEdit={canEdit} />
+      {k8s ? <ClusterPlacement status={k8s} /> : <PlacementSection key={`placement-${resource.updated_at}`} canEdit={canEdit} />}
       {app && !compose ? <RuntimeSections key={`runtime-${resource.updated_at}`} canEdit={canEdit} /> : null}
+      {k8s && app && !compose ? <RolloutSection key={`rollout-${k8sKey}`} canEdit={canEdit} /> : null}
+      {k8s && app && !compose ? <AutoscalingSection key={`autoscaling-${k8sKey}`} canEdit={canEdit} /> : null}
+      {k8s && resource.kind !== "volume" ? <SchedulingSection key={`scheduling-${k8sKey}`} canEdit={canEdit} /> : null}
+      {k8s ? <StorageSection key={`storage-${k8sKey}`} canEdit={canEdit} /> : null}
       {app && compose ? <LimitsOnly key={`limits-${resource.updated_at}`} canEdit={canEdit} /> : null}
-      {perms.can("volume:read") ? <FileBrowser /> : null}
+      {perms.can("volume:read") ? k8s ? <ClaimFiles /> : <FileBrowser /> : null}
       {app && !compose ? <FilesSection key={`files-${resource.updated_at}`} canEdit={canEdit} /> : null}
       {resource.kind === "app" || resource.kind === "service" ? <CronJobs /> : null}
+      <ResourceBackupsSettings resource={resource} canRead={perms.can("backup:read")} />
+      {k8s && resource.kind !== "volume" ? <AdvancedSections canEdit={canEdit} /> : null}
       {perms.can("resource:delete") ? <DangerZone /> : null}
     </div>
   )

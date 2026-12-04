@@ -20,7 +20,7 @@ const toneFor: Record<string, Tone> = {
 
 export function ToastViewport() {
   return (
-    <ToastRegion toaster={notify} className={styles.region} pendingAnnouncement="Working…">
+    <ToastRegion toaster={notify} className={styles.region} aria-label="Status messages" pendingAnnouncement="Working…">
       {(toast) => (
         <Toast className={styles.toast}>
           <StatusDot tone={toneFor[toast.type] ?? "idle"} className={styles.dot} />

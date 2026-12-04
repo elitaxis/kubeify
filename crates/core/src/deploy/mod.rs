@@ -16,12 +16,15 @@
 //! - [`policy`]: the runtime policy check run before any workload starts.
 //! - [`ports`]: host port allocation rules.
 //! - [`placement`]: automatic server selection (D11).
+//! - [`kubernetes`]: Kubernetes-mode settings (rollout strategies,
+//!   autoscaling, scheduling, storage) and canary step logic.
 //! - [`naming`]: Docker object names and labels shared by the control plane
 //!   and the agent.
 
 pub mod build;
 pub mod compose;
 pub mod dotenv;
+pub mod kubernetes;
 pub mod naming;
 pub mod origin;
 pub mod placement;

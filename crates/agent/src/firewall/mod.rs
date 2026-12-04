@@ -55,8 +55,22 @@ use tokio::sync::Mutex;
 pub use self::plan::{Backend, MeshInputs, Policy};
 use crate::config::{Paths, write_private};
 
-/// Unit name of the revert timer.
+/// Unit name prefix of the revert timers (one per unconfirmed apply:
+/// [`revert_unit`]).
 pub const REVERT_UNIT: &str = "kubeify-firewall-revert";
+
+/// The transient unit of `token`'s revert timer. Per apply, so a stale
+/// timer of an earlier apply can never pass for a newer pending apply's
+/// (F4).
+#[must_use]
+pub fn revert_unit(token: &str) -> String {
+    let safe: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    format!("{REVERT_UNIT}-{safe}")
+}
 
 /// Shortest revert timer.
 const MIN_REVERT_SECS: u64 = 10;
@@ -810,6 +824,26 @@ impl Manager {
             .into_iter()
             .chain([plan::DEFAULT_REGISTRY_PORT])
             .collect();
+        // k3s pod networking (Phase 6), when Kubeify installed k3s here.
+        let k3s_state = crate::k3s::host_state(&self.paths.state_dir);
+        // Ports the cluster's resources publish (ServiceLB, MetalLB and
+        // node ports DNAT them to pods): public by the user's choice, like
+        // Docker-published ports.
+        for (port, proto) in k3s_state.iter().flat_map(|k| k.public_ports.iter()) {
+            if proto == "udp" {
+                public_udp.insert(*port);
+            } else {
+                public_tcp.insert(*port);
+            }
+        }
+        let (cluster_bridges, cluster_mesh_ports): (BTreeSet<String>, BTreeSet<u16>) =
+            match k3s_state {
+                Some(k) => (
+                    k.interfaces.into_iter().collect(),
+                    k.mesh_ports.into_iter().collect(),
+                ),
+                None => Default::default(),
+            };
         let policy = Policy {
             ssh_ports: self.ssh_ports().await,
             public_tcp,
@@ -819,6 +853,8 @@ impl Manager {
             workload_bridges,
             build_bridges,
             registry_ports,
+            cluster_bridges,
+            cluster_mesh_ports,
         }
         .normalized();
         let mut notes = Vec::new();
@@ -1206,10 +1242,11 @@ impl Manager {
         );
         let n = after.as_secs().max(MIN_REVERT_SECS);
         let secs = n.to_string();
+        // Earlier timers (any apply, and the unit name older agents used).
         let _ = self
             .exec
             .run(
-                &s(&["systemctl", "stop", &format!("{REVERT_UNIT}.timer")]),
+                &s(&["systemctl", "stop", &format!("{REVERT_UNIT}*.timer")]),
                 None,
             )
             .await;
@@ -1219,7 +1256,7 @@ impl Manager {
                 &s(&[
                     "systemctl",
                     "reset-failed",
-                    &format!("{REVERT_UNIT}.service"),
+                    &format!("{REVERT_UNIT}*.service"),
                 ]),
                 None,
             )
@@ -1234,7 +1271,7 @@ impl Manager {
             .run(
                 &[
                     "systemd-run".to_owned(),
-                    format!("--unit={REVERT_UNIT}"),
+                    format!("--unit={}", revert_unit(token)),
                     format!("--on-active={secs}"),
                     "--timer-property=AccuracySec=1s".to_owned(),
                     exe.clone(),
@@ -1262,10 +1299,12 @@ impl Manager {
             .map_err(FirewallError::RevertTimer)
     }
 
-    /// Whether the revert timer of `token` still exists: the transient
+    /// Whether the revert timer of `token` still exists: its own transient
     /// systemd timer (or its service, firing right now), else the detached
-    /// process (its command line carries the token).
+    /// process (its command line carries the token). Another apply's timer
+    /// never counts.
     async fn revert_timer_alive(&self, token: &str) -> bool {
+        let unit_name = revert_unit(token);
         for unit in ["timer", "service"] {
             if self
                 .exec
@@ -1274,7 +1313,7 @@ impl Manager {
                         "systemctl",
                         "is-active",
                         "--quiet",
-                        &format!("{REVERT_UNIT}.{unit}"),
+                        &format!("{unit_name}.{unit}"),
                     ]),
                     None,
                 )
@@ -1366,7 +1405,7 @@ impl Manager {
         let _ = self
             .exec
             .run(
-                &s(&["systemctl", "stop", &format!("{REVERT_UNIT}.timer")]),
+                &s(&["systemctl", "stop", &format!("{REVERT_UNIT}*.timer")]),
                 None,
             )
             .await;
@@ -1660,6 +1699,14 @@ impl Manager {
                     None => e.clone(),
                 })
                 .unwrap_or_default(),
+            pending: st.pending.is_some(),
+            pending_deadline: st
+                .pending
+                .and(st.pending_deadline)
+                .map(|t| prost_types::Timestamp {
+                    seconds: t,
+                    nanos: 0,
+                }),
             ..pb::FirewallStatus::default()
         };
         let Some(backend) = st.backend else {
@@ -1938,7 +1985,10 @@ mod tests {
             .unwrap();
         assert!(token.is_some());
         let log = exec.log.lock().unwrap().join("\n");
-        assert!(log.contains("systemd-run --unit=kubeify-firewall-revert --on-active=120"));
+        assert!(log.contains(&format!(
+            "systemd-run --unit=kubeify-firewall-revert-{} --on-active=120",
+            token.as_deref().unwrap_or_default()
+        )));
         let st = m.status().await;
         assert!(st.managed && !st.drift, "{st:?}");
         assert_eq!(st.backend, "nftables");
@@ -2090,7 +2140,7 @@ mod tests {
         let log = exec.log.lock().unwrap().join("\n");
         assert!(
             log.contains(&format!(
-                "systemd-run --unit=kubeify-firewall-revert --on-active={left}"
+                "systemd-run --unit=kubeify-firewall-revert-{token} --on-active={left}"
             )) && log.contains(&format!("--if-unconfirmed {token}")),
             "{log}"
         );
@@ -2139,6 +2189,51 @@ mod tests {
         assert!(fresh.confirm().await.unwrap());
         assert!(fresh.pending().is_none());
         assert_eq!(fresh.settle_pending().await.unwrap(), Settled::Nothing);
+    }
+
+    /// F4 (P2 R5): another apply's timer (still active) never passes for
+    /// the pending apply's own: its timer is looked up by its token, so a
+    /// missing one is re-armed.
+    #[tokio::test]
+    async fn a_stale_timer_does_not_mask_a_newer_pending_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&paths(dir.path()), exec.clone(), settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        let token = m
+            .apply(&plan, Some(Duration::from_secs(120)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(revert_unit(&token), revert_unit("an-older-token"));
+        assert!(revert_unit(&token).starts_with("kubeify-firewall-revert-"));
+        // Every other unit (the older apply's timer) is active; this
+        // apply's own timer and service are gone.
+        for unit in ["timer", "service"] {
+            exec.fail.lock().unwrap().push(format!(
+                "systemctl is-active --quiet {}.{unit}",
+                revert_unit(&token)
+            ));
+        }
+        exec.log.lock().unwrap().clear();
+        assert!(matches!(
+            m.settle_pending().await.unwrap(),
+            Settled::Rearmed(_)
+        ));
+        let log = exec.log.lock().unwrap().join("\n");
+        assert!(
+            log.contains(&format!("systemd-run --unit={}", revert_unit(&token))),
+            "{log}"
+        );
+        // The control plane sees the pending apply and its deadline.
+        let st = m.status().await;
+        assert!(st.pending && st.pending_deadline.is_some(), "{st:?}");
+        assert!(m.confirm().await.unwrap());
+        let st = m.status().await;
+        assert!(!st.pending && st.pending_deadline.is_none(), "{st:?}");
     }
 
     /// N1: a refresh never stays frozen behind a pending apply that
@@ -2437,6 +2532,42 @@ mod tests {
             Reverted::Restored
         );
         assert_eq!(table(&exec), confirmed);
+    }
+
+    /// Ports a k3s cluster's resources publish (ServiceLB / node ports)
+    /// are let through like Docker-published ports.
+    #[tokio::test]
+    async fn k3s_published_ports_are_public() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        let st = crate::k3s::HostState {
+            role: "server".into(),
+            interfaces: vec!["cni0".into(), "flannel.1".into()],
+            public_ports: vec![(30432, "tcp".into()), (31053, "udp".into())],
+            ..crate::k3s::HostState::default()
+        };
+        std::fs::write(
+            p.state_dir.join("k3s.json"),
+            serde_json::to_vec(&st).unwrap(),
+        )
+        .unwrap();
+        let exec = Arc::new(FakeExec {
+            programs: vec!["nft".into()],
+            ..FakeExec::default()
+        });
+        let m = Manager::new(&p, exec, settings());
+        let plan = m.plan(&mesh()).await.unwrap();
+        assert!(plan.policy.public_tcp.contains(&30432), "{:?}", plan.policy);
+        assert!(plan.policy.public_udp.contains(&31053));
+        assert!(!plan.policy.public_tcp.contains(&31053));
+        assert!(
+            plan.ruleset
+                .contains("ct original proto-dst { 80, 443, 8443, 30432 }")
+                || plan.ruleset.contains("30432"),
+            "{}",
+            plan.ruleset
+        );
     }
 
     /// Only Docker's own bridges are trusted; when Docker cannot be asked

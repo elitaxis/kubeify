@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO self_update_steps (run_id, seq, key, title)\n         SELECT $1, COALESCE(max(seq) + 1, 0), $2, $3 FROM self_update_steps WHERE run_id = $1\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "701488d33006468243d165233018e7569d4a991d06e2a4a61ed81fbd428a17a3"
+}

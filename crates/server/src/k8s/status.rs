@@ -1,0 +1,528 @@
+//! What a resource's pods are doing, in plain language (spec §7
+//! "Visibility: events, pod status, restarts, node pressure, and resource
+//! usage surfaced in plain language").
+
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::{Event, Node, Pod};
+use kube::api::{Api, ListParams};
+use kubeify_db::deploy::Resource;
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::labels as l;
+
+/// One pod, summarized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[schema(as = KubernetesPod)]
+pub struct PodSummary {
+    /// Pod name.
+    pub name: String,
+    /// Workload (`web`, `web-blue`, `web-canary`; empty for hooks/cron).
+    pub workload: String,
+    /// `app`, `hook`, `cron`.
+    pub role: String,
+    /// Release (deployment ID) it runs.
+    pub release_id: Option<String>,
+    /// `Pending` / `Running` / `Succeeded` / `Failed` / `Unknown`.
+    pub phase: String,
+    /// Ready (readiness probe passing).
+    pub ready: bool,
+    /// Container restarts.
+    pub restarts: i32,
+    /// Node it runs on.
+    pub node: Option<String>,
+    /// Started (RFC 3339).
+    pub started_at: Option<String>,
+    /// Plain-language state ("Running", "Keeps crashing (exit code 1)").
+    pub state: String,
+    /// Severity of `state`: `ok`, `progress`, `warning`, `error`.
+    pub level: String,
+}
+
+/// A container state in plain language: `(text, level)`.
+#[must_use]
+pub fn describe(p: &Pod) -> (String, &'static str) {
+    let st = p.status.clone().unwrap_or_default();
+    let phase = st.phase.clone().unwrap_or_else(|| "Unknown".into());
+    if p.metadata.deletion_timestamp.is_some() {
+        return ("Stopping".into(), "progress");
+    }
+    for c in st.container_statuses.iter().flatten() {
+        if let Some(w) = c.state.as_ref().and_then(|s| s.waiting.as_ref()) {
+            let reason = w.reason.as_deref().unwrap_or_default();
+            let last_exit = c
+                .last_state
+                .as_ref()
+                .and_then(|s| s.terminated.as_ref())
+                .map(|t| (t.exit_code, t.reason.clone().unwrap_or_default()));
+            return match reason {
+                "CrashLoopBackOff" => match last_exit {
+                    Some((_, r)) if r == "OOMKilled" => (
+                        format!(
+                            "Keeps running out of memory (restarted {} times)",
+                            c.restart_count
+                        ),
+                        "error",
+                    ),
+                    Some((code, _)) => (
+                        format!(
+                            "Keeps crashing (exit code {code}, restarted {} times)",
+                            c.restart_count
+                        ),
+                        "error",
+                    ),
+                    None => ("Keeps crashing".into(), "error"),
+                },
+                "ImagePullBackOff" | "ErrImagePull" => ("Cannot pull the image".into(), "error"),
+                "InvalidImageName" => ("The image name is invalid".into(), "error"),
+                "CreateContainerConfigError" => (
+                    format!(
+                        "Cannot start: {}",
+                        w.message
+                            .clone()
+                            .unwrap_or_else(|| "configuration error".into())
+                    ),
+                    "error",
+                ),
+                "ContainerCreating" | "PodInitializing" => ("Starting".into(), "progress"),
+                other if !other.is_empty() => (other.to_owned(), "warning"),
+                _ => ("Waiting".into(), "progress"),
+            };
+        }
+    }
+    if phase == "Pending" {
+        let unschedulable = st
+            .conditions
+            .iter()
+            .flatten()
+            .find(|c| c.type_ == "PodScheduled" && c.status == "False");
+        if let Some(c) = unschedulable {
+            return (
+                format!(
+                    "Waiting for a node: {}",
+                    c.message.clone().unwrap_or_else(|| "no node fits".into())
+                ),
+                "warning",
+            );
+        }
+        return ("Starting".into(), "progress");
+    }
+    match phase.as_str() {
+        "Running" => {
+            let ready = st
+                .conditions
+                .iter()
+                .flatten()
+                .any(|c| c.type_ == "Ready" && c.status == "True");
+            if ready {
+                ("Running".into(), "ok")
+            } else {
+                ("Running, not ready yet (health check)".into(), "progress")
+            }
+        }
+        "Succeeded" => ("Finished".into(), "ok"),
+        "Failed" => (
+            format!(
+                "Failed{}",
+                st.reason.map(|r| format!(" ({r})")).unwrap_or_default()
+            ),
+            "error",
+        ),
+        other => (other.to_owned(), "warning"),
+    }
+}
+
+/// Summarizes a pod.
+#[must_use]
+pub fn summarize(p: &Pod) -> PodSummary {
+    let labels = p.metadata.labels.clone().unwrap_or_default();
+    let st = p.status.clone().unwrap_or_default();
+    let (state, level) = describe(p);
+    PodSummary {
+        name: p.metadata.name.clone().unwrap_or_default(),
+        workload: labels.get(l::WORKLOAD).cloned().unwrap_or_default(),
+        role: labels.get(l::ROLE).cloned().unwrap_or_else(|| "app".into()),
+        release_id: p
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(l::A_RELEASE).cloned()),
+        phase: st.phase.clone().unwrap_or_else(|| "Unknown".into()),
+        ready: st
+            .conditions
+            .iter()
+            .flatten()
+            .any(|c| c.type_ == "Ready" && c.status == "True"),
+        restarts: st
+            .container_statuses
+            .iter()
+            .flatten()
+            .map(|c| c.restart_count)
+            .sum(),
+        node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
+        started_at: st.start_time.as_ref().map(|t| t.0.to_string()),
+        state,
+        level: level.into(),
+    }
+}
+
+/// The one-line summary of a resource's app pods ("Running, 3 of 3
+/// ready").
+#[must_use]
+pub fn headline(pods: &[PodSummary], desired: Option<i64>) -> (String, &'static str) {
+    let app: Vec<&PodSummary> = pods.iter().filter(|p| p.role == "app").collect();
+    let ready = app.iter().filter(|p| p.ready).count();
+    let total = desired.map_or(app.len(), |d| usize::try_from(d).unwrap_or(0));
+    if total == 0 && app.is_empty() {
+        return ("Stopped".into(), "neutral");
+    }
+    if let Some(bad) = app.iter().find(|p| p.level == "error") {
+        return (
+            format!("{} of {total} ready — {}", ready, bad.state.to_lowercase()),
+            "error",
+        );
+    }
+    if ready >= total && total > 0 {
+        (format!("Running, {ready} of {total} ready"), "ok")
+    } else {
+        (format!("Starting, {ready} of {total} ready"), "progress")
+    }
+}
+
+/// The pods of a resource.
+pub async fn pods(
+    client: &kube::Client,
+    ns: &str,
+    resource: Uuid,
+) -> Result<Vec<Pod>, kube::Error> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    Ok(api
+        .list(&ListParams::default().labels(&l::resource_selector(resource)))
+        .await?
+        .items)
+}
+
+/// Restarts of a workload's pods.
+pub async fn restarts(client: &kube::Client, ns: &str, resource: Uuid, workload: &str) -> i64 {
+    let api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let sel = format!("{}={resource},{}={workload}", l::RESOURCE, l::WORKLOAD);
+    api.list(&ListParams::default().labels(&sel))
+        .await
+        .map(|l| {
+            l.items
+                .iter()
+                .flat_map(|p| {
+                    p.status
+                        .iter()
+                        .flat_map(|s| s.container_statuses.iter().flatten())
+                })
+                .map(|c| i64::from(c.restart_count))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Recent events about a resource's objects (pods, workloads, jobs),
+/// newest first, in the cluster's words.
+pub async fn events(client: &kube::Client, ns: &str, slug: &str, limit: usize) -> Vec<Value> {
+    let api: Api<Event> = Api::namespaced(client.clone(), ns);
+    let Ok(list) = api.list(&ListParams::default()).await else {
+        return Vec::new();
+    };
+    let mut items: Vec<Event> = list
+        .items
+        .into_iter()
+        .filter(|e| {
+            e.involved_object
+                .name
+                .as_deref()
+                .is_some_and(|n| n == slug || n.starts_with(&format!("{slug}-")))
+        })
+        .collect();
+    let when = |e: &Event| {
+        e.last_timestamp
+            .as_ref()
+            .map(|t| t.0)
+            .or_else(|| e.event_time.as_ref().map(|t| t.0))
+            .or_else(|| e.metadata.creation_timestamp.as_ref().map(|t| t.0))
+    };
+    items.sort_by_key(|e| std::cmp::Reverse(when(e)));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|e| {
+            json!({
+                "type": e.type_.clone().unwrap_or_else(|| "Normal".into()),
+                "reason": e.reason,
+                "message": e.message,
+                "object": format!("{}/{}", e.involved_object.kind.clone().unwrap_or_default(),
+                                  e.involved_object.name.clone().unwrap_or_default()),
+                "count": e.count.unwrap_or(1),
+                "at": when(&e).map(|t| t.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// Pressure conditions of the nodes the pods run on (`node → ["memory"]`).
+pub async fn node_pressure(
+    client: &kube::Client,
+    nodes: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    let api: Api<Node> = Api::all(client.clone());
+    let mut out = BTreeMap::new();
+    for n in nodes {
+        let Ok(node) = api.get(n).await else { continue };
+        let mut p = Vec::new();
+        for c in node
+            .status
+            .iter()
+            .flat_map(|s| s.conditions.iter().flatten())
+        {
+            let what = match c.type_.as_str() {
+                "MemoryPressure" => "memory",
+                "DiskPressure" => "disk",
+                "PIDPressure" => "processes",
+                "Ready" if c.status != "True" => "not ready",
+                _ => continue,
+            };
+            if c.type_ == "Ready" || c.status == "True" {
+                p.push(what.to_owned());
+            }
+        }
+        if !p.is_empty() {
+            out.insert(n.clone(), p);
+        }
+    }
+    out
+}
+
+/// Observes a resource: pods, restarts, headline, node pressure and recent
+/// warning events (stored as `k8s_workloads.status`).
+pub async fn observe(
+    client: &kube::Client,
+    ns: &str,
+    resource: &Resource,
+) -> Result<Value, kube::Error> {
+    let pods = pods(client, ns, resource.id.as_uuid()).await?;
+    let summaries: Vec<PodSummary> = pods.iter().map(summarize).collect();
+    let desired = None;
+    let (headline, level) = headline(&summaries, desired);
+    let mut nodes: Vec<String> = summaries.iter().filter_map(|p| p.node.clone()).collect();
+    nodes.sort();
+    nodes.dedup();
+    let pressure = node_pressure(client, &nodes).await;
+    let warnings: Vec<Value> = events(client, ns, &resource.slug, 20)
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == "Warning")
+        .take(5)
+        .collect();
+    Ok(json!({
+        "summary": headline,
+        "level": level,
+        "ready": summaries.iter().filter(|p| p.role == "app" && p.ready).count(),
+        "pods": summaries.iter().filter(|p| p.role == "app").count(),
+        "restarts": summaries.iter().map(|p| i64::from(p.restarts)).sum::<i64>(),
+        "node_pressure": pressure,
+        "warnings": warnings,
+    }))
+}
+
+/// The resource's status in the shape the Docker status poller stores
+/// (`resources.status`: `state`, `desired`, `running`, `healthy`,
+/// `summary`), so lists and page heads read the same in both modes.
+#[must_use]
+pub fn resource_status(pods: &[PodSummary], desired: i64) -> Value {
+    let app: Vec<&PodSummary> = pods.iter().filter(|p| p.role == "app").collect();
+    let running = app.iter().filter(|p| p.phase == "Running").count();
+    let healthy = app.iter().filter(|p| p.ready).count();
+    let desired_n = usize::try_from(desired.max(0)).unwrap_or(0);
+    let state = if desired_n == 0 {
+        if running == 0 { "stopped" } else { "degraded" }
+    } else if healthy >= desired_n {
+        "running"
+    } else if running == 0 {
+        "failed"
+    } else {
+        "degraded"
+    };
+    json!({
+        "state": state,
+        "desired": desired_n,
+        "running": running,
+        "healthy": healthy,
+        "summary": match state {
+            "running" => format!("Running, {healthy} of {desired_n} healthy"),
+            "stopped" => "Stopped".to_owned(),
+            "failed" => format!("Not running (0 of {desired_n})"),
+            _ => format!("Degraded, {healthy} of {desired_n} healthy"),
+        },
+        "containers": [],
+    })
+}
+
+/// Observes a resource and stores both views: the Kubernetes status
+/// (`k8s_workloads.status`) and the resource status (`resources.status`).
+pub async fn record(
+    state: &crate::state::AppState,
+    client: &kube::Client,
+    ns: &str,
+    resource: &Resource,
+) {
+    let Ok(k8s) = observe(client, ns, resource).await else {
+        return;
+    };
+    let _ = kubeify_db::k8s::set_status(&state.pool, resource.id, &k8s).await;
+    let desired = kubeify_db::k8s::get(&state.pool, resource.id)
+        .await
+        .ok()
+        .flatten()
+        .map_or(0, |w| if w.stopped { 0 } else { i64::from(w.replicas) });
+    if let Ok(list) = pods(client, ns, resource.id.as_uuid()).await {
+        let summaries: Vec<PodSummary> = list.iter().map(summarize).collect();
+        let _ = kubeify_db::deploy::set_status(
+            &state.pool,
+            resource.id,
+            &resource_status(&summaries, desired),
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::api::core::v1::{
+        ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus,
+        PodCondition, PodStatus,
+    };
+
+    fn pod(phase: &str, ready: bool, waiting: Option<&str>, last: Option<(i32, &str)>) -> Pod {
+        Pod {
+            status: Some(PodStatus {
+                phase: Some(phase.into()),
+                conditions: Some(vec![PodCondition {
+                    type_: "Ready".into(),
+                    status: if ready { "True" } else { "False" }.into(),
+                    ..PodCondition::default()
+                }]),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "app".into(),
+                    restart_count: 5,
+                    state: waiting.map(|r| ContainerState {
+                        waiting: Some(ContainerStateWaiting {
+                            reason: Some(r.into()),
+                            message: None,
+                        }),
+                        ..ContainerState::default()
+                    }),
+                    last_state: last.map(|(code, reason)| ContainerState {
+                        terminated: Some(ContainerStateTerminated {
+                            exit_code: code,
+                            reason: Some(reason.into()),
+                            ..ContainerStateTerminated::default()
+                        }),
+                        ..ContainerState::default()
+                    }),
+                    ..ContainerStatus::default()
+                }]),
+                ..PodStatus::default()
+            }),
+            ..Pod::default()
+        }
+    }
+
+    #[test]
+    fn plain_language_states() {
+        assert_eq!(describe(&pod("Running", true, None, None)).0, "Running");
+        assert_eq!(
+            describe(&pod("Running", false, None, None)).0,
+            "Running, not ready yet (health check)"
+        );
+        assert_eq!(
+            describe(&pod(
+                "Running",
+                false,
+                Some("CrashLoopBackOff"),
+                Some((1, "Error"))
+            )),
+            (
+                "Keeps crashing (exit code 1, restarted 5 times)".into(),
+                "error"
+            )
+        );
+        assert_eq!(
+            describe(&pod(
+                "Running",
+                false,
+                Some("CrashLoopBackOff"),
+                Some((137, "OOMKilled"))
+            ))
+            .0,
+            "Keeps running out of memory (restarted 5 times)"
+        );
+        assert_eq!(
+            describe(&pod("Pending", false, Some("ErrImagePull"), None)).0,
+            "Cannot pull the image"
+        );
+        let mut unsched = pod("Pending", false, None, None);
+        if let Some(s) = unsched.status.as_mut() {
+            s.container_statuses = None;
+            s.conditions = Some(vec![PodCondition {
+                type_: "PodScheduled".into(),
+                status: "False".into(),
+                message: Some("0/3 nodes are available: 3 Insufficient memory.".into()),
+                ..PodCondition::default()
+            }]);
+        }
+        assert_eq!(
+            describe(&unsched),
+            (
+                "Waiting for a node: 0/3 nodes are available: 3 Insufficient memory.".into(),
+                "warning"
+            )
+        );
+    }
+
+    #[test]
+    fn resource_status_matches_docker_mode() {
+        let ok = summarize(&pod("Running", true, None, None));
+        let bad = summarize(&pod(
+            "Running",
+            false,
+            Some("CrashLoopBackOff"),
+            Some((2, "Error")),
+        ));
+        assert_eq!(
+            resource_status(&[ok.clone(), ok.clone()], 2)["summary"],
+            "Running, 2 of 2 healthy"
+        );
+        assert_eq!(resource_status(&[ok, bad], 2)["state"], "degraded");
+        assert_eq!(resource_status(&[], 0)["summary"], "Stopped");
+        assert_eq!(resource_status(&[], 3)["state"], "failed");
+    }
+
+    #[test]
+    fn headlines() {
+        let ok = summarize(&pod("Running", true, None, None));
+        let bad = summarize(&pod(
+            "Running",
+            false,
+            Some("CrashLoopBackOff"),
+            Some((2, "Error")),
+        ));
+        assert_eq!(
+            headline(&[ok.clone(), ok.clone()], None),
+            ("Running, 2 of 2 ready".into(), "ok")
+        );
+        assert_eq!(
+            headline(std::slice::from_ref(&ok), Some(3)),
+            ("Starting, 1 of 3 ready".into(), "progress")
+        );
+        assert_eq!(headline(&[], Some(0)), ("Stopped".into(), "neutral"));
+        assert_eq!(headline(&[ok, bad], None).1, "error");
+    }
+}

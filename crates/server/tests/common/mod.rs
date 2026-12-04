@@ -66,6 +66,8 @@ pub async fn start_with_key(
         ("KUBEIFY_LEADER_CHECK_INTERVAL", "100ms"),
         ("KUBEIFY_JOBS_SHUTDOWN_GRACE", "200ms"),
         ("KUBEIFY_JOBS_MAINTENANCE_INTERVAL", "1h"),
+        // No release checks against GitHub from tests (self-update, Phase 8).
+        ("KUBEIFY_UPDATES_ENABLED", "false"),
         // Never a real CA from tests: certificate orders fail fast against a
         // closed local port unless a test points them at Pebble.
         (

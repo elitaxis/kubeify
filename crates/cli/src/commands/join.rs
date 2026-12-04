@@ -199,6 +199,21 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
             String::from("this server")
         }
     };
+    // Development builds: the agent verifies its own updates (Phase 8) with
+    // the same development key (after enrollment created its directory).
+    if let Some((_, text)) = &dev_key
+        && trust::embedded().kind == trust::BuildKind::Development
+        && layout.config_dir.is_dir()
+    {
+        writer
+            .write(
+                &layout.config_dir.join(crate::selfupdate::DEV_TRUST_KEY),
+                text.as_bytes(),
+                0o600,
+                Some((0, 0)),
+            )
+            .map_err(|e| e.in_step(s))?;
+    }
 
     let s = STEPS[3];
     ui::step(4, total, s);

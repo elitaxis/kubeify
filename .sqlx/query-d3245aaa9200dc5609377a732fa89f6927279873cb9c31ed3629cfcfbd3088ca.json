@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO host_update_scans (server_id, scanned_at, report, error)\n         VALUES ($1, $2, '{}'::jsonb, $3)\n         ON CONFLICT (server_id) DO UPDATE SET scanned_at = EXCLUDED.scanned_at, error = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d3245aaa9200dc5609377a732fa89f6927279873cb9c31ed3629cfcfbd3088ca"
+}

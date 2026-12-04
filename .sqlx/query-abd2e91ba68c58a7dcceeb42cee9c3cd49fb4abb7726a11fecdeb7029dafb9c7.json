@@ -1,0 +1,182 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT channel, auto_update, window_weekdays AS \"window_weekdays!\", window_start,\n                  window_minutes, timezone, require_backup, backup_max_age_hours,\n                  agent_batch_size, agent_batch_pause_seconds, agent_failure_threshold,\n                  last_checked_at, last_check_error, updated_at\n           FROM self_update_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "channel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "auto_update",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "auto_update"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "window_weekdays!",
+        "type_info": "Int2Array",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "window_weekdays"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "window_start",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "window_start"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "window_minutes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "window_minutes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "timezone",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "timezone"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "require_backup",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "require_backup"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "backup_max_age_hours",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "backup_max_age_hours"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "agent_batch_size",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "agent_batch_size"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "agent_batch_pause_seconds",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "agent_batch_pause_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "agent_failure_threshold",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "agent_failure_threshold"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "last_checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "last_checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "last_check_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "last_check_error"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_update_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "abd2e91ba68c58a7dcceeb42cee9c3cd49fb4abb7726a11fecdeb7029dafb9c7"
+}

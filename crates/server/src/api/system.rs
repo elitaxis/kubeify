@@ -85,7 +85,9 @@ pub async fn health() -> Json<HealthResponse> {
     })
 }
 
-/// Readiness: the database is reachable and fully migrated, and the
+/// Readiness: the database is reachable and migrated (every expand
+/// migration of this release; contract migrations may still be pending
+/// during a rolling update), and the
 /// instance is not shutting down. Use for load-balancer health checks.
 #[utoipa::path(
     get,
@@ -173,9 +175,13 @@ async fn migrations_applied(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
             .await?
             .into_iter()
             .collect();
-    Ok(kubeify_db::migrate::migrator()
-        .iter()
-        .all(|m| applied.contains(&m.version)))
+    // Expand migrations only: contract migrations stay pending until every
+    // instance runs this release (rolling self-update, Phase 8).
+    Ok(
+        kubeify_db::migrate::migrator_for(kubeify_db::MigrationScope::Expand)
+            .iter()
+            .all(|m| applied.contains(&m.version)),
+    )
 }
 
 /// Version and build information.

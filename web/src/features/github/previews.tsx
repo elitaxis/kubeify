@@ -19,9 +19,9 @@ import { invalidate, useApi, useNow } from "@/lib/data"
 import { formatRelative } from "@/lib/format"
 import styles from "./github.module.css"
 
-// Preview environments are named "PR #n (template)" with slug "pr-<n>-<template>".
-export function isPreviewEnvironment(environment: Pick<Environment, "slug">): boolean {
-  return /^pr-\d+-/.test(environment.slug)
+// Pull request preview environments are marked by the API (the "pr-" slug prefix is reserved for them).
+export function isPreviewEnvironment(environment: Pick<Environment, "preview">): boolean {
+  return environment.preview
 }
 
 export function PreviewSettingsSection({ environment, canEdit, canReadSecrets }: { environment: Environment; canEdit: boolean; canReadSecrets: boolean }) {
@@ -82,7 +82,7 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
         }
       }}
     >
-      {!canEdit ? <p className={styles.note}>Changing previews needs environment:update here.</p> : null}
+      {!canEdit ? <p className={styles.note}>Changing previews needs settings:manage here.</p> : null}
       <SwitchField label="Preview pull requests" checked={draft.enabled} onCheckedChange={(checked: boolean) => set({ enabled: checked })} disabled={!canEdit} />
       <div className={styles.pickerRow}>
         <FormField label="Most previews at once" description="1–50." error={errors.max_previews} disabled={off}>
@@ -107,6 +107,11 @@ function PreviewForm({ data, path, canEdit, canReadSecrets }: { data: PreviewSet
         disabled={off}
       />
       {draft.fork_previews && draft.enabled ? <Notice tone="warning" title="Anyone who can open a pull request can run code on your servers.">Previews of forks never receive secrets.</Notice> : null}
+      {(initial.enabled && !draft.enabled) || (initial.enabled && draft.enabled && initial.fork_previews && !draft.fork_previews) ? (
+        <Notice tone="warning" title="Saving removes live previews these settings no longer allow.">
+          {draft.enabled ? "Previews of pull requests from forks are removed with their environments." : "Every preview of this environment is removed with its environment."}
+        </Notice>
+      ) : null}
       {canEdit ? (
         <div className={styles.actions}>
           <Button type="submit" variant="primary" disabled={!dirty || pending} aria-busy={pending || undefined}>

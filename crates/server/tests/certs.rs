@@ -596,16 +596,38 @@ async fn http01_responder_answers_live_tokens_only() {
     let (owner, org) = common::first_owner(&db).await;
     let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
     let api = Api::new(&s, Some(&owner));
-    // A certificate row to hang tokens on (an order the CA never answers).
-    let c = expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/certificates"),
-            json!({"domains": ["www.example.com"]}),
+    // A certificate row to hang tokens on. A custom one: an ACME row would
+    // get an issuance job that fails fast against the closed test CA and
+    // whose cleanup deletes every challenge of the certificate (racing
+    // the requests below).
+    let cid = uuid::Uuid::now_v7();
+    {
+        let mut conn = db.pool.acquire().await.unwrap();
+        kubeify_db::certs::insert_certificate(
+            &mut conn,
+            &kubeify_db::certs::NewCertificate {
+                id: cid,
+                org_id: Some(OrgId::from_uuid(org)),
+                source: "custom",
+                name: "tokens",
+                domains: &["www.example.com".to_owned()],
+                auto: false,
+                challenge: None,
+                dns_provider_id: None,
+                key_type: "ecdsa_p256",
+                created_by: None,
+            },
         )
-        .await,
-        201,
-    );
-    let cid: uuid::Uuid = c["certificate"]["id"].as_str().unwrap().parse().unwrap();
+        .await
+        .unwrap();
+    }
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE payload->>'certificate_id' = $1")
+            .bind(cid.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, 0, "no issuance job for the token's certificate");
     // Wildcards need DNS-01.
     let e = expect(
         &api.post(
