@@ -100,6 +100,7 @@ pub async fn sweep(hub: &AgentHub) {
         time::Duration::seconds(30),
         time::Duration::try_from(super::COMMAND_DETACH_GRACE).unwrap_or(time::Duration::MINUTE),
         live_since,
+        time::Duration::try_from(hub.config().write_hold).unwrap_or(time::Duration::MAX),
     )
     .await
     {

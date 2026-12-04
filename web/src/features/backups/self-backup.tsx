@@ -34,6 +34,8 @@ import {
   RECOVERY_KEY_COMMAND,
   retentionProblem,
   running,
+  selfRunCaveat,
+  selfRunUpdateNote,
   selfStatusLine,
   statusTone,
   statusWord,
@@ -439,7 +441,11 @@ export function SelfRunsTable({ runs, loading = false, destinations, now }: { ru
           {
             key: "status",
             header: "Status",
-            cell: (row) => <Status tone={row.pruned_at ? "idle" : statusTone(row.status)} label={row.pruned_at ? "Removed" : row.status === "missed" && row.missed_count > 1 ? `Missed ${row.missed_count} runs` : statusWord(row.status)} detail={row.restored_at ? "restored from" : undefined} />,
+            cell: (row) => {
+              const caveat = selfRunCaveat(row)
+              const detail = [caveat, row.restored_at ? "restored from" : null].filter(Boolean).join(", ")
+              return <Status tone={row.pruned_at ? "idle" : caveat ? "warning" : statusTone(row.status)} label={row.pruned_at ? "Removed" : row.status === "missed" && row.missed_count > 1 ? `Missed ${row.missed_count} runs` : statusWord(row.status)} detail={detail || undefined} />
+            },
           },
           { key: "size", header: "Size", align: "end", mono: true, hideOnNarrow: true, cell: (row) => (row.stored_size ? formatSize(row.stored_size) : "—") },
           { key: "version", header: "Version", mono: true, muted: true, hideOnNarrow: true, cell: (row) => row.kubeify_version || "—" },
@@ -468,7 +474,8 @@ export function SelfRunsTable({ runs, loading = false, destinations, now }: { ru
               termWidth="8rem"
               items={[
                 { term: "Backup ID", value: <Copyable value={open.id} label="backup ID" /> },
-                { term: "Status", value: <Status tone={statusTone(open.status)} label={statusWord(open.status)} /> },
+                { term: "Status", value: <Status tone={open.pruned_at ? "idle" : selfRunCaveat(open) ? "warning" : statusTone(open.status)} label={open.pruned_at ? "Removed" : statusWord(open.status)} detail={selfRunCaveat(open) ?? undefined} /> },
+                ...(selfRunUpdateNote(open) ? [{ term: "Updates", value: selfRunUpdateNote(open) }] : []),
                 { term: "Started", value: formatTimestamp(open.started_at ?? open.created_at) },
                 { term: "Finished", value: formatTimestamp(open.finished_at) },
                 { term: "Size", value: `${formatSize(open.stored_size)} stored · ${formatSize(open.plaintext_size)} before compression` },

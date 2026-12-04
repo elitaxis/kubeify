@@ -1509,6 +1509,48 @@ pub async fn request_cancel(
     state.as_deref().map(CommandState::parse).transpose()
 }
 
+/// Records that a running command started a write that must finish
+/// (first report wins). Returns false when the command is not running.
+pub async fn mark_write_started<'e>(
+    e: impl PgExecutor<'e>,
+    id: AgentCommandId,
+) -> Result<bool, DbError> {
+    let n = sqlx::query!(
+        r#"UPDATE agent_commands SET write_started_at = COALESCE(write_started_at, now())
+           WHERE id = $1 AND state = 'running'"#,
+        id as AgentCommandId,
+    )
+    .execute(e)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// When a command reported a write that must finish, with its deadline
+/// (`None` when it never did, or the command is unknown).
+pub async fn write_started<'e>(
+    e: impl PgExecutor<'e>,
+    id: AgentCommandId,
+) -> Result<Option<WriteStarted>, DbError> {
+    Ok(sqlx::query_as!(
+        WriteStarted,
+        r#"SELECT write_started_at AS "at!", deadline FROM agent_commands
+           WHERE id = $1 AND write_started_at IS NOT NULL"#,
+        id as AgentCommandId,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// See [`write_started`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteStarted {
+    /// When the agent reported it.
+    pub at: OffsetDateTime,
+    /// The command's overall deadline.
+    pub deadline: Option<OffsetDateTime>,
+}
+
 /// Records progress of a running command.
 pub async fn set_progress<'e>(
     e: impl PgExecutor<'e>,
@@ -1685,20 +1727,32 @@ pub async fn finish_orphan<'e>(
 /// commands whose agent stream ended (or was superseded) more than
 /// `detach_grace` ago without the agent re-attaching them on its current
 /// stream (`agent_disconnected`). Returns the IDs touched.
+///
+/// A running command that reported a write that must finish
+/// (`write_started_at`, a restore writing its target) is left alone until
+/// `write_hold` past its deadline: the agent never drops such a write, so
+/// the control plane waits for its answer instead of declaring it over
+/// while it still writes (DS 7–8 N6).
 pub async fn expire_commands<'e>(
     e: impl PgExecutor<'e>,
     grace: time::Duration,
     detach_grace: time::Duration,
     live_since: OffsetDateTime,
+    write_hold: time::Duration,
 ) -> Result<Vec<AgentCommandId>, DbError> {
     let grace_secs = grace.as_seconds_f64();
     let detach_secs = detach_grace.as_seconds_f64();
+    let hold_secs = write_hold.as_seconds_f64();
     Ok(sqlx::query_scalar!(
         r#"WITH due AS (
                SELECT c.id,
                       CASE
                           WHEN c.state = 'pending' THEN
                               CASE WHEN c.deliver_by < now() THEN 'agent_unavailable' END
+                          WHEN c.write_started_at IS NOT NULL
+                               AND COALESCE(c.deadline, c.write_started_at)
+                                   + make_interval(secs => $4) >= now()
+                              THEN NULL
                           WHEN c.deadline IS NOT NULL
                                AND c.deadline + make_interval(secs => $1) < now()
                               THEN 'timed_out'
@@ -1737,6 +1791,7 @@ pub async fn expire_commands<'e>(
         grace_secs,
         detach_secs,
         live_since,
+        hold_secs,
     )
     .fetch_all(e)
     .await?)

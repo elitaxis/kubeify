@@ -308,6 +308,28 @@ pub struct SelfBackup {
     pub pruned_at: Option<OffsetDateTime>,
     /// A restore used it.
     pub restored_at: Option<OffsetDateTime>,
+    /// The control plane checked its manifest signature (or `kubeify
+    /// restore` restored it).
+    pub verified: bool,
+    /// Copies written completely to destinations that still exist (0 once
+    /// pruned). The backup a `kubeify restore` came from has no recorded
+    /// outcome (its run was still in flight in its own dump): it counts
+    /// the configured self-backup destinations, which that run wrote to
+    /// (deleting them all leaves it with none).
+    pub stored_copies: i64,
+}
+
+impl SelfBackup {
+    /// Whether it counts as a restorable point for the update preflight:
+    /// succeeded, verified, not pruned and still stored on a destination
+    /// that exists (the same rule as [`last_outcome`]).
+    #[must_use]
+    pub fn counts_for_update(&self) -> bool {
+        self.status == "succeeded"
+            && self.verified
+            && self.pruned_at.is_none()
+            && self.stored_copies > 0
+    }
 }
 
 /// A new run.
@@ -444,7 +466,14 @@ pub async fn get<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<SelfBack
         r#"SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,
                   kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,
                   destinations, error, missed_count, created_at, started_at, finished_at,
-                  pruned_at, restored_at
+                  pruned_at, restored_at, verified,
+                  CASE WHEN pruned_at IS NOT NULL THEN 0
+                       WHEN restored_at IS NOT NULL
+                            AND jsonb_array_length(self_backups.destinations) = 0
+                         THEN (SELECT count(*) FROM self_backup_destinations)
+                       ELSE (SELECT count(*) FROM jsonb_array_elements(self_backups.destinations) d
+                             JOIN backup_destinations bd ON bd.id::text = d->>'id'
+                             WHERE d->>'ok' = 'true') END AS "stored_copies!"
            FROM self_backups WHERE id = $1"#,
         id
     )
@@ -463,7 +492,14 @@ pub async fn list<'e>(
         r#"SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,
                   kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,
                   destinations, error, missed_count, created_at, started_at, finished_at,
-                  pruned_at, restored_at
+                  pruned_at, restored_at, verified,
+                  CASE WHEN pruned_at IS NOT NULL THEN 0
+                       WHEN restored_at IS NOT NULL
+                            AND jsonb_array_length(self_backups.destinations) = 0
+                         THEN (SELECT count(*) FROM self_backup_destinations)
+                       ELSE (SELECT count(*) FROM jsonb_array_elements(self_backups.destinations) d
+                             JOIN backup_destinations bd ON bd.id::text = d->>'id'
+                             WHERE d->>'ok' = 'true') END AS "stored_copies!"
            FROM self_backups
            WHERE $2::timestamptz IS NULL OR created_at < $2
            ORDER BY created_at DESC, id DESC
@@ -483,7 +519,14 @@ pub async fn stored<'e>(e: impl PgExecutor<'e>) -> Result<Vec<SelfBackup>, DbErr
         r#"SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,
                   kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,
                   destinations, error, missed_count, created_at, started_at, finished_at,
-                  pruned_at, restored_at
+                  pruned_at, restored_at, verified,
+                  CASE WHEN pruned_at IS NOT NULL THEN 0
+                       WHEN restored_at IS NOT NULL
+                            AND jsonb_array_length(self_backups.destinations) = 0
+                         THEN (SELECT count(*) FROM self_backup_destinations)
+                       ELSE (SELECT count(*) FROM jsonb_array_elements(self_backups.destinations) d
+                             JOIN backup_destinations bd ON bd.id::text = d->>'id'
+                             WHERE d->>'ok' = 'true') END AS "stored_copies!"
            FROM self_backups
            WHERE status IN ('succeeded', 'partial') AND pruned_at IS NULL
            ORDER BY created_at DESC, id DESC"#
@@ -496,7 +539,11 @@ pub async fn stored<'e>(e: impl PgExecutor<'e>) -> Result<Vec<SelfBackup>, DbErr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastOutcome {
     /// Newest `succeeded` run (finished) whose manifest signature the
-    /// control plane verified.
+    /// control plane verified and that is still restorable: not pruned,
+    /// and written completely to at least one destination that still
+    /// exists (DS 7–8 N7; see [`SelfBackup::stored_copies`] for the backup
+    /// a restore came from). The update preflight, its plan, `update
+    /// status` and the settings view all read this.
     pub last_success_at: Option<OffsetDateTime>,
     /// Newest `failed`/`partial`/`missed` run.
     pub last_failure_at: Option<OffsetDateTime>,
@@ -507,8 +554,14 @@ pub async fn last_outcome<'e>(e: impl PgExecutor<'e>) -> Result<LastOutcome, DbE
     Ok(sqlx::query_as!(
         LastOutcome,
         r#"SELECT
-             (SELECT max(finished_at) FROM self_backups
-               WHERE status = 'succeeded' AND verified) AS last_success_at,
+             (SELECT max(finished_at) FROM self_backups b
+               WHERE b.status = 'succeeded' AND b.verified AND b.pruned_at IS NULL
+                 AND CASE WHEN b.restored_at IS NOT NULL
+                               AND jsonb_array_length(b.destinations) = 0
+                            THEN EXISTS (SELECT 1 FROM self_backup_destinations)
+                          ELSE EXISTS (SELECT 1 FROM jsonb_array_elements(b.destinations) d
+                                       JOIN backup_destinations bd ON bd.id::text = d->>'id'
+                                       WHERE d->>'ok' = 'true') END) AS last_success_at,
              (SELECT max(COALESCE(finished_at, created_at)) FROM self_backups
                WHERE status IN ('failed', 'partial', 'missed')) AS last_failure_at"#
     )

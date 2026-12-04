@@ -13154,6 +13154,16 @@
               }
             }
           },
+          "409": {
+            "description": "A name another organization routes, or one of this instance's names (panel domain, public address, wildcard bases, names under them the org does not route).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Invalid input.",
             "content": {
@@ -40108,7 +40118,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "Last successful backup (the \"last success\" indicator)."
+            "description": "Last successful backup that is still a restorable point: verified,\nnot pruned, stored on a destination that still exists (the \"last\nsuccess\" indicator and what the update preflight reads)."
           },
           "next_run_at": {
             "type": [
@@ -40171,9 +40181,16 @@
           "destinations",
           "error",
           "missed_count",
-          "created_at"
+          "created_at",
+          "verified",
+          "stored_copies",
+          "counts_for_update"
         ],
         "properties": {
+          "counts_for_update": {
+            "type": "boolean",
+            "description": "Whether it counts as a restorable point for the update preflight\n(`last_success_at`): succeeded, verified, not pruned and stored on\nat least one existing destination. A `succeeded` row that does not\ncount is why an update can still ask for a fresh self-backup."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -40270,6 +40287,11 @@
             "type": "string",
             "description": "`queued`, `running`, `succeeded`, `partial` (some destinations\nfailed), `failed`, `cancelled`, `missed`."
           },
+          "stored_copies": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Complete copies on destinations that still exist (0 once pruned or\nwhen every destination it was written to was deleted)."
+          },
           "stored_size": {
             "type": "integer",
             "format": "int64",
@@ -40278,6 +40300,10 @@
           "trigger": {
             "type": "string",
             "description": "`schedule`, `manual` (API) or `cli`."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "The control plane checked its manifest signature (backups recorded\nbefore that check existed stay unverified)."
           }
         }
       },

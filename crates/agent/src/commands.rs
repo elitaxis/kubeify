@@ -429,12 +429,25 @@ impl Executor {
 
     /// A running command started a write that must finish (see
     /// [`interruption`]).
+    /// The control plane is told once, so it keeps waiting for the result
+    /// past the command's deadline too (DS 7–8 N6).
     fn latch_write_started(&self, request_id: &str) {
-        if let Ok(s) = self.state.lock()
-            && let Some(r) = s.running.get(request_id)
-        {
-            r.write_started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = match self.state.lock() {
+            Ok(s) => s.running.get(request_id).is_some_and(|r| {
+                !r.write_started
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            }),
+            Err(_) => false,
+        };
+        if first {
+            self.emit(envelope(
+                request_id,
+                Payload::Progress(pb::Progress {
+                    percent: None,
+                    message: String::new(),
+                    write_started: true,
+                }),
+            ));
         }
     }
 
@@ -459,7 +472,11 @@ impl Executor {
     fn progress(&self, request_id: &str, percent: Option<u32>, message: String) {
         self.emit(envelope(
             request_id,
-            Payload::Progress(pb::Progress { percent, message }),
+            Payload::Progress(pb::Progress {
+                percent,
+                message,
+                write_started: false,
+            }),
         ));
     }
 
@@ -1240,8 +1257,11 @@ mod tests {
         assert_eq!(r, None);
         assert_eq!(started.elapsed().as_secs(), CLEANUP_GRACE.as_secs());
 
-        // Through the executor: the report's latch reaches the wrapper.
+        // Through the executor: the report's latch reaches the wrapper, and
+        // the control plane is told once (council R3, DS 7–8 N6).
         let ex = Executor::new(src());
+        let (tx, mut rx) = mpsc::channel(256);
+        ex.attach(tx);
         let sleep = pb::command::Kind::Sleep(pb::Sleep {
             duration: Some(prost_types::Duration {
                 seconds: 30,
@@ -1250,12 +1270,13 @@ mod tests {
         });
         ex.start("w".into(), cmd(sleep, None, ""));
         tokio::task::yield_now().await;
-        ExecReport {
+        let report = ExecReport {
             exec: ex.clone(),
             request_id: "w".into(),
             offset: Mutex::new(0),
-        }
-        .write_started();
+        };
+        report.write_started();
+        report.write_started();
         let flag = ex
             .state
             .lock()
@@ -1265,6 +1286,16 @@ mod tests {
             .map(|r| r.write_started.load(Ordering::SeqCst));
         assert_eq!(flag, Some(true));
         ex.cancel("w");
+        let mut reported = Vec::new();
+        loop {
+            let env = rx.recv().await.unwrap();
+            match env.payload {
+                Some(Payload::Progress(p)) if p.write_started => reported.push(env.request_id),
+                Some(Payload::CommandResult(_)) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reported, vec!["w".to_owned()]);
     }
 
     #[tokio::test]

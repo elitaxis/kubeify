@@ -661,7 +661,8 @@ async fn host_replacements_are_serialized_with_runs() {
 
 /// Council R2 (DS 7–8 N1): a `succeeded` self-backup recorded before the
 /// control plane checked manifest signatures (unverified) is not a
-/// restorable pre-update point: the update preflight refuses it.
+/// restorable pre-update point: the update preflight refuses it. Council
+/// R3 (N7): neither is a pruned one or one whose destinations are gone.
 #[tokio::test]
 async fn an_unverified_self_backup_does_not_satisfy_the_preflight() {
     let _g = SERIAL.lock().await;
@@ -681,7 +682,7 @@ async fn an_unverified_self_backup_does_not_satisfy_the_preflight() {
             .await,
         200,
     );
-    add_server(&s.db, "cp-1", true, "0.0.1", s.fake.instance).await;
+    let cp = add_server(&s.db, "cp-1", true, "0.0.1", s.fake.instance).await;
     expect(
         &s.api
             .put(
@@ -696,41 +697,85 @@ async fn an_unverified_self_backup_does_not_satisfy_the_preflight() {
             .await,
         200,
     );
+    let destination = || async {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO backup_destinations (id, org_id, name, kind, server_id, config_ciphertext)
+             VALUES ($1, NULL, $2, 'local', $3, '\\x00')",
+        )
+        .bind(id)
+        .bind(format!("disk-{id}"))
+        .bind(cp.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    };
+    // A `succeeded` row written completely to `dest`.
+    let insert = |dest: uuid::Uuid, verified: bool| async move {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO self_backups (id, status, trigger, finished_at, verified, destinations)
+             VALUES ($1, 'succeeded', 'manual', now(), $2, $3)",
+        )
+        .bind(id)
+        .bind(verified)
+        .bind(json!([{"id": dest, "ok": true, "stored_bytes": 1}]))
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    };
+    let refused = || async {
+        assert!(
+            kubeify_db::self_backup::last_outcome(pool)
+                .await
+                .unwrap()
+                .last_success_at
+                .is_none()
+        );
+        let (st, v) = s
+            .api
+            .post("/api/v1/instance/updates/runs", json!({"version": target}))
+            .await;
+        assert_eq!(st.as_u16(), 412, "{v}");
+        assert!(
+            v["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no successful Kubeify self-backup"),
+            "{v}"
+        );
+    };
     // A fresh `succeeded` row as a pre-signing release recorded it (the
-    // migration backfills `verified = false`).
-    let backup = uuid::Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO self_backups (id, status, trigger, finished_at)
-         VALUES ($1, 'succeeded', 'manual', now())",
-    )
-    .bind(backup)
-    .execute(pool)
-    .await
-    .unwrap();
-    let last = kubeify_db::self_backup::last_outcome(pool).await.unwrap();
-    assert!(last.last_success_at.is_none(), "{last:?}");
+    // migration backfills `verified = false`): refused when the run is
+    // requested (and by the preflight itself).
+    let dest = destination().await;
+    let backup = insert(dest, false).await;
+    refused().await;
 
-    // Refused when the run is requested (and by the preflight itself).
-    let (st, v) = s
-        .api
-        .post("/api/v1/instance/updates/runs", json!({"version": target}))
-        .await;
-    assert_eq!(st.as_u16(), 412, "{v}");
-    assert!(
-        v["detail"]
-            .as_str()
-            .unwrap()
-            .contains("no successful Kubeify self-backup"),
-        "{v}"
-    );
-
-    // Once verified (a signed run, or the backup a restore came from) it
-    // counts.
+    // Council R3 (DS 7–8 N7): verified, but deleted by an admin (pruned).
     sqlx::query("UPDATE self_backups SET verified = true WHERE id = $1")
         .bind(backup)
         .execute(pool)
         .await
         .unwrap();
+    kubeify_db::self_backup::mark_pruned(pool, backup)
+        .await
+        .unwrap();
+    refused().await;
+    // Verified, but its only destination was deleted.
+    insert(dest, true).await;
+    sqlx::query("DELETE FROM backup_destinations WHERE id = $1")
+        .bind(dest)
+        .execute(pool)
+        .await
+        .unwrap();
+    refused().await;
+
+    // Verified (a signed run, or the backup a restore came from) and
+    // stored on an existing destination: it counts.
+    insert(destination().await, true).await;
     let last = kubeify_db::self_backup::last_outcome(pool).await.unwrap();
     assert!(last.last_success_at.is_some(), "{last:?}");
     let run = expect(

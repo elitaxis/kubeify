@@ -309,6 +309,23 @@ pub async fn check_store_port(state: &AppState, store_port: i32) -> Result<(), C
     Ok(())
 }
 
+/// [`spec`] for a command that reaches the destination now: a mesh
+/// destination's store is configured first (best effort, like a backup
+/// run), so it listens on the port [`spec`] points at — after an upgrade
+/// the agent may still serve the store on an earlier port (DS 7–8 N8).
+pub async fn synced_spec(
+    state: &AppState,
+    d: &db::Destination,
+) -> Result<pb::BackupDestinationSpec, CoreError> {
+    if d.kind == "mesh"
+        && let Site::Agent(store) = site(d)
+        && let Err(e) = sync_store(state, store).await
+    {
+        tracing::warn!(destination = %d.id, error = %e, "cannot configure the mesh backup store");
+    }
+    spec(state, d).await
+}
+
 /// Configures the mesh store of `server` with every mesh destination
 /// stored there (namespaces and token hashes; an empty set stops it).
 pub async fn sync_store(state: &AppState, server: ServerId) -> Result<(), CoreError> {
@@ -375,7 +392,8 @@ pub async fn delete_dirs(
         }
         Site::Agent(server) => {
             let r =
-                super::run::prune_on_agent_spec(state, server, spec(state, d).await?, dirs).await?;
+                super::run::prune_on_agent_spec(state, server, synced_spec(state, d).await?, dirs)
+                    .await?;
             Ok((r.deleted, r.errors.into_iter().collect()))
         }
     }

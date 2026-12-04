@@ -346,7 +346,11 @@ async fn await_restore(
     ctx: &JobContext,
 ) -> Result<pb::BackupRestoreResult, String> {
     let hub = super::hub(state).map_err(|e| e.to_string())?;
-    let wait = hub.wait(command, super::RUN_TIMEOUT + Duration::from_secs(600));
+    // Once the agent reported that the write started, wait for its answer
+    // past this bound (the agent never drops the write): the caller's
+    // cleanup (helper pod, exec grant, scaled-down workloads), the restore
+    // row and the resource lock must outlive it (DS 7–8 N6).
+    let wait = hub.wait_write(command, super::RUN_TIMEOUT + Duration::from_secs(600));
     tokio::pin!(wait);
     let o = tokio::select! {
         o = &mut wait => o.map_err(|e| e.to_string())?,

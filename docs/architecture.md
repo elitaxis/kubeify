@@ -397,7 +397,12 @@ row every 5 s; the `agents` leader marks servers offline whose holder
 stopped heartbeating or that went silent, fails commands nobody can
 deliver (`agent_unavailable`), whose holder died, or whose stream ended
 and that the agent did not re-attach within 150 s (`agent_disconnected`),
-and times out commands past their deadline. Every command except
+and times out commands past their deadline. A command whose agent reported
+a write that must finish (`Progress.write_started`, a restore writing its
+target; `write_started_at`) is exempt from all three until
+`agent.write_hold` past its deadline: the agent never drops such a write,
+so the relay, the sweep and `hub.wait_write` wait for its answer
+(decision n45). Every command except
 explicitly long-running kinds needs a timeout (at most one hour). Removal is broadcast with
 `NOTIFY kubeify_servers` so every instance revokes immediately (and
 re-reads the removed set every minute).

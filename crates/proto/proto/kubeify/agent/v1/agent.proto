@@ -1251,6 +1251,12 @@ message Progress {
   optional uint32 percent = 1;
   // Short plain-language status, e.g. "Pulling image (3/7 layers)".
   string message = 2;
+  // The command started a write that must finish (a restore writing its
+  // target): from now on the agent never drops it half-way, even past its
+  // timeout or a cancellation, and the control plane keeps waiting for its
+  // result (decision n41/n45). Sent once; `percent`/`message` are then
+  // empty. Older control planes ignore it.
+  bool write_started = 3;
 }
 
 // A chunk of command output.

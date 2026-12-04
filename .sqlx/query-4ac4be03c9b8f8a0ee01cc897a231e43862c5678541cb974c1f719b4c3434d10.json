@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,\n                  kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,\n                  destinations, error, missed_count, created_at, started_at, finished_at,\n                  pruned_at, restored_at\n           FROM self_backups\n           WHERE $2::timestamptz IS NULL OR created_at < $2\n           ORDER BY created_at DESC, id DESC\n           LIMIT $1",
+  "query": "SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,\n                  kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,\n                  destinations, error, missed_count, created_at, started_at, finished_at,\n                  pruned_at, restored_at, verified,\n                  CASE WHEN pruned_at IS NOT NULL THEN 0\n                       WHEN restored_at IS NOT NULL\n                            AND jsonb_array_length(self_backups.destinations) = 0\n                         THEN (SELECT count(*) FROM self_backup_destinations)\n                       ELSE (SELECT count(*) FROM jsonb_array_elements(self_backups.destinations) d\n                             JOIN backup_destinations bd ON bd.id::text = d->>'id'\n                             WHERE d->>'ok' = 'true') END AS \"stored_copies!\"\n           FROM self_backups WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -222,12 +222,28 @@
             "name": "restored_at"
           }
         }
+      },
+      {
+        "ordinal": 20,
+        "name": "verified",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "self_backups",
+            "name": "verified"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "stored_copies!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Timestamptz"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -250,8 +266,10 @@
       true,
       true,
       true,
-      true
+      true,
+      false,
+      null
     ]
   },
-  "hash": "49021e4a428799e6faf12396c20e82cfec0432266451fe77fe2ecdaee6ae52f1"
+  "hash": "4ac4be03c9b8f8a0ee01cc897a231e43862c5678541cb974c1f719b4c3434d10"
 }

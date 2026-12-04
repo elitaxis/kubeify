@@ -81,7 +81,9 @@ pub struct SelfBackupSettingsView {
     /// Next scheduled run (null while disabled).
     #[serde(with = "time::serde::rfc3339::option")]
     pub next_run_at: Option<OffsetDateTime>,
-    /// Last successful backup (the "last success" indicator).
+    /// Last successful backup that is still a restorable point: verified,
+    /// not pruned, stored on a destination that still exists (the "last
+    /// success" indicator and what the update preflight reads).
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_success_at: Option<OffsetDateTime>,
     /// Last failed, partial or missed run.
@@ -149,11 +151,26 @@ pub struct SelfBackupView {
     /// A `kubeify restore` rebuilt the control plane from it.
     #[serde(with = "time::serde::rfc3339::option")]
     pub restored_at: Option<OffsetDateTime>,
+    /// The control plane checked its manifest signature (backups recorded
+    /// before that check existed stay unverified).
+    pub verified: bool,
+    /// Complete copies on destinations that still exist (0 once pruned or
+    /// when every destination it was written to was deleted).
+    pub stored_copies: i64,
+    /// Whether it counts as a restorable point for the update preflight
+    /// (`last_success_at`): succeeded, verified, not pruned and stored on
+    /// at least one existing destination. A `succeeded` row that does not
+    /// count is why an update can still ask for a fresh self-backup.
+    pub counts_for_update: bool,
 }
 
 impl From<db::SelfBackup> for SelfBackupView {
     fn from(b: db::SelfBackup) -> Self {
+        let counts_for_update = b.counts_for_update();
         Self {
+            verified: b.verified,
+            stored_copies: b.stored_copies,
+            counts_for_update,
             destinations: serde_json::from_value(b.destinations).unwrap_or_default(),
             id: b.id,
             status: b.status,

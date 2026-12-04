@@ -470,6 +470,9 @@ async fn backup_wipe_restore_round_trip() {
     let done = wait_finished(&api, &id).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(done["stored_size"].as_i64().unwrap() > 0);
+    assert_eq!(done["verified"], true, "{done}");
+    assert_eq!(done["stored_copies"], 1, "{done}");
+    assert_eq!(done["counts_for_update"], true, "{done}");
     let v = expect(&api.get("/api/v1/instance/self-backup").await, 200);
     assert!(v["last_success_at"].is_string(), "{v}");
     s.shutdown().await;
@@ -619,6 +622,10 @@ async fn backup_wipe_restore_round_trip() {
         .unwrap();
     assert_eq!(row.status, "succeeded");
     assert!(row.restored_at.is_some());
+    // Its run left no outcome in the dump: it counts the configured
+    // destinations it was written to (DS 7–8 N7).
+    assert_eq!(row.stored_copies, 1);
+    assert!(row.counts_for_update());
     // Idempotent.
     selfbackup::restore::restore_fixup(&db.pool, backup_id, OffsetDateTime::now_utc())
         .await
@@ -882,6 +889,14 @@ async fn restore_fixup_promotes_only_in_flight_rows() {
             row.id
         }
     };
+    // The destination the dumped run was writing to.
+    let cp = control_plane_server(&db, "cp-fixup").await;
+    let dest = instance_destination(&db, cp).await;
+    sqlx::query("INSERT INTO self_backup_destinations (destination_id) VALUES ($1)")
+        .bind(dest)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let in_flight = insert("running").await;
     let failed = insert("failed").await;
     sqlx::query("UPDATE self_backups SET error = 'agent offline' WHERE id = $1")
@@ -927,4 +942,118 @@ async fn restore_fixup_promotes_only_in_flight_rows() {
             .last_success_at
             .is_some()
     );
+    // Council R3 (DS 7–8 N7): with every destination it was written to
+    // deleted, it is no restorable point any more.
+    sqlx::query("DELETE FROM backup_destinations WHERE id = $1")
+        .bind(dest)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        sdb::last_outcome(&db.pool)
+            .await
+            .unwrap()
+            .last_success_at
+            .is_none()
+    );
+    assert!(
+        !sdb::get(&db.pool, restored)
+            .await
+            .unwrap()
+            .unwrap()
+            .counts_for_update()
+    );
+}
+
+/// Council R3 (DS 7–8 N7): a `succeeded`, verified self-backup counts as a
+/// restorable pre-update point only while it is not pruned and a complete
+/// copy is on a destination that still exists. Deleting it (pruned), or
+/// deleting the only destination it was written to, takes it out of
+/// `last_success_at` — the update preflight, plan, `update status` and the
+/// settings view all read that — and the history marks it.
+#[tokio::test]
+async fn pruned_or_destinationless_self_backups_do_not_count() {
+    use kubeify_db::self_backup as sdb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let cp = control_plane_server(&db, "cp-n7").await;
+    let kept = instance_destination(&db, cp).await;
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_destinations (id, org_id, name, kind, server_id, config_ciphertext)
+         VALUES ($1, NULL, 'second disk', 'local', $2, '\\x00')",
+    )
+    .bind(other)
+    .bind(cp)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let insert = |dests: serde_json::Value| {
+        let pool = db.pool.clone();
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO self_backups (id, status, trigger, finished_at, verified, destinations)
+                 VALUES ($1, 'succeeded', 'manual', now(), TRUE, $2)",
+            )
+            .bind(id)
+            .bind(dests)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let last = || {
+        let pool = db.pool.clone();
+        async move { sdb::last_outcome(&pool).await.unwrap().last_success_at }
+    };
+    let row = |id| {
+        let pool = db.pool.clone();
+        async move { sdb::get(&pool, id).await.unwrap().unwrap() }
+    };
+
+    // Written only to `other`; the failed copy on `kept` does not count.
+    let only_other = insert(json!([
+        {"id": other, "ok": true, "stored_bytes": 10},
+        {"id": kept, "ok": false, "error": "timed out", "stored_bytes": 0}
+    ]))
+    .await;
+    assert!(last().await.is_some());
+    assert_eq!(row(only_other).await.stored_copies, 1);
+    assert!(row(only_other).await.counts_for_update());
+    // Its only destination is deleted: no restorable point is left.
+    sqlx::query("DELETE FROM backup_destinations WHERE id = $1")
+        .bind(other)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(last().await.is_none(), "destination-less row counted");
+    let r = row(only_other).await;
+    assert_eq!((r.stored_copies, r.counts_for_update()), (0, false));
+
+    // A fresh one on `kept`, then pruned (an admin deleted it).
+    let pruned = insert(json!([{"id": kept, "ok": true, "stored_bytes": 10}])).await;
+    assert!(last().await.is_some());
+    sdb::mark_pruned(&db.pool, pruned).await.unwrap();
+    assert!(last().await.is_none(), "pruned row counted");
+    let r = row(pruned).await;
+    assert_eq!((r.stored_copies, r.counts_for_update()), (0, false));
+    assert!(r.verified);
+
+    // The history (API view) shows why a "succeeded" row does not count.
+    let s = start_with_key(&db, &common::master_key(), &[]).await;
+    let (owner, _) = common::first_owner(&db).await;
+    let api = Api::new(&s, Some(&owner));
+    let v = expect(
+        &api.get(&format!("/api/v1/instance/self-backups/{only_other}"))
+            .await,
+        200,
+    );
+    assert_eq!(v["status"], "succeeded", "{v}");
+    assert_eq!(v["verified"], true, "{v}");
+    assert_eq!(v["stored_copies"], 0, "{v}");
+    assert_eq!(v["counts_for_update"], false, "{v}");
+    let v = expect(&api.get("/api/v1/instance/self-backup").await, 200);
+    assert!(v["last_success_at"].is_null(), "{v}");
+    s.shutdown().await;
 }

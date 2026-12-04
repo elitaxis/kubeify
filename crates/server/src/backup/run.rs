@@ -408,7 +408,8 @@ pub async fn prune_on_agent(
             destinations::Site::Agent(s) => s,
             destinations::Site::ControlPlane => server,
         };
-        let r = prune_on_agent_spec(state, at, destinations::spec(state, &d).await?, dirs).await?;
+        let r = prune_on_agent_spec(state, at, destinations::synced_spec(state, &d).await?, dirs)
+            .await?;
         errors.extend(
             r.errors
                 .into_iter()

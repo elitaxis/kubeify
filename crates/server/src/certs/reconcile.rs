@@ -142,12 +142,16 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             }
         }
     }
+    // A manual ACME certificate that failed and serves nothing does not
+    // hold the name back: an automatic one is ordered next to it (it may
+    // never succeed, DS 5 R3 #1). A failed automatic one is retried itself.
     let missing = |certs: &[Certificate]| -> Vec<(Option<OrgId>, String)> {
         wanted
             .iter()
             .filter(|(org, host)| {
                 select::best_for(host, *org, certs, now).is_none()
-                    && select::acme_for(host, *org, certs).next().is_none()
+                    && !select::acme_for(host, *org, certs)
+                        .any(|c| c.auto || c.issue_state != "failed")
             })
             .cloned()
             .collect()

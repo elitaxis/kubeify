@@ -355,6 +355,21 @@ pub async fn check_ownership(
     settings: &db::RoutingSettings,
     public_host: Option<&str>,
 ) -> Result<(), CoreError> {
+    ownership(conn, org, name, settings, public_host, false).await
+}
+
+/// [`check_ownership`]; `routed_here`: the org itself routes `name` (a
+/// certificate for it), so a name one label under the instance's wildcard
+/// base — where the org's own generated names live — is allowed (DS 5 R3
+/// #1). Every other rule applies.
+async fn ownership(
+    conn: &mut PgConnection,
+    org: OrgId,
+    name: &str,
+    settings: &db::RoutingSettings,
+    public_host: Option<&str>,
+    routed_here: bool,
+) -> Result<(), CoreError> {
     let conflict = |msg: String| Err(CoreError::Conflict(msg));
     let reserved = instance_names(settings, public_host);
     let instance_base = settings.preview_base_domain.as_deref();
@@ -413,7 +428,7 @@ pub async fn check_ownership(
         ));
     }
     let parent = &wildcard[2..];
-    if instance_base == Some(parent) {
+    if instance_base == Some(parent) && !routed_here {
         return conflict(format!(
             "'{name}' is under '{parent}', where this Kubeify instance generates names; pick a name outside it"
         ));
@@ -436,8 +451,12 @@ pub async fn check_ownership(
 /// answers for any name, so without this an org could get certificates
 /// issued for others' exact name sets and use up the CA's duplicate limit
 /// for them. Names nobody routes stay allowed (ownership is not verified,
-/// see `docs/decisions.md`). Takes the hostname locks of every name and
-/// its covering wildcard, as one sorted set.
+/// see `docs/decisions.md`). A name the org routes itself passes the
+/// rule against names under the instance's wildcard base (its generated
+/// names live there; the routing layer checked them). Takes the hostname
+/// locks of every name and its covering wildcard, as one sorted set, and
+/// reads the routing settings (panel domain, bases) only then, so a
+/// concurrent settings write is either seen or waits (DS 5 R3 #2).
 ///
 /// # Errors
 ///
@@ -446,7 +465,6 @@ pub async fn check_certificate_names(
     conn: &mut PgConnection,
     org: OrgId,
     names: &[String],
-    settings: &db::RoutingSettings,
     public_host: Option<&str>,
 ) -> Result<(), CoreError> {
     let mut locks: Vec<String> = names
@@ -458,6 +476,7 @@ pub async fn check_certificate_names(
     for n in &locks {
         db::lock_hostname(conn, n).await?;
     }
+    let settings = db::settings(&mut *conn).await?;
     for name in names {
         let routed = db::by_hostname(&mut *conn, name).await?;
         let aliased = db::alias_owners(&mut *conn, name).await?;
@@ -467,7 +486,8 @@ pub async fn check_certificate_names(
                  that name"
             )));
         }
-        check_ownership(conn, org, name, settings, public_host)
+        let routed_here = !routed.is_empty() || !aliased.is_empty();
+        ownership(conn, org, name, &settings, public_host, routed_here)
             .await
             .map_err(|e| match e {
                 CoreError::Conflict(m) => {
