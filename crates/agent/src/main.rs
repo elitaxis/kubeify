@@ -59,9 +59,12 @@ enum Command {
         #[arg(long)]
         force: bool,
         /// Other orgs' apps or builds run on this server: turn off the host
-        /// shell and privileged workloads in `agent.toml`.
-        #[arg(long)]
-        shared: bool,
+        /// shell and privileged workloads in `agent.toml` (`--shared=false`:
+        /// not shared). Without it, the choice made for the join token in
+        /// the dashboard applies (none recorded: not shared).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true,
+              default_missing_value = "true")]
+        shared: Option<bool>,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -274,6 +277,8 @@ fn main() -> ExitCode {
                             "certificate_not_after": e.not_after.unix_timestamp(),
                             "ca_fingerprint": e.ca_fingerprint,
                             "mesh_error": e.mesh_error,
+                            "shared": e.shared,
+                            "shared_from": e.shared_from,
                         })
                     );
                     ExitCode::SUCCESS
@@ -283,6 +288,7 @@ fn main() -> ExitCode {
                         "Enrolled as {} ({}); certificate valid until {}",
                         e.server_name, e.server_id, e.not_after
                     );
+                    println!("{}", enroll::shared_words(e.shared, e.shared_from));
                     if let Some(m) = &e.mesh_error {
                         println!("The mesh is not up yet (the service keeps retrying): {m}");
                     }

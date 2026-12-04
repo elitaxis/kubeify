@@ -599,7 +599,7 @@ async fn listen(
 async fn connect_listener(pool: &sqlx::PgPool, stop: &CancellationToken) -> Option<PgListener> {
     loop {
         let attempt = async {
-            let mut l = PgListener::connect_with(pool).await?;
+            let mut l = crate::pool::listener(pool).await?;
             l.listen_all([CHANNEL_AVAILABLE, CHANNEL_CANCEL]).await?;
             Ok::<_, sqlx::Error>(l)
         };

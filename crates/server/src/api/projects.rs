@@ -667,7 +667,7 @@ pub async fn delete_environment(
     responses(
         (status = 200, description = "Restored.", body = EnvironmentView),
         (status = 404, description = "No such deleted environment.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Its slug was reused meanwhile.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Its slug was reused meanwhile, or its cluster is now dedicated to another org (`target_dedicated_elsewhere`).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn restore_environment(
@@ -684,6 +684,15 @@ pub async fn restore_environment(
     .await?;
     caller.authorize(Permission::EnvironmentDelete, &environment_target(&e))?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Never back onto a cluster dedicated to another org meanwhile (final
+    // council round 2, Sol #1).
+    if let Some(msg) =
+        crate::deploy::dedication::foreign_dedication(&state.pool, e.org_id, e.id, None).await?
+    {
+        return Err(crate::deploy::dedication::dedicated_elsewhere(format!(
+            "the environment cannot be restored: {msg}"
+        )));
+    }
     let restored = tenancy::restore_environment(m.conn(), e.id)
         .await
         .map_err(|err| conflict_on_unique(err, "environment", &e.slug))?

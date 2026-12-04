@@ -162,12 +162,17 @@ impl Pipeline for LocalPipeline {
     }
 }
 
-/// An online control-plane host (the agent that would dump).
+/// An online control-plane host (the agent that would dump), connected to
+/// the running instance like a real agent, so the agents leader's sweep
+/// keeps it online (it marks servers without a live session offline).
 async fn control_plane_server(db: &TestDatabase, name: &str) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO servers (id, name, status, is_control_plane, hostname, last_seen_at)
-         VALUES ($1, $2, 'online', TRUE, $2, now())",
+        "INSERT INTO servers (id, name, status, is_control_plane, hostname, last_seen_at,
+                              session_instance, session_started_at)
+         VALUES ($1, $2, 'online', TRUE, $2, now(),
+                 (SELECT id FROM control_plane_instances ORDER BY heartbeat_at DESC LIMIT 1),
+                 now())",
     )
     .bind(id)
     .bind(name)

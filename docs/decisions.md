@@ -2,10 +2,11 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n46`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n49`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
-requirement and lists the gaps no decision covers yet.
+requirement (done or a recorded deviation; no open gaps remain, the ones
+closed since are kept there for the record).
 
 ## Current deviations
 
@@ -36,7 +37,7 @@ semantics, event names) are not repeated here; they are in the notes.
 | Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
-| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's). | [n37](#n37), [n38](#n38), [n48](#n48) |
+| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's); an org that owns dedicated hosts cannot be deleted until they are released. Deleted resources keep a server from being dedicated until they are purged. | [n37](#n37), [n38](#n38), [n48](#n48), [n49](#n49) |
 | Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
 | UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
 | Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
@@ -1535,8 +1536,8 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   not count); a run in progress is waited for. (7) *Job reads*: `GET
   /jobs/{id}` also serves certificate orders (`cert.issue`, to whoever may
   read the certificate) and retention runs (`backup.prune`, backup read on
-  the resource); mail, notification deliveries, webhooks, certificate
-  delivery and teardown jobs stay internal (`404`). Cancellation stays per
+  the resource); mail, notification deliveries, webhooks and certificate
+  delivery stay internal (`404`); teardown jobs became readable with (10). Cancellation stays per
   operation; the generic job cancel and event stream stay
   development-only, recorded as a deviation. (8) *Published-port race* (GLM
   F3, [n38](#n38) (3)): after a Kubernetes release is recorded, a published
@@ -1615,3 +1616,77 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   automatic restore tests are queued with their org's fairness key, so
   they count against the `backup` class's 2-per-org cap like backups and
   restores.
+- <a id="n49"></a>**2026-12-04, spec §4 / §8 / D11 (final council round 2,
+  Sol).** (1) *Dedication across the lifecycle* (Sol R2 #1; extends
+  [n48](#n48) (1)): deleted resources (and environments bound to a
+  cluster) count as present on their server (cluster) until they are
+  purged, so dedicating a target is refused while another org has
+  restorable work there (wait for the purge, or restore and move it);
+  restoring a resource whose server — or an environment whose cluster —
+  is now dedicated to another org is refused (`409
+  target_dedicated_elsewhere`); every deploy, redeploy, rollback, start,
+  restart, scale and cron run checks the target's dedication against the
+  resource's org at the API and again where the work runs (the deploy
+  worker, the cron runner) and is refused with that reason: move the
+  resource (change its placement) or bind the environment elsewhere, then
+  deploy again. Stopping is always allowed. Placements from before the
+  dedication held on the hosts (an upgrade stamping a cluster's org on
+  its nodes with other orgs' Docker resources there) are not moved: the
+  agents leader reports them every hour and when it takes the role (a
+  `dedication_conflict` server event, a cluster warning event, at most
+  once a day per message), and their deploys are refused as above.
+  *Why not stop them automatically*: Kubeify does not stop another org's
+  running workload without its owner; the operator decides (move, delete,
+  or release the dedication). (2) *Org deletion keeps dedications* (Sol R2
+  #2): an org that owns live dedicated servers or clusters is not deleted
+  (`409 dedicated_targets_remain`); an instance admin releases them first,
+  which runs the release checks and the host-access acknowledgement. A
+  `BEFORE DELETE` trigger on `orgs` refuses the delete on any other path
+  (manual SQL, an older release during a rolling upgrade), so the `ON
+  DELETE SET NULL` foreign keys can no longer return a dedicated host to
+  the pool; that is why no quarantine state was added (removed servers
+  and deleted clusters do not count and may still lose their
+  dedication). (3) *CSI restores converge* (Sol R2 #3; extends n48 (2)): a
+  CSI snapshot restore that started changing the target (a recorded step)
+  is finished only once its plan is applied — the replacement claim
+  created and checked, the workloads scaled back — or when the original
+  claim turns out to be intact. Until then it stays `running`
+  (`run_state.recovery`: reason, attempts, next attempt; shown as the
+  restore's `recovery`), so the target stays locked and the reconciler
+  leaves its workloads alone; the workloads are not scaled back while the
+  claim is missing, and deploys in its environment are refused (`409
+  restore_recovering`: a deploy would render an empty claim under the
+  name). The scheduler's sweep retries it (15 s, doubling, at most 10
+  minutes). Cancelling it is refused (`409 restore_recovering`)
+  unless `abandon_recovery=true` (audited `restore.recovery_abandoned`;
+  the restore fails and the target is unlocked without the restored
+  claim; the snapshot still holds the data). (4) *CSI claim identity*
+  (Sol R2 #4): a snapshot backup checks the claim's
+  `kubeify.dev/resource-id` label when it runs (and that the claim is
+  still the same one, by UID, once the snapshot is ready, else the
+  snapshot is discarded); a restore records the original claim's UID and
+  deletes only that claim (a UID precondition); the replacement counts as
+  created only when it carries the target's label and the snapshot as its
+  data source and is not the original — a claim someone else created under
+  the name keeps the restore pending until it is removed. (5) The n47 (7)
+  list of internal jobs no longer names teardown jobs (superseded by n47
+  (10)). DeepSeek and GLM final round 2 notes: (6) *A node's dedication
+  in the dashboard*: a server that is a cluster node shows its
+  dedication as set on the cluster (with a link) instead of a control
+  that the API refuses (`409 server_in_cluster`, kept); the server view
+  names the cluster (`cluster`). (7) *`kubeify join --yes` follows the
+  join token* (supersedes the `--yes` default of [n48](#n48) (4)): the
+  token records the dashboard's shared answer (`join_tokens.shared`) and
+  enrollment returns it; an agent enrolled without `--shared[=x]`
+  (`kubeify join --yes`, no terminal, or `kubeify-agent enroll` without
+  the flag) takes it, and only a token without one (older releases, the
+  control-plane host) means not shared. The CLI and the agent print the
+  decision and where it came from. (8) Docs: SSRF names the fail-closed
+  resolution, and `security.md` lists the rolling-upgrade residual of CSI
+  restores. (9) *Listeners leave the pool alone*: each `LISTEN`
+  connection has a one-connection pool of its own instead of keeping one
+  of the main pool's for good. Eight listeners (the data-key eviction
+  listener of [n47](#n47) (9) was the eighth) left a 10-connection pool two
+  connections, and requests and jobs timed out waiting ("pool timed out").
+  The job classes were not the cause: a job holds a pool connection only
+  per query.

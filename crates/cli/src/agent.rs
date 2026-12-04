@@ -438,6 +438,12 @@ pub struct Enrolled {
     /// Enrolled, but the mesh could not come up yet (the agent retries).
     #[serde(default)]
     pub mesh_error: Option<String>,
+    /// Joined as a server shared between orgs (older agents: absent).
+    #[serde(default)]
+    pub shared: Option<bool>,
+    /// Where that came from: `flag`, `token` or `default`.
+    #[serde(default)]
+    pub shared_from: Option<String>,
 }
 
 /// Why this host's mesh is not up, with a hint (`kubeify-agent mesh status`).
@@ -468,18 +474,18 @@ pub fn firewall_managed(layout: &AgentLayout) -> bool {
 /// Runs `kubeify-agent enroll` (the token goes through the environment,
 /// never the command line).
 pub fn enroll(layout: &AgentLayout, token: &str, server: &str, force: bool) -> Result<Enrolled> {
-    enroll_as(layout, token, server, force, false)
+    enroll_as(layout, token, server, force, None)
 }
 
 /// [`enroll`]; `shared`: other orgs' work runs on this server
 /// (`--shared`: the host shell and privileged workloads are turned off in
-/// `agent.toml`).
+/// `agent.toml`); `None`: the choice made for the join token applies.
 pub fn enroll_as(
     layout: &AgentLayout,
     token: &str,
     server: &str,
     force: bool,
-    shared: bool,
+    shared: Option<bool>,
 ) -> Result<Enrolled> {
     let mut cmd = Command::new(&layout.binary);
     cmd.arg("--config-dir")
@@ -493,8 +499,14 @@ pub fn enroll_as(
     if force {
         cmd.arg("--force");
     }
-    if shared {
-        cmd.arg("--shared");
+    match shared {
+        Some(true) => {
+            cmd.arg("--shared");
+        }
+        Some(false) => {
+            cmd.arg("--shared=false");
+        }
+        None => {}
     }
     let out = cmd.output().map_err(|e| Error::io(&layout.binary, e))?;
     if !out.status.success() {

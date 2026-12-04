@@ -420,9 +420,10 @@ pub struct JoinArgs {
     /// `--shared` turns off the dashboard's host shell and privileged
     /// workloads (privileged containers, host paths, the host network) in
     /// the agent's `agent.toml`; `--shared=false` keeps them (one org, or
-    /// a server you will dedicate). Without it `kubeify join` asks (no
-    /// terminal, or `--yes`: not shared). The dashboard's join command
-    /// always passes it.
+    /// a server you will dedicate). Without it `kubeify join` asks; with
+    /// no terminal, or `--yes`, the choice made for the join token in the
+    /// dashboard applies (none recorded: not shared), and the result is
+    /// printed. The dashboard's join command always passes it.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true,
           default_missing_value = "true")]
     pub shared: Option<bool>,

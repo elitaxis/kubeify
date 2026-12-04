@@ -16,6 +16,9 @@
 //!   label is never backed up or overwritten; restores record their plan
 //!   before the first change and resume from their steps after a crash
 //!   (archive: after scaling down; CSI: after deleting the claim);
+//! - final council round 2 (Sol #3, #4): a CSI restore whose original
+//!   claim is gone stays running while the API server is unreachable (or
+//!   another claim holds the name) and completes once it can;
 //! - no per-run access objects, helper pods or restore-test namespaces
 //!   are left behind.
 //!
@@ -29,6 +32,7 @@ mod common;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -187,6 +191,8 @@ struct TestAccess {
     kubeconfig: String,
     cluster: Uuid,
     bound: Mutex<HashMap<EnvironmentId, String>>,
+    /// Kubeify's clients reach no API server while set (an outage).
+    outage: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -207,7 +213,12 @@ impl ClusterAccess for TestAccess {
     }
 
     async fn client(&self, _cluster: Uuid) -> Result<kube::Client, CoreError> {
-        kube::Client::try_from(kube_config(&self.kubeconfig).await?).map_err(CoreError::internal)
+        let mut config = kube_config(&self.kubeconfig).await?;
+        if self.outage.load(Ordering::SeqCst) {
+            // Nothing listens there: every request fails.
+            config.cluster_url = "https://127.0.0.1:1".parse().map_err(CoreError::internal)?;
+        }
+        kube::Client::try_from(config).map_err(CoreError::internal)
     }
 
     async fn clusters(&self) -> Result<Vec<ClusterTarget>, CoreError> {
@@ -584,6 +595,7 @@ async fn final_council_restores(
     files: &str,
     vb_id: &str,
     cluster: &Value,
+    outage: &AtomicBool,
 ) {
     use kube::api::{Patch, PatchParams};
     let deps: Api<Deployment> = Api::namespaced(kube.clone(), ns);
@@ -706,7 +718,7 @@ async fn final_council_restores(
     };
     let delete_claim = || async {
         scale(0).await;
-        kubeify_server::backup::kube::delete_claim(kube, ns, "files-data")
+        kubeify_server::backup::kube::delete_claim(kube, ns, "files-data", None)
             .await
             .unwrap();
     };
@@ -720,8 +732,9 @@ async fn final_council_restores(
         assert_eq!(replicas().await, Some(1), "scaled back");
         ready_pod(kube, ns, "files").await;
     };
-    // Died after deleting the claim; the job runs again.
-    delete_claim().await;
+    // Died after deleting the claim; the job runs again. (The row comes
+    // first: an active restore keeps the reconciler from re-creating the
+    // deleted claim from the release.)
     let id = restore_row(
         db,
         snap,
@@ -730,20 +743,21 @@ async fn final_council_restores(
         None,
     )
     .await;
+    delete_claim().await;
     rerun(s, db, id).await;
     let r = wait_restore(api, &id.to_string()).await;
     assert_eq!(r["status"], "succeeded", "{r}");
     restored().await;
     // Died after deleting the claim; the job died too (the sweep).
-    delete_claim().await;
     let id = restore_row(
         db,
         snap,
         files,
         &csi(json!(["scaled", "claim_deleted"])),
-        Some(Uuid::now_v7()),
+        None,
     )
     .await;
+    delete_claim().await;
     kubeify_server::backup::restore::finish_stuck(s.state(), id)
         .await
         .unwrap();
@@ -752,6 +766,104 @@ async fn final_council_restores(
         "succeeded",
         "completed from its record"
     );
+    restored().await;
+
+    // Round 2 (Sol #3): the API server is unreachable after the claim was
+    // deleted, through the job's attempt. The restore stays running (the
+    // target locked, not cancellable) instead of finishing without the
+    // claim; once the cluster is back the sweep recreates the claim from
+    // the record and scales back.
+    let recovery = |id: Uuid| async move {
+        let (_, v) = api.get(&format!("/api/v1/backup-restores/{id}")).await;
+        v["recovery"].as_str().map(str::to_owned)
+    };
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled", "claim_deleted"])),
+        None,
+    )
+    .await;
+    delete_claim().await;
+    outage.store(true, Ordering::SeqCst);
+    rerun(s, db, id).await;
+    wait_for(
+        "the recovery to be pending",
+        Duration::from_secs(120),
+        || async { recovery(id).await.is_some() },
+    )
+    .await;
+    assert_eq!(restore_state(db, id).await.0, "running");
+    assert!(claims.get_opt("files-data").await.unwrap().is_none());
+    assert_eq!(replicas().await, Some(0), "not started without its claim");
+    let refused = expect(
+        &api.post(&format!("/api/v1/backup-restores/{id}/cancel"), json!({}))
+            .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "restore_recovering", "{refused}");
+    // A deploy would render an empty claim under the name: it waits.
+    let refused = expect(
+        &api.post(&format!("/api/v1/resources/{files}/deploy"), json!({}))
+            .await,
+        409,
+    );
+    assert_eq!(refused["reason"], "restore_recovering", "{refused}");
+    outage.store(false, Ordering::SeqCst);
+    let r = wait_restore(api, &id.to_string()).await;
+    assert_eq!(r["status"], "succeeded", "{r}");
+    assert!(r["recovery"].is_null(), "{r}");
+    restored().await;
+
+    // Round 2 (Sol #4): another claim takes the name in the replacement
+    // window. It is not accepted as the restored claim: the restore stays
+    // pending until that claim is gone, then recreates its own.
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled", "claim_deleted"])),
+        None,
+    )
+    .await;
+    delete_claim().await;
+    let mut foreign: PersistentVolumeClaim = serde_json::from_value(object.clone()).unwrap();
+    foreign.metadata.labels = Some(
+        [(
+            "kubeify.dev/resource-id".to_owned(),
+            Uuid::now_v7().to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    claims
+        .create(&PostParams::default(), &foreign)
+        .await
+        .unwrap();
+    // Its job died: the scheduler's sweep takes it from here.
+    sqlx::query("UPDATE backup_restores SET job_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    wait_for(
+        "the foreign claim to be refused",
+        Duration::from_secs(120),
+        || async {
+            recovery(id)
+                .await
+                .is_some_and(|r| r.contains("ownership label"))
+        },
+    )
+    .await;
+    assert_eq!(restore_state(db, id).await.0, "running");
+    kubeify_server::backup::kube::delete_claim(kube, ns, "files-data", None)
+        .await
+        .unwrap();
+    let r = wait_restore(api, &id.to_string()).await;
+    assert_eq!(r["status"], "succeeded", "{r}");
     restored().await;
     // Died after scaling down, before deleting: the sweep leaves the claim.
     let uid = claims.get("files-data").await.unwrap().metadata.uid;
@@ -1035,9 +1147,11 @@ async fn end_to_end() {
     let suffix = &Uuid::now_v7().simple().to_string()[26..];
     let ns_prod = format!("bk-production-{suffix}");
     let ns_staging = format!("bk-staging-{suffix}");
+    let outage = Arc::new(AtomicBool::new(false));
     s.state().k8s.install_access(Arc::new(TestAccess {
         kubeconfig: kubeconfig.clone(),
         cluster: Uuid::now_v7(),
+        outage: outage.clone(),
         bound: Mutex::new(
             [
                 (
@@ -1382,6 +1496,7 @@ async fn end_to_end() {
         &app,
         &vb_id,
         &cluster_id,
+        &outage,
     ))
     .await;
 

@@ -292,8 +292,11 @@ async fn host_maintenance_end_to_end() {
         &api.get(&format!("/api/v1/servers/{server}/updates")).await,
         200,
     );
-    assert!(u["scanned_at"].is_null());
-    assert!(u["items"].as_array().unwrap().is_empty());
+    // The scheduler detects a server that was never scanned on its next
+    // pass, which may come first; until a detection ran nothing is listed.
+    if u["scanned_at"].is_null() {
+        assert!(u["items"].as_array().unwrap().is_empty(), "{u}");
+    }
     let u = expect(
         &api.post(
             &format!("/api/v1/servers/{server}/updates/detect"),

@@ -418,7 +418,9 @@ export interface paths {
          * Cancels a restore (`backup:restore` on the target; audited). A queued
          *     restore ends at once; a running one stops on the agent only while it
          *     downloads and verifies — once it writes to the target it finishes (a
-         *     half-written target is worse), and its result says which happened.
+         *     half-written target is worse), and its result says which happened. A
+         *     CSI snapshot restore pending recovery (`recovery`) is refused
+         *     (`409`, `reason: restore_recovering`) unless `abandon_recovery=true`.
          */
         post: operations["cancelBackupRestore"];
         delete?: never;
@@ -3702,7 +3704,10 @@ export interface paths {
         /**
          * Deletes an organization and everything in it (`org:delete`, owners
          *     only). Requires typing the org's slug. Refused while it still has live
-         *     projects (`409`, `reason: projects_remain`), for the last remaining org
+         *     projects (`409`, `reason: projects_remain`), while servers or clusters
+         *     are dedicated to it (`reason: dedicated_targets_remain`: an instance
+         *     admin releases them first, which runs the release checks and asks for
+         *     the host-access acknowledgement), for the last remaining org
          *     (`reason: only_org`), and for the default org unless
          *     `new_default_org_id` names its successor (`reason: default_org`).
          */
@@ -13900,6 +13905,14 @@ export interface components {
             /** @description `same`, `new`, `other`. */
             mode: components["schemas"]["RestoreMode"];
             /**
+             * @description A CSI snapshot restore that deleted the original claim and cannot
+             *     complete the replacement yet (the cluster is unreachable, a claim
+             *     that is not the snapshot's holds the name, or its workloads are not
+             *     scaled back): why. It stays `running` (the target locked) and is
+             *     retried; cancelling it needs `abandon_recovery=true`.
+             */
+            recovery?: string | null;
+            /**
              * Format: uuid
              * @description Backup of the target taken first.
              */
@@ -14515,6 +14528,7 @@ export interface components {
              * @description Expiry of the agent's current certificate.
              */
             cert_not_after?: string | null;
+            cluster?: components["schemas"]["ServerClusterView"] | null;
             /**
              * Format: date-time
              * @description Since when the current connection is open.
@@ -14577,6 +14591,16 @@ export interface components {
             removed_at?: string | null;
             /** @description State. */
             status: components["schemas"]["ServerState"];
+        };
+        /** @description The cluster a server is a node of. */
+        ServerClusterView: {
+            /**
+             * Format: uuid
+             * @description Cluster ID.
+             */
+            id: string;
+            /** @description Cluster name. */
+            name: string;
         };
         /** @description A container on a server. */
         ServerContainerView: {
@@ -16749,6 +16773,7 @@ export type SchemaSelfBackupRetention = components['schemas']['SelfBackupRetenti
 export type SchemaSelfBackupSettingsView = components['schemas']['SelfBackupSettingsView'];
 export type SchemaSelfBackupView = components['schemas']['SelfBackupView'];
 export type SchemaServer = components['schemas']['Server'];
+export type SchemaServerClusterView = components['schemas']['ServerClusterView'];
 export type SchemaServerContainerView = components['schemas']['ServerContainerView'];
 export type SchemaServerContainers = components['schemas']['ServerContainers'];
 export type SchemaServerDisk = components['schemas']['ServerDisk'];
@@ -17653,7 +17678,14 @@ export interface operations {
     };
     cancelBackupRestore: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Give up on a restore pending recovery (`recovery` set): it is
+                 *     finished as failed and the target unlocked without the restored
+                 *     claim (audited as `restore.recovery_abandoned`).
+                 */
+                abandon_recovery?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Restore ID */
@@ -17663,7 +17695,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Cancelled, or cancellation requested from the running restore. */
+            /** @description Cancelled, cancellation requested from the running restore, or its recovery abandoned. */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -17672,7 +17704,7 @@ export interface operations {
                     "application/json": components["schemas"]["RestoreView"];
                 };
             };
-            /** @description The restore already finished. */
+            /** @description The restore already finished, or it is pending recovery (`reason: restore_recovering`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -20991,7 +21023,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Its slug was reused meanwhile. */
+            /** @description Its slug was reused meanwhile, or its cluster is now dedicated to another org (`target_dedicated_elsewhere`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -26514,7 +26546,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`). */
+            /** @description Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -30870,7 +30902,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Its slug was reused meanwhile. */
+            /** @description Its slug was reused meanwhile, or its server (or its environment's cluster) is now dedicated to another org (`target_dedicated_elsewhere`). */
             409: {
                 headers: {
                     [name: string]: unknown;

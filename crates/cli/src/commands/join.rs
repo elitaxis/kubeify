@@ -173,12 +173,6 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
     let name = match enroll_with {
         Some((token, address)) => {
             let shared = shared_answer(args).map_err(|e| e.in_step(s))?;
-            if shared {
-                ui::detail(
-                    "shared server: the dashboard's host shell and privileged workloads are \
-                     turned off on it (agent.toml)",
-                );
-            }
             let enrolled = {
                 let layout = layout.clone();
                 let force = args.force || layout.config_dir.exists();
@@ -193,6 +187,7 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
                 "enrolled as {} ({}); the private key never left this server",
                 enrolled.server_name, enrolled.server_id
             ));
+            ui::detail(&shared_words(&enrolled));
             if let Some(m) = &enrolled.mesh_error {
                 ui::warn(&format!(
                     "this server is enrolled, but its mesh could not come up yet: {}. The agent \
@@ -286,19 +281,46 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
 
 /// The built-in mesh needs `wg` (wireguard-tools) on every server. Offers to
 /// Whether other orgs' work runs on this server (GLM final F1): `--shared`
-/// or `--shared=false`, else asked on the terminal (default no; no
-/// terminal or `--yes`: no, today's default for single-org installs).
-fn shared_answer(args: &JoinArgs) -> Result<bool> {
+/// or `--shared=false`, else asked on the terminal (default no). With
+/// `--yes` (or no terminal) and no flag: `None`, the choice made for the
+/// join token in the dashboard applies (the agent receives it at
+/// enrollment; none recorded: not shared), not a silent "no" (final
+/// council round 2).
+fn shared_answer(args: &JoinArgs) -> Result<Option<bool>> {
     if let Some(v) = args.shared {
-        return Ok(v);
+        return Ok(Some(v));
     }
     if args.yes {
-        return Ok(false);
+        return Ok(None);
     }
-    crate::prompt::confirm_destructive(
+    crate::prompt::ask_if_terminal(
         "Will other organizations' apps or builds run on this server? (yes turns off the host \
          shell and privileged workloads here)",
     )
+}
+
+/// The enrollment's shared-server decision and where it came from.
+fn shared_words(e: &agent::Enrolled) -> String {
+    let Some(shared) = e.shared else {
+        return "shared between organizations: as asked (an older agent did not report it)"
+            .to_owned();
+    };
+    let why = match e.shared_from.as_deref() {
+        Some("flag") => "as given with --shared",
+        Some("token") => "as chosen for the join token in the dashboard",
+        _ => "no choice was given or recorded for the join token",
+    };
+    if shared {
+        format!(
+            "shared server ({why}): the dashboard's host shell and privileged workloads are \
+             turned off on it (agent.toml)"
+        )
+    } else {
+        format!(
+            "not shared with other organizations ({why}); pass --shared if other orgs' work \
+             will run here"
+        )
+    }
 }
 
 /// install it from the distribution's repository (asks first; `--yes`

@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.name, c.dedicated_org_id AS \"org!: OrgId\",\n                  array_agg(DISTINCT en.slug ORDER BY en.slug) AS \"slugs!\"\n           FROM clusters c JOIN environments en ON en.cluster_id = c.id\n           WHERE c.dedicated_org_id IS NOT NULL AND c.deleted_at IS NULL\n             AND en.org_id <> c.dedicated_org_id\n           GROUP BY c.id, c.name, c.dedicated_org_id\n           ORDER BY c.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org!: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "dedicated_org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "slugs!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "dda576c194ee4e0d96d94898bdcb518f753c57c286bee3dded0ea7a544432123"
+}

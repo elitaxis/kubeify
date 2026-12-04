@@ -99,6 +99,70 @@ struct RunState {
     server_id: Option<Uuid>,
     #[serde(default)]
     kubernetes: Option<super::kube_run::CleanupRecord>,
+    /// A CSI snapshot restore that started changing the target and has not
+    /// converged (final council round 2, Sol #3).
+    #[serde(default)]
+    recovery: Option<Recovering>,
+}
+
+/// A restore that keeps retrying to complete its recorded claim
+/// replacement (`run_state.recovery`): it stays `running`, so the target
+/// stays locked and the reconciler leaves its workloads alone, until the
+/// replacement claim is there and checked and the workloads are scaled
+/// back — or someone abandons it (audited). Retried by the scheduler's
+/// sweep with backoff.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovering {
+    /// Why it is not done yet (the last attempt).
+    pub reason: String,
+    /// The restore's own failure before it became pending (recorded as
+    /// its error if the original claim turns out to be intact).
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Attempts so far.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Not retried before (Unix seconds).
+    #[serde(default)]
+    pub next_at: i64,
+}
+
+/// Backoff after `attempts` recovery attempts: 15 s, doubling, at most
+/// 10 minutes.
+fn recovery_backoff(attempts: u32) -> i64 {
+    15_i64
+        .saturating_mul(1_i64 << attempts.saturating_sub(1).min(6))
+        .min(600)
+}
+
+/// The pending recovery of a restore ([`Recovering`]), if any.
+pub async fn recovery_of(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<Recovering>, kubeify_db::DbError> {
+    Ok(run_state(state, id).await?.and_then(|rs| rs.recovery))
+}
+
+/// Records that a restore is pending recovery (one more attempt, the next
+/// one after the backoff). The row stays `running`.
+async fn note_pending(
+    state: &AppState,
+    id: Uuid,
+    reason: &str,
+    error: Option<&str>,
+) -> Result<(), kubeify_db::DbError> {
+    let prior = recovery_of(state, id).await?.unwrap_or_default();
+    let attempts = prior.attempts.saturating_add(1);
+    let next = Recovering {
+        reason: reason.to_owned(),
+        error: prior.error.or_else(|| error.map(str::to_owned)),
+        attempts,
+        next_at: time::OffsetDateTime::now_utc().unix_timestamp() + recovery_backoff(attempts),
+    };
+    tracing::warn!(restore = %id, attempts, reason,
+        "the restore replaced its claim and cannot complete it yet; retrying later");
+    let v = serde_json::to_value(&next).map_err(|e| kubeify_db::DbError::Decode(e.to_string()))?;
+    db::set_restore_recovery(&state.pool, id, &v).await
 }
 
 async fn run_state(state: &AppState, id: Uuid) -> Result<Option<RunState>, kubeify_db::DbError> {
@@ -131,23 +195,33 @@ async fn dispatched(
 
 /// Runs the cleanup an attempt of the restore recorded (helper pod, exec
 /// grant, scaled-down workloads back to their recorded replicas; a claim
-/// replacement whose original is gone is completed). Best effort and
-/// idempotent. True when the target now holds the restored claim (a CSI
-/// snapshot restore that got that far).
-async fn recorded_cleanup(state: &AppState, id: Uuid) -> bool {
+/// replacement whose original is gone is completed). Idempotent.
+/// `restored`: the target now holds the restored claim (a CSI snapshot
+/// restore that got that far); `pending`: such a restore has not
+/// converged (the cluster cannot be reached, the replacement is not
+/// there, or its workloads are not scaled back).
+async fn recorded_cleanup(state: &AppState, id: Uuid) -> super::kube_run::Settled {
     let rs = match run_state(state, id).await {
         Ok(rs) => rs,
         Err(e) => {
             tracing::warn!(restore = %id, error = %e, "cannot read the restore's cleanup state");
-            return false;
+            return super::kube_run::Settled {
+                restored: false,
+                pending: Some(format!("cannot read the restore's recorded plan: {e}")),
+            };
         }
     };
     match rs.and_then(|rs| rs.kubernetes) {
         Some(k) => match super::kube_run::Cleanup::from_record(state, &k).await {
             Some(c) => c.run().await,
-            None => false,
+            None => super::kube_run::Settled {
+                restored: false,
+                pending: k
+                    .claim_started()
+                    .then(|| "cannot reach the cluster to finish the restore".to_owned()),
+            },
         },
-        None => false,
+        None => super::kube_run::Settled::default(),
     }
 }
 
@@ -633,6 +707,14 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
     let Some(r) = db::get_restore(&state.pool, id).await? else {
         return Ok(());
     };
+    // Pending recovery: retried after its backoff.
+    let recovering = recovery_of(state, id).await?;
+    if recovering
+        .as_ref()
+        .is_some_and(|p| p.next_at > time::OffsetDateTime::now_utc().unix_timestamp())
+    {
+        return Ok(());
+    }
     let outcome = match dispatched(state, &r).await? {
         Some(c) => match sdb::get_command(&state.pool, c).await? {
             Some(rec) if !rec.state.is_terminal() => {
@@ -646,11 +728,18 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
         },
         None => Err("the restore was interrupted".to_owned()),
     };
-    let restored = recorded_cleanup(state, id).await;
+    let settled = recorded_cleanup(state, id).await;
+    // A CSI snapshot restore past the deletion of its original claim that
+    // cannot complete yet stays running (final council round 2, Sol #3).
+    if let Some(why) = &settled.pending {
+        return note_pending(state, id, why, None).await;
+    }
     // No command: a CSI snapshot restore whose original claim was already
-    // replaced (the cleanup completed it) did restore the target.
+    // replaced (the cleanup completed it) did restore the target; one that
+    // converged without replacing it failed with its own error.
     let outcome = match outcome {
-        Err(_) if restored => Ok(pb::BackupRestoreResult::default()),
+        Err(_) if settled.restored => Ok(pb::BackupRestoreResult::default()),
+        Err(e) => Err(recovering.and_then(|p| p.error).unwrap_or(e)),
         o => o,
     };
     match db::get_backup(&state.pool, r.backup_id).await? {
@@ -678,8 +767,14 @@ pub async fn cancel_orphaned(state: &AppState, r: &Restore) -> Result<bool, kube
     let Some(c) = dispatched(state, r).await? else {
         // A CSI snapshot restore past the deletion of the original claim
         // cannot be stopped: the cleanup completes it, and that is what
-        // gets recorded.
-        if recorded_cleanup(state, r.id).await
+        // gets recorded — or, while it cannot, it stays running (pending
+        // recovery, retried by the sweep).
+        let settled = recorded_cleanup(state, r.id).await;
+        if let Some(why) = &settled.pending {
+            note_pending(state, r.id, why, None).await?;
+            return Ok(true);
+        }
+        if settled.restored
             && let Some(b) = db::get_backup(&state.pool, r.backup_id).await?
         {
             finalize(state, r, &b, Ok(pb::BackupRestoreResult::default())).await?;
@@ -755,9 +850,14 @@ impl JobHandler for RestoreHandler {
         // Sol #2).
         if let Some(k) = prior.as_ref().filter(|k| k.claim_started()) {
             db::start_restore(&state.pool, r.id, None, None).await?;
-            let outcome = super::kube_run::resume_snapshot(state, k, &journal)
-                .await
-                .map(|()| pb::BackupRestoreResult::default());
+            let outcome = match super::kube_run::resume_snapshot(state, k, &journal).await {
+                Ok(super::kube_run::Recovery::Done) => Ok(pb::BackupRestoreResult::default()),
+                Ok(super::kube_run::Recovery::Pending { reason, error }) => {
+                    note_pending(state, r.id, &reason, error.as_deref()).await?;
+                    return Ok(());
+                }
+                Err(e) => Err(e),
+            };
             finalize(state, &r, &b, outcome).await?;
             return Ok(());
         }
@@ -772,6 +872,7 @@ impl JobHandler for RestoreHandler {
             job.target_volume.as_deref(),
         );
         let mut interrupted = false;
+        let mut pending: Option<(String, Option<String>)> = None;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             let target_id = r
                 .target_resource_id
@@ -806,7 +907,11 @@ impl JobHandler for RestoreHandler {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                super::kube_run::restore_snapshot(state, &b, &target, &volume, &journal).await?;
+                if let super::kube_run::Recovery::Pending { reason, error } =
+                    super::kube_run::restore_snapshot(state, &b, &target, &volume, &journal).await?
+                {
+                    pending = Some((reason, error));
+                }
                 return Ok(pb::BackupRestoreResult::default());
             }
             // Kubernetes mode: the pipeline runs on a runner agent.
@@ -866,6 +971,7 @@ impl JobHandler for RestoreHandler {
                 let rs = RunState {
                     server_id: Some(server.as_uuid()),
                     kubernetes: cleanup.as_ref().and_then(super::kube_run::Cleanup::record),
+                    recovery: None,
                 };
                 let rs = serde_json::to_value(&rs).map_err(|e| e.to_string())?;
                 db::set_restore_run_state(&state.pool, r.id, &rs)
@@ -904,9 +1010,40 @@ impl JobHandler for RestoreHandler {
         if interrupted {
             return Err(JobError::Cancelled);
         }
+        // The original claim is gone and the replacement is not complete:
+        // the restore stays running and the sweep retries it.
+        if let Some((reason, error)) = pending {
+            note_pending(state, r.id, &reason, error.as_deref()).await?;
+            return Ok(());
+        }
         finalize(state, &r, &b, outcome).await?;
         Ok(())
     }
+}
+
+/// Gives up on a restore pending recovery ([`Recovering`]): finished as
+/// failed with what is left to do, so the target is unlocked (its
+/// workloads then come back with whatever claim is there; the snapshot
+/// still holds the data). `None` when it was not pending.
+pub async fn abandon_recovery(
+    state: &AppState,
+    r: &Restore,
+) -> Result<Option<Recovering>, kubeify_db::DbError> {
+    let Some(p) = recovery_of(state, r.id).await? else {
+        return Ok(None);
+    };
+    let msg = format!(
+        "the recovery was abandoned before the restored claim was complete ({}); the snapshot \
+         still holds the data",
+        p.reason
+    );
+    match db::get_backup(&state.pool, r.backup_id).await? {
+        Some(b) => finalize(state, r, &b, Err(msg)).await?,
+        None => {
+            db::finish_restore(&state.pool, r.id, "failed", Some(&msg)).await?;
+        }
+    }
+    Ok(Some(p))
 }
 
 /// Backs the target up (to the destination the restore reads from; a
@@ -1229,6 +1366,16 @@ mod tests {
     }
 
     #[test]
+    fn recovery_backs_off_to_ten_minutes() {
+        assert_eq!(recovery_backoff(1), 15);
+        assert_eq!(recovery_backoff(2), 30);
+        assert_eq!(recovery_backoff(5), 240);
+        assert_eq!(recovery_backoff(6), 480);
+        assert_eq!(recovery_backoff(7), 600);
+        assert_eq!(recovery_backoff(u32::MAX), 600);
+    }
+
+    #[test]
     fn run_states_of_older_releases_still_read() {
         let server = Uuid::now_v7();
         let old: RunState = serde_json::from_value(json!({
@@ -1248,6 +1395,10 @@ mod tests {
                            "claim": {"name": "c", "object": {}, "replace": true}},
         }))
         .unwrap();
-        assert!(csi.server_id.is_none() && csi.kubernetes.unwrap().claim_started());
+        assert!(csi.recovery.is_none(), "not pending");
+        let k = csi.kubernetes.unwrap();
+        assert!(csi.server_id.is_none() && k.claim_started());
+        // Plans of older releases have no original UID.
+        assert!(k.claim.unwrap().original_uid.is_none());
     }
 }

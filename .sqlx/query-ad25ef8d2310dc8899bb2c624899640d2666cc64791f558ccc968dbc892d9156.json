@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id, s.name, s.dedicated_org_id AS \"org!: OrgId\",\n                  array_agg(DISTINCT r.slug ORDER BY r.slug) AS \"slugs!\"\n           FROM servers s JOIN resources r ON r.server_id = s.id\n           WHERE s.dedicated_org_id IS NOT NULL AND s.removed_at IS NULL\n             AND r.org_id <> s.dedicated_org_id\n           GROUP BY s.id, s.name, s.dedicated_org_id\n           ORDER BY s.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org!: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "servers",
+            "name": "dedicated_org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "slugs!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "ad25ef8d2310dc8899bb2c624899640d2666cc64791f558ccc968dbc892d9156"
+}

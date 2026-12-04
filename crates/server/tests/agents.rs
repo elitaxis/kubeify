@@ -183,7 +183,7 @@ async fn shared_servers_join_hardened() {
     // `kubeify-agent enroll --shared` writes both switches off.
     let dir = tempfile::tempdir().unwrap();
     let p = paths(dir.path());
-    kubeify_agent::enroll::enroll_with(&p, &token, None, &NoMesh, false, true)
+    kubeify_agent::enroll::enroll_with(&p, &token, None, &NoMesh, false, Some(true))
         .await
         .unwrap();
     let cfg = kubeify_agent::config::AgentConfig::load(&p).unwrap();

@@ -301,3 +301,104 @@ pub async fn workloads_on_cluster<'e>(
         })
         .collect())
 }
+
+/// A server or cluster dedicated to one org that other orgs' resources
+/// (Docker mode) or environments (Kubernetes mode) still use, deleted but
+/// restorable ones included: placements from before the dedication held
+/// on the hosts (an upgrade stamped a cluster's dedication on its nodes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The server or cluster.
+    pub id: uuid::Uuid,
+    /// Its name.
+    pub name: String,
+    /// The org it is dedicated to.
+    pub dedicated_org_id: OrgId,
+    /// Slugs of the other orgs' resources (servers) or environments
+    /// (clusters).
+    pub slugs: Vec<String>,
+}
+
+/// Servers dedicated to an org that hold resources of other orgs.
+pub async fn server_conflicts<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Conflict>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT s.id, s.name, s.dedicated_org_id AS "org!: OrgId",
+                  array_agg(DISTINCT r.slug ORDER BY r.slug) AS "slugs!"
+           FROM servers s JOIN resources r ON r.server_id = s.id
+           WHERE s.dedicated_org_id IS NOT NULL AND s.removed_at IS NULL
+             AND r.org_id <> s.dedicated_org_id
+           GROUP BY s.id, s.name, s.dedicated_org_id
+           ORDER BY s.name"#,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Conflict {
+            id: r.id,
+            name: r.name,
+            dedicated_org_id: r.org,
+            slugs: r.slugs,
+        })
+        .collect())
+}
+
+/// Clusters dedicated to an org that other orgs' environments are bound
+/// to.
+pub async fn cluster_conflicts<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Conflict>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT c.id, c.name, c.dedicated_org_id AS "org!: OrgId",
+                  array_agg(DISTINCT en.slug ORDER BY en.slug) AS "slugs!"
+           FROM clusters c JOIN environments en ON en.cluster_id = c.id
+           WHERE c.dedicated_org_id IS NOT NULL AND c.deleted_at IS NULL
+             AND en.org_id <> c.dedicated_org_id
+           GROUP BY c.id, c.name, c.dedicated_org_id
+           ORDER BY c.name"#,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Conflict {
+            id: r.id,
+            name: r.name,
+            dedicated_org_id: r.org,
+            slugs: r.slugs,
+        })
+        .collect())
+}
+
+/// Names of the live servers and clusters dedicated to `org` (an org is
+/// not deleted while it has any: final council round 2, Sol #2).
+pub async fn dedicated_targets<'e>(
+    e: impl PgExecutor<'e>,
+    org: OrgId,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT name AS "name!" FROM (
+               SELECT 'server ' || name AS name FROM servers
+               WHERE dedicated_org_id = $1 AND removed_at IS NULL
+               UNION ALL
+               SELECT 'cluster ' || name FROM clusters
+               WHERE dedicated_org_id = $1 AND deleted_at IS NULL) t
+           ORDER BY name"#,
+        org.as_uuid(),
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Every live server that is a live node of a cluster, with the cluster
+/// (its dedication is the cluster's).
+pub async fn node_clusters<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Vec<(ServerId, ClusterId, String)>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT n.server_id AS "server!: ServerId", c.id AS "id: ClusterId", c.name
+           FROM cluster_nodes n JOIN clusters c ON c.id = n.cluster_id
+           WHERE n.state <> 'removed' AND n.server_id IS NOT NULL AND c.deleted_at IS NULL"#,
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.server, r.id, r.name)).collect())
+}

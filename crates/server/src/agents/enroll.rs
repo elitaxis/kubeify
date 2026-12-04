@@ -400,6 +400,7 @@ impl pb::enrollment_server::Enrollment for EnrollService {
         )
         .await
         .map_err(internal)?;
+        let shared = db::token_shared(&mut *tx, row.id).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         tracing::info!(
             server = %server_id,
@@ -417,6 +418,7 @@ impl pb::enrollment_server::Enrollment for EnrollService {
             server_name: name,
             mesh,
             control_server_name: CONTROL_SERVER_NAME.to_owned(),
+            shared,
         }))
     }
 

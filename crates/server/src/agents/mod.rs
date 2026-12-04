@@ -1322,7 +1322,7 @@ async fn listen_loop(hub: AgentHub) {
 }
 
 async fn connect_listener(pool: &PgPool) -> Result<PgListener, DbError> {
-    let mut l = PgListener::connect_with(pool).await?;
+    let mut l = kubeify_db::pool::listener(pool).await?;
     l.listen_all([
         db::CHANNEL_COMMANDS,
         db::CHANNEL_COMMAND_EVENTS,

@@ -15,7 +15,9 @@
 //!   finished commands and old join tokens;
 //! - every hour (and on taking the role): record `cert_expiring` events for
 //!   node certificates that should have been renewed already, and renew the
-//!   intermediate CA ahead of its expiry.
+//!   intermediate CA ahead of its expiry; report servers and clusters
+//!   dedicated to one org that other orgs still use
+//!   ([`crate::deploy::dedication::audit_conflicts`]).
 
 use std::time::Duration;
 
@@ -52,6 +54,7 @@ pub async fn leader_loop(hub: AgentHub, leadership: Leadership) {
         }
         if n.is_multiple_of(240) {
             certificates(&hub).await;
+            dedication_conflicts(&hub).await;
         }
         n = n.wrapping_add(1);
     }
@@ -187,6 +190,19 @@ pub async fn expire_pending(hub: &AgentHub) -> usize {
         }
     }
     n
+}
+
+/// Placements that contradict a dedication (see
+/// [`crate::deploy::dedication::audit_conflicts`]).
+pub async fn dedication_conflicts(hub: &AgentHub) {
+    match crate::deploy::dedication::audit_conflicts(hub.pool(), Some(hub.instance_id())).await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(
+            targets = n,
+            "dedicated servers or clusters are used by other orgs; their deploys there are refused"
+        ),
+        Err(e) => tracing::warn!(error = %e, "cannot check dedications against placements"),
+    }
 }
 
 async fn retention(hub: &AgentHub) {

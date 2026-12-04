@@ -365,11 +365,17 @@ async fn imported_cluster_end_to_end() {
     assert_ne!(n.spec.unwrap().unschedulable, Some(true));
 
     // --- The node endpoints (as for a provisioned cluster) --------------------
-    sqlx::query("UPDATE clusters SET kind = 'k3s' WHERE id = $1")
-        .bind(uuid::Uuid::parse_str(&id).unwrap())
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    // With a short-lived token that is not due (a k3s cluster without one
+    // counts as on the legacy token Secret, and the clusters leader would
+    // queue a reconfigure that the drain below then waits behind).
+    sqlx::query(
+        "UPDATE clusters SET kind = 'k3s', credential_expires_at = now() + interval '365 days'
+         WHERE id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(&id).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let v = expect(
         &o.post(
             &format!("/api/v1/clusters/{id}/nodes/test-node/cordon"),
@@ -445,11 +451,13 @@ async fn imported_cluster_end_to_end() {
         ))
         .await;
     assert_eq!(r.0, 412, "downgrade refused: {r:?}");
-    sqlx::query("UPDATE clusters SET kind = 'imported' WHERE id = $1")
-        .bind(uuid::Uuid::parse_str(&id).unwrap())
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE clusters SET kind = 'imported', credential_expires_at = NULL WHERE id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(&id).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     // --- Environment binding --------------------------------------------------
     let project = expect(

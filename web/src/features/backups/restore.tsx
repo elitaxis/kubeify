@@ -332,6 +332,11 @@ export function RestoreProgress({ restore: initial, onClose }: { restore: Restor
             </li>
           ))}
         </ol>
+        {restore.recovery ? (
+          <Notice tone="warning" title="The original volume is already replaced; the restore keeps retrying to finish it.">
+            {restore.recovery}. The app stays stopped until the restored volume is in place.
+          </Notice>
+        ) : null}
         {restore.error ? <pre className={styles.error}>{restore.error}</pre> : null}
         {restore.status === "succeeded" && restore.target_resource_id ? (
           <p className={styles.muted}>

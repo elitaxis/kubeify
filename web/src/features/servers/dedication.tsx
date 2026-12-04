@@ -1,5 +1,7 @@
 "use client"
 
+import type { Route } from "next"
+import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
@@ -30,6 +32,7 @@ export function DedicationSection({
   orgId,
   canManage,
   controlPlane = false,
+  cluster,
   onSaved,
 }: {
   kind: "server" | "cluster"
@@ -38,6 +41,8 @@ export function DedicationSection({
   orgId: string | null | undefined
   canManage: boolean
   controlPlane?: boolean
+  /** The cluster a server is a node of: its dedication is set there. */
+  cluster?: { id: string; name: string } | null
   onSaved: () => Promise<unknown>
 }) {
   const orgs = useApi<ItemList<Org>>(canManage ? "/instance/orgs" : null)
@@ -61,7 +66,15 @@ export function DedicationSection({
           : "A cluster dedicated to one org takes only that org’s environments. Only there may the org’s runtime policy allow privileged pods, host paths or the host network."
       }
     >
-      {canManage ? (
+      {cluster ? (
+        <p className={shared.muted}>
+          {orgId ? "Dedicated to one org" : "Shared by every org"}, set on the cluster{" "}
+          <Link className="link" href={`/servers/clusters/${cluster.id}` as Route} translate="no">
+            {cluster.name}
+          </Link>
+          . A node follows its cluster’s dedication.
+        </p>
+      ) : canManage ? (
         <div className={shared.form}>
           <FormField
             label="Dedicated to"

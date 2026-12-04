@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT org_id AS \"org_id!: OrgId\" FROM resources\n           WHERE server_id = $1 AND deleted_at IS NULL",
+  "query": "SELECT DISTINCT org_id AS \"org_id!: OrgId\" FROM resources\n           WHERE server_id = $1",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "2488f136d22d900b4bb3d66ecbb0ea35c93cdd53191e051d6c8c7a6938afaa52"
+  "hash": "dd0763e011bc8051f8e8153c513cd4d4b7f1d26259e14e552fec2a0490f0f353"
 }

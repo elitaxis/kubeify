@@ -372,7 +372,10 @@ pub struct DeleteOrgRequest {
 
 /// Deletes an organization and everything in it (`org:delete`, owners
 /// only). Requires typing the org's slug. Refused while it still has live
-/// projects (`409`, `reason: projects_remain`), for the last remaining org
+/// projects (`409`, `reason: projects_remain`), while servers or clusters
+/// are dedicated to it (`reason: dedicated_targets_remain`: an instance
+/// admin releases them first, which runs the release checks and asks for
+/// the host-access acknowledgement), for the last remaining org
 /// (`reason: only_org`), and for the default org unless
 /// `new_default_org_id` names its successor (`reason: default_org`).
 #[utoipa::path(
@@ -382,7 +385,7 @@ pub struct DeleteOrgRequest {
     responses(
         (status = 204, description = "Deleted."),
         (status = 403, description = "Not an owner.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Projects remain (`reason: projects_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Projects remain (`reason: projects_remain`), servers or clusters are dedicated to it (`reason: dedicated_targets_remain`), it is the only org (`reason: only_org`), or it is the default org (`reason: default_org`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Confirmation does not match, or `new_default_org_id` given for an org that is not the default.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -478,6 +481,22 @@ pub async fn delete_org(
                 "the organization still has {live} project(s); delete them first"
             )),
             "projects_remain",
+        ));
+    }
+    // Dedicated hosts never return to the shared pool by deleting their
+    // org (the foreign keys would clear the dedication): releasing them
+    // runs the checks for host-level workloads and asks for the
+    // host-access acknowledgement (final council round 2, Sol #2). A
+    // database trigger refuses it on any other path too.
+    let dedicated = kubeify_db::dedication::dedicated_targets(&mut *m.conn(), org.id).await?;
+    if !dedicated.is_empty() {
+        return Err(crate::auth::with_reason(
+            CoreError::Conflict(format!(
+                "{} are dedicated to this organization; an instance admin must return them to \
+                 the shared pool (or dedicate them to another org) first",
+                dedicated.join(", ")
+            )),
+            "dedicated_targets_remain",
         ));
     }
     tenancy::delete_org(&mut *m.conn(), org.id).await?;

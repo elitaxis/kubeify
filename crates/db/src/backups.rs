@@ -1209,6 +1209,9 @@ pub struct Restore {
     pub finished_at: Option<OffsetDateTime>,
     /// Created.
     pub created_at: OffsetDateTime,
+    /// A running CSI snapshot restore that cannot complete its claim
+    /// replacement yet: why (`run_state.recovery.reason`).
+    pub recovery: Option<String>,
 }
 
 macro_rules! restore_from {
@@ -1230,6 +1233,7 @@ macro_rules! restore_from {
             started_at: $r.started_at,
             finished_at: $r.finished_at,
             created_at: $r.created_at,
+            recovery: $r.recovery,
         }
     };
 }
@@ -1261,7 +1265,9 @@ pub async fn get_restore<'e>(e: impl PgExecutor<'e>, id: Uuid) -> Result<Option<
     let r = sqlx::query!(
         "SELECT id, org_id, backup_id, target_resource_id, target_resource_name, mode,
                 destination_id, status, safety_backup_id, error, job_id, agent_command_id,
-                requested_by, started_at, finished_at, created_at
+                requested_by, started_at, finished_at, created_at,
+                CASE WHEN status IN ('queued', 'running')
+                     THEN run_state #>> '{recovery,reason}' END AS recovery
          FROM backup_restores WHERE id = $1",
         id
     )
@@ -1281,7 +1287,9 @@ pub async fn list_restores<'e>(
     let rows = sqlx::query!(
         "SELECT id, org_id, backup_id, target_resource_id, target_resource_name, mode,
                 destination_id, status, safety_backup_id, error, job_id, agent_command_id,
-                requested_by, started_at, finished_at, created_at
+                requested_by, started_at, finished_at, created_at,
+                CASE WHEN status IN ('queued', 'running')
+                     THEN run_state #>> '{recovery,reason}' END AS recovery
          FROM backup_restores
          WHERE org_id = $1 AND ($2::uuid IS NULL OR backup_id = $2)
            AND ($3::uuid IS NULL OR target_resource_id = $3)
@@ -1353,16 +1361,40 @@ pub async fn finish_restore<'e>(
 
 /// Records what another instance needs to take a restore over (the
 /// server its command goes to, the cluster objects to remove afterwards),
-/// before the command is dispatched (DS 7–8 N12).
+/// before the command is dispatched (DS 7–8 N12). A pending recovery
+/// ([`set_restore_recovery`]) is kept.
 pub async fn set_restore_run_state<'e>(
     e: impl PgExecutor<'e>,
     id: Uuid,
     state: &serde_json::Value,
 ) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE backup_restores SET run_state = $2 WHERE id = $1",
+        "UPDATE backup_restores
+         SET run_state = CASE WHEN run_state ? 'recovery'
+                              THEN $2 || jsonb_build_object('recovery', run_state -> 'recovery')
+                              ELSE $2 END
+         WHERE id = $1",
         id,
         state
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Records a restore's pending recovery (`run_state.recovery`) while it
+/// is still running; the rest of its run state is kept.
+pub async fn set_restore_recovery<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    recovery: &serde_json::Value,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backup_restores
+         SET run_state = jsonb_set(COALESCE(run_state, '{}'::jsonb), '{recovery}', $2)
+         WHERE id = $1 AND status IN ('queued', 'running')",
+        id,
+        recovery
     )
     .execute(e)
     .await?;
@@ -1567,6 +1599,26 @@ pub async fn restore_active_in_environment<'e>(
              SELECT 1 FROM backup_restores br JOIN resources r ON r.id = br.target_resource_id
              WHERE r.environment_id = $1 AND br.status IN ('queued', 'running')
            ) AS "active!""#,
+        environment
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Whether a CSI snapshot restore into a resource of `environment` is
+/// pending recovery (`run_state.recovery`: its original claim is gone and
+/// the replacement is not complete). Deploys there would render an empty
+/// claim under the name, so they wait.
+pub async fn restore_recovering_in_environment<'e>(
+    e: impl PgExecutor<'e>,
+    environment: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM backup_restores br JOIN resources r ON r.id = br.target_resource_id
+             WHERE r.environment_id = $1 AND br.status IN ('queued', 'running')
+               AND br.run_state ? 'recovery'
+           ) AS "recovering!""#,
         environment
     )
     .fetch_one(e)

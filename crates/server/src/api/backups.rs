@@ -2369,6 +2369,12 @@ pub struct RestoreView {
     pub agent_command_id: Option<Uuid>,
     /// Where it is: `prepare`, `safety_backup`, `restore`.
     pub steps: Vec<RestoreStepView>,
+    /// A CSI snapshot restore that deleted the original claim and cannot
+    /// complete the replacement yet (the cluster is unreachable, a claim
+    /// that is not the snapshot's holds the name, or its workloads are not
+    /// scaled back): why. It stays `running` (the target locked) and is
+    /// retried; cancelling it needs `abandon_recovery=true`.
+    pub recovery: Option<String>,
     /// Started.
     #[serde(with = "time::serde::rfc3339::option")]
     pub started_at: Option<OffsetDateTime>,
@@ -2496,6 +2502,7 @@ fn restore_view(r: Restore) -> RestoreView {
         job_id: r.job_id,
         agent_command_id: r.agent_command_id,
         steps,
+        recovery: r.recovery,
         started_at: r.started_at,
         finished_at: r.finished_at,
         created_at: r.created_at,
@@ -2653,6 +2660,7 @@ pub async fn restore_backup(
         started_at: None,
         finished_at: None,
         created_at: OffsetDateTime::now_utc(),
+        recovery: None,
     };
     let job = brestore::RestoreJob {
         restore_id: r.id,
@@ -2906,22 +2914,36 @@ pub async fn cancel_backup(
     Ok((StatusCode::ACCEPTED, Json(backup_view(&state, b).await?)))
 }
 
+/// Cancelling a restore.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CancelRestoreQuery {
+    /// Give up on a restore pending recovery (`recovery` set): it is
+    /// finished as failed and the target unlocked without the restored
+    /// claim (audited as `restore.recovery_abandoned`).
+    #[serde(default)]
+    pub abandon_recovery: bool,
+}
+
 /// Cancels a restore (`backup:restore` on the target; audited). A queued
 /// restore ends at once; a running one stops on the agent only while it
 /// downloads and verifies — once it writes to the target it finishes (a
-/// half-written target is worse), and its result says which happened.
+/// half-written target is worse), and its result says which happened. A
+/// CSI snapshot restore pending recovery (`recovery`) is refused
+/// (`409`, `reason: restore_recovering`) unless `abandon_recovery=true`.
 #[utoipa::path(
     post, path = "/api/v1/backup-restores/{restore_id}/cancel", tag = "backups", operation_id = "cancelBackupRestore",
-    params(("restore_id" = Uuid, Path, description = "Restore ID")),
+    params(("restore_id" = Uuid, Path, description = "Restore ID"), CancelRestoreQuery),
     responses(
-        (status = 202, description = "Cancelled, or cancellation requested from the running restore.", body = RestoreView),
-        (status = 409, description = "The restore already finished.", body = Problem, content_type = "application/problem+json"),
+        (status = 202, description = "Cancelled, cancellation requested from the running restore, or its recovery abandoned.", body = RestoreView),
+        (status = 409, description = "The restore already finished, or it is pending recovery (`reason: restore_recovering`).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn cancel_restore(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<CancelRestoreQuery>,
 ) -> Result<(StatusCode, Json<RestoreView>), ApiError> {
     let r = db::get_restore(&state.pool, id)
         .await?
@@ -2939,6 +2961,48 @@ pub async fn cancel_restore(
     }
     if !matches!(r.status.as_str(), "queued" | "running") {
         return Err(conflict("the restore already finished"));
+    }
+    let audit_target = match &target {
+        Some(t) => resource_audit(t),
+        None => crate::backup::events::backup_target(&b),
+    };
+    // Its original claim is gone and the replacement is not complete
+    // (final council round 2, Sol #3): cancelling would let the workloads
+    // come back without their data. Only an explicit, audited abandon.
+    if let Some(p) = crate::backup::restore::recovery_of(&state, id).await? {
+        if !q.abandon_recovery {
+            return Err(ApiError::new(
+                kubeify_core::ErrorCode::Conflict,
+                format!(
+                    "the restore deleted the original claim and is recreating it from the \
+                     snapshot ({}); it cannot be cancelled. To give up and unlock the target \
+                     without the restored claim, cancel with abandon_recovery=true",
+                    p.reason
+                ),
+            )
+            .with_extension(
+                "reason",
+                serde_json::Value::String("restore_recovering".into()),
+            ));
+        }
+        if crate::backup::restore::abandon_recovery(&state, &r)
+            .await?
+            .is_some()
+        {
+            Mutation::begin(&state.pool, &caller)
+                .await?
+                .commit(
+                    AuditEntry::new("restore.recovery_abandoned", audit_target).metadata(json!({
+                        "restore_id": id, "backup_id": b.id, "reason": p.reason,
+                        "attempts": p.attempts,
+                    })),
+                )
+                .await?;
+            let r = db::get_restore(&state.pool, id)
+                .await?
+                .ok_or_else(|| not_found("restore", id))?;
+            return Ok((StatusCode::ACCEPTED, Json(restore_view(r))));
+        }
     }
     let outcome = match r.job_id {
         Some(job) => Some(
@@ -2966,10 +3030,6 @@ pub async fn cancel_restore(
         )
         .await?;
     }
-    let audit_target = match &target {
-        Some(t) => resource_audit(t),
-        None => crate::backup::events::backup_target(&b),
-    };
     Mutation::begin(&state.pool, &caller)
         .await?
         .commit(
@@ -3005,6 +3065,7 @@ mod restore_step_tests {
             started_at: None,
             finished_at: None,
             created_at: OffsetDateTime::now_utc(),
+            recovery: None,
         }
     }
 

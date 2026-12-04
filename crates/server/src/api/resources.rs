@@ -1156,7 +1156,7 @@ pub async fn delete_resource(
     responses(
         (status = 200, description = "Restored (stopped).", body = ResourceView),
         (status = 404, description = "No such deleted resource.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Its slug was reused meanwhile.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Its slug was reused meanwhile, or its server (or its environment's cluster) is now dedicated to another org (`target_dedicated_elsewhere`).", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn restore_resource(
@@ -1169,6 +1169,25 @@ pub async fn restore_resource(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     if let Ok(spec) = serde_json::from_value::<ResourceSpec>(r.spec.clone()) {
         crate::deploy::controls::quota::enforce(m.conn(), &r, &spec, false).await?;
+    }
+    // A restored resource keeps its server: never back onto a host
+    // dedicated to another org meanwhile (final council round 2, Sol #1).
+    // The server's row lock orders this against a dedication change,
+    // which counts restorable resources.
+    if let Some(s) = r.server_id {
+        kubeify_db::servers::lock_server(m.conn(), s).await?;
+    }
+    if let Some(msg) = crate::deploy::dedication::foreign_dedication(
+        &state.pool,
+        r.org_id,
+        r.environment_id,
+        r.server_id,
+    )
+    .await?
+    {
+        return Err(crate::deploy::dedication::dedicated_elsewhere(format!(
+            "the resource cannot be restored: {msg}"
+        )));
     }
     let restored = db::restore_resource(m.conn(), r.id)
         .await

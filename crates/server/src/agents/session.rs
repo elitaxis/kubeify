@@ -492,6 +492,7 @@ impl pb::agent_control_server::AgentControl for ControlService {
             server_name: server.name,
             mesh: None,
             control_server_name: CONTROL_SERVER_NAME.to_owned(),
+            shared: None,
         }))
     }
 }

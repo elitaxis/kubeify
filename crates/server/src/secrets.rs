@@ -724,7 +724,7 @@ impl Keyring {
         let mut backoff = std::time::Duration::from_millis(500);
         loop {
             let connected = async {
-                let mut l = sqlx::postgres::PgListener::connect_with(&self.inner.pool).await?;
+                let mut l = kubeify_db::pool::listener(&self.inner.pool).await?;
                 l.listen(KEYS_CHANNEL).await?;
                 Ok::<_, sqlx::Error>(l)
             };

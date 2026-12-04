@@ -1025,6 +1025,37 @@ pub async fn consume_join_token(
     .await?)
 }
 
+/// Records the join question's answer chosen for a token (see the
+/// `join_tokens.shared` column).
+pub async fn set_token_shared<'e>(
+    e: impl PgExecutor<'e>,
+    id: JoinTokenId,
+    shared: bool,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE join_tokens SET shared = $2 WHERE id = $1",
+        id as JoinTokenId,
+        shared
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The join question's answer chosen for a token (`None`: not recorded).
+pub async fn token_shared<'e>(
+    e: impl PgExecutor<'e>,
+    id: JoinTokenId,
+) -> Result<Option<bool>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT shared FROM join_tokens WHERE id = $1",
+        id as JoinTokenId
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
+}
+
 /// Links a consumed token to the server it enrolled.
 pub async fn set_token_server(
     conn: &mut PgConnection,
@@ -2291,14 +2322,16 @@ pub async fn dedicated_org<'e>(
     .flatten())
 }
 
-/// Orgs with live resources placed on a server.
+/// Orgs with resources placed on a server, deleted ones that can still
+/// be restored included (a restored resource keeps its server, final
+/// council round 2, Sol #1).
 pub async fn orgs_on_server<'e>(
     e: impl PgExecutor<'e>,
     id: ServerId,
 ) -> Result<Vec<OrgId>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM resources
-           WHERE server_id = $1 AND deleted_at IS NULL"#,
+           WHERE server_id = $1"#,
         id as ServerId
     )
     .fetch_all(e)
