@@ -32072,6 +32072,13 @@
           "kubeconfig"
         ],
         "properties": {
+          "cluster_cidr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The cluster's pod network(s) (CIDR, comma-separated for\ndual-stack), excluded by the tenant egress NetworkPolicy. Detected\nfor k3s; required when Kubeify cannot tell it\n(`cluster_networks_required`); must contain every node's pod range."
+          },
           "context": {
             "type": [
               "string",
@@ -32091,7 +32098,7 @@
               "string",
               "null"
             ],
-            "description": "Ingress class the cluster's own Traefik serves (with\n`install_ingress: false`): Kubeify's routes carry it as\n`kubernetes.io/ingress.class`."
+            "description": "Ingress class the cluster's own Traefik serves (with\n`install_ingress: false`): Kubeify's routes carry it as\n`kubernetes.io/ingress.class`. When that Traefik is configured by\nflags, its CRD provider's class and its entry points (`web` and\n`websecure`) are checked."
           },
           "ingress_namespace": {
             "type": [
@@ -32114,6 +32121,13 @@
           "name": {
             "type": "string",
             "description": "Name (lowercase letters, digits, `-`; at most 40)."
+          },
+          "service_cidr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The cluster's Service network(s), like `cluster_cidr`. Detected from\nthe `ServiceCIDR` objects (Kubernetes 1.33+) or for k3s."
           }
         },
         "additionalProperties": false
@@ -34930,7 +34944,7 @@
               "string",
               "null"
             ],
-            "description": "Last successful delivery (RFC 3339)."
+            "description": "Last successful delivery (RFC 3339; `notification:manage` only,\nlike the rest of the delivery health)."
           },
           "name": {
             "type": "string",

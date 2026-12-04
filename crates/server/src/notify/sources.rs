@@ -160,7 +160,12 @@ fn text(meta: &Value, key: &str) -> Option<String> {
 /// page and in the audit log.
 fn failure_summary(raw: &str) -> (&'static str, &'static str) {
     let code = crate::api::activity::error_category(raw);
-    let summary = match code {
+    (code, summary_of(code))
+}
+
+/// The sentence for a failure code (`It failed.` for unknown ones).
+fn summary_of(code: &str) -> &'static str {
+    match code {
         "cancelled" => "It was cancelled.",
         "timeout" => "It did not finish in time.",
         "interrupted" => "It was interrupted.",
@@ -171,9 +176,22 @@ fn failure_summary(raw: &str) -> (&'static str, &'static str) {
         "destination_unreachable" => "A destination could not be reached.",
         "destination_failed" => "A destination failed.",
         "source_failed" => "Reading the data from the resource failed.",
+        "verification_failed" => "The restored data did not pass its verification.",
         _ => "It failed.",
-    };
-    (code, summary)
+    }
+}
+
+/// A destination failure code recorded with a partial backup (the known
+/// ones only; anything else is `destination_failed`).
+fn destination_code(code: Option<&str>) -> &'static str {
+    match code {
+        Some("destination_refused") => "destination_refused",
+        Some("destination_auth") => "destination_auth",
+        Some("destination_unreachable") => "destination_unreachable",
+        Some("integrity_failed") => "integrity_failed",
+        Some("timeout") => "timeout",
+        _ => "destination_failed",
+    }
 }
 
 /// The notification detail of a failure (`None`: nothing failed).
@@ -187,6 +205,40 @@ fn failure_detail(meta: &Value, keys: &[&str]) -> Option<(&'static str, String)>
         code,
         format!("{summary} The backup's page has the full error ({code})."),
     ))
+}
+
+/// The failure part of a backup event: code and safe detail.
+fn backup_failure(action: &str, meta: &Value) -> Option<(&'static str, String)> {
+    match action {
+        "backup.partial" => {
+            let total = meta
+                .get("destinations")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ok = meta
+                .get("destinations_ok")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let code = destination_code(text(meta, "error_code").as_deref());
+            let summary = summary_of(code);
+            Some((
+                code,
+                format!(
+                    "{} of {total} destinations failed. {summary} The backup's page has the full \
+                     error ({code}).",
+                    total.saturating_sub(ok)
+                ),
+            ))
+        }
+        "backup.restore_test_failed" => match text(meta, "message") {
+            Some(m) if m.starts_with("the verification exited with status ") => Some((
+                "verification_failed",
+                format!("{} ({m}.)", summary_of("verification_failed")),
+            )),
+            _ => failure_detail(meta, &["error", "message"]),
+        },
+        _ => failure_detail(meta, &["error", "message"]),
+    }
 }
 
 /// The event of a backup audit action (`backup.succeeded`, ...); `None`
@@ -213,8 +265,10 @@ pub fn backup(action: &str, b: &Backup, target: &AuditTarget, meta: &Value) -> O
         _ => return None,
     };
     // A missed slot's reason is Kubeify's own text; failures are reduced
-    // to a code.
-    let failure = failure_detail(meta, &["error", "message"]);
+    // to a code. A partial backup tells how many destinations failed and
+    // their category (DS 9 D); a restore test whose verification exited
+    // non-zero keeps Kubeify's own text (it carries no secret).
+    let failure = backup_failure(action, meta);
     let detail = match &failure {
         Some((_, d)) => d.clone(),
         None => text(meta, "reason").unwrap_or_default(),
@@ -486,6 +540,41 @@ pub fn security(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Council R2 (DS 9 D): partial backups and failed restore tests keep
+    /// their safe, useful detail.
+    #[test]
+    fn backup_failures_keep_safe_detail() {
+        let (code, d) = backup_failure(
+            "backup.partial",
+            &json!({"destinations": 3, "destinations_ok": 1, "error_code": "destination_auth"}),
+        )
+        .unwrap();
+        assert_eq!(code, "destination_auth");
+        assert!(d.starts_with("2 of 3 destinations failed."), "{d}");
+        let (code, _) = backup_failure(
+            "backup.partial",
+            &json!({"destinations": 2, "destinations_ok": 1, "error_code": "whatever"}),
+        )
+        .unwrap();
+        assert_eq!(code, "destination_failed");
+        let (code, d) = backup_failure(
+            "backup.restore_test_failed",
+            &json!({"message": "the verification exited with status 3", "output": "secret?"}),
+        )
+        .unwrap();
+        assert_eq!(code, "verification_failed");
+        assert!(d.contains("exited with status 3"), "{d}");
+        assert!(!d.contains("secret"), "{d}");
+        // Anything else is still reduced to a code.
+        let (code, d) = backup_failure(
+            "backup.restore_test_failed",
+            &json!({"message": "pg_restore: password=hunter2 rejected"}),
+        )
+        .unwrap();
+        assert_ne!(code, "verification_failed");
+        assert!(!d.contains("hunter2"), "{d}");
+    }
 
     #[test]
     fn host_events_map() {

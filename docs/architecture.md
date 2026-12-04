@@ -5,8 +5,11 @@ dashboard (`kubeify-web`), an agent on every managed server
 (`kubeify-agent`) and a CLI (`kubeify`). This page describes how they fit
 together. `docs/spec.md` is the product spec and `docs/decisions.md` (which
 wins where the two differ) records the agreed decisions, referenced here as
-D1–D14. Items are marked **Phase 0** (built) or **later** (planned);
-Phase 1 and Phase 2 parts are called out where they appear.
+D1–D14 (and its dated notes as `n1`–`n40`). Everything described here is
+built; section titles name the phase that built each part, and "Phase N
+adds …" sentences record how a part grew. What is deliberately not built
+or left open is in [`security.md` § Known residual risks](security.md#known-residual-risks)
+and [`spec-coverage.md`](spec-coverage.md).
 
 ## Components
 
@@ -30,17 +33,17 @@ Phase 1 and Phase 2 parts are called out where they appear.
                        │ mesh (WireGuard / Tailscale), mTLS gRPC, agent dials out
                ┌───────┴────────┐
                │ kubeify-agent  │ static binary under systemd, as root (D5)
-               │ Docker / k3s   │ on every managed server (Phase 2: facts,
-               └────────────────┘ metrics, command framework)
+               │ Docker / k3s   │ on every managed server: deploys, builds,
+               └────────────────┘ edge, mesh, firewall, backups, updates
 ```
 
 | Component | Runs as | Role |
 |---|---|---|
-| `kubeify-server` | container (D5, D9) | REST + WebSocket API, job queue workers, leader-elected singletons; later auth/RBAC, scheduler, reconcilers, agent gRPC |
+| `kubeify-server` | container (D5, D9) | REST + WebSocket API, authentication and RBAC, job queue workers, leader-elected schedulers and reconcilers, agent gRPC (enrollment, control, relay), ACME, the internal CA |
 | `kubeify-web` | container (D13) | Next.js dashboard; pure frontend, calls `/api/v1` on the same origin, no business logic |
 | PostgreSQL 16+ | container (D10) or external | all persistent state, job queue, leader locks, event notifications |
-| Traefik | container | public entry: dashboard/API routing, bootstrap port, join endpoint, app ingress (later) |
-| `kubeify-agent` | systemd, host (D5) | **Phase 2**: enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, executes typed commands; later host/Docker/k3s work |
+| Traefik | container | public entry on the control-plane host: dashboard/API routing, bootstrap port, join endpoint, panel domain; every server also runs its own `kubeify-edge` Traefik for app domains and published ports |
+| `kubeify-agent` | systemd, host (D5) | enrolls with a join token, keeps one outbound mTLS gRPC stream, reports host facts and metrics, and executes typed commands: Docker rollouts and builds, the edge router, mesh and host firewall, k3s, backups, host maintenance, its own updates |
 | `kubeify` CLI | host binary | install, preflight, admin recovery, scripting against the public API |
 
 ## Workspace crates
@@ -51,8 +54,9 @@ Phase 1 and Phase 2 parts are called out where they appear.
 | `crates/db` | pool from explicit config, embedded migrations (advisory-locked, expand/contract, see `docs/migrations.md`), durable job queue, `LISTEN/NOTIFY` job events, advisory-lock leader election, test databases; typed queries for `tenancy` (users, orgs, projects, environments, roles, memberships, invites, instance settings), `auth` (sessions, passwords, second factors, providers, identities, API tokens, throttling), `audit`, `keys` (wrapped data keys), `mail`, and **`servers`** (CA certificates, servers, join tokens, control-plane instances, agent commands, health samples, server events) | Postgres |
 | `crates/proto` | gRPC definitions for enrollment and the agent control stream (wire-stable, additive changes only) | none |
 | `crates/server` | the `kubeify-server` binary and library (below) | everything |
-| `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh slot; **Phase 3** `docker` (rollouts, edge router, probes, status/stop/remove) | host |
+| `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh, host firewall, `docker` (rollouts, builds, edge router, probes, files), k3s, backups, host maintenance, self-update | host |
 | `crates/cli` | `kubeify` | host, API |
+| `crates/release` | release manifests, minisign verification and the trust rules for development keys; used by the server, the agent, the CLI and `xtask` | release sources |
 | `crates/backup` | **Phase 7**: backup destinations (S3-compatible SigV4, SFTP with pinned host keys, local disk, the mesh store), the encrypted artifact format (zstd, XChaCha20-Poly1305 frames, MAC'd manifests, checksums), the offline recovery key; used by the agent, the server and the CLI | destinations |
 | `xtask` | release and dev automation | — |
 
@@ -73,9 +77,10 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `actor` | the `Caller` extractor: turns the authenticated `Identity` into an `Actor` with its grants (the authentication hand-off point, below) plus request metadata for auditing |
 | `audit` | `Mutation` (a transaction that can only commit together with an audit entry), redacted diffs, secret-read and system audit helpers, and the `enforce` middleware that flags unaudited mutations |
 | `secrets` | envelope encryption: master key provider → per-owner data keys → XChaCha20-Poly1305 ciphertexts bound to owner/purpose (see `docs/security.md`) |
+| `kms` | the master key wrapped by HashiCorp Vault / OpenBao Transit (`secrets.master_key_provider = vault_transit`): a minimal Transit client (token/AppRole, retries), start-up unwrap or first-start generation, and the `admin master-key` operations (migrate, rewrap, forget-kms, status) |
 | `mail` | `MailProvider` (SMTP via `lettre`, Resend via `reqwest`), templates, the `mail.send` job |
 | `tenancy` | first-owner bootstrap and invite acceptance (called by authentication), invite tokens, purges |
-| `jobs` | job handlers (`dev.demo`, `mail.send`), wrapped for spans and metrics |
+| `jobs` | job handler registry (every kind, wrapped for spans and metrics) and the concurrency classes |
 | `events` | one `LISTEN` connection per instance fanned out to WebSocket subscribers |
 | `maintenance` | leader-only periodic task (reap expired leases, prune finished jobs, hard-delete soft-deleted projects/environments past their recovery window, purge expired sessions/ceremonies/emailed tokens/lockout counters, purge audit entries past retention) |
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
@@ -84,6 +89,12 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `clusters`, `kube_access` | **Phase 6**: Kubernetes clusters (provisioned k3s, imports, nodes, upgrades, Kubeify's cluster installs, the `clusters` health leader) and the one way to a `kube::Client` (see [Kubernetes clusters](#kubernetes-clusters-phase-6-clusters-half)) |
 | `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Cloudflare/Route 53/RFC 2136 with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
+| `routing` | **Phase 5**: domains, redirects, middlewares, generated and preview names, the per-server routing documents for each edge |
+| `github` | **Phase 4**: GitHub Apps (manifest flow), installations, webhooks, auto-deploys, pull request previews, commit statuses |
+| `k8s` | **Phase 6**: the Kubernetes renderer, server-side apply, override patches, the reconciler |
+| `backup`, `selfbackup` | **Phase 7**: workload backups (schedules, runs, retention, restores, restore tests) and Kubeify's own backups and recovery key |
+| `hostmaint`, `selfupdate` | **Phase 8**: host updates (detection, runs, windows, prune) and Kubeify's rolling self-update |
+| `notify` | **Phase 9**: notification events, rules, channels and delivery |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
 | `server` | start-up and graceful shutdown |
 
@@ -99,13 +110,15 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
    `database.run_migrations=false`; then run `kubeify-server migrate`
    separately). Concurrent instances wait; old binaries tolerate newer
    migrations (expand/contract).
-5. Verify the keyring: every stored data key must unwrap with the
-   configured master key (or a listed previous one, in which case it is
-   re-wrapped with the current key). A wrong or missing key fails start-up
-   instead of failing on first use.
+5. Load and verify the keyring: with `vault_transit`, unwrap the stored
+   master key with one Transit `decrypt` (or, on an empty database,
+   generate and wrap it); Vault unreachable or denying fails start-up.
+   Then every stored data key must unwrap with the master key (or a listed
+   previous one, in which case it is re-wrapped with the current key). A
+   wrong or missing key fails start-up instead of failing on first use.
 6. Start the HTTP server, the job worker, the job event listener and the
    leader election for the `maintenance` role.
-7. **Phase 2** (with a master key and `agent.enabled`): load or create the
+7. With a master key and `agent.enabled`: load or create the
    internal CA, bind the enrollment and control listeners, register the
    instance in `control_plane_instances`, start the agent notification
    listener and the election for the `agents` role.
@@ -146,7 +159,7 @@ client ──HTTP──► kubeify-server ──SQL──► Postgres ◄──c
 - **Mail** is queued in the caller's transaction (`mail.send`, retried with
   backoff, 8 attempts); the payload is encrypted with the instance data
   key so single-use links never sit in `jobs` in plaintext.
-- **Agents (Phase 2)**: see [Servers and agents](#servers-and-agents-phase-2).
+- **Agents**: see [Servers and agents](#servers-and-agents-phase-2).
 
 ### Job concurrency classes (Phase 10)
 
@@ -609,7 +622,7 @@ configuration change, confirmed before old replicas are drained. Measured:
 zero failed requests across scale, rolling update, failed rollout and
 rollback (integration test `tests/deploy.rs`, and on a real host).
 
-Limits (documented, for later phases to lift):
+Limits:
 
 - **Internal traffic** switches by DNS: a client that resolved an old
   replica's address before it stopped may see a refused connection during
@@ -940,14 +953,13 @@ running; `kubeify uninstall --purge` on that host removes them.
 
 ### Extension points
 
-- **GitHub App sources (Phase 4)**: `Repository::Github` is the reserved
-  slot in `dockerfile`/`compose` sources (rejected with
-  `source_not_supported` today); a Phase 4 resolver produces the same
-  `GitSourceSpec` (URL + credentials) the build service already consumes.
-- **Backups (Phase 7)**: `kubeify_core::ops::database::backup_hook` names
-  the logical dump/restore command per engine (run inside the database
-  container, output streamed); Phase 7 adds destinations, schedules and the
-  restore flow around it.
+- **GitHub App sources**: `Repository::Github` in `dockerfile`/`compose`
+  sources is resolved by the GitHub integration into the same
+  `GitSourceSpec` (URL + credentials) the build service consumes.
+- **Backups**: `kubeify_core::ops::database::backup_hook` names the logical
+  dump/restore command per engine (run inside the database container,
+  output streamed); the backup subsystem (Phase 7) wraps destinations,
+  schedules and restores around it.
 - **Runtime policies**: `deploy::policy::effective` resolves the org's
   stored toggles with the project's overrides (Phase 4, see "Deploy
   controls").
@@ -2309,7 +2321,10 @@ address Kubeify uses, `ClusterAccess::api_endpoint`).
   sends the storing agent `BackupStoreConfigure` with every namespace's
   token **hash** (`/var/lib/kubeify-agent/backup-store.json`, 0600), and
   the agent serves `/var/lib/kubeify-agent/backups/<namespace>/` on its
-  mesh address, port `backup_settings.mesh_store_port` (8447), TLS 1.3 with
+  mesh address, port `backup_settings.mesh_store_port` (8449; a stored
+  8447 from before decision n41 reads as 8449 while the registry is on
+  8447; never the managed registry's port, which shares the mesh
+  address), TLS 1.3 with
   both sides' node certificates; the client pins the store's identity URI.
   The store is re-configured on destination changes and resumes from its
   file after an agent restart.
@@ -2843,10 +2858,12 @@ bound to the channel ID (`notify.channel`). Formatting is in
 - Any number of `kubeify-server` instances can run against one Postgres;
   all serve API traffic and run job workers (`FOR UPDATE SKIP LOCKED` keeps
   them from double-processing).
-- Singleton work (Phase 0: maintenance; Phase 2: `agents` — stale
-  sessions, command expiry, certificate expiry events, intermediate CA
-  renewal, health retention; later schedulers, reconcilers) runs under a
-  named leader role: a session-level
+- Singleton work (`maintenance`; `agents` — stale sessions, command
+  expiry, certificate expiry events, intermediate CA renewal, health
+  retention; and the schedulers, reconcilers and dispatchers of later
+  phases: `scheduler`, `routing`, `certs`, `clusters`, `backups`,
+  `self-backup`, `host_maintenance`, `self-update`, `notifications`) runs
+  under a named leader role: a session-level
   advisory lock on a dedicated connection, so a crashed leader loses the role
   as soon as Postgres drops its session. That connection sets
   `idle_session_timeout` (and TCP keepalives / `tcp_user_timeout`), so even
@@ -2859,7 +2876,8 @@ bound to the channel ID (`notify.channel`). Formatting is in
 - Agents may be connected to any instance; commands are routed to the
   holder (above). All instances share the CA (it lives in Postgres,
   encrypted with the shared master key), so a second instance needs the
-  same `secrets.master_key_file`. Adding an instance is described in
+  same `secrets.master_key_file`, or the same Vault Transit settings (the
+  wrapped key is in the database). Adding an instance is described in
   `docs/install.md` ("A second control-plane instance").
 - Rolling updates rely on expand/contract migrations so old and new binaries
   share the schema (`docs/migrations.md`).
@@ -2925,11 +2943,10 @@ Per D7–D9 and spec §1:
 - Error codes are part of the contract: never renamed or reused
   (`crates/core/src/error.rs`).
 
-## Phase 0 vs later
+## What is not built
 
-| Area | Phase 0 | Later |
-|---|---|---|
-| Server | config, logging, tracing, metrics, problem+json, health/ready/version, OpenAPI, job queue end to end, leader-elected maintenance, graceful shutdown; **Phase 1:** tenancy, RBAC, audit log, secrets encryption, mail | agents, CA, mesh (2); deployments (3+) |
-| Auth | **Phase 1:** setup, sessions + CSRF, passwords, TOTP, passkeys, OAuth/OIDC, API tokens, lockout, admin reset; authorization | full security review (10) |
-| Agents | gRPC definitions only | **Phase 2:** internal CA, join tokens, enrollment, mTLS stream, command routing across instances, facts/metrics/health, removal and revocation, WireGuard/Tailscale mesh with relay and key rotation, host firewall (2b); deploy commands (3) |
-| HA | multiple instances, advisory-lock leaders | rolling self-update with rollback (8) |
+Deliberate limits and open items are tracked in one place each:
+[`security.md` § Known residual risks](security.md#known-residual-risks)
+(security-relevant limits), [`decisions.md` § Current deviations](decisions.md#current-deviations)
+(where the build differs from the spec) and
+[`spec-coverage.md` § Gaps](spec-coverage.md#gaps) (spec items not done).

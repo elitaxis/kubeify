@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups\n           SET status = CASE WHEN status IN ('queued', 'running') THEN 'succeeded' ELSE status END,\n               error = CASE WHEN status IN ('queued', 'running') THEN '' ELSE error END,\n               verified = true,\n               finished_at = COALESCE(finished_at, now()), restored_at = now()\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ed4828a29f7d9ae889e0c7c1a23be15ee92711642810eb1eb949c11abbb32b1"
+}

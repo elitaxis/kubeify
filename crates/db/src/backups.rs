@@ -19,10 +19,30 @@ pub struct BackupSettings {
     pub updated_at: OffsetDateTime,
 }
 
+/// The mesh store port of installs before decision n41 (the column's
+/// default), the same as the managed registry's default port.
+pub const LEGACY_MESH_STORE_PORT: i32 = 8447;
+/// The mesh store port that replaces [`LEGACY_MESH_STORE_PORT`] while the
+/// managed registry uses that port too.
+pub const MESH_STORE_PORT: i32 = 8449;
+
 /// Reads the settings.
+///
+/// A stored [`LEGACY_MESH_STORE_PORT`] while the managed registry listens
+/// on that same port (the old default of both) reads as
+/// [`MESH_STORE_PORT`]: the row is not rewritten by a migration, since the
+/// previous release still reads it during an update (decision n41).
+/// [`crate::builds::set_managed_registry`] pins the value before the
+/// registry's port changes, so this mapping never flips afterwards.
 pub async fn get_settings<'e>(e: impl PgExecutor<'e>) -> Result<BackupSettings, DbError> {
     let r = sqlx::query!(
-        "SELECT allow_private_endpoints, mesh_store_port, updated_at FROM backup_settings"
+        r#"SELECT b.allow_private_endpoints,
+                  CASE WHEN b.mesh_store_port = $1 AND r.port = $1 THEN $2
+                       ELSE b.mesh_store_port END AS "mesh_store_port!",
+                  b.updated_at
+             FROM backup_settings b LEFT JOIN managed_registry r ON r.id"#,
+        LEGACY_MESH_STORE_PORT,
+        MESH_STORE_PORT
     )
     .fetch_one(e)
     .await?;
@@ -31,6 +51,22 @@ pub async fn get_settings<'e>(e: impl PgExecutor<'e>) -> Result<BackupSettings, 
         mesh_store_port: r.mesh_store_port,
         updated_at: r.updated_at,
     })
+}
+
+/// Stores the port [`get_settings`] reads for the legacy default (see
+/// there), so a later change of the managed registry's port does not move
+/// the mesh store. Called before the registry's port is written.
+pub async fn pin_legacy_mesh_store_port(conn: &mut PgConnection) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backup_settings SET mesh_store_port = $2
+          WHERE mesh_store_port = $1
+            AND EXISTS (SELECT 1 FROM managed_registry WHERE id AND port = $1)",
+        LEGACY_MESH_STORE_PORT,
+        MESH_STORE_PORT
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Replaces the settings.
@@ -1035,6 +1071,27 @@ pub async fn lock_for_restore(conn: &mut PgConnection, id: Uuid) -> Result<bool,
     .fetch_optional(conn)
     .await?
     .unwrap_or(false))
+}
+
+/// Archives outside every retention policy (manual backups without a
+/// policy, or whose policy was deleted) with no stored copy left (their
+/// destinations were deleted): nothing to keep, so they are pruned
+/// instead of staying `succeeded` with nothing behind them. Ten minutes
+/// after they finished, so a run still recording its copies is left
+/// alone.
+pub async fn copyless_unmanaged<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT b.id FROM backups b
+           WHERE b.policy_id IS NULL AND b.method <> 'snapshot'
+             AND b.status IN ('succeeded', 'partial')
+             AND b.pruned_at IS NULL AND b.pruning_at IS NULL
+             AND b.finished_at < now() - interval '10 minutes'
+             AND NOT EXISTS (SELECT 1 FROM backup_copies c
+                             WHERE c.backup_id = b.id AND c.status = 'stored')
+           LIMIT 100"#
+    )
+    .fetch_all(e)
+    .await?)
 }
 
 /// Backups stuck in `queued`/`running` whose job ended (crashes).

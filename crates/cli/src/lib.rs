@@ -42,6 +42,7 @@ pub mod error;
 pub mod extdb;
 pub mod firewall;
 pub mod host;
+pub mod kms;
 pub mod logging;
 pub mod manifest;
 pub mod pgp;

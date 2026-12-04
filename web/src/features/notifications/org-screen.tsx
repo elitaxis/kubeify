@@ -130,6 +130,14 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
     }
   }
 
+  const lastDelivered: Column<ChannelView> = {
+    key: "last",
+    header: "Last delivered",
+    hideOnNarrow: true,
+    muted: true,
+    cell: (c) => (c.last_success_at ? formatRelative(c.last_success_at) : "Never"),
+    sortValue: (c) => c.last_success_at ?? "",
+  }
   const columns: Column<ChannelView>[] = [
     { key: "name", header: "Name", cell: (c) => <StackedCell primary={c.name} secondary={kindLabels[c.kind]} />, sortValue: (c) => c.name.toLowerCase() },
     { key: "destination", header: "Sends to", mono: true, muted: true, hideOnNarrow: true, cell: (c) => destination(c) ?? "—" },
@@ -141,14 +149,8 @@ function ChannelTable({ channels, canManage, onChanged }: { channels: ChannelVie
         return <Status tone={s.tone} label={s.label} />
       },
     },
-    {
-      key: "last",
-      header: "Last delivered",
-      hideOnNarrow: true,
-      muted: true,
-      cell: (c) => (c.last_success_at ? formatRelative(c.last_success_at) : "Never"),
-      sortValue: (c) => c.last_success_at ?? "",
-    },
+    // Delivery health is for managers only (the API leaves it out otherwise).
+    ...(canManage ? [lastDelivered] : []),
     {
       key: "actions",
       header: "",
@@ -325,6 +327,9 @@ export function RuleDialog({
 
 const deliveryTone: Record<string, Tone> = { sent: "success", failed: "danger", pending: "progress", suppressed: "idle", skipped: "idle" }
 
+/** The server's note on a personal email held back by the email rate limits. */
+export const EMAIL_HELD_NOTE = "held back: too many emails in a minute"
+
 function deliveryLabel(d: NotificationDelivery): string {
   switch (d.status) {
     case "sent":
@@ -334,7 +339,7 @@ function deliveryLabel(d: NotificationDelivery): string {
     case "pending":
       return d.attempts > 0 ? `Retrying, ${d.attempts} attempts so far` : "Sending"
     case "suppressed":
-      return "Held back (repeat)"
+      return d.last_error === EMAIL_HELD_NOTE ? "Held back (rate limit)" : "Held back (repeat)"
     default:
       return "Skipped, channel off"
   }

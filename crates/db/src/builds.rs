@@ -541,6 +541,8 @@ pub async fn set_managed_registry(
     port: i32,
     by: Option<UserId>,
 ) -> Result<(), DbError> {
+    // The mesh store's legacy default depends on the registry's port.
+    crate::backups::pin_legacy_mesh_store_port(&mut *conn).await?;
     sqlx::query!(
         r#"UPDATE managed_registry SET enabled = $1, server_id = $2, port = $3, updated_by = $4,
                updated_at = now() WHERE id"#,

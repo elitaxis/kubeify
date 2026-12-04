@@ -113,6 +113,16 @@ pub fn proxy_sources(subnet: &str) -> Vec<String> {
     out
 }
 
+/// The edge subnet `websecure` trusts for PROXY protocol: only when this
+/// Traefik publishes neither its join port nor its dashboard port on 443,
+/// so `kubeify-edge` owns 443 and passes the panel domain through (DS 5
+/// #2). With 443 published here, nothing sends PROXY to `websecure` and
+/// nothing is trusted.
+#[must_use]
+pub fn websecure_proxy_trust(join_port: u16, port: u16, edge_subnet: &str) -> Option<&str> {
+    (join_port != 443 && port != 443).then_some(edge_subnet)
+}
+
 /// Static configuration (no PROXY protocol trusted on `websecure`).
 #[must_use]
 pub fn static_config() -> String {
@@ -469,6 +479,18 @@ mod tests {
         );
         assert!(proxy_sources("fd00::/64").is_empty());
         assert!(proxy_sources("nonsense").is_empty());
+        // Council R2 (DS 5 #2): trusted only when the edge owns 443.
+        assert_eq!(websecure_proxy_trust(443, 8443, "10.213.39.0/24"), None);
+        assert_eq!(websecure_proxy_trust(0, 443, "10.213.39.0/24"), None);
+        assert_eq!(
+            websecure_proxy_trust(0, 8443, "10.213.39.0/24"),
+            Some("10.213.39.0/24")
+        );
+        assert_eq!(
+            websecure_proxy_trust(8444, 8443, "10.213.39.0/24"),
+            Some("10.213.39.0/24")
+        );
+        assert!(!static_config_trusting(None).contains("proxyProtocol"));
         let s = static_config_trusting(Some("10.213.39.0/24"));
         let ws = s
             .split("websecure:")

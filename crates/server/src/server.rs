@@ -113,8 +113,11 @@ impl Server {
         let background = CancellationToken::new();
         let mut tasks = Vec::new();
 
-        let keyring =
-            Keyring::from_config(pool.clone(), &config.secrets).map_err(ServerError::Keyring)?;
+        // Every instance unwraps the master key itself (vault_transit: one
+        // Transit decrypt); fails closed when the KMS cannot be used.
+        let keyring = Keyring::load(pool.clone(), &config.secrets)
+            .await
+            .map_err(ServerError::Keyring)?;
         let report = keyring
             .verify_and_rewrap()
             .await
@@ -127,6 +130,10 @@ impl Server {
         } else {
             tracing::info!(
                 master_key = keyring.master_key_id().unwrap_or_default(),
+                provider = config
+                    .secrets
+                    .provider
+                    .map_or("none", crate::config::MasterKeyProviderKind::as_str),
                 data_keys = report.data_keys,
                 "secrets encryption ready"
             );

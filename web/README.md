@@ -13,5 +13,6 @@ Requires Node 22+ and pnpm 11.
 | `pnpm check:contrast` | Checks every token pair in `src/styles/tokens.css` against WCAG AA. |
 | `pnpm gen:api` | Generates `src/lib/api/schema.ts` from `../openapi/openapi.json`; keeps the placeholder when the file is missing. |
 | `pnpm test:e2e` | Builds, serves and runs the Playwright suite (Chromium), including axe checks and the screenshots in `../docs/screenshots/ui/`. It builds with `KUBEIFY_GALLERY=1` so the design gallery is covered. Install the browser once with `pnpm exec playwright install chromium`. |
+| `pnpm test:e2e:core` | The core flows (setup, GitHub, deploy, rollback, backup/restore) in Chromium against a real runtime: kubeify-server, an agent on the local Docker Engine, the GitHub mock and MinIO. Needs Docker, `openssl` and `cargo`; see `../docs/testing/core-flows.md`. |
 
 Design decisions are in [`../docs/design.md`](../docs/design.md).

@@ -10502,6 +10502,13 @@ export interface components {
         };
         /** @description Import an existing cluster. */
         ImportClusterRequest: {
+            /**
+             * @description The cluster's pod network(s) (CIDR, comma-separated for
+             *     dual-stack), excluded by the tenant egress NetworkPolicy. Detected
+             *     for k3s; required when Kubeify cannot tell it
+             *     (`cluster_networks_required`); must contain every node's pod range.
+             */
+            cluster_cidr?: string | null;
             /** @description Context to use (default: `current-context`). */
             context?: string | null;
             /** @description StorageClass for volumes that name none. */
@@ -10509,7 +10516,9 @@ export interface components {
             /**
              * @description Ingress class the cluster's own Traefik serves (with
              *     `install_ingress: false`): Kubeify's routes carry it as
-             *     `kubernetes.io/ingress.class`.
+             *     `kubernetes.io/ingress.class`. When that Traefik is configured by
+             *     flags, its CRD provider's class and its entry points (`web` and
+             *     `websecure`) are checked.
              */
             ingress_class?: string | null;
             /**
@@ -10533,6 +10542,11 @@ export interface components {
             kubeconfig: string;
             /** @description Name (lowercase letters, digits, `-`; at most 40). */
             name: string;
+            /**
+             * @description The cluster's Service network(s), like `cluster_cidr`. Detected from
+             *     the `ServiceCIDR` objects (Kubernetes 1.33+) or for k3s.
+             */
+            service_cidr?: string | null;
         };
         /** @description Import a `.env` document. */
         ImportRequest: {
@@ -11904,7 +11918,10 @@ export interface components {
             last_error?: string | null;
             /** @description Last failed delivery (RFC 3339; `notification:manage` only). */
             last_failure_at?: string | null;
-            /** @description Last successful delivery (RFC 3339). */
+            /**
+             * @description Last successful delivery (RFC 3339; `notification:manage` only,
+             *     like the rest of the delivery health).
+             */
             last_success_at?: string | null;
             /** @description Name. */
             name: string;

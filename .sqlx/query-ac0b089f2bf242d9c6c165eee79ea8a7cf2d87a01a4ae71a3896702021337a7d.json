@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM master_key_wraps WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ac0b089f2bf242d9c6c165eee79ea8a7cf2d87a01a4ae71a3896702021337a7d"
+}

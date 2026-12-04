@@ -65,7 +65,8 @@ pub async fn set_recovery_key(
 ) -> Result<RecoveryKeySet, Error> {
     let key = RecoveryPublicKey::parse(public.trim())
         .map_err(|e| Error::PreconditionFailed(format!("not a recovery public key: {e}")))?;
-    let keyring = crate::secrets::Keyring::from_config(pool.clone(), &config.secrets)
+    let keyring = crate::secrets::Keyring::load(pool.clone(), &config.secrets)
+        .await
         .map_err(|e| Error::PreconditionFailed(format!("secrets encryption: {e}")))?;
     let key_id = key.key_id();
     let (enc, verify) = new_signing_key(&keyring, &key_id).await?;
@@ -273,7 +274,7 @@ pub async fn restore_fixup(
     super::restore::restore_fixup(pool, backup, OffsetDateTime::now_utc()).await?;
     let adopted = match hosts {
         Some((old, new)) => {
-            let mesh = match crate::secrets::Keyring::from_config(pool.clone(), &config.secrets) {
+            let mesh = match crate::secrets::Keyring::load(pool.clone(), &config.secrets).await {
                 Ok(keyring) if keyring.is_configured() => crate::agents::mesh::from_config(
                     pool,
                     config,

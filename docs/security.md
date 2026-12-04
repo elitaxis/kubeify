@@ -1,17 +1,50 @@
 # Security model
 
-What Kubeify protects, how, and what is not built yet. This describes the
-system **as built through Phase 0 and the Phase 1 backend**: authorization,
-audit, secrets encryption, mail and authentication (sessions, passwords,
-TOTP, passkeys, OAuth/OIDC, API tokens, lockout, account recovery), and the
-first half of Phase 2 (internal CA, join tokens, agent enrollment and the
-mTLS control channel); later phases are listed at the end.
-Decisions D1–D14 refer to [`decisions.md`](decisions.md). Report
-vulnerabilities privately to the maintainers, not in public issues.
+What Kubeify protects, from whom, how, and what risk is left. This
+describes the system as built through Phase 10 (the security review of the
+whole system included). Section titles name the phase that built each
+part. Everything Kubeify knowingly does not prevent is collected in
+[Known residual risks](#known-residual-risks) at the end. Decisions
+D1–D14 and the notes `n1`–`n40` refer to [`decisions.md`](decisions.md).
+Report vulnerabilities privately to the maintainers, not in public issues.
+
+## Threat model
+
+**Assets.** The secrets Kubeify holds (variables, registry and Git
+credentials, provider secrets, certificates' keys, the internal CA, backup
+keys), the workloads and data on managed servers, the servers themselves
+(the agent runs as root), and the integrity of what gets deployed and
+updated (images, releases, routing).
+
+**Who Kubeify defends against.**
+
+- **The internet**: anyone reaching the public ports (the panel and
+  bootstrap port, the join endpoint, WireGuard UDP, routed app domains).
+- **Members of an org** acting beyond their role, and **one org against
+  another** on a shared installation: RBAC is enforced server-side in one
+  policy function; orgs are isolated in data, networks, builds and
+  namespaces.
+- **Tenant workloads and builds**: code users deploy is untrusted toward the
+  host, the mesh, the control plane and other tenants (runtime policies,
+  network isolation, the host firewall, the SSRF guard for user-supplied
+  URLs).
+- **A compromised or copied server**: node certificates are per server,
+  revocable, and renewals are bounded; a server cannot act for another.
+- **The network and release sources**: mTLS everywhere inside, signed
+  release manifests (minisign) verified offline, images pulled by digest.
+
+**Trusted.** Root on the control-plane host, its Docker daemon, the
+Postgres superuser and whoever holds the master key or the recovery key
+fully control Kubeify. Instance admins are trusted with the server pool,
+host maintenance, sign-in providers and the URLs they configure. Root on a
+managed server controls that server's workloads. On servers and clusters
+**dedicated** to one org, that org's admins are trusted with host-level
+access to them ([Deployments](#deployments-phase-3-secrets-workloads-runtime-policies),
+"Instance ceiling").
 
 ## Trust boundaries
 
-| Boundary | Trusted side | Untrusted side | Controls (Phase 0) |
+| Boundary | Trusted side | Untrusted side | Controls |
 |---|---|---|---|
 | Internet → control-plane host | the host and its Docker daemon | anyone reaching the published port | only Traefik publishes a port (TLS); everything else is on Docker networks |
 | Traefik → `kubeify-server` | Traefik | the HTTP request contents | input validation, body/time limits, rate limits, problem+json without internals |
@@ -20,13 +53,16 @@ vulnerabilities privately to the maintainers, not in public issues.
 | CI → releases | the tagged commit and pinned toolchains/actions | caches and artifacts from other workflows | no caches in release jobs, actions pinned by SHA |
 | New server → control plane (enrollment) | the CA root pinned by the join token | the network between them, the join endpoint's other clients | TLS passthrough to the server, root fingerprint pinning, single-use hashed tokens, CSR (key never leaves the host), rate limits, audit |
 | Agent ↔ control plane | node certificates from the internal CA | the network, other agents | mTLS (TLS 1.3) both ways, identity from the URI SAN, revocation at the handshake, outbound-only agents |
+| Org ↔ org | the policy function and per-org keys | other orgs' members, workloads and builds | org-scoped queries and data keys, per-environment Docker networks and per-org build daemons/networks, one namespace per environment with default-deny NetworkPolicies, dedication for host-escape rules |
+| Workload → host, mesh, control plane | the host firewall and the agent | containers and pods users deploy | runtime policies, host firewall (mesh, metadata and stack networks dropped), `agent.toml` switches, PSA, egress NetworkPolicies |
+| User-supplied URLs → internal networks | the SSRF guard | webhook, Git, registry, backup and notification URLs | resolve-and-check against loopback, link-local/metadata, the mesh, the stack networks and the control-plane host's own addresses, no redirects, size limits |
 
 Root on the control-plane host, the Docker daemon and the Postgres superuser
 are fully trusted: anyone with them controls Kubeify.
 
 ## Network exposure (D7, D8, D9)
 
-What the installer creates today:
+What the installer creates:
 
 ```text
 host :8443 (--port, --bind) ──▶ traefik ── kubeify-edge (bridge, egress) ── server (outbound only)
@@ -126,12 +162,14 @@ host :443 (--join-port)  ──▶      │
   their address to the rate limiter.
 - **Server egress**: the server is additionally attached to `kubeify-edge`
   (a normal bridge network) so it can reach sign-in providers, Resend/SMTP,
-  an external database and, later, registries and nodes. It has no alias
+  an external database, GitHub, ACME directories and notification
+  receivers. It has no alias
   and no published port there; Traefik routes to it only through
   `kubeify-internal` (`server` alias). A connection arriving over the edge
   network comes from an untrusted address, so it cannot spoof
-  `X-Forwarded-For`. Admin-supplied provider URLs are checked (below); a
-  general egress policy is Phase 10.
+  `X-Forwarded-For`. User-supplied URLs go through the SSRF guard (stack
+  networks, the mesh and the host's own addresses are refused);
+  admin-supplied provider URLs are checked as described below.
 - **`kubeify-server` refuses to bind** a public or unspecified address unless
   `server.allow_public_bind=true` (used by the installer *inside* the isolated
   container network) and then logs a security warning.
@@ -663,7 +701,7 @@ scope level for each permission. Instance permissions: `instance:settings`,
 ## Secrets encryption (Phase 1)
 
 ```text
-master key (file or env; KMS later)  ──wraps──▶  data keys (data_keys table)
+master key (file, env, or Vault/OpenBao Transit-wrapped)  ──wraps──▶  data keys (data_keys table)
                                                    ├─ instance key: mail provider secret, OAuth client secrets, TOTP secrets, queued mail
                                                    └─ one per org:  (Phase 3+) env vars, registry credentials, ...
 data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖ 24-byte nonce ‖ ciphertext+tag
@@ -677,9 +715,72 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   decryption fail. Data keys are wrapped under associated data naming the
   key ID and owner.
 - **Master key**: 32 random bytes, base64, from `secrets.master_key_file`
-  (preferred) or `secrets.master_key`; never stored in the database. Its ID
-  (`mk-` + 16 hex of a domain-separated SHA-256) is stored with each wrapped
-  data key. A KMS only has to implement the `MasterKeyProvider` trait.
+  (preferred) or `secrets.master_key`, or wrapped by an external KMS
+  (below); never stored in the database in plaintext. Its ID (`mk-` + 16
+  hex of a domain-separated SHA-256) is stored with each wrapped data key.
+- **External KMS** (`secrets.master_key_provider = vault_transit`,
+  `crates/server/src/kms/`, decision [n44](decisions.md#n44)): the master
+  key is wrapped by a HashiCorp Vault / OpenBao **Transit** key instead of
+  living in a file. Key hierarchy:
+
+  ```text
+  Transit key in Vault/OpenBao (never leaves Vault; versions rotate there)
+    └─wraps─▶ master key        master_key_wraps row: vault:vN:… + master key ID,
+                │                unwrapped in memory by each instance at start-up
+                └─wraps─▶ data keys (data_keys table, unchanged)
+                            └─encrypt─▶ secrets
+  self-backup: master key sealed to the offline recovery key (unchanged)
+  ```
+
+  - **Start-up**: every control-plane instance reads the wrapping from the
+    database, calls `transit/decrypt/<key>` once and keeps the 32-byte key
+    in memory (`SecretBytes`, zeroed on drop). It checks that the result
+    has the recorded master key ID and that every data key unwraps with it.
+    **Fails closed**: Vault unreachable (after the configured retries),
+    `401`/`403`, a sealed Vault, another Transit key name, a different key
+    returned, or a database that holds data keys but no wrapping (not
+    migrated) all stop the server with an error naming the cause. There is
+    no fallback to a file, an environment variable or a new key.
+  - **First start** on an empty database: the first instance (under an
+    advisory lock) generates the key from the OS CSPRNG, wraps it, checks
+    that Vault decrypts it back, and stores the wrapping with an audit
+    entry (`instance.master_key_create`); concurrent instances wait and
+    unwrap the same key.
+  - **Why wrap the master key, not each data key**: Vault is contacted once
+    per start instead of per data key; data keys, ciphertexts, master key
+    IDs and self-backups stay exactly as with a file key, so moving between
+    `file` and `vault_transit` never re-encrypts a secret; and a Vault
+    outage does not affect running instances. The cost: the master key is
+    in each instance's memory (as with a file key). A provider that must
+    keep every unwrap inside the KMS would implement `MasterKeyProvider`
+    directly.
+  - **Credentials**: a token (inline, or a file re-read on every use) or
+    AppRole (role ID + secret-ID file, logged in for every operation). The
+    installer stores them in `/etc/kubeify/secrets/server/vault-*` (0400,
+    the server's uid). Tokens travel in a sensitive header and never appear
+    in errors, logs, `check-config` output or audit metadata; errors carry
+    the operation, the HTTP status and Vault's own error strings. TLS uses
+    the system roots plus an optional CA bundle (`ca_file`); redirects are
+    not followed. Optional `X-Vault-Namespace`.
+  - **Least privilege**: the policy needs only `update` on
+    `<mount>/encrypt/<key>`, `<mount>/decrypt/<key>` and
+    `<mount>/rewrap/<key>`. The Transit key need not (and should not) be
+    exportable.
+  - **Operations** (`kubeify-server admin master-key …`, each in one
+    transaction with its audit entry, actor `system`): `migrate --to kms`
+    (`instance.master_key_migrate`: checks every data key, wraps, checks
+    the round trip, stores), `migrate --to file` (returns the key for a
+    key file; the wrapping stays until `forget-kms`,
+    `instance.master_key_forget_kms`, which refuses while the provider is
+    `vault_transit` or when the configured key is a different one),
+    `rewrap` (`instance.master_key_rewrap`: Transit `rewrap` to the key's
+    latest version, checked, compare-and-swap on the stored ciphertext),
+    `status`.
+  - **Disaster recovery** is unchanged: self-backups seal the master key to
+    the offline recovery key, so a restore needs the recovery key, not
+    Vault, and comes back with a key file (switch to Vault again after
+    the restore). Vault access alone does not decrypt a self-backup; the
+    recovery key alone does, as before.
 - **Start-up check**: every data key must unwrap with the current or a
   listed previous master key, otherwise the server refuses to start (a
   wrong key never silently creates new keys).
@@ -1146,6 +1247,9 @@ factor). Messages are
 queued in the same transaction as the change. Since Phase 9 the same
 changes also emit `security.*` notification events, which org rules can
 route to channels (the account's own email stays as above, always on).
+Such events about a person reach only orgs where that person holds
+`member:manage` or `audit:read`, never every org they belong to (Phase 10,
+[n37](decisions.md#n37)).
 
 ### Account recovery: `kubeify admin reset`
 
@@ -1204,9 +1308,10 @@ mapping), `instance.auth_settings_update`,
   check-config` is safe to share); error responses and logs carry the request
   path without the query string; request headers and bodies are not logged.
 - 5xx responses never include internal error details.
-- Stored secrets are envelope-encrypted (above). Later phases use the same
-  keyring for env vars, registry credentials and certificates and never
-  store plaintext secrets (spec §10).
+- Stored secrets are envelope-encrypted (above): variables, secret files,
+  registry and Git credentials, provider and mail secrets, certificate
+  keys, terminal recordings and backup keys use the same keyring; nothing
+  is stored in plaintext (spec §10).
 
 ## Container hardening
 
@@ -1221,7 +1326,7 @@ Server, web and Traefik containers run with:
 The bundled Postgres container uses the official image's defaults (its
 entrypoint starts as root to prepare the data directory, then runs as
 `postgres`), with `no-new-privileges`, on the internal network only.
-Tightening it (capabilities, read-only root) is planned.
+It is not tightened further (capabilities, read-only root).
 
 No container mounts the Docker socket; all restart `unless-stopped` with
 bounded JSON logs.
@@ -2108,8 +2213,13 @@ pod's rules a few seconds after the pod starts, so a pod's first seconds
 are not yet filtered (the host firewall's mesh and metadata rules apply
 throughout). Longhorn is installed with its chart's own NetworkPolicies
 (`networkPolicies.enabled`, k3s flavour); existing clusters get them with
-"Reinstall components". Imported clusters whose pod and Service networks
-Kubeify does not know get the metadata and mesh exceptions only.
+"Reinstall components". An imported cluster's pod and Service networks
+are recorded at import: detected (the nodes' `podCIDR`s, the
+`ServiceCIDR` objects, the k3s defaults for a detected k3s) or required as
+`cluster_cidr`/`service_cidr`. Clusters imported before that (no networks
+recorded) get the metadata and mesh exceptions only. A brand-new
+namespace is unfiltered until its policy objects exist (they are applied
+with its first deploy), on top of the per-pod start-up gap above.
 
 **Quotas.** Kubeify enforces its quotas before every deploy (unchanged).
 The namespace also gets a ResourceQuota (`limits.cpu` and `limits.memory`
@@ -2686,7 +2796,8 @@ other hosts still on the old release.
 `project:update` on the project, and may only name channels of the same
 org. Members with `org:read` see channel names and kinds, not where they
 send, their errors or their delivery health (failure count, last
-failure, why Kubeify turned one off: `notification:manage` only). Every
+failure, last success, why Kubeify turned one off: `notification:manage`
+only). Every
 change, test send and automatic shut-off is
 audited (`notification_channel.*`, `notification_rules.update`,
 `notification_settings.update`).
@@ -2767,69 +2878,171 @@ Telegram MarkdownV2, email HTML-escaped (subject without line breaks).
 Links are only `server.public_base_url` + a dashboard path.
 
 **Abuse.** Per-channel rate limits (reserved under a lock, so they hold
-across workers and instances), per-person and instance-wide limits on
+across workers and instances; a delivery on its final attempt is sent
+even at the limit rather than lost, so a sustained backlog can exceed a
+channel's limit by its retries running out), per-person and instance-wide limits on
 personal emails (a burst is held back and summed up in the next email),
 coalescing of repeated alerts, and automatic shut-off after 5
 consecutive failures keep a broken or hostile receiver from turning
 into a retry storm, and a flood of events from turning into a flood of
 mail.
 
-## Not yet built
+## Panel headers (Phase 10)
 
-| Area | Status | Planned |
-|---|---|---|
-| Authentication, sessions, API tokens | built (above); reviewed in Phase 10. `GET /jobs/{id}` is authenticated and authorized through the job's owner (deployment, backup, restore, cron run, self-backup, update run, cluster operation); cancel, the job stream and demo jobs stay **dev-only** (`server.dev_endpoints`) and need an instance admin | — |
-| Authorization, audit | built (above), with deploy controls (approvals, freeze windows, allowed sources, runtime policies, quotas) | Phase 10: RBAC bypass review |
-| Run-as-root detection | `block_root_user` requires an explicit non-root `user`; the image's own `USER` is not inspected | inspect the image config at pull time on the agent |
-| Volume sizes | storage quotas count declared `storage_mb` (or 1 GiB per volume); Docker does not cap volume size. Kubernetes mode: claims are sized from it and the namespace ResourceQuota caps `requests.storage` (Phase 6) | — |
-| Approval of tag-based images | an approved image tag is resolved to a digest when the deployment starts (not when requested) unless `require_pinned_digest` is on | resolve at request time if needed |
-| Sign-in provider SSRF | `https` only (loopback `http`), no redirects, 1 MiB responses, discovered endpoints checked the same way; URLs set by instance admins | Phase 10: egress policy for admin-supplied URLs |
-| Host firewall | built (above): nftables (tested on Debian 13), ufw/firewalld (unit-tested only; real-host tests pending); published app ports (Phase 3) follow the edge router's routes; a refresh that fails before containers join a new network fails the command (closed) | HTTP/HTTPS entrypoints with domains (Phase 5) |
-| Rate limits | per control-plane instance and in memory (enrollment, renewal, ping, control lookup): N instances allow N times the rate, a restart resets them. The bound on certificate renewals that matters is in the database (an unconfirmed chain renews at most 3 times within 24 h, across instances) | a shared limiter only if multi-instance deployments need one |
-| Node identity | built (above): internal CA, join tokens, mTLS agent gRPC, rotation, revocation, mesh-only control endpoint; the CA is in Kubeify self-backups (Phase 7) | — |
-| Mesh relay | single-instance pairing (relayed pairs must share a control-plane instance; see `decisions.md`); no per-node bandwidth limit | cross-instance forwarding with HA control planes |
-| Bootstrap certificate | self-signed by the installer | internal-CA-issued (D8) |
-| Secrets at rest | keyring built (Phase 3): secret variables, secret files, registry credentials, deployment secret bundles, terminal recordings, mail secrets | KMS master keys later |
-| Build isolation | one BuildKit daemon (layer cache, cache mounts) per org per build server; contexts confined to the checkout; per-resource build caches; RUN steps reach the internet but the mesh only on the registry port | per-org build servers through `build.server_id`/labels for full isolation; network-less builds and rootless BuildKit later |
-| Registry access for people | none (tokens are minted for builds, Docker-mode pulls and provisioned clusters' nodes only) | a token endpoint (`docker login` with an API token) later |
-| Self-update | built (above): signed manifests verified on the server, agent and CLI; rolling control-plane update with expand/contract migrations and automatic rollback; agents in batches with self-rollback | a signed key-transition record for key rotation; cosign verification of images (needs online Sigstore) |
-| Terminal relay across instances | Postgres `NOTIFY` (best effort, 256 KiB/s); tested by unit tests only | a direct instance-to-instance channel if HA control planes need more |
-| Log scrubbing | exact matches of secret values (≥ 4 bytes; multi-line values line by line) on the agent, again on the control plane before deployment logs and stored command output; shorter secrets are accepted with a warning and are not masked (`decisions.md`) | encoded variants (base64/URL) if needed |
-| Workload backups | built (above) for Docker-mode resources: databases (dumps) and volumes (crash-consistent archives) to S3/SFTP/local/mesh with client-side encryption, retention, restores and restore tests | Kubernetes-mode resources (PVCs, StatefulSets) — refused with a clear error for now (`decisions.md`) |
-| GitHub webhooks on 443 | with a panel domain (Phase 5) the panel and webhook path are served with a public (ACME) certificate; without one, the bootstrap (self-signed) certificate as before; deliveries rate limited per IP and per app (in memory, per instance); replays deduplicated by body hash for 90 days | — |
-| Public certificates | built (above): ACME HTTP-01/DNS-01, uploads, renewal, distribution; DNS providers Cloudflare, Route 53, RFC 2136; in Kubernetes mode certificates Kubeify holds become TLS Secrets of IngressRoutes (Phase 6), and names routed only in a provisioned cluster are issued automatically (HTTP-01 through the cluster's Traefik and the nodes' relay); imported clusters use uploads or DNS-01 | more DNS providers on demand; ARI (RFC 9773) renewal windows; revocation from the dashboard |
-| GitHub API egress | resolver drops loopback, metadata and Kubeify's private networks; no redirects; 8 MiB answers | Phase 10: egress policy for admin-supplied URLs |
-| Notifications | built (above): channels, rules, personal settings, signed webhooks, SSRF guard, retries, coalescing, rate limits; the dispatcher plans each event in one transaction (at-least-once delivery) | Phase 10: egress policy for user-supplied URLs; per-recipient digests |
-| Host maintenance | built (above): detection, named-package updates with saved-version rollback, Docker-mode drain, k3s through the cluster upgrade, confirmed reboots, maintenance windows, prune; apt tested on Debian 13 (vps3), dnf with simulated output only | dnf on a real RHEL-family host; signed agent updates belong to self-update |
+Every dashboard page carries a per-request `Content-Security-Policy`
+(`script-src 'self' 'nonce-…' 'strict-dynamic'`, no `unsafe-eval`; the
+theme boot script carries the nonce; styles keep `'unsafe-inline'` for
+style attributes; `connect-src` same origin and its WebSocket;
+`frame-ancestors 'none'`; `form-action 'self' https:` for the GitHub App
+manifest post), set by the web app (`web/src/proxy.ts`). On the panel
+domain (its own certificate) Traefik adds
+`Strict-Transport-Security: max-age=31536000` (no `includeSubDomains`:
+tenant apps may live below it); never on the bootstrap port with its
+self-signed certificate.
 
-A full security review (auth flows, RBAC bypass, secret leakage, SSRF,
-container escape vectors) is Phase 10.
+## Known residual risks
 
-## Phase 10 review: residuals and panel headers
+Every risk Kubeify knowingly leaves open, in one place. Each is either an
+accepted trade-off recorded in [`decisions.md`](decisions.md) or a limit
+described in the section linked. Items marked *operator* have a mitigation
+you apply on your installation.
 
-- **Panel headers.** Every dashboard page carries a per-request
-  `Content-Security-Policy` (`script-src 'self' 'nonce-…' 'strict-dynamic'`,
-  no `unsafe-eval`; the theme boot script carries the nonce; styles keep
-  `'unsafe-inline'` for style attributes; `connect-src` same origin and
-  its WebSocket; `frame-ancestors 'none'`; `form-action 'self' https:` for
-  the GitHub App manifest post), set by the web app (`web/src/proxy.ts`).
-  On the panel domain (its own certificate) Traefik adds
-  `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains`:
-  tenant apps may live below it); never on the bootstrap port with its
-  self-signed certificate.
-- **Subject security events** (new sign-ins, tokens, factors, brute force)
-  go to the person's own email and to the channels of orgs where they hold
-  `member:manage` or `audit:read`, never to every org they belong to.
-- **Docker's default insecure registries.** In Docker mode image pulls are
-  resolved by the Docker Engine, whose default insecure-registry list
-  includes `127.0.0.0/8`: a registry name that resolves to loopback gets a
-  plain-HTTP `GET` to the host's loopback services (blind; part of the
-  documented DNS-rebinding residual of pulls). Setting
-  `"insecure-registries": []` in `daemon.json` closes it.
-- **Tailscale.** In Tailscale mode the whole `tailscale0` interface is
-  trusted by the host firewall: every device in the tailnet reaches every
-  node's mesh services. Use tailnet ACLs to limit which devices may reach
-  Kubeify's nodes (`docs/install.md`).
-- **Admin-only URLs.** OIDC/OAuth providers, DNS-provider APIs, the ACME
-  directory and imported clusters' API servers are set by instance admins
-  only; their HTTP clients are not behind the user-URL SSRF guard.
+### Network exposure and the mesh
+
+- **Public control endpoint until the mesh is up.** From the first install
+  until the control-plane host's agent is on the mesh, the mTLS agent
+  control endpoint is passed through on the public join port and the
+  bootstrap port (node certificate required, 20 connections per client
+  address). A mesh that is down on a re-run brings the public route back.
+  `kubeify status` and the mesh/firewall views report
+  `control_endpoint_public`. (D7, [n4](decisions.md#n4); [Network exposure](#network-exposure-d7-d8-d9).)
+- **Public WireGuard port and join endpoint.** UDP 51820 is public
+  (firewall-restricted to known peers where possible); the join endpoint on
+  443 accepts only join tokens and node certificates. (D7)
+- **Self-signed bootstrap certificate.** The bootstrap port (8443) uses the
+  installer's self-signed certificate; first visits must compare the
+  fingerprint the CLI prints. *Operator*: set a panel domain and close the
+  bootstrap port for the dashboard. (D8, [n2](decisions.md#n2), [n16](decisions.md#n16))
+- **Relay pairs share an instance.** Two NAT'd nodes relay only through
+  the same control-plane instance; there is no per-node bandwidth limit on
+  the relay. ([n3](decisions.md#n3))
+- **Tailscale trusts the whole tailnet interface.** The host firewall
+  trusts `tailscale0`: any tailnet device the ACLs let through reaches
+  every node's mesh services (still behind mTLS or tokens). *Operator*:
+  restrict `tag:kubeify` to `tag:kubeify` in tailnet ACLs
+  ([`install.md`](install.md#private-mesh-and-firewall)). Tailscale mode
+  was tested with a fake `tailscale` binary only.
+- **Managed registry token realm over plain HTTP on the mesh.** Encrypted
+  and peer-authenticated by WireGuard/Tailscale; pods and workload
+  containers never reach that port. Anyone with root on a provisioned
+  cluster node can pull that cluster's images. ([n29](decisions.md#n29), [n34](decisions.md#n34))
+- **In-memory rate limits per instance.** Enrollment, renewal, ping,
+  control lookup and GitHub webhook limits are per control-plane instance
+  and reset on restart (N instances allow N times the rate). The limit
+  that matters for renewals, at most 3 unconfirmed renewals within 24 h, is
+  in the database. ([n8](decisions.md#n8))
+- **Terminal relay across instances** uses Postgres `NOTIFY` (best
+  effort, 256 KiB/s).
+
+### Tenancy and workloads
+
+- **Shared servers.** On a server or cluster shared between orgs the
+  host-escape rules (privileged, host network, host paths, runtime
+  sockets) always apply, and dedication is explicit. The agent's own
+  switches `allow_host_shell` and `allow_privileged_workloads` default to
+  `true`. *Operator*: set both to `false` in
+  `/etc/kubeify-agent/agent.toml` on servers that run several orgs' work
+  ([`install.md`](install.md#servers-shared-between-organizations)).
+  Dedicating the control-plane host lets its org's admins take over the
+  instance (the dashboard warns). ([n37](decisions.md#n37), [n38](decisions.md#n38))
+- **Shared build servers.** Each org has its own BuildKit daemon, state
+  and build network, but orgs still share the build server's kernel,
+  CPU/memory/disk and privileged daemons, and RUN steps reach the internet.
+  *Operator*: give untrusted tenants their own build servers
+  (`build.server_id`, labels). Rootless and network-less builds are not
+  built. ([n5](decisions.md#n5))
+- **Run as root.** `block_root_user` requires an explicit non-root `user`;
+  the image's own `USER` is not inspected. Kubernetes namespaces enforce
+  Pod Security `baseline` at most and only warn on `restricted` (Kubeify's
+  own check enforces non-root per workload). ([n10](decisions.md#n10), [n23](decisions.md#n23))
+- **Kubernetes isolation.** Egress NetworkPolicies still allow the
+  internet, the nodes' public and LAN addresses and other LAN machines; a
+  new pod's first seconds are unfiltered until kube-router programs it.
+  Traefik reads all Secrets of every namespace (it serves every
+  namespace's TLS and basic-auth Secrets, but a Traefik compromise also
+  reaches tenants' environment and registry pull Secrets); its class
+  filter covers IngressRoutes only. Kubeify's scoped role may request a
+  token for any service account (`serviceaccounts/token`, needed for the
+  backup accounts it creates per namespace; RBAC cannot grant it per
+  namespace without Kubeify holding it first): with its cluster-wide
+  Secret read and `pods/exec` that adds no power, but a privileged service
+  account another tool installed is reachable through it. Clusters
+  provisioned before the scoped role keep `cluster-admin` until provisioned
+  again. Two concurrent deploys can race for one published port (the
+  second LoadBalancer stays pending). ([n34](decisions.md#n34), [n38](decisions.md#n38))
+- **HTTP-01 relay on k3s nodes.** The agent listens on
+  `<mesh address>:8448` for challenge `GET`s only (connection limits per
+  source and network). ([n29](decisions.md#n29), [n38](decisions.md#n38))
+- **Docker volume sizes are not capped.** Storage quotas count declared
+  sizes (`storage_mb`, else 1 GiB per volume).
+- **Domain ownership is not verified.** Names are checked across orgs and
+  against the instance's names; a TXT-token proof is not built. ([n22](decisions.md#n22))
+
+### User-supplied URLs (SSRF)
+
+- **DNS rebinding.** Git and registry host checks resolve names right
+  before use; git, BuildKit and the Docker Engine resolve again
+  themselves, so a name that changes between the two lookups is not
+  caught. Image pulls by the Engine are not resolved by the agent (only
+  never-allowed IP literals are refused when saved). Docker's default
+  insecure-registry list includes `127.0.0.0/8`, so a registry name that
+  resolves to loopback gets a blind plain-HTTP `GET` to the host's
+  loopback services. *Operator*: `"insecure-registries": []` in
+  `/etc/docker/daemon.json`. ([n8](decisions.md#n8))
+- **Admin-only URLs** (OIDC/OAuth providers, DNS-provider APIs, the ACME
+  directory, imported clusters' API servers) are not behind the user-URL
+  SSRF guard; only instance admins set them. DNS-01 propagation checks
+  query the name servers a zone's owner chose (bounded, blind). ([n40](decisions.md#n40))
+
+### Secrets and logs
+
+- **Short secrets are not masked.** Values under 4 bytes are accepted
+  with a warning and are not scrubbed from logs. Scrubbing matches exact
+  values (multi-line line by line); encoded variants (base64, URL) are not
+  masked. ([n11](decisions.md#n11))
+- **The master key is in memory, and the KMS is Vault/OpenBao Transit
+  only.** With the `vault_transit` provider Vault wraps the master key; each
+  running instance holds the unwrapped key in memory, so root on a
+  control-plane host (or a memory dump) still reveals it, as with a key
+  file. Whoever holds Vault access to the Transit key **and** a database
+  dump can decrypt every secret. The self-backup copy is sealed to the
+  recovery key, which therefore decrypts everything without Vault. AWS KMS
+  and GCP KMS are not built. ([n44](decisions.md#n44))
+- **Whoever controls a resource reads its attached variable groups**
+  (through its own variables or the running container). ([n7](decisions.md#n7))
+
+### Releases, updates and recovery
+
+- **Images are not cosign-checked by the updater.** They are bound to the
+  signed manifest by digest and pulled by digest; cosign stays the manual
+  check ([`release.md`](release.md)). `install.sh` checks cosign only when
+  `cosign` is installed. (D6, [n32](decisions.md#n32))
+- **No minisign key-transition record.** After a release-key rotation
+  older installs reinstall with `install.sh`. ([n32](decisions.md#n32))
+- **The recovery key is the only way back after losing the control-plane
+  host.** Kubeify never stores its private half; lose it and the
+  self-backups cannot be opened. *Operator*: keep it offline, in two
+  places ([`install.md`](install.md#1-create-the-recovery-key-once)). ([n25](decisions.md#n25))
+- **`kubeify uninstall --purge` recognises Kubeify's objects by labels**
+  (`kubeify.managed=true` plus a resource/environment UUID or a system
+  role), not cryptographically. ([n8](decisions.md#n8))
+- **Approved tag-based images** are resolved to a digest when the
+  deployment starts, not when it was approved. *Operator*: turn on
+  `require_pinned_digest` in protected environments. ([n10](decisions.md#n10))
+
+### Verified only partly
+
+- Host firewall: nftables on Debian 13; ufw and firewalld by unit tests
+  only. Host maintenance: apt on Debian 13; dnf with simulated output only.
+  Multi-node k3s, HA Postgres failover, real Let's Encrypt and real GitHub
+  Apps are on the [owner checklist](owner-checklist.md).

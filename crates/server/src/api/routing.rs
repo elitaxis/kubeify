@@ -635,7 +635,7 @@ pub async fn update_routing_settings(
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     // The same instance-name checks (and hostname locks) as domain writes:
     // no org may already own or serve a name the instance takes.
-    for p in [
+    let panels: Vec<&String> = [
         next.panel_domain
             .as_ref()
             .filter(|_| next.panel_domain != before.panel_domain),
@@ -645,15 +645,30 @@ pub async fn update_routing_settings(
     ]
     .into_iter()
     .flatten()
-    {
+    .collect();
+    let base = next
+        .preview_base_domain
+        .as_ref()
+        .filter(|_| next.preview_base_domain != before.preview_base_domain);
+    // Every hostname lock of this write, taken up front in one sorted order
+    // (the checks below take them again; advisory locks are re-entrant):
+    // two separately sorted sets could deadlock with an org's base write
+    // (DS 5 #5).
+    let mut locks: Vec<String> = panels
+        .iter()
+        .flat_map(|p| std::iter::once((*p).clone()).chain(domains::covering_wildcard(p)))
+        .chain(base.into_iter().flat_map(|b| [b.clone(), format!("*.{b}")]))
+        .collect();
+    locks.sort_unstable();
+    locks.dedup();
+    for n in &locks {
+        db::lock_hostname(m.conn(), n).await?;
+    }
+    for p in panels {
         domains::check_instance_name(m.conn(), p).await?;
     }
     let mut warnings = Vec::new();
-    if let Some(b) = next
-        .preview_base_domain
-        .as_ref()
-        .filter(|_| next.preview_base_domain != before.preview_base_domain)
-    {
+    if let Some(b) = base {
         warnings = domains::check_instance_base(m.conn(), b).await?;
     }
     db::put_settings(m.conn(), &next, caller.user_id()).await?;

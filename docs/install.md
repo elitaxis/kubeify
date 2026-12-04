@@ -183,7 +183,7 @@ systemctl enable --now docker
 |---|---|---|
 | `-y`, `--yes` | ask | Confirm automatically, including installing prerequisites. Never deletes data. A firewall change is confirmed on its own only with proof that your SSH port stays open (see [Host firewall](#private-mesh-and-firewall)). |
 | `--dry-run` | | Print the preflight and the full plan and exit. Changes nothing and does not need root. |
-| `--mode docker\|k8s` | `docker` | Runtime mode. `k8s` also checks for k3s or `--kubeconfig` (Kubernetes features arrive in a later phase). |
+| `--mode docker\|k8s` | `docker` | Runtime mode. `k8s` also checks for k3s or `--kubeconfig`; clusters are provisioned or imported from the dashboard after setup (see [Kubernetes mode](#kubernetes-mode)). |
 | `--mesh wireguard\|tailscale` | `wireguard` | Private network between servers (see [Private mesh and firewall](#private-mesh-and-firewall)). Fixed after the first install: a different value is refused. |
 | `--mesh-cidr CIDR` | `10.213.128.0/17` | WireGuard overlay network (private IPv4, /16–/26, must not overlap `--internal-subnet` or Docker's default pools). Fixed once a server has a mesh address. |
 | `--headscale-url URL` | Tailscale's | `--mesh=tailscale`: your Headscale (or other control server). |
@@ -201,6 +201,16 @@ systemctl enable --now docker
 | `--san NAME` | | Extra certificate name or IP. Repeatable. |
 | `--download-url URL` | GitHub Releases | Mirror of the release files (see below). |
 | `--internal-subnet CIDR` | `10.213.37.0/24` | Private IPv4 subnet (/16–/28) of the `kubeify-internal` network. The server trusts `X-Forwarded-For` only from this subnet (i.e. from Traefik). Change it only if it clashes with a network on the host; an existing network keeps its subnet. The `kubeify-edge` network gets a fixed subnet too (`10.213.38.0/24`, or the next of `10.213.39.0/24`, `10.213.36.0/24`, `10.214.38.0/24` that does not overlap; an existing edge network keeps its subnet): the server's SSRF guard refuses both. |
+| `--jobs-class CLASS=SLOTS[/CAP]` | built-in sizes | Background job class size for the control plane, e.g. `workload=8/3` (`/0` removes the per-key cap). Repeatable; given at all, the list replaces the remembered one, and `--jobs-class default` clears it. See [Tuning background jobs](#tuning-background-jobs). |
+| `--jobs-class-kind KIND=CLASS` | | Move a job kind to another class, e.g. `cron.run=maintenance`. Repeatable, remembered like `--jobs-class`. |
+| `--master-key-provider file\|vault-transit` | `file` | Where the secrets master key lives: a key file on this host, or wrapped by a HashiCorp Vault / OpenBao Transit key (no key file). Switching an existing installation moves the key while the server runs. See [Master key in Vault or OpenBao](#master-key-in-vault-or-openbao). |
+| `--vault-addr URL` | | `vault-transit`: Vault/OpenBao address, e.g. `https://vault.internal:8200`. |
+| `--vault-transit-key NAME` | | `vault-transit`: the Transit key that wraps the master key. |
+| `--vault-transit-mount PATH` | `transit` | `vault-transit`: mount path of the Transit engine. |
+| `--vault-namespace NS` | | `vault-transit`: Vault Enterprise / OpenBao namespace (an empty value clears it). |
+| `--vault-token-file FILE` | | `vault-transit`: a Vault token for the server (copied to the server's secrets directory, mode 0400). |
+| `--vault-approle-role-id-file FILE`, `--vault-approle-secret-id-file FILE` | | `vault-transit`: AppRole credentials instead of a token (both required). |
+| `--vault-ca-file FILE` | | `vault-transit`: PEM bundle of a private CA that signed Vault's certificate. |
 | `-v`, `--verbose` | | Show debug output on the terminal. |
 
 The bundled database cannot be switched to an external one (or back) by
@@ -247,7 +257,8 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
   - `/etc/kubeify/secrets/`: the generated database password (or the
     external database URL), readable only by the consuming container's user
   - `/etc/kubeify/secrets/master-key`: the secrets-encryption master key
-    (below)
+    (below; absent with `--master-key-provider vault-transit`, whose Vault
+    credentials live in `/etc/kubeify/secrets/server/vault-*`)
   - `/etc/kubeify/secrets/server/setup-token-hash`: SHA-256 of the one-time
     setup token
   - `/etc/kubeify/traefik/`: Traefik configuration and the bootstrap certificate
@@ -266,13 +277,118 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
   it**: if the file is missing while the database exists, `kubeify install`
   refuses and tells you to restore it. Kubeify self-backups (below) carry
   it sealed to your offline recovery key, so a self-backup plus the
-  recovery key is enough to rebuild everything.
+  recovery key is enough to rebuild everything. With
+  `--master-key-provider vault-transit` there is no key file: see
+  [Master key in Vault or OpenBao](#master-key-in-vault-or-openbao).
 - **Setup token**: `kubeify_setup_` plus 52 base32 characters (256 bits),
   printed once at the end of the first install. Only its SHA-256 (hex) is
   stored, mounted read-only at `/run/secrets/kubeify/setup-token-hash`
   (`KUBEIFY_SETUP_TOKEN_HASH_FILE`). The dashboard's setup screen asks for it
   before creating the owner account; once an owner exists the setup route is
   disabled. Lost it before that? `kubeify install --new-setup-token`.
+
+### Master key in Vault or OpenBao
+
+Instead of a key file on the host, the master key can be kept wrapped by a
+[Transit](https://openbao.org/docs/secrets/transit/) key of HashiCorp Vault
+or OpenBao (decision [n44](decisions.md#n44)). Kubeify still has one 32-byte
+master key, but its plaintext never touches a disk: the database stores it
+encrypted by Vault (`vault:v1:…`), and every control-plane instance asks
+Vault to decrypt it once at start-up and keeps it in memory. Vault is not
+contacted again until the next start, so a Vault outage does not affect a
+running server; a server that cannot reach Vault (or is denied) **refuses
+to start** with an error naming the cause. It never falls back to
+anything else.
+
+**1. Prepare Vault**: one Transit key, a policy limited to it, and a token
+or an AppRole for Kubeify.
+
+```sh
+vault secrets enable transit                    # once, if not enabled
+vault write -f transit/keys/kubeify             # aes256-gcm96, not exportable
+vault policy write kubeify-master-key - <<'POLICY'
+path "transit/encrypt/kubeify" { capabilities = ["update"] }
+path "transit/decrypt/kubeify" { capabilities = ["update"] }
+path "transit/rewrap/kubeify"  { capabilities = ["update"] }
+POLICY
+# Either a token ...
+vault token create -policy=kubeify-master-key -no-default-policy -period=768h \
+  -field=token > /root/kubeify-vault-token
+# ... or AppRole (Kubeify logs in at every start; keep token_ttl short):
+vault auth enable approle
+vault write auth/approle/role/kubeify token_policies=kubeify-master-key token_ttl=5m
+vault read -field=role_id auth/approle/role/kubeify/role-id > /root/kubeify-role-id
+vault write -f -field=secret_id auth/approle/role/kubeify/secret-id > /root/kubeify-secret-id
+```
+
+(`bao` instead of `vault` for OpenBao.) Kubeify needs nothing else: no
+`read` on the key, no `transit/keys/*` access, no export. Use a periodic
+token or renew it (a Vault agent may rewrite the token file; Kubeify
+re-reads it each time it uses it). An expired token only matters at the
+next start.
+
+**2. Install or switch:**
+
+```sh
+sudo kubeify install --master-key-provider vault-transit \
+  --vault-addr https://vault.internal:8200 --vault-transit-key kubeify \
+  --vault-token-file /root/kubeify-vault-token      # or the two --vault-approle-* flags
+# optional: --vault-ca-file /root/vault-ca.pem --vault-namespace team-a --vault-transit-mount transit
+```
+
+- **First install**: no key file is created; the first server start
+  generates the master key, wraps it with Vault and stores the wrapping.
+- **Existing installation (key file to Vault)**: the installer copies the
+  credentials into `/etc/kubeify/secrets/server/` (mode 0400, uid 65532)
+  and runs `kubeify-server admin master-key migrate --to kms` inside the
+  running server. That command checks that every data key opens with the
+  key, wraps the key, checks that Vault decrypts it back, and stores the
+  wrapping and an audit entry in one transaction. The installer then rolls
+  the server out with the Vault settings and **deletes
+  `/etc/kubeify/secrets/master-key`** once the dashboard answers and the
+  server confirms it unwrapped the same key. No secret is re-encrypted. If
+  anything fails before that, the key file stays and the server keeps
+  working with it.
+- The settings are remembered; later repairs and upgrades need no flags.
+  Pass new credential flags to replace the stored credentials.
+- **Back to a key file**: `sudo kubeify install --master-key-provider file`
+  asks the server for the key (`migrate --to file`), writes
+  `/etc/kubeify/secrets/master-key`, rolls the server out with it, then
+  deletes the stored wrapping (`forget-kms`) and the Vault credentials.
+
+**Rotating the Transit key** (on the Vault side) does not change Kubeify's
+master key. Re-wrap the stored copy with the new version, then retire the
+old one:
+
+```sh
+vault write -f transit/keys/kubeify/rotate
+sudo docker exec kubeify-server kubeify-server admin master-key rewrap   # audited
+sudo docker exec kubeify-server kubeify-server admin master-key status   # kms_key_version
+vault write transit/keys/kubeify/config min_decryption_version=2
+```
+
+Rotating Kubeify's own master key still works with a key file: switch to
+`file`, rotate as in [`security.md`](security.md#secrets-encryption-phase-1),
+and switch back.
+
+**Several control-plane instances** share the wrapping through the
+database: give each instance the same Vault settings (`kubeify install`
+with the same flags on each host). No key file is copied between hosts.
+
+**Disaster recovery does not need Vault.** Kubeify self-backups still seal
+the master key to your offline recovery key, so `kubeify restore` rebuilds
+the installation with a key file even if the Vault server or its key is
+gone. Run `kubeify install --master-key-provider vault-transit ...` after
+the restore to move the key back into Vault. The flip side: whoever holds a
+self-backup and the recovery key can read every secret without Vault, so
+protect the recovery key accordingly.
+
+Without the installer, set the server settings yourself
+(`kubeify-server config-reference` lists them):
+`secrets.master_key_provider = "vault_transit"` and
+`secrets.vault_transit.*` (`address`, `key`, `mount`, `namespace`,
+`token_file` or `role_id`/`role_id_file` with `secret_id_file`, `ca_file`,
+`timeout`, `retries`; environment `KUBEIFY_SECRETS_VAULT_TRANSIT_*`).
 
 ### Ports
 
@@ -283,10 +399,13 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
 | `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), the HTTP-01 challenge route for other servers' edges and clusters, and the managed registry's token endpoint for k3s nodes (`/registry/token`), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
+| `8449/tcp` on the mesh address only | `kubeify-agent` mesh backup store (servers used as a mesh backup destination) | Other agents write backups here over the mesh (TLS 1.3, mutual node certificates, a token per destination). Port `backup_settings.mesh_store_port`; it may never equal the managed registry's port. Nothing to open in cloud firewalls. |
 
-Later phases route apps and the panel domain on 80/443; since Phase 4 the one
-HTTP path routed on 443 is the GitHub webhook receiver (see "Connecting
-GitHub"). Agents listen on no TCP port, except on k3s nodes: `8448/tcp` on
+Every server's `kubeify-edge` serves app domains on 80 and 443 (on a
+control-plane host 80 only; 443 stays with the installer's Traefik, which
+passes app names through, see [Domains and the panel domain](#domains-and-the-panel-domain)),
+plus the raw ports users publish. Agents listen on no TCP port, except on
+k3s nodes: `8448/tcp` on
 the node's mesh address, the HTTP-01 relay for the cluster's Traefik
 (challenge requests only; nothing to open in cloud firewalls).
 
@@ -356,23 +475,9 @@ reports its tailnet address; the control endpoint moves to the control
 plane's tailnet address. *Tailscale was tested with a fake `tailscale`
 binary only (no tailnet credentials available); treat it as preview.*
 
-**Hardening servers shared between orgs.** Two switches in
-`/etc/kubeify-agent/agent.toml` make the agent refuse work whatever the
-control plane sends (defence in depth if an org admin loosens their
-policy, or the control plane is misconfigured):
-
-```toml
-allow_host_shell = false           # no root shells on this host from the dashboard
-allow_privileged_workloads = false # no privileged containers, host path mounts or host network
-```
-
-Both default to `true` (today's behaviour). Set them on servers that run
-other tenants' work, then `systemctl restart kubeify-agent`; a re-join
-keeps them. Refused commands fail with `refused_by_agent`. Docker's
-default `insecure-registries` list includes `127.0.0.0/8`; adding
-`"insecure-registries": []` to `/etc/docker/daemon.json` stops a registry
-name that resolves to loopback from getting a plain-HTTP request to the
-host's own services.
+**Servers shared between orgs**: see
+[Servers shared between organizations](#servers-shared-between-organizations)
+for dedication and the agent's hardening switches.
 
 **Until the mesh is up** the agent control endpoint (SNI
 `control.kubeify.internal`) is passed through on the public join port, so
@@ -485,7 +590,7 @@ server that holds the internal CA runs); agent traffic already uses the
 internal CA end to end. Once you set a panel domain, Traefik
 serves it on 443 with Let's Encrypt.
 
-## Domains and the panel domain (Phase 5)
+## Domains and the panel domain
 
 Every server's edge router (`kubeify-edge`) serves the domains of the apps
 placed on it on ports **80 and 443**; the installer's host firewall already
@@ -585,7 +690,7 @@ directly under the instance's wildcard base (generated names live there).
 Kubeify does not verify that an organization controls a domain; keep
 untrusted organizations off shared instances, or check new domains.
 
-## TLS certificates (Phase 5)
+## TLS certificates
 
 Kubeify's control plane obtains and renews certificates itself (D12) and
 delivers them to the Traefik of every server that routes the name. Nothing
@@ -664,7 +769,7 @@ days (Activity; notifications arrive in Phase 9).
 installer's Traefik; *Check panel domain* waits for it. The bootstrap port
 keeps its self-signed certificate.
 
-## Connecting GitHub (Phase 4)
+## Connecting GitHub
 
 GitHub must be able to reach Kubeify to deliver webhooks (pushes, pull
 requests, installations). That needs:
@@ -734,7 +839,7 @@ real thing once:
 6. In the app's settings on GitHub, "Recent deliveries": every delivery is
    `200`/`202`. Redeliver one: Kubeify answers `200 duplicate`.
 
-## Kubernetes mode (Phase 6)
+## Kubernetes mode
 
 `--mode=k8s` keeps the control plane in Docker (D9); Kubernetes runs your
 workloads. The preflight reports `no k3s yet` (fine: Kubeify installs it
@@ -795,7 +900,7 @@ volumes go with it); a cluster with bound environments cannot be removed.
 **Tested on**: Debian 13 x86_64 (k3s v1.35.10+k3s1 → v1.36.6+k3s1 on a
 control-plane host, `deploy/test/remote-clusters.sh`).
 
-## Backing up Kubeify itself and disaster recovery (Phase 7)
+## Backing up Kubeify itself and disaster recovery
 
 A **self-backup** is everything a new machine needs to rebuild this
 control plane: a consistent `pg_dump` of the control-plane database (users,
@@ -967,7 +1072,7 @@ The installer refuses to:
 - skip past a release's `min_compatible_version`
 - change Postgres' major version
 
-## Updating Kubeify (Phase 8)
+## Updating Kubeify
 
 Kubeify updates itself from signed releases. Three ways, all the same
 procedure underneath:
@@ -1202,6 +1307,56 @@ at once; a connected agent deletes its identity and stops), then run
 `kubeify uninstall` on it to remove the agent's files (it asks first;
 containers and data on the server are not touched).
 
+## Servers shared between organizations
+
+Servers (and clusters) are an install-wide pool: by default any org may
+place resources and builds on any of them. Two things decide how much an
+org's admins can do to a server's host:
+
+**Dedication.** An instance admin can dedicate a server or cluster to one
+org (server or cluster page → Dedication, or `PUT /api/v1/servers/{id}/dedication`
+/ `PUT /api/v1/clusters/{id}/dedication`). A dedicated target takes only
+that org's resources, builds and environments, and only there may the org
+(or a project, with the org's approval) turn off the host-escape runtime
+rules: privileged containers, host network, host paths and runtime
+sockets. On shared targets those rules always apply and a deploy that
+breaks them is refused with the rule named. Dedicating is refused while
+another org uses the target. Single-org installs dedicate explicitly too,
+so a second org created later never inherits host access. Dedicating the
+**control-plane host** is allowed with a warning: that org's admins could
+then take over the whole installation.
+
+**Agent switches.** Two settings in `/etc/kubeify-agent/agent.toml` make
+the agent refuse work whatever the control plane sends (defence in depth if
+the control plane is misconfigured or compromised):
+
+```toml
+allow_host_shell = false           # no root shells on this host from the dashboard
+allow_privileged_workloads = false # no privileged containers, host path mounts or host network
+```
+
+Both default to `true`, because the installer cannot know which servers
+will be shared, and single-org installs keep working unchanged. Set them on
+every server that runs several orgs' work, then
+`systemctl restart kubeify-agent`; a re-join keeps them. Refused commands
+fail with `refused_by_agent`.
+
+**Also on shared servers:**
+
+- Builds: each org gets its own BuildKit daemon and build network, but the
+  kernel, CPU/memory/disk and privileged daemons are shared. Give orgs you
+  do not trust their own build servers (`build.server_id`, `role=builder`
+  labels).
+- Docker's default `insecure-registries` list includes `127.0.0.0/8`; add
+  `"insecure-registries": []` to `/etc/docker/daemon.json` so a registry
+  name that resolves to loopback cannot get a plain-HTTP request to the
+  host's own services.
+- With Tailscale, restrict `tag:kubeify` to `tag:kubeify` in the tailnet
+  ACLs ([Private mesh and firewall](#private-mesh-and-firewall)).
+
+What remains possible on shared servers is listed in
+[`security.md` § Known residual risks](security.md#known-residual-risks).
+
 ## A second control-plane instance
 
 Several `kubeify-server` instances can serve one installation (D10): they
@@ -1216,7 +1371,10 @@ commands are routed to the instance holding the agent's stream.
    the HA Postgres.
 2. On the second host, copy `/etc/kubeify/secrets/master-key` (0400, root)
    from the first, then run the installer with the same
-   `--database-url-file`. (Run both at the same release.)
+   `--database-url-file`. (Run both at the same release.) With the master
+   key in Vault ([Master key in Vault or OpenBao](#master-key-in-vault-or-openbao))
+   there is nothing to copy: pass the same `--master-key-provider
+   vault-transit` flags instead; every instance unwraps the key itself.
 3. Put both behind the same name (DNS round robin or a TCP load balancer on
    443 and the dashboard port) and set it as the join address
    (`agent.join_address`) so agents can fail over between instances.
@@ -1237,13 +1395,22 @@ organization runs at most 2 deploys and 2 backups at a time across the
 whole installation. The defaults suit a few dozen servers; the load test
 in `docs/testing/load.md` ran 50+ apps on 6 servers with them.
 
-The sizes are server settings (`kubeify-server config-reference` lists
-them): `jobs.classes` (`<class>=<slots>[/<per-key cap>]`, e.g.
-`workload=8/3`; `/0` removes the cap), `jobs.class_kinds`
-(`<kind>=<class>`) and `jobs.concurrency` (kinds without a class), as
+Change them with the installer, which validates the values, remembers
+them and passes them to `kubeify-server` (re-run it on every control-plane
+host):
+
+```sh
+kubeify install --jobs-class workload=8/3 --jobs-class control=6 \
+  --jobs-class-kind cron.run=maintenance
+kubeify install --jobs-class default --jobs-class-kind default   # back to the built-in sizes
+```
+
+They are the server settings `jobs.classes` (`<class>=<slots>[/<per-key
+cap>]`; `/0` removes the cap) and `jobs.class_kinds` (`<kind>=<class>`),
 `KUBEIFY_JOBS_CLASSES` / `KUBEIFY_JOBS_CLASS_KINDS` (comma-separated) in the
-environment of `kubeify-server` or in its `server.toml`. The installer does
-not expose them yet: an installed control plane runs the defaults. Raise
+server's environment; `jobs.concurrency` sizes kinds without a class
+(`kubeify-server config-reference` lists them all). Self-backups record the
+installer's values, so a disaster recovery restores them. Raise
 `database.max_connections` along with large slot counts.
 
 ## Mirrors and air-gapped installs

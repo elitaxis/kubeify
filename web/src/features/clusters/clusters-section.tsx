@@ -95,6 +95,8 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
   const [ingress, setIngress] = useState(true)
   const [ingressNamespace, setIngressNamespace] = useState("")
   const [ingressClass, setIngressClass] = useState("")
+  const [clusterCidr, setClusterCidr] = useState("")
+  const [serviceCidr, setServiceCidr] = useState("")
   const [errors, setErrors] = useState<Record<string, string>>({})
   const kubeconfigError = Object.entries(errors).find(([field]) => field.startsWith("kubeconfig"))?.[1]
   return (
@@ -119,6 +121,8 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             install_ingress: ingress,
             ingress_namespace: ingress ? null : ingressNamespace.trim() || null,
             ingress_class: ingress ? null : ingressClass.trim() || null,
+            cluster_cidr: clusterCidr.trim() || null,
+            service_cidr: serviceCidr.trim() || null,
           })
           await invalidate(CLUSTERS_KEY)
           notify.success(`Imported ${created.cluster.name}`)
@@ -149,6 +153,22 @@ function ImportClusterDialog({ open, onOpenChange }: { open: boolean; onOpenChan
       </FormField>
       <FormField label="Context" name="context" error={errors.context} description="Leave empty for the current context.">
         <TextInput value={context} onValueChange={(value: string) => setContext(value)} mono autoComplete="off" spellCheck={false} />
+      </FormField>
+      <FormField
+        label="Pod network"
+        name="cluster_cidr"
+        error={errors.cluster_cidr}
+        description="Detected for k3s. Otherwise the cluster’s pod CIDR (comma-separated for dual-stack). Tenant workloads cannot reach it."
+      >
+        <TextInput value={clusterCidr} onValueChange={(value: string) => setClusterCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.244.0.0/16" />
+      </FormField>
+      <FormField
+        label="Service network"
+        name="service_cidr"
+        error={errors.service_cidr}
+        description="Detected from the cluster’s ServiceCIDRs or for k3s. Otherwise its Service CIDR."
+      >
+        <TextInput value={serviceCidr} onValueChange={(value: string) => setServiceCidr(value)} mono autoComplete="off" spellCheck={false} placeholder="10.96.0.0/12" />
       </FormField>
       <SwitchField label="Install Kubeify’s ingress controller (Traefik)" checked={ingress} onCheckedChange={(checked: boolean) => setIngress(checked)} />
       {ingress ? null : (

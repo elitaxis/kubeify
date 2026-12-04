@@ -51,6 +51,7 @@ pub mod keys;
 pub mod leader;
 pub mod lock;
 pub mod mail;
+pub mod master_key;
 pub mod mesh;
 pub mod migrate;
 pub mod notify;

@@ -5,7 +5,8 @@
 #   deploy/test/docker-leaks.sh [--min-age <minutes>] [--clean]
 #
 # Test objects are recognised by name (kubeify-env-*, kubeify-r*-*, the
-# per-test prefixes kp5c-/kp5x-/kp6*-/kubeify-p6*-/kubeify-p8*-) or by the
+# per-test prefixes kp5c-/kp5x-/kp6*-/kubeify-p6*-/kubeify-p8*-, the browser
+# core flows' kubeify-cf-*) or by the
 # kubeify.managed=true label, and must be older than --min-age (default 30)
 # minutes, so tests that are running right now are left alone. Networks
 # count only while no container is attached (attached ones belong to a
@@ -33,7 +34,7 @@ if [ -e /etc/kubeify/install.json ]; then
   exit 2
 fi
 
-NAMES='^(kubeify-env-|kubeify-r[0-9a-f]+-|kp5c-|kp5x-|kp6[a-z0-9]*-|kubeify-p[0-9][a-z0-9]*-)'
+NAMES='^(kubeify-env-|kubeify-r[0-9a-f]+-|kubeify-cf-|kp5c-|kp5x-|kp6[a-z0-9]*-|kubeify-p[0-9][a-z0-9]*-)'
 now=$(date +%s)
 cutoff=$((now - MIN_AGE * 60))
 

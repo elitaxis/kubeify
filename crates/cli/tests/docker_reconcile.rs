@@ -166,6 +166,9 @@ async fn reconcile_real_stack_against_docker() {
         join_port: 0,
         join_address: "127.0.0.1:443".into(),
         mesh: kubeify_cli::stack::StackMesh::default(),
+        jobs_classes: Vec::new(),
+        jobs_class_kinds: Vec::new(),
+        vault_transit: None,
     };
 
     let body = AssertUnwindSafe(scenario(&engine, &cfg, &layout))

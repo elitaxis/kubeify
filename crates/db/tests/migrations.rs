@@ -99,3 +99,62 @@ async fn tolerates_migrations_from_a_newer_release() {
         .unwrap();
     assert!(report.applied.is_empty());
 }
+
+/// The mesh store's port moved from 8447 (the managed registry's port too)
+/// to 8449 without a data migration (decision n41): a fresh or upgraded
+/// database still holding the old default reads 8449 while the registry is
+/// on 8447, a store port an operator kept next to a moved registry stays,
+/// and changing the registry's port pins the value first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_store_port_legacy_default_never_collides() {
+    use kubeify_db::backups::{self, LEGACY_MESH_STORE_PORT, MESH_STORE_PORT};
+    use kubeify_db::builds;
+
+    init_tracing();
+    let db = TestDatabase::migrated().await.unwrap();
+    let raw = || async {
+        sqlx::query_scalar::<_, i32>("SELECT mesh_store_port FROM backup_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    // Fresh (and upgraded) database: the stored legacy default is kept.
+    assert_eq!(raw().await, LEGACY_MESH_STORE_PORT);
+    let registry = builds::managed_registry(&db.pool).await.unwrap();
+    assert_eq!(registry.port, LEGACY_MESH_STORE_PORT);
+    let s = backups::get_settings(&db.pool).await.unwrap();
+    assert_eq!(s.mesh_store_port, MESH_STORE_PORT);
+    assert_ne!(s.mesh_store_port, registry.port);
+
+    // Moving the registry pins the store's port: no flip back to 8447.
+    let mut conn = db.pool.acquire().await.unwrap();
+    builds::set_managed_registry(&mut conn, true, None, 9447, None)
+        .await
+        .unwrap();
+    assert_eq!(raw().await, MESH_STORE_PORT);
+    assert_eq!(
+        backups::get_settings(&db.pool)
+            .await
+            .unwrap()
+            .mesh_store_port,
+        MESH_STORE_PORT
+    );
+
+    // An install whose registry was already elsewhere keeps 8447 (no
+    // collision, and its mesh stores already listen there); moving the
+    // registry does not change it.
+    backups::update_settings(&db.pool, false, LEGACY_MESH_STORE_PORT, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        backups::get_settings(&db.pool)
+            .await
+            .unwrap()
+            .mesh_store_port,
+        LEGACY_MESH_STORE_PORT
+    );
+    builds::set_managed_registry(&mut conn, true, None, 9448, None)
+        .await
+        .unwrap();
+    assert_eq!(raw().await, LEGACY_MESH_STORE_PORT);
+}

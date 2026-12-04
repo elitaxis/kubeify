@@ -87,7 +87,7 @@ pub const COMPONENTS: [&str; 4] = ["postgres", "server", "web", "traefik"];
 /// Database name and role.
 const DB_NAME: &str = "kubeify";
 /// Where secret files are mounted in containers.
-const SECRETS_MOUNT: &str = "/run/secrets/kubeify";
+pub const SECRETS_MOUNT: &str = "/run/secrets/kubeify";
 
 /// Pinned image references (`repo@sha256:...`), after any registry rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +204,12 @@ pub struct StackConfig {
     pub join_address: String,
     /// Private mesh settings.
     pub mesh: StackMesh,
+    /// Server `jobs.classes` entries (empty: built-in sizes).
+    pub jobs_classes: Vec<String>,
+    /// Server `jobs.class_kinds` entries.
+    pub jobs_class_kinds: Vec<String>,
+    /// The master key is wrapped by Vault/OpenBao Transit (no key file).
+    pub vault_transit: Option<crate::kms::VaultTransitState>,
 }
 
 /// Mesh part of the stack configuration.
@@ -388,7 +394,6 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         ),
         "KUBEIFY_LOG_FORMAT=json".to_owned(),
         // Secrets as files, never as values (crate::secrets).
-        format!("{}={}", secrets::MASTER_KEY_ENV, secrets::MASTER_KEY_MOUNT),
         // Agent endpoints (D7), reached only through Traefik's TLS
         // passthrough on the internal network, which prepends PROXY v2.
         format!(
@@ -417,6 +422,16 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
             secrets::SETUP_TOKEN_HASH_PATH
         ),
     ];
+    // The master key: a key file, or wrapped by Vault Transit (crate::kms;
+    // no key file, Vault credentials in the server secrets directory).
+    match &cfg.vault_transit {
+        None => env.push(format!(
+            "{}={}",
+            secrets::MASTER_KEY_ENV,
+            secrets::MASTER_KEY_MOUNT
+        )),
+        Some(v) => env.extend(crate::kms::server_env(v)),
+    }
     match cfg.mesh.provider {
         crate::preflight::Mesh::Wireguard => {
             if !cfg.mesh.cidr.is_empty() {
@@ -441,6 +456,20 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
                 ));
             }
         }
+    }
+    // Job class sizes (`--jobs-class`, `--jobs-class-kind`), validated by
+    // the installer; the server reads comma-separated lists.
+    if !cfg.jobs_classes.is_empty() {
+        env.push(format!(
+            "KUBEIFY_JOBS_CLASSES={}",
+            cfg.jobs_classes.join(",")
+        ));
+    }
+    if !cfg.jobs_class_kinds.is_empty() {
+        env.push(format!(
+            "KUBEIFY_JOBS_CLASS_KINDS={}",
+            cfg.jobs_class_kinds.join(",")
+        ));
     }
     // The internal network has no egress; the edge network does. The server
     // needs it in every mode (OIDC/OAuth providers, Resend, SMTP, an
@@ -473,18 +502,22 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         env,
         user: Some(format!("{NONROOT_UID}:{NONROOT_UID}")),
         networks,
-        mounts: vec![
+        mounts: [
             MountSpec::Volume {
                 name: n.server_volume(),
                 target: "/var/lib/kubeify".into(),
                 read_only: false,
             },
             bind(cfg.layout.server_secrets(), SECRETS_MOUNT),
+        ]
+        .into_iter()
+        .chain(cfg.vault_transit.is_none().then(|| {
             bind(
                 secrets::master_key_path(&cfg.layout),
                 secrets::MASTER_KEY_MOUNT,
-            ),
-        ],
+            )
+        }))
+        .collect(),
         ports: vec![],
         // `kubeify-server healthcheck` probes its own /readyz (database
         // reachable, migrations applied), so the rollout waits for a server
@@ -682,6 +715,9 @@ pub(crate) mod tests {
                 cidr: kubeify_core::mesh::DEFAULT_OVERLAY_CIDR.into(),
                 ..StackMesh::default()
             },
+            jobs_classes: Vec::new(),
+            jobs_class_kinds: Vec::new(),
+            vault_transit: None,
         }
     }
 
@@ -892,6 +928,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn server_gets_job_classes_only_when_set() {
+        let mut cfg = config("kubeify");
+        let env = server_container(&cfg, "img").env;
+        assert!(!env.iter().any(|e| e.starts_with("KUBEIFY_JOBS_")));
+        cfg.jobs_classes = vec!["workload=8/3".into(), "control=6".into()];
+        cfg.jobs_class_kinds = vec!["cron.run=maintenance".into()];
+        let env = server_container(&cfg, "img").env;
+        assert!(env.contains(&"KUBEIFY_JOBS_CLASSES=workload=8/3,control=6".to_owned()));
+        assert!(env.contains(&"KUBEIFY_JOBS_CLASS_KINDS=cron.run=maintenance".to_owned()));
+    }
+
+    #[test]
     fn server_trusts_only_the_internal_subnet_as_proxies() {
         let mut cfg = config("k");
         cfg.internal_subnet = "10.99.0.0/24".into();
@@ -944,6 +992,31 @@ pub(crate) mod tests {
                 .any(|e| e.starts_with("KUBEIFY_DATABASE_PASSWORD="))
         );
         assert!(s.read_only);
+    }
+
+    #[test]
+    fn vault_transit_has_no_key_file() {
+        let mut cfg = config("kubeify");
+        cfg.vault_transit = Some(crate::kms::VaultTransitState {
+            address: "https://vault:8200".into(),
+            mount: "transit".into(),
+            key: "kubeify".into(),
+            namespace: None,
+            auth: crate::kms::VaultAuthKind::Token,
+            ca: false,
+        });
+        let s = server_container(&cfg, "img");
+        assert!(
+            !s.env
+                .iter()
+                .any(|e| e.starts_with("KUBEIFY_SECRETS_MASTER_KEY_FILE="))
+        );
+        assert!(
+            s.env
+                .contains(&"KUBEIFY_SECRETS_MASTER_KEY_PROVIDER=vault_transit".to_owned())
+        );
+        assert!(!s.mounts.iter().any(|m| matches!(m,
+            MountSpec::Bind { target, .. } if target == secrets::MASTER_KEY_MOUNT)));
     }
 
     #[test]

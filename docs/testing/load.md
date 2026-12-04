@@ -182,8 +182,10 @@ connections stayed under a quarter of the limit.
 
 - **Deploy storms queue by design.** 4 `workload` slots per instance and 2
   per organization: one organization deploying 50 apps at once gets 2 at a
-  time (~1 per 5 s with these images). Raise `jobs.classes`
-  (`workload=8/4`) or add instances; the cap is cluster-wide.
+  time (~1 per 5 s with these images). Raise the class
+  (`kubeify install --jobs-class workload=8/4`, see
+  [`install.md`](../install.md#tuning-background-jobs)) or add instances;
+  the cap is cluster-wide.
 - **Live container views cost a Docker stats sample** (~1–2 s, more on a
   busy server: the server view samples every container of the server, 3.8
   s here). The background collector keeps the stored status fresh

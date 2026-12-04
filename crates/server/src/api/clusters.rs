@@ -1105,16 +1105,32 @@ pub struct ImportRequest {
     pub ingress_namespace: Option<String>,
     /// Ingress class the cluster's own Traefik serves (with
     /// `install_ingress: false`): Kubeify's routes carry it as
-    /// `kubernetes.io/ingress.class`.
+    /// `kubernetes.io/ingress.class`. When that Traefik is configured by
+    /// flags, its CRD provider's class and its entry points (`web` and
+    /// `websecure`) are checked.
     #[serde(default)]
     pub ingress_class: Option<String>,
+    /// The cluster's pod network(s) (CIDR, comma-separated for
+    /// dual-stack), excluded by the tenant egress NetworkPolicy. Detected
+    /// for k3s; required when Kubeify cannot tell it
+    /// (`cluster_networks_required`); must contain every node's pod range.
+    #[serde(default)]
+    pub cluster_cidr: Option<String>,
+    /// The cluster's Service network(s), like `cluster_cidr`. Detected from
+    /// the `ServiceCIDR` objects (Kubernetes 1.33+) or for k3s.
+    #[serde(default)]
+    pub service_cidr: Option<String>,
 }
 
 /// Why the cluster's own Traefik cannot serve Kubeify's routes (`None`:
 /// it can): the `traefik.io` IngressRoute and Middleware CRDs serve
 /// `v1alpha1`, and a Traefik pod (`app.kubernetes.io/name=traefik`) runs
 /// in `namespace`.
-async fn own_ingress_problem(client: &kube::Client, namespace: &str) -> Option<String> {
+async fn own_ingress_problem(
+    client: &kube::Client,
+    namespace: &str,
+    class: &str,
+) -> Option<String> {
     use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
     let crds: kube::Api<CustomResourceDefinition> = kube::Api::all(client.clone());
     for name in ["ingressroutes.traefik.io", "middlewares.traefik.io"] {
@@ -1143,7 +1159,18 @@ async fn own_ingress_problem(client: &kube::Client, namespace: &str) -> Option<S
         .list(&kube::api::ListParams::default().labels(crate::k8s::metrics::TRAEFIK_SELECTOR))
         .await
     {
-        Ok(l) if !l.items.is_empty() => None,
+        Ok(l) if !l.items.is_empty() => l.items.iter().find_map(|p| {
+            p.spec.as_ref()?.containers.iter().find_map(|c| {
+                let args: Vec<String> = c
+                    .command
+                    .iter()
+                    .flatten()
+                    .chain(c.args.iter().flatten())
+                    .cloned()
+                    .collect();
+                crate::clusters::import::traefik_args_problem(&args, class)
+            })
+        }),
         Ok(_) => Some(format!(
             "no Traefik pod (app.kubernetes.io/name=traefik) runs in namespace {namespace}"
         )),
@@ -1173,8 +1200,17 @@ async fn probe_import(
     state: &AppState,
     kubeconfig: &str,
     context: Option<&str>,
-    own_ingress: Option<&str>,
-) -> Result<(String, String, String, BTreeMap<String, bool>), ApiError> {
+    own_ingress: Option<(&str, &str)>,
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        BTreeMap<String, bool>,
+        crate::clusters::import::Probed,
+    ),
+    ApiError,
+> {
     let policy = AddressPolicy::of(&state.config);
     let (client, v) = kube_access::client_from_kubeconfig(kubeconfig, context, &policy)
         .await
@@ -1196,8 +1232,8 @@ async fn probe_import(
              recommended to deploy workloads)",
         ));
     }
-    if let Some(ns) = own_ingress
-        && let Some(why) = own_ingress_problem(&client, ns).await
+    if let Some((ns, class)) = own_ingress
+        && let Some(why) = own_ingress_problem(&client, ns, class).await
     {
         return Err(ApiError::invalid_field(
             "install_ingress",
@@ -1212,7 +1248,8 @@ async fn probe_import(
             "imported cluster uses a client certificate (it expires; replace the kubeconfig before then)"
         );
     }
-    Ok((v.normalized, v.server, version.git_version, caps))
+    let networks = crate::clusters::import::probe(&client).await;
+    Ok((v.normalized, v.server, version.git_version, caps, networks))
 }
 
 fn unreachable_field(message: String) -> ApiError {
@@ -1273,13 +1310,29 @@ pub async fn import_cluster(
         }
         .into());
     }
-    let (normalized, server, version, caps) = probe_import(
+    let (normalized, server, version, caps, probed) = probe_import(
         &state,
         &req.kubeconfig,
         req.context.as_deref(),
-        own_ingress.as_ref().map(|(ns, _)| ns.as_str()),
+        own_ingress
+            .as_ref()
+            .map(|(ns, class)| (ns.as_str(), class.as_str())),
     )
     .await?;
+    // The pod and Service networks the tenant egress policy excludes
+    // (GLM 6 N1).
+    let mut nets = crate::clusters::import::Fields::default();
+    let (cluster_cidr, service_cidr) = crate::clusters::import::resolve_networks(
+        &mut nets,
+        req.cluster_cidr.as_deref(),
+        req.service_cidr.as_deref(),
+        &probed,
+    );
+    let mut fields = Fields::default();
+    for (f, code, msg) in nets.0 {
+        fields.push(f, code, msg);
+    }
+    fields.finish()?;
     let id = ClusterId::generate();
     let sealed = state
         .keyring
@@ -1302,8 +1355,8 @@ pub async fn import_cluster(
             metallb_addresses: &empty,
             longhorn: "off",
             default_storage_class: req.default_storage_class.as_deref(),
-            cluster_cidr: None,
-            service_cidr: None,
+            cluster_cidr: cluster_cidr.as_deref(),
+            service_cidr: service_cidr.as_deref(),
             registry_mirrors: &mirrors,
             kubeconfig: Some(&sealed),
             server_token: None,
@@ -1403,11 +1456,13 @@ pub async fn replace_kubeconfig(
         )
         .into());
     }
-    let (normalized, server, version, caps) = probe_import(
+    let (normalized, server, version, caps, _) = probe_import(
         &state,
         &req.kubeconfig,
         req.context.as_deref(),
-        c.ingress_namespace.as_deref(),
+        c.ingress_namespace
+            .as_deref()
+            .map(|ns| (ns, c.ingress_class.as_deref().unwrap_or_default())),
     )
     .await?;
     let sealed = state
@@ -2304,6 +2359,21 @@ pub async fn set_environment_runtime(
                  empty (create a new environment on the other target and move the resources)"
             ),
             "environment_has_resources",
+        ));
+    }
+    // Deleted resources in their recovery window keep their workload rows
+    // and the environment's namespace; moving the environment now would
+    // lose them from every purge path (DS 6 N1).
+    let deleted = db::environment_deleted_resource_count(&mut *m.conn(), env.id).await?;
+    if deleted > 0 {
+        return Err(reason(
+            kubeify_core::ErrorCode::Conflict,
+            format!(
+                "the environment has {deleted} deleted resource(s) that can still be restored; \
+                 its runtime can change once they are purged (purge them, or wait until their \
+                 recovery window ends)"
+            ),
+            "environment_has_deleted_resources",
         ));
     }
     let binding = match req.cluster_id {

@@ -5,12 +5,11 @@ this same API; nothing the UI does is meant to be impossible through it. The
 authoritative reference for every route and schema is the OpenAPI document;
 this page covers the conventions that apply to all of them.
 
-> **Phase 1 status:** authentication (setup, sessions, passwords, TOTP,
-> passkeys, OAuth/OIDC, API tokens), authorization, audit, mail and secrets
-> encryption are built. Unauthenticated job routes are only mounted in
-> development (see [Development-only endpoints](#development-only-endpoints)).
-> The dashboard's step-by-step contract is in
-> [Frontend integration](#frontend-integration).
+The sections below follow the order the API was built in (the phase is in
+each title). Job routes other than `GET /jobs/{id}` are only mounted in
+development (see [Development-only endpoints](#development-only-endpoints)).
+The dashboard's step-by-step contract is in
+[Frontend integration](#frontend-integration).
 
 ## Base path and versioning
 
@@ -261,8 +260,9 @@ All under `/api/v1`; the OpenAPI document has the schemas. Notes:
 - Routes that store secrets answer `503` when no master key is configured
   (`secrets.master_key_file`).
 - **Servers** (Phase 2): reads need `instance:servers` or an org-level
-  `server:read` (every built-in org role has it; the pool is shared by all
-  orgs for now); changes need `instance:servers`. `POST /join-tokens`
+  `server:read` (every built-in org role has it; servers are a pool shared
+  by all orgs unless dedicated to one, see
+  [Dedication](#clusters-phase-6-routes)); changes need `instance:servers`. `POST /join-tokens`
   returns the token (`secret`, `kbj1_...`) and the one-line `command` once
   (`201`); the list never contains secrets. Removing a server takes
   `{"confirm": "<server name>"}` and revokes its certificate immediately.
@@ -608,11 +608,12 @@ Source and build settings are part of the resource spec (`PATCH
 build with the repository inline. Compose: `{"type": "compose",
 "repository": {…}, "path": "deploy/compose.yaml"}` or `{"type": "compose",
 "inline": "services: …"}`, plus `"services": {"web": {"domains": [...]}}`
-(stored; routing arrives with Phase 5). A compose resource takes its
+(stored but not routed: compose domains are set in the Domains model, see
+[Routing](#routing-phase-5-routes)). A compose resource takes its
 command, ports, volumes, health checks and replicas from the file (setting
 them on the resource is `422 compose_spec_fields`); scale it in the file
-(`POST …/scale` is `409`). `{"type": "github"}` repositories are reserved
-for Phase 4 (`422 source_not_supported`). Errors: `git_url_*`,
+(`POST …/scale` is `409`). `{"type": "github"}` repositories come from a
+GitHub App installation ([GitHub](#github-phase-4-routes)). Errors: `git_url_*`,
 `git_ref_invalid`, `repo_path_invalid`, `build_arg_invalid`,
 `build_target_invalid`, `platform_unknown`, `compose_*`,
 `policy_violation:<rule>`.
@@ -853,7 +854,8 @@ container table, server Workloads and Terminal tabs).
   switch, off by default; turning it on opens a dialog with
   `PUBLIC_WARNING`-style text that requires typing the slug, then shows
   the public host:port and the deployment progress; turning it off is one
-  click. Backups: show "Backups arrive with Phase 7" and the `backup.hook.method`.
+  click. Backups: the database's backup schedules and restore points
+  ([Backups](#backups-phase-7-workloads-routes)).
 - **Scheduled jobs** (app page, its own section on the Overview or a
   "Jobs" panel): list (name, schedule in words + time zone, next run, last
   run state dot, enabled switch). Form: name, schedule (with the parsed
@@ -1400,7 +1402,7 @@ Destinations are the instance-scoped backup destinations
 | `PUT /instance/self-backup/recovery-key` | `{public_key: "kubeify-rk1-…", rotate?: bool}` (`instance:keys`). Replacing a key that is set needs `rotate: true` (`409` otherwise; audited with the previous key ID). For keys generated elsewhere; `kubeify backup recovery-key export` sets it itself. Generates a new manifest signing key; the response's `recovery_key.manifest_verify_key` must be kept with the private key (a restore needs both: the key file may hold the private key line and the `kubeify-sv1-…` line). `422 invalid_recovery_key` (a private key is refused too). The private key is never sent to the API. |
 | `GET /instance/self-backups?limit=&before=` | Runs, newest first (`limit` 1–200, default 50; `before` = the last item's `created_at`): `id`, `status` (`queued`, `running`, `succeeded`, `partial`, `failed`, `cancelled`, `missed`), `trigger` (`schedule`, `manual`, `cli`), `scheduled_for`, `kubeify_version`, `schema_version`, `recovery_key_id`, `plaintext_size`, `stored_size`, `destinations [{id, ok, error, stored_bytes}]`, `error`, `missed_count`, `job_id`, `created_at`, `started_at`, `finished_at`, `pruned_at`, `restored_at`. |
 | `GET /instance/self-backups/{id}` | One run. |
-| `POST /instance/self-backups` | Run now: `202` with the run (`job_id` streams progress at `GET /jobs/{id}`); `409` while one runs; `412` with the reason when not ready (no recovery key, no destination, master key from a KMS); `503` when the control-plane host's agent is offline. |
+| `POST /instance/self-backups` | Run now: `202` with the run (`job_id` streams progress at `GET /jobs/{id}`); `409` while one runs; `412` with the reason when not ready (no recovery key, no destination, a master key provider that cannot export the key — the shipped `file`, `env` and `vault_transit` providers all can); `503` when the control-plane host's agent is offline. |
 | `DELETE /instance/self-backups/{id}` | `{"confirm": "<id>"}`: removes the backup from every destination it was written to (the row stays, `pruned_at` set); a queued or running backup is cancelled instead. `422 confirmation_mismatch`. |
 
 Host commands (root, on the control-plane host): `kubeify backup create
@@ -1590,7 +1592,10 @@ channel off (`disabled_reason`, `notification.channel_disabled`), so a
 receiver that is down for longer than that while events keep coming
 stops receiving until someone turns the channel back on; nothing is
 re-sent then (the delivery log lists what was missed). Channels send at
-most `rate_limit_per_minute` (default 30) messages a minute; personal
+most `rate_limit_per_minute` (default 30) messages a minute, with one
+exception: a delivery on its last attempt is sent even when the channel is
+at its limit (rather than lost), so a long backlog can briefly exceed it;
+personal
 emails at most `notifications.email_per_minute` (6) per person and
 `notifications.email_global_per_minute` (120) per instance — a person's
 burst is held back (`suppressed`) and the next email says how many were.

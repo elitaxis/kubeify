@@ -1015,6 +1015,10 @@ async fn leftover_dns01_records_are_swept() {
             let d = d.clone();
             async move {
                 d.lock().unwrap().push(format!("{zone}/{id}"));
+                // A provider that never answers (DS 5 #3).
+                if zone == "slow" {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                }
                 axum::Json(json!({"success": true, "result": {"id": id}}))
             }
         }),
@@ -1098,7 +1102,106 @@ async fn leftover_dns01_records_are_swept() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+
+    // Council R2 (DS 5 #3): a provider that hangs costs one sweep its
+    // budget at most, and is not asked again in that sweep.
+    sqlx::query("DELETE FROM acme_dns_records")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    deleted.lock().unwrap().clear();
+    insert("2 hours", "slow/a").await;
+    insert("3 hours", "slow/b").await;
+    let started = std::time::Instant::now();
+    let n =
+        kubeify_server::certs::acme::sweep_dns_records_within(s.state(), Duration::from_secs(2))
+            .await
+            .unwrap();
+    assert_eq!(n, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        deleted.lock().unwrap().len(),
+        1,
+        "the failing provider is asked once"
+    );
     s.shutdown().await;
     held.cancel();
     election.await.unwrap();
+}
+
+/// Council R2 (DS 5 #6, M5): an org's RFC 2136 server may not be any of
+/// Kubeify's own networks — the mesh, the installer's internal and edge
+/// Docker networks, a control-plane host's addresses — and the check
+/// fails closed when those networks cannot be loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rfc2136_servers_stay_off_kubeify_networks() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+            (
+                "KUBEIFY_AGENT_MESH_AVOID_CIDRS",
+                "10.213.0.0/24,10.214.0.0/24",
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let base = format!("/api/v1/orgs/{org}/dns-providers");
+    sqlx::query(
+        "INSERT INTO mesh_settings (provider, overlay_cidr) VALUES ('wireguard', '10.99.0.0/16')
+         ON CONFLICT (id) DO UPDATE SET overlay_cidr = EXCLUDED.overlay_cidr",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO servers (id, name, status, is_control_plane, facts)
+         VALUES ($1, 'cp-2', 'online', TRUE, '{\"host_addresses\": [\"198.51.100.77\"]}'::jsonb)",
+    )
+    .bind(ServerId::generate().as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let provider = |name: &str, server: &str| {
+        json!({"name": name, "kind": "rfc2136",
+               "config": {"server": server, "tsig_key_name": "acme."},
+               "credentials": {"tsig_secret": "c2VjcmV0c2VjcmV0"}})
+    };
+    for (i, server) in [
+        "10.99.3.4:53",     // the mesh
+        "10.213.0.9:53",    // the installer's internal network
+        "10.214.0.9:53",    // its edge network
+        "198.51.100.77:53", // a control-plane host
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let e = expect(
+            &api.post(&base, provider(&format!("p{i}"), server)).await,
+            422,
+        );
+        assert_eq!(
+            e["errors"][0]["code"], "address_not_allowed",
+            "{server}: {e}"
+        );
+    }
+    // Fails closed: the private networks cannot be loaded.
+    sqlx::query("ALTER TABLE mesh_settings RENAME TO mesh_settings_away")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (st, v) = api.post(&base, provider("down", "203.0.113.53:53")).await;
+    sqlx::query("ALTER TABLE mesh_settings_away RENAME TO mesh_settings")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(st.as_u16(), 503, "{v}");
+    s.shutdown().await;
 }

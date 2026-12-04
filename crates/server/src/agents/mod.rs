@@ -581,15 +581,17 @@ impl AgentHub {
         }
         let (pool, server, instance) = (self.pool.clone(), h.server_id, self.instance_id);
         tokio::spawn(async move {
-            if let Err(e) = db::insert_event(
-                &pool,
-                server,
-                "decommissioned",
-                "the agent was told this server was removed; it deleted its identity and stopped",
-                Some(instance),
-            )
-            .await
-            {
+            let recorded = async {
+                let mut conn = pool.acquire().await.map_err(DbError::from)?;
+                db::insert_decommissioned_once(
+                    &mut conn,
+                    server,
+                    "the agent was told this server was removed; it deleted its identity and stopped",
+                    Some(instance),
+                )
+                .await
+            };
+            if let Err(e) = recorded.await {
                 tracing::warn!(server = %server, error = %e, "cannot record the decommission");
             }
         });

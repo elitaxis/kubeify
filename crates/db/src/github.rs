@@ -1025,6 +1025,7 @@ pub async fn set_active_preview_note<'e>(
 /// settings no longer allow (previews or secret copying turned off).
 pub async fn previews_with_withdrawn_secrets<'e>(
     e: impl PgExecutor<'e>,
+    template: Option<EnvironmentId>,
 ) -> Result<Vec<Preview>, DbError> {
     Ok(sqlx::query_as!(
         Preview,
@@ -1038,7 +1039,9 @@ pub async fn previews_with_withdrawn_secrets<'e>(
            LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id
            WHERE p.state = 'active' AND p.secrets_included
              AND (s.environment_id IS NULL OR NOT s.enabled OR NOT s.include_secrets)
+             AND ($1::uuid IS NULL OR p.template_environment_id = $1)
            LIMIT 100"#,
+        template.map(|t| t.as_uuid()),
     )
     .fetch_all(e)
     .await?)

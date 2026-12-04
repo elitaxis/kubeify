@@ -133,7 +133,7 @@ All interactive behavior comes from `@ui-sdk/react`: dialogs, alert dialogs, dra
 | `ActivityFeed` | `activity.tsx` | The project's single feed, grouped by day: mono time, sentence with names in 500 or as links to the object. Dots only on events worth a second look (warning, danger, progress). `headingLevel` 2 or 3 for the day labels. |
 | `LogViewer` | `log-viewer.tsx` | Build and runtime logs: search with match stepping, a Follow switch that turns off when you scroll up, copy, download, line numbers, UTC timestamps, warning and error tints. Virtualized. |
 | `TerminalFrame` | `terminal-frame.tsx` | The frame xterm.js mounts into: target path, connection status, actions. |
-| `EmptyState` | `empty-state.tsx` | A ruled band with a title, at most one short sentence, and one primary action (disabled with its reason when the API doesn't exist yet). |
+| `EmptyState` | `empty-state.tsx` | A ruled band with a title, at most one short sentence, and one primary action (disabled with its reason when the person may not take it). |
 | `Skeleton`, `SkeletonLines` | `skeleton.tsx` | Loading placeholders in the shape of what's coming. |
 | `Copyable`, `Ref` | `copyable.tsx` | Values people copy (IDs, URLs, join commands), inline or as a block; `Ref` for a short mono reference like a commit. |
 | `SecretValue` | `secret-value.tsx` | Masked secrets revealed through a server call, hidden again after 30 s. |

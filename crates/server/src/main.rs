@@ -11,6 +11,8 @@
 //! kubeify-server healthcheck        # probe the local /readyz (container HEALTHCHECK)
 //! kubeify-server admin reset --email <owner@example.com> [--disable-2fa] [--remove-passkeys]
 //! kubeify-server admin list-admins  # instance admins (who to reset)
+//! kubeify-server admin master-key status|rewrap|forget-kms   # JSON
+//! kubeify-server admin master-key migrate --to kms|file [--out <path>]
 //! kubeify-server agent issue-join-token [--control-plane] [--join-address host:port] [--json]
 //! kubeify-server agent mesh-rekey --server <id> [--json]   # Tailscale: rejoin after uninstall
 //! kubeify-server backup create [--wait <duration>]          # Kubeify self-backup (JSON)
@@ -275,6 +277,43 @@ enum AdminCommand {
     /// Serve the dashboard on the bootstrap port again, after it was
     /// disabled in favour of a panel domain that stopped working.
     OpenBootstrap,
+    /// The secrets master key and its external KMS (Vault/OpenBao
+    /// Transit). Prints JSON. Audited as `system`.
+    #[command(subcommand)]
+    MasterKey(MasterKeyCommand),
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum MasterKeyCommand {
+    /// Provider, master key ID and the stored Transit wrapping (does not
+    /// contact Vault).
+    Status,
+    /// Move the master key between a key file and Vault Transit. The key
+    /// itself never changes, so no secret is re-encrypted.
+    ///
+    /// `--to kms` (provider `file`/`env` with `secrets.vault_transit.*`
+    /// set): wraps the key and stores the wrapping; then set
+    /// `secrets.master_key_provider = vault_transit`, delete the key file
+    /// and restart every instance.
+    ///
+    /// `--to file` (provider `vault_transit`): unwraps the key and writes
+    /// it to `--out` (created, mode 0400) or prints it as `master_key`;
+    /// then configure the key file, restart every instance and run
+    /// `forget-kms`.
+    Migrate {
+        /// `kms` or `file`.
+        #[arg(long, value_parser = ["kms", "file"])]
+        to: String,
+        /// `--to file`: write the key file here instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Re-wrap the stored master key with the Transit key's latest version
+    /// (after rotating it in Vault).
+    Rewrap,
+    /// Delete the stored Transit wrapping after migrating back to a key
+    /// file (refused while the provider is `vault_transit`).
+    ForgetKms,
 }
 
 fn main() -> ExitCode {
@@ -531,6 +570,7 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        AdminCommand::MasterKey(cmd) => master_key_cmd(&pool, config, cmd).await,
         AdminCommand::ListAdmins { json } => match recovery::list_admins(&pool).await {
             Ok(admins) if json => out(&format!(
                 "{}\n",
@@ -551,6 +591,84 @@ async fn admin(config: &Config, cmd: AdminCommand) -> ExitCode {
     };
     pool.close().await;
     code
+}
+
+/// `admin master-key ...`: one JSON document on stdout.
+async fn master_key_cmd(
+    pool: &kubeify_db::PgPool,
+    config: &Config,
+    cmd: MasterKeyCommand,
+) -> ExitCode {
+    use kubeify_server::kms;
+    let secrets = &config.secrets;
+    let json = |v: &dyn erased::Json| v.to_value();
+    let e2s = |e: kubeify_server::secrets::CryptoError| e.to_string();
+    let result: Result<serde_json::Value, String> = match cmd {
+        MasterKeyCommand::Status => kms::status(pool, secrets)
+            .await
+            .map(|s| json(&s))
+            .map_err(e2s),
+        MasterKeyCommand::Rewrap => kms::rewrap(pool, secrets)
+            .await
+            .map(|s| json(&s))
+            .map_err(e2s),
+        MasterKeyCommand::ForgetKms => kms::forget_kms(pool, secrets)
+            .await
+            .map(|s| json(&s))
+            .map_err(e2s),
+        MasterKeyCommand::Migrate { to, out } if to == "kms" => match out {
+            Some(_) => Err("--out is only for --to file".to_owned()),
+            None => kms::migrate_to_kms(pool, secrets)
+                .await
+                .map(|s| json(&s))
+                .map_err(e2s),
+        },
+        MasterKeyCommand::Migrate { out, .. } => match kms::migrate_to_file(pool, secrets).await {
+            Err(e) => Err(e.to_string()),
+            Ok((m, key)) => {
+                let mut v = json(&m);
+                match out {
+                    Some(path) => write_key_file(&path, key.expose()).map(|()| {
+                        v["out"] = serde_json::Value::String(path.display().to_string());
+                        v
+                    }),
+                    None => {
+                        eprintln!(
+                            "kubeify-server admin master-key: the output contains the master key; \
+                             store it as the key file (mode 0400) and do not log it"
+                        );
+                        v["master_key"] = serde_json::Value::String(key.expose().trim().to_owned());
+                        Ok(v)
+                    }
+                }
+            }
+        },
+    };
+    match result {
+        Ok(v) => out(&format!("{v}\n")),
+        Err(e) => {
+            eprintln!("kubeify-server admin master-key: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Creates a key file (never overwrites; 0400 on Unix).
+fn write_key_file(path: &std::path::Path, body: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o400);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    f.write_all(body.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// `agent ...`: bootstrap helpers for the installer.
@@ -677,7 +795,8 @@ async fn issue_join_token_cmd(
         }
     };
     let result = async {
-        let keyring = kubeify_server::secrets::Keyring::from_config(pool.clone(), &config.secrets)
+        let keyring = kubeify_server::secrets::Keyring::load(pool.clone(), &config.secrets)
+            .await
             .map_err(|e| e.to_string())?;
         let (ca, _) = kubeify_server::ca::Authority::load_or_init(pool.clone(), keyring)
             .await

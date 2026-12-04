@@ -831,6 +831,8 @@ pub async fn recent_for_target<'e>(
 /// Deliveries of `key` to a target not delivered since its last message
 /// (suppressed repeats, and failed messages: a failed one does not reset
 /// the count, so the next message still reports what was missed).
+/// Emails held back by the rate limits are not repeats: they have their
+/// own count ([`emails_held_since_last`]).
 pub async fn suppressed_since_last<'e>(
     e: impl PgExecutor<'e>,
     channel: Option<Uuid>,
@@ -840,6 +842,7 @@ pub async fn suppressed_since_last<'e>(
     Ok(sqlx::query_scalar!(
         r#"SELECT count(*) AS "n!" FROM notification_deliveries d
            WHERE d.coalesce_key = $3 AND d.status IN ('suppressed', 'failed')
+             AND d.last_error IS DISTINCT FROM $4
              AND d.channel_id IS NOT DISTINCT FROM $1 AND d.user_id IS NOT DISTINCT FROM $2
              AND d.created_at > COALESCE((
                  SELECT max(created_at) FROM notification_deliveries
@@ -849,6 +852,7 @@ pub async fn suppressed_since_last<'e>(
         channel,
         user,
         key,
+        EMAIL_HELD_NOTE,
     )
     .fetch_one(e)
     .await?)

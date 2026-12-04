@@ -1149,6 +1149,9 @@ async fn run_locked(
             },
         )
         .await?;
+        // Its published ports reach the nodes' firewalls without waiting
+        // for the next clusters round (DS 6 N2).
+        crate::clusters::registry::wake();
     }
     super::status::record(state, &run.client, &target.namespace, resource).await;
     if job.cancel_reason().is_some() && out.end.state != DeploymentState::Succeeded {

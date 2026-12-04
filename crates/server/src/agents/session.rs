@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +59,10 @@ pub struct SessionHandle {
     requests: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>>,
     closed: CancellationToken,
     close_status: Arc<Mutex<Option<Status>>>,
+    /// Set by the first [`Self::decommission`]: the API handler and this
+    /// instance's NOTIFY listener both revoke a removed server, often at
+    /// the same moment, and only one of them may record the event.
+    decommissioned: Arc<AtomicBool>,
 }
 
 /// An envelope with a fresh message ID and the current time.
@@ -80,6 +85,7 @@ impl SessionHandle {
             requests: Arc::new(Mutex::new(HashMap::new())),
             closed: CancellationToken::new(),
             close_status: Arc::new(Mutex::new(None)),
+            decommissioned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -214,9 +220,13 @@ impl SessionHandle {
 
     /// Tells the agent it was removed, then ends the stream with
     /// `PERMISSION_DENIED` (the agent deletes its identity and stops).
-    /// Returns whether this ended a live stream (false if it was already
-    /// closing).
+    /// Returns whether this ended a live stream: false if it was already
+    /// closing or decommissioned (atomically, so concurrent callers never
+    /// both get true).
     pub fn decommission(&self, reason: &str) -> bool {
+        if self.decommissioned.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let live = !self.closed.is_cancelled();
         let env = envelope(
             "",
@@ -1152,5 +1162,44 @@ mod renewal_tests {
             Some(now - PENDING_RENEWAL_WINDOW - time::Duration::seconds(1)),
             now
         ));
+    }
+}
+
+#[cfg(test)]
+mod decommission_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The API handler and the NOTIFY listener revoke a removed server at
+    /// the same time: exactly one of them ends the live stream (and so
+    /// records the `decommissioned` event).
+    #[test]
+    fn concurrent_decommissions_report_one_live_stream() {
+        for _ in 0..200 {
+            let (tx, _rx) = mpsc::channel(4);
+            let h = SessionHandle::new(ServerId::from_uuid(Uuid::now_v7()), tx);
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (h, b) = (h.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        h.decommission("removed")
+                    })
+                })
+                .collect();
+            let live = threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|l| *l)
+                .count();
+            assert_eq!(live, 1);
+            assert!(h.closed.is_cancelled());
+        }
+        // A stream closed for another reason is not reported live.
+        let (tx, _rx) = mpsc::channel(4);
+        let h = SessionHandle::new(ServerId::from_uuid(Uuid::now_v7()), tx);
+        h.close("superseded");
+        assert!(!h.decommission("removed"));
     }
 }

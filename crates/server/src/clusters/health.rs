@@ -69,6 +69,14 @@ pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {
         tokio::select! {
             () = leadership.lost() => return,
             _ = tick.tick() => {}
+            () = super::registry::woken() => {
+                // A release was recorded: its published ports reach the
+                // nodes' firewalls now (DS 6 N2).
+                if let Err(e) = super::registry::maintain(&state).await {
+                    tracing::warn!(error = %e, "cluster registry refresh");
+                }
+                continue;
+            }
         }
         // Permissions change rarely: every 10th round.
         let rbac = round.is_multiple_of(10);

@@ -552,6 +552,20 @@ pub struct InstallArgs {
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub mesh_port: Option<u16>,
 
+    /// Background job class size for the control plane,
+    /// `<class>=<slots>[/<per-key cap>]` (e.g. `workload=8/3`; `/0` removes
+    /// the cap; repeatable). Passed to `kubeify-server` as `jobs.classes`.
+    /// Given at all, the list replaces the recorded one; `default` alone
+    /// clears it (built-in sizes). Kept across repairs and upgrades.
+    #[arg(long = "jobs-class", value_name = "CLASS=SLOTS[/CAP]")]
+    pub jobs_classes: Vec<String>,
+
+    /// Move a job kind to another class, `<kind>=<class>` (e.g.
+    /// `cron.run=maintenance`; repeatable). Passed as `jobs.class_kinds`;
+    /// replaces the recorded list, `default` alone clears it.
+    #[arg(long = "jobs-class-kind", value_name = "KIND=CLASS")]
+    pub jobs_class_kinds: Vec<String>,
+
     /// Pull images through this registry mirror (`host[:port][/path]`).
     /// Images are still pinned by digest.
     #[arg(long, value_name = "HOST", env = "KUBEIFY_REGISTRY")]
@@ -566,6 +580,68 @@ pub struct InstallArgs {
     /// mirror. Never accepted for the official release location.
     #[arg(long, value_name = "FILE", env = "KUBEIFY_DEV_TRUST_KEY")]
     pub dev_trust_key: Option<PathBuf>,
+
+    /// Where the secrets master key lives.
+    #[command(flatten)]
+    pub kms: KmsArgs,
+}
+
+/// `--master-key-provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MasterKeyProviderArg {
+    /// A key file on this host (`/etc/kubeify/secrets/master-key`).
+    File,
+    /// Wrapped by a HashiCorp Vault / OpenBao Transit key; no key file.
+    VaultTransit,
+}
+
+/// The secrets master key provider and its Vault settings. Remembered:
+/// a repair without these flags keeps them.
+#[derive(Debug, Clone, Default, Args)]
+pub struct KmsArgs {
+    /// Secrets master key provider: `file` (a key file on this host) or
+    /// `vault-transit` (wrapped by a Vault/OpenBao Transit key, unwrapped
+    /// by the server at start-up; no key file). Switching an existing
+    /// installation migrates the key while the server runs; nothing is
+    /// re-encrypted [default: the previous provider, else file].
+    #[arg(long, value_enum, value_name = "PROVIDER")]
+    pub master_key_provider: Option<MasterKeyProviderArg>,
+
+    /// `vault-transit`: Vault/OpenBao address (`https://vault:8200`).
+    #[arg(long, value_name = "URL")]
+    pub vault_addr: Option<String>,
+
+    /// `vault-transit`: Transit key name (the policy needs `update` on
+    /// `<mount>/encrypt/<key>`, `decrypt/<key>` and `rewrap/<key>`).
+    #[arg(long, value_name = "NAME")]
+    pub vault_transit_key: Option<String>,
+
+    /// `vault-transit`: Transit mount path [default: transit].
+    #[arg(long, value_name = "PATH")]
+    pub vault_transit_mount: Option<String>,
+
+    /// `vault-transit`: namespace (Vault Enterprise / OpenBao); empty
+    /// clears it.
+    #[arg(long, value_name = "NS")]
+    pub vault_namespace: Option<String>,
+
+    /// `vault-transit`: file holding a Vault token for the server.
+    #[arg(long, value_name = "FILE")]
+    pub vault_token_file: Option<PathBuf>,
+
+    /// `vault-transit`: file holding an AppRole role ID (with
+    /// `--vault-approle-secret-id-file`, instead of a token).
+    #[arg(long, value_name = "FILE", requires = "vault_approle_secret_id_file")]
+    pub vault_approle_role_id_file: Option<PathBuf>,
+
+    /// `vault-transit`: file holding the AppRole secret ID.
+    #[arg(long, value_name = "FILE", requires = "vault_approle_role_id_file")]
+    pub vault_approle_secret_id_file: Option<PathBuf>,
+
+    /// `vault-transit`: PEM bundle of the CA that signed Vault's
+    /// certificate (a private CA).
+    #[arg(long, value_name = "FILE")]
+    pub vault_ca_file: Option<PathBuf>,
 }
 
 /// `kubeify uninstall`.
@@ -650,6 +726,11 @@ mod tests {
             "mirror.local",
             "--internal-subnet",
             "10.50.0.0/24",
+            "--jobs-class",
+            "workload=8/3",
+            "--jobs-class=control=6",
+            "--jobs-class-kind",
+            "cron.run=maintenance",
         ])
         .unwrap();
         let Command::Install(a) = cli.command else {
@@ -659,6 +740,8 @@ mod tests {
         assert_eq!(a.target.port, Some(9443));
         assert_eq!(a.sans, vec!["10.0.0.5"]);
         assert_eq!(a.internal_subnet.as_deref(), Some("10.50.0.0/24"));
+        assert_eq!(a.jobs_classes, vec!["workload=8/3", "control=6"]);
+        assert_eq!(a.jobs_class_kinds, vec!["cron.run=maintenance"]);
     }
 
     #[test]

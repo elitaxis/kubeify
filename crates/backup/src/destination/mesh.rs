@@ -3,7 +3,7 @@
 //! agents over the private mesh.
 //!
 //! ```text
-//!  agent A (pipeline) ──TLS 1.3, mTLS over the mesh──▶ agent B :8447 (MeshStore)
+//!  agent A (pipeline) ──TLS 1.3, mTLS over the mesh──▶ agent B :8449 (MeshStore)
 //!     client cert: A's node certificate                  server cert: B's node certificate
 //!     checks: chain → Kubeify CA, URI SAN = B            checks: chain → Kubeify CA
 //!     sends: namespace + token per request               checks: token of the namespace
@@ -49,7 +49,7 @@ use super::{
 };
 
 /// Default TCP port of the mesh store (on the mesh address only).
-pub const DEFAULT_PORT: u16 = 8447;
+pub const DEFAULT_PORT: u16 = 8449;
 /// TLS server name the client sends (identity is checked by URI SAN).
 pub const SERVER_NAME: &str = "backup-store.kubeify.internal";
 /// Largest body frame.

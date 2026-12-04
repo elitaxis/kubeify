@@ -408,6 +408,9 @@ pub struct Finished<'a> {
     pub destinations: &'a Value,
     /// Error text.
     pub error: &'a str,
+    /// The control plane checked the written manifest's signature (only
+    /// verified successes count as a restorable point, DS 7–8 N1).
+    pub verified: bool,
 }
 
 /// Records a run's outcome (only while it is queued or running).
@@ -419,7 +422,7 @@ pub async fn finish<'e>(
     let r = sqlx::query!(
         r#"UPDATE self_backups
            SET status = $2, plaintext_size = $3, stored_size = $4, destinations = $5,
-               error = $6, finished_at = now()
+               error = $6, verified = $7, finished_at = now()
            WHERE id = $1 AND status IN ('queued', 'running')"#,
         id,
         f.status,
@@ -427,6 +430,7 @@ pub async fn finish<'e>(
         f.stored_size,
         f.destinations,
         f.error,
+        f.verified,
     )
     .execute(e)
     .await?;
@@ -491,7 +495,8 @@ pub async fn stored<'e>(e: impl PgExecutor<'e>) -> Result<Vec<SelfBackup>, DbErr
 /// Time of the newest successful backup and of the newest run's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastOutcome {
-    /// Newest `succeeded` run (finished).
+    /// Newest `succeeded` run (finished) whose manifest signature the
+    /// control plane verified.
     pub last_success_at: Option<OffsetDateTime>,
     /// Newest `failed`/`partial`/`missed` run.
     pub last_failure_at: Option<OffsetDateTime>,
@@ -502,7 +507,8 @@ pub async fn last_outcome<'e>(e: impl PgExecutor<'e>) -> Result<LastOutcome, DbE
     Ok(sqlx::query_as!(
         LastOutcome,
         r#"SELECT
-             (SELECT max(finished_at) FROM self_backups WHERE status = 'succeeded') AS last_success_at,
+             (SELECT max(finished_at) FROM self_backups
+               WHERE status = 'succeeded' AND verified) AS last_success_at,
              (SELECT max(COALESCE(finished_at, created_at)) FROM self_backups
                WHERE status IN ('failed', 'partial', 'missed')) AS last_failure_at"#
     )
@@ -580,13 +586,17 @@ pub async fn cancel<'e>(e: impl PgExecutor<'e>, id: Uuid, why: &str) -> Result<b
 }
 
 /// After `kubeify restore`: the backup the database came from is marked
-/// succeeded and restored (inside its own dump it was still `running`),
-/// and runs that were in flight when the dump was taken are failed.
+/// restored and verified (`kubeify restore` checked its signature). Only
+/// a row that was in flight in the dump (inside its own dump it was still
+/// `running`) becomes succeeded; a row that had already ended keeps its
+/// status (DS 7–8 N5). Runs that were in flight when the dump was taken
+/// are failed.
 pub async fn mark_restored(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
         r#"UPDATE self_backups
-           SET status = CASE WHEN status IN ('succeeded', 'partial') THEN status ELSE 'succeeded' END,
-               error = CASE WHEN status IN ('succeeded', 'partial') THEN error ELSE '' END,
+           SET status = CASE WHEN status IN ('queued', 'running') THEN 'succeeded' ELSE status END,
+               error = CASE WHEN status IN ('queued', 'running') THEN '' ELSE error END,
+               verified = true,
                finished_at = COALESCE(finished_at, now()), restored_at = now()
            WHERE id = $1"#,
         id

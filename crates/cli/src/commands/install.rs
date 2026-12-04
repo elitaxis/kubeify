@@ -260,6 +260,12 @@ pub struct Settings {
     pub join_port: u16,
     /// Private mesh.
     pub mesh: stack::StackMesh,
+    /// Server `jobs.classes` (`--jobs-class`).
+    pub jobs_classes: Vec<String>,
+    /// Server `jobs.class_kinds` (`--jobs-class-kind`).
+    pub jobs_class_kinds: Vec<String>,
+    /// The master key is wrapped by Vault Transit (`--master-key-provider`).
+    pub vault_transit: Option<crate::kms::VaultTransitState>,
 }
 
 impl Settings {
@@ -312,8 +318,12 @@ impl Settings {
             .and_then(|p| p.edge_subnet.clone())
             .or(existing_edge_subnet)
             .unwrap_or_else(|| stack::default_edge_subnet(&internal_subnet));
+        let (jobs_classes, jobs_class_kinds) = resolve_jobs(args, previous)?;
         Ok(Self {
             mesh,
+            jobs_classes,
+            jobs_class_kinds,
+            vault_transit: previous.and_then(|p| p.vault_transit.clone()),
             join_port,
             internal_subnet,
             edge_subnet,
@@ -360,6 +370,9 @@ impl Settings {
             join_port: self.join_port,
             join_address: self.join_address(),
             mesh: self.mesh.clone(),
+            jobs_classes: self.jobs_classes.clone(),
+            jobs_class_kinds: self.jobs_class_kinds.clone(),
+            vault_transit: self.vault_transit.clone(),
         }
     }
 
@@ -558,6 +571,85 @@ fn unverified(settings: &Settings) -> Settings {
     let mut s = settings.clone();
     s.mesh.address = None;
     s
+}
+
+/// Built-in job classes of `kubeify-server` (`crates/server/src/jobs.rs`).
+const BUILTIN_JOB_CLASSES: [&str; 5] = ["control", "workload", "backup", "delivery", "maintenance"];
+
+/// `--jobs-class` / `--jobs-class-kind`: given at all, a list replaces the
+/// recorded one (`default` alone clears it); otherwise the previous
+/// install's lists are kept. Checked here with the server's rules, so a
+/// typo fails the install before the server refuses to start.
+fn resolve_jobs(
+    args: &InstallArgs,
+    previous: Option<&InstallState>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let pick = |given: &[String], old: Option<&Vec<String>>| -> Vec<String> {
+        match given {
+            [] => old.cloned().unwrap_or_default(),
+            [only] if only.trim() == "default" => Vec::new(),
+            list => list.iter().map(|e| e.trim().to_owned()).collect(),
+        }
+    };
+    let classes = pick(&args.jobs_classes, previous.map(|p| &p.jobs_classes));
+    let kinds = pick(
+        &args.jobs_class_kinds,
+        previous.map(|p| &p.jobs_class_kinds),
+    );
+    let mut names: Vec<&str> = BUILTIN_JOB_CLASSES.to_vec();
+    for entry in &classes {
+        let name = parse_jobs_class(entry).ok_or_else(|| {
+            Error::Invalid(format!(
+                "--jobs-class: '{entry}' is not <class>=<slots>[/<per-key cap>] (class: lowercase                  letters, digits, _ or -, not 'general'; slots 1-256; cap 0-256), e.g. workload=8/3"
+            ))
+        })?;
+        names.push(name);
+    }
+    for entry in &kinds {
+        let class = entry
+            .split_once('=')
+            .filter(|(k, c)| {
+                !k.trim().is_empty()
+                    && !k.contains(',')
+                    && !k.chars().any(char::is_whitespace)
+                    && !c.trim().is_empty()
+            })
+            .map(|(_, c)| c.trim())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "--jobs-class-kind: '{entry}' is not <kind>=<class>, e.g. cron.run=maintenance"
+                ))
+            })?;
+        if !names.contains(&class) {
+            return Err(Error::Invalid(format!(
+                "--jobs-class-kind: '{entry}': no class '{class}' (built-in: {}; define others                  with --jobs-class)",
+                BUILTIN_JOB_CLASSES.join(", ")
+            )));
+        }
+    }
+    Ok((classes, kinds))
+}
+
+/// The class name of a valid `jobs.classes` entry.
+fn parse_jobs_class(entry: &str) -> Option<&str> {
+    let (name, size) = entry.split_once('=')?;
+    let name = name.trim();
+    let (slots, cap) = match size.split_once('/') {
+        Some((s, k)) => (s, Some(k)),
+        None => (size, None),
+    };
+    let slots_ok = slots
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|n| (1..=256).contains(&n));
+    let cap_ok = cap.is_none_or(|k| k.trim().parse::<u32>().is_ok_and(|n| n <= 256));
+    let name_ok = !name.is_empty()
+        && name.len() <= 32
+        && name != "general"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    (slots_ok && cap_ok && name_ok).then_some(name)
 }
 
 /// Validates `--internal-subnet`: a private IPv4 CIDR between /16 and /28,
@@ -1076,7 +1168,7 @@ async fn install(
         .await
         .map_err(|e| Error::from(e).in_step(s))?
         .and_then(|n| n.subnet);
-    let settings = Settings::resolve(
+    let mut settings = Settings::resolve(
         args,
         &target,
         previous.as_ref(),
@@ -1085,6 +1177,13 @@ async fn install(
         existing_edge_subnet,
     )
     .map_err(|e| e.in_step(s))?;
+    let kms = crate::kms::resolve(
+        &args.kms,
+        previous.is_some(),
+        previous.as_ref().and_then(|p| p.vault_transit.as_ref()),
+    )
+    .map_err(|e| e.in_step(s))?;
+    settings.vault_transit = kms.target.clone();
     let dev_key = match &args.dev_trust_key {
         Some(p) => Some((
             p.clone(),
@@ -1171,7 +1270,7 @@ async fn install(
     let mk_path = secrets::master_key_path(layout);
     let master_key = if root {
         let file = host::read_optional(&mk_path).map_err(|e| e.in_step(s))?;
-        Some(
+        let file_plan = || {
             secrets::plan_master_key(
                 file.as_deref(),
                 previous
@@ -1181,8 +1280,13 @@ async fn install(
                 previous.is_some(),
                 &mk_path,
             )
-            .map_err(|e| e.in_step(s))?,
+        };
+        Some(
+            crate::kms::plan(kms.target.is_some(), kms.transition, file_plan)
+                .map_err(|e| e.in_step(s))?,
         )
+    } else if kms.transition != crate::kms::Transition::Unchanged {
+        return Err(Error::Invalid("moving the secrets master key needs root".into()).in_step(s));
     } else {
         None
     };
@@ -1273,7 +1377,8 @@ async fn install(
             version: &manifest.version,
             plan_noop: kept_plan.is_noop(),
             cert_sans: &settings.cert_sans(host::hostname()),
-            pending: master_key != Some(MasterKeyPlan::Keep)
+            pending: master_key.is_none_or(MasterKeyPlan::changes)
+                || kms.credentials.given()
                 || hook.is_some()
                 || issue_token
                 || !installed_now.is_empty()
@@ -1315,6 +1420,23 @@ async fn install(
     if !prompt::confirm(answer, question).map_err(|e| e.in_step(s))? {
         return Err(Error::Aborted("cancelled; nothing was changed".into()).in_step(s));
     }
+    // A plain upgrade replaces this host's control plane: one host
+    // replacement at a time, never during an update run (DS 7–8 N4).
+    // `kubeify update`/`rollback` (managed) hold the lease themselves.
+    let lease = match &previous {
+        Some(p)
+            if root
+                && hook.is_none()
+                && p.version != manifest.version
+                && std::env::var_os(crate::selfupdate::ENV_MANAGED).is_none()
+                && std::env::var_os(crate::selfupdate::ENV_ROLLBACK_FROM).is_none() =>
+        {
+            crate::selfupdate::take_install_lease(&engine, &prefix)
+                .await
+                .map_err(|e| e.in_step(s))?
+        }
+        _ => None,
+    };
 
     // 6..9 change the host; record progress so failures are visible.
     let writer = FileWriter {
@@ -1366,6 +1488,7 @@ async fn install(
         database: target.database.state(),
         kubeconfig: target.kubeconfig.clone(),
         master_key_created_at: previous.as_ref().and_then(|p| p.master_key_created_at),
+        vault_transit: previous.as_ref().and_then(|p| p.vault_transit.clone()),
         setup_token_issued_at: previous.as_ref().and_then(|p| p.setup_token_issued_at),
         join_port: Some(settings.join_port),
         local_agent: previous.as_ref().and_then(|p| p.local_agent.clone()),
@@ -1377,6 +1500,8 @@ async fn install(
         mesh_port: settings.mesh.listen_port,
         firewall: previous.as_ref().and_then(|p| p.firewall),
         firewall_pending: previous.as_ref().is_some_and(|p| p.firewall_pending),
+        jobs_classes: settings.jobs_classes.clone(),
+        jobs_class_kinds: settings.jobs_class_kinds.clone(),
         prerequisites_installed,
         installed_at: previous.as_ref().map_or(now, |p| p.installed_at),
         updated_at: now,
@@ -1407,6 +1532,7 @@ async fn install(
             prefix: &prefix,
             root,
             tailscale_auth_key: tailscale_key.as_deref(),
+            kms: &kms,
             no_firewall: skip_firewall(args),
             answer,
             before_start: hook,
@@ -1415,6 +1541,9 @@ async fn install(
         now,
     )
     .await;
+    if let Some(holder) = &lease {
+        crate::selfupdate::release_install_lease(&engine, &prefix, holder).await;
+    }
     match outcome {
         Ok(token) => {
             if root {
@@ -1487,6 +1616,20 @@ fn plan_details(
             mk.display()
         ),
         Some(MasterKeyPlan::Keep) => format!("  Master key:   keep {}\n", mk.display()),
+        Some(MasterKeyPlan::External) => format!(
+            "  Master key:   wrapped by Vault Transit {} (no key file)\n",
+            crate::kms::describe(settings.vault_transit.as_ref())
+        ),
+        Some(MasterKeyPlan::ToKms) => format!(
+            "  Master key:   move {} to Vault Transit {} (the key file is deleted once the \
+             server runs with Vault; no secret is re-encrypted)\n",
+            mk.display(),
+            crate::kms::describe(settings.vault_transit.as_ref())
+        ),
+        Some(MasterKeyPlan::FromKms) => format!(
+            "  Master key:   move from Vault Transit back to {} (no secret is re-encrypted)\n",
+            mk.display()
+        ),
         None => "  Master key:   (run as root to check)\n".to_owned(),
     });
     s.push_str(if issue_token {
@@ -1518,6 +1661,8 @@ struct HostChange<'a> {
     root: bool,
     /// `--tailscale-auth-key-file` contents.
     tailscale_auth_key: Option<&'a str>,
+    /// `--master-key-provider` and the Vault settings.
+    kms: &'a crate::kms::Resolved,
     /// `--no-firewall`.
     no_firewall: bool,
     /// `--yes`.
@@ -1570,7 +1715,11 @@ async fn change_host(
             // Public until step 10 verified the mesh route live (F1: a
             // remembered mesh address may be down now).
             traefik::AgentRouting::Public,
-            Some(&c.settings.edge_subnet),
+            traefik::websecure_proxy_trust(
+                c.settings.join_port,
+                c.settings.port,
+                &c.settings.edge_subnet,
+            ),
         )?;
         if let Some(key) = c.tailscale_auth_key {
             writer.write(
@@ -1579,6 +1728,9 @@ async fn change_host(
                 0o400,
                 Some((NONROOT_UID, NONROOT_UID)),
             )?;
+        }
+        if let Some(v) = &c.kms.target {
+            crate::kms::write_files(writer, layout, v, &c.kms.credentials)?;
         }
         Ok::<CertInfo, Error>(info)
     })();
@@ -1596,6 +1748,15 @@ async fn change_host(
             secrets::master_key_path(layout).display()
         ));
     }
+    // Moving the master key runs in the server that still uses it, before
+    // the server is replaced (crate::kms).
+    crate::kms::migrate_before_rollout(docker, writer, layout, c.prefix, c.master_key)
+        .await
+        .map_err(|e| e.in_step(s))?;
+    if c.master_key == Some(MasterKeyPlan::External) {
+        st.master_key_created_at.get_or_insert(now);
+    }
+    st.vault_transit = c.kms.target.clone();
     let token = if c.issue_token {
         let t = SetupToken::generate().map_err(|e| e.in_step(s))?;
         secrets::write_setup_token_hash(writer, layout, &t).map_err(|e| e.in_step(s))?;
@@ -1659,6 +1820,9 @@ async fn change_host(
         .map_err(|e| Error::Invalid(format!("check task failed: {e}")).in_step(s))?
         .map_err(|e| e.in_step(s))?;
     ui::detail("the dashboard and API answer over HTTPS");
+    // The server runs with the new master key provider: drop the copy the
+    // other provider used.
+    crate::kms::cleanup_after_rollout(docker, layout, c.prefix, c.kms.target.is_some()).await;
     // Step 6 wrote the public control route (F1); the control plane
     // reports what is actually routed (F5).
     report_control_route(docker, c.prefix, ControlRoute::Public).await;
@@ -2591,9 +2755,68 @@ mod tests {
             firewall: FirewallMode::Ask,
             mesh_port: None,
             join_port: None,
+            jobs_classes: vec![],
+            jobs_class_kinds: vec![],
             registry: None,
             download_url: None,
             dev_trust_key: None,
+            kms: Default::default(),
+        }
+    }
+
+    #[test]
+    fn job_classes_are_validated_and_remembered() {
+        let mut a = args();
+        a.host = Some("203.0.113.7".into());
+        let s = resolve(&a, None, None, None).unwrap();
+        assert!(s.jobs_classes.is_empty() && s.jobs_class_kinds.is_empty());
+        a.jobs_classes = vec!["workload=8/3".into(), " slow=2/0 ".into()];
+        a.jobs_class_kinds = vec!["cron.run=slow".into(), "notify.deliver=control".into()];
+        let s = resolve(&a, None, None, None).unwrap();
+        assert_eq!(s.jobs_classes, vec!["workload=8/3", "slow=2/0"]);
+        let cfg = s.stack_config(
+            "kubeify",
+            &Layout::new(Path::new("/etc/kubeify")),
+            &"1.0.0".parse().unwrap(),
+            DatabaseMode::Bundled,
+        );
+        assert_eq!(cfg.jobs_classes, s.jobs_classes);
+        assert_eq!(cfg.jobs_class_kinds, s.jobs_class_kinds);
+        // A re-run without the flags keeps them; `default` clears a list.
+        let mut prev = installed("1.0.0");
+        prev.jobs_classes = s.jobs_classes.clone();
+        prev.jobs_class_kinds = s.jobs_class_kinds.clone();
+        let s2 = resolve(&args(), Some(&prev), None, None).unwrap();
+        assert_eq!(s2.jobs_classes, prev.jobs_classes);
+        assert_eq!(s2.jobs_class_kinds, prev.jobs_class_kinds);
+        let mut clear = args();
+        clear.jobs_class_kinds = vec!["default".into()];
+        let s3 = resolve(&clear, Some(&prev), None, None).unwrap();
+        assert!(s3.jobs_class_kinds.is_empty());
+        assert_eq!(s3.jobs_classes, prev.jobs_classes);
+        // Clearing the classes strands the recorded `cron.run=slow`.
+        clear.jobs_classes = vec!["default".into()];
+        clear.jobs_class_kinds = vec![];
+        assert!(resolve(&clear, Some(&prev), None, None).is_err());
+        for bad in [
+            "workload",
+            "workload=0",
+            "general=2",
+            "Bad=2",
+            "w=1/999",
+            "a,b=2",
+            "w=x",
+        ] {
+            let mut b = args();
+            b.host = Some("203.0.113.7".into());
+            b.jobs_classes = vec![bad.into()];
+            assert!(resolve(&b, None, None, None).is_err(), "{bad}");
+        }
+        for bad in ["cron.run", "cron.run=nope", "=control", "a b=control"] {
+            let mut b = args();
+            b.host = Some("203.0.113.7".into());
+            b.jobs_class_kinds = vec![bad.into()];
+            assert!(resolve(&b, None, None, None).is_err(), "{bad}");
         }
     }
 
@@ -2668,6 +2891,7 @@ mod tests {
             database: DatabaseState::Bundled,
             kubeconfig: None,
             master_key_created_at: Some(OffsetDateTime::now_utc()),
+            vault_transit: None,
             setup_token_issued_at: None,
             join_port: Some(443),
             local_agent: None,
@@ -2678,6 +2902,8 @@ mod tests {
             mesh_port: None,
             firewall: None,
             firewall_pending: false,
+            jobs_classes: vec![],
+            jobs_class_kinds: vec![],
             prerequisites_installed: vec![],
             installed_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),

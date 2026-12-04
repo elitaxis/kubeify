@@ -1113,6 +1113,20 @@ async fn create_acme(
     };
     let id = Uuid::now_v7();
     let mut m = Mutation::begin(&state.pool, caller).await?;
+    // An org orders only names no one else routes and that are not the
+    // instance's (DS 5 #1).
+    if let Some(org) = owner.org() {
+        let settings = kubeify_db::routing::settings(&mut *m.conn()).await?;
+        let public_host = crate::routing::public_base_host(state);
+        crate::routing::domains::check_certificate_names(
+            m.conn(),
+            org,
+            &domains,
+            &settings,
+            public_host.as_deref(),
+        )
+        .await?;
+    }
     let c = db::insert_certificate(
         m.conn(),
         &db::NewCertificate {

@@ -948,6 +948,27 @@ async fn channels_api_tests_and_turns_off_failing_channels() {
     );
     assert_eq!(seen["can_manage"], false);
     assert!(seen["channels"][0]["host"].is_null());
+    // Council R2 (GLM 9 N1): delivery health, the last success included,
+    // is for managers only.
+    sqlx::query("UPDATE notification_channels SET last_success_at = now()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let seen = expect(
+        &v.get(&format!("/api/v1/orgs/{org}/notification-channels"))
+            .await,
+        200,
+    );
+    assert!(seen["channels"][0]["last_success_at"].is_null(), "{seen}");
+    let managed = expect(
+        &o.get(&format!("/api/v1/orgs/{org}/notification-channels"))
+            .await,
+        200,
+    );
+    assert!(
+        managed["channels"][0]["last_success_at"].is_string(),
+        "{managed}"
+    );
     expect(
         &v.post(
             &format!("/api/v1/notification-channels/{cid}/test"),
@@ -1506,4 +1527,48 @@ async fn delivery_paging_rate_limits_and_email_bursts() {
         ])
     );
     s.shutdown().await;
+}
+
+/// Council R2 (GLM 9 N2): personal emails held back by the rate limits are
+/// not "similar ones held back" in the next message's coalescing count
+/// (they have their own digest line).
+#[tokio::test]
+async fn rate_limit_holds_are_not_coalesced_repeats() {
+    use kubeify_db::notify as ndb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let user = common::user(&db, "held@example.com").await;
+    let uid = user.id.as_uuid();
+    let key = "disk.low:0193f0a0-0000-7000-8000-000000000001";
+    for note in [Some(ndb::EMAIL_HELD_NOTE), None, Some(ndb::EMAIL_HELD_NOTE)] {
+        let event = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO notification_events (id, version, kind, severity, title, coalesce_key)
+             VALUES ($1, 1, 'disk.low', 'warning', 'Disk low', $2)",
+        )
+        .bind(event)
+        .bind(key)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO notification_deliveries (id, event_id, user_id, status, last_error,
+                                                  coalesce_key)
+             VALUES ($1, $2, $3, 'suppressed', $4, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(event)
+        .bind(uid)
+        .bind(note)
+        .bind(key)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        ndb::suppressed_since_last(&db.pool, None, Some(uid), key)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(ndb::emails_held_since_last(&db.pool, uid).await.unwrap(), 2);
 }

@@ -239,17 +239,7 @@ pub async fn foreign(
     objects: &[Object],
 ) -> Result<Vec<String>, kube::Error> {
     let own = resource.to_string();
-    let mine: Vec<&Object> = objects
-        .iter()
-        .filter(|o| o.kind.namespaced())
-        .filter(|o| {
-            o.body
-                .pointer("/metadata/labels")
-                .and_then(|l| l.get(super::labels::RESOURCE))
-                .and_then(Value::as_str)
-                == Some(own.as_str())
-        })
-        .collect();
+    let mine = owned_by(objects, &own);
     let mut kinds: Vec<Kind> = mine.iter().map(|o| o.kind).collect();
     kinds.sort_by_key(|k| k.as_str());
     kinds.dedup();
@@ -265,16 +255,37 @@ pub async fn foreign(
             Err(kube::Error::Api(e)) if e.code == 404 => continue,
             Err(e) => return Err(e),
         };
-        for o in list.items {
-            let Some(name) = o.metadata.name else {
-                continue;
-            };
-            if mine.iter().any(|m| m.kind == kind && m.name == name) {
-                out.push(format!("{}/{name}", kind.as_str()));
-            }
-        }
+        out.extend(clashes(
+            &mine,
+            kind,
+            list.items.into_iter().filter_map(|o| o.metadata.name),
+        ));
     }
     Ok(out)
+}
+
+/// The namespaced objects rendered with `resource`'s label.
+fn owned_by<'a>(objects: &'a [Object], resource: &str) -> Vec<&'a Object> {
+    objects
+        .iter()
+        .filter(|o| o.kind.namespaced())
+        .filter(|o| {
+            o.body
+                .pointer("/metadata/labels")
+                .and_then(|l| l.get(super::labels::RESOURCE))
+                .and_then(Value::as_str)
+                == Some(resource)
+        })
+        .collect()
+}
+
+/// `Kind/name` of `mine` that the `kind` objects named `taken` (owned by
+/// other resources) already use.
+fn clashes(mine: &[&Object], kind: Kind, taken: impl Iterator<Item = String>) -> Vec<String> {
+    taken
+        .filter(|name| mine.iter().any(|m| m.kind == kind && &m.name == name))
+        .map(|name| format!("{}/{name}", kind.as_str()))
+        .collect()
 }
 
 /// Deletes every object of a resource (teardown); claims only with
@@ -605,6 +616,50 @@ pub async fn job_logs(client: &kube::Client, ns: &str, job: &str) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Council R2 (DS 6 N5): an object another resource of the namespace
+    /// owns under the same name is reported, not taken over; objects
+    /// rendered with another resource's label (shared claims) are skipped.
+    #[test]
+    fn foreign_objects_are_reported() {
+        let me = uuid::Uuid::from_u128(1).to_string();
+        let other = uuid::Uuid::from_u128(2).to_string();
+        let obj = |kind: Kind, name: &str, owner: &str| Object {
+            kind,
+            name: name.into(),
+            namespace: Some("ns".into()),
+            body: serde_json::json!({"metadata": {"name": name,
+                "labels": {super::super::labels::RESOURCE: owner}}}),
+            sensitive: false,
+        };
+        let rendered = [
+            obj(Kind::Deployment, "web", &me),
+            obj(Kind::Service, "web", &me),
+            obj(Kind::PersistentVolumeClaim, "data", &other),
+        ];
+        let mine = owned_by(&rendered, &me);
+        assert_eq!(mine.len(), 2);
+        // Another resource already owns a Deployment named `web`.
+        assert_eq!(
+            clashes(
+                &mine,
+                Kind::Deployment,
+                ["web".to_owned(), "api".to_owned()].into_iter()
+            ),
+            ["Deployment/web"]
+        );
+        assert!(clashes(&mine, Kind::Service, ["api".to_owned()].into_iter()).is_empty());
+        // The shared claim is not ours to check.
+        assert!(
+            clashes(
+                &mine,
+                Kind::PersistentVolumeClaim,
+                ["data".to_owned()].into_iter()
+            )
+            .is_empty()
+        );
+    }
+
     use k8s_openapi::api::core::v1::{
         ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, PodStatus,
     };

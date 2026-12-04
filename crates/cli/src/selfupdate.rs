@@ -593,6 +593,65 @@ pub async fn after_install(
     }
 }
 
+/// Before a plain upgrade (install.sh / `kubeify install` with another
+/// release, not managed by `kubeify update`) replaces this host's control
+/// plane: takes the control-plane replacement lease from the running
+/// release, like `kubeify update` does (DS 7–8 N4). The control plane
+/// refuses while an update run is active, while another host holds the
+/// lease, and when no other healthy instance would keep serving; the
+/// upgrade then changes nothing. When the running control plane cannot be
+/// asked (it is down or not installed: the install is what repairs it) the
+/// upgrade goes ahead without one, with a warning. Returns the lease holder
+/// to give back with [`release_install_lease`].
+pub async fn take_install_lease(
+    engine: &dyn crate::docker::DockerApi,
+    prefix: &str,
+) -> Result<Option<String>> {
+    use crate::commands::admin::{SERVER_BIN, run_json};
+    let holder = format!(
+        "install:{}",
+        crate::host::hostname().unwrap_or_else(|| "unknown-host".into())
+    );
+    let argv = [
+        SERVER_BIN, "update", "lease", "acquire", "--holder", &holder, "--json",
+    ]
+    .map(String::from);
+    match run_json::<crate::commands::update::LeaseReply>(engine, prefix, &argv).await {
+        Ok(r) if r.acquired => Ok(Some(holder)),
+        Ok(r) => Err(Error::Conflict(format!(
+            "{}; nothing was changed. Wait until it ends, or update from the dashboard \
+             (Settings → Updates) or with `kubeify update`",
+            r.reason
+        ))),
+        Err(e) => {
+            crate::ui::warn(&format!(
+                "cannot take the control-plane replacement lease ({e}); upgrading this host on \
+                 its own"
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// Gives back the lease [`take_install_lease`] took (best effort: it
+/// expires by itself).
+pub async fn release_install_lease(
+    engine: &dyn crate::docker::DockerApi,
+    prefix: &str,
+    holder: &str,
+) {
+    use crate::commands::admin::{SERVER_BIN, run_json};
+    let argv = [
+        SERVER_BIN, "update", "lease", "release", "--holder", holder, "--json",
+    ]
+    .map(String::from);
+    if let Err(e) = run_json::<serde_json::Value>(engine, prefix, &argv).await {
+        crate::ui::warn(&format!(
+            "could not give back the control-plane replacement lease ({e}); it expires by itself"
+        ));
+    }
+}
+
 /// Asks the new release's control plane whether a plain upgrade may apply
 /// its contract migrations; waits up to two minutes for this host's
 /// replaced instance and agent to show up on the new release.
@@ -783,6 +842,63 @@ pub async fn run_migrate_container(
 mod tests {
     use super::*;
     use crate::host::Ownership;
+
+    /// Council R2 (DS 7–8 N4): a plain upgrade takes the replacement lease
+    /// and changes nothing when the control plane refuses it.
+    #[tokio::test]
+    async fn plain_upgrades_take_the_replacement_lease() {
+        use crate::docker::{ContainerInfo, ExecOutput, Health, RunState};
+        use crate::reconcile::tests::FakeDocker;
+        let docker = |stdout: &str| {
+            let d = FakeDocker::default();
+            {
+                let mut s = d.0.lock().unwrap();
+                s.containers.insert(
+                    "kubeify-server".into(),
+                    ContainerInfo {
+                        name: "kubeify-server".into(),
+                        image: "ghcr.io/elitaxis/kubeify-server@sha256:aa".into(),
+                        labels: std::collections::BTreeMap::new(),
+                        state: RunState::Running,
+                        health: Health::Healthy,
+                    },
+                );
+                s.exec_reply = Some(ExecOutput {
+                    exit_code: 0,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                });
+            }
+            d
+        };
+        let d = docker(r#"{"acquired": true}"#);
+        let holder = take_install_lease(&d, "kubeify").await.unwrap().unwrap();
+        assert!(holder.starts_with("install:"), "{holder}");
+        let calls = d.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("update lease acquire --holder install:")),
+            "{calls:?}"
+        );
+        release_install_lease(&d, "kubeify", &holder).await;
+        assert!(
+            d.calls()
+                .iter()
+                .any(|c| c.contains("update lease release --holder install:")),
+        );
+
+        let d = docker(
+            r#"{"acquired": false, "reason": "an update run is in progress (0.1.0 → 0.2.0, running)"}"#,
+        );
+        let e = take_install_lease(&d, "kubeify").await.unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        assert!(e.to_string().contains("update run is in progress"), "{e}");
+
+        // No running control plane to ask: the install repairs it alone.
+        let d = FakeDocker::default();
+        assert!(take_install_lease(&d, "kubeify").await.unwrap().is_none());
+    }
 
     fn v(s: &str) -> Version {
         s.parse().unwrap()

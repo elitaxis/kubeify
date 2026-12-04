@@ -382,10 +382,11 @@ pub fn target_of(c: &db::Cluster) -> ClusterTarget {
 }
 
 /// The cluster's pod and Service networks (k3s defaults for provisioned
-/// clusters; imported clusters: the ones recorded, if any).
+/// clusters; imported clusters: the ones recorded at import, comma-separated
+/// for dual-stack; clusters imported before they were recorded: none).
 fn egress_blocked(c: &db::Cluster) -> Vec<String> {
     let k3s = c.kind == "k3s";
-    let mut out: Vec<String> = [
+    [
         c.cluster_cidr
             .clone()
             .or_else(|| k3s.then(|| core_cluster::k3s::DEFAULT_CLUSTER_CIDR.to_owned())),
@@ -395,9 +396,14 @@ fn egress_blocked(c: &db::Cluster) -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    .collect();
-    out.retain(|s| s.parse::<ipnet::IpNet>().is_ok());
-    out
+    .flat_map(|v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|s| s.parse::<ipnet::IpNet>().is_ok())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    })
+    .collect()
 }
 
 /// Whether workloads may run on a cluster now.

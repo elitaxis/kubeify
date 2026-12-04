@@ -91,6 +91,10 @@ pub trait Report: Send + Sync {
     fn progress(&self, percent: Option<u32>, message: String);
     /// One output line.
     fn log(&self, stream: pb::log_chunk::Stream, line: &str);
+    /// The command started a write that must finish even when it is
+    /// cancelled or times out (a restore writing its target): the command
+    /// wrapper stops dropping it after the cleanup grace.
+    fn write_started(&self) {}
 }
 
 /// Reports a stage change.

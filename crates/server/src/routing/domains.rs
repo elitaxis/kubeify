@@ -429,6 +429,56 @@ pub async fn check_ownership(
     Ok(())
 }
 
+/// The names an org may order a certificate for (DS 5 #1): not a name
+/// another organization routes (a domain or a redirect), and nothing
+/// [`check_ownership`] refuses (the instance's names and bases, names
+/// under another org's wildcard or base). The shared HTTP-01 responder
+/// answers for any name, so without this an org could get certificates
+/// issued for others' exact name sets and use up the CA's duplicate limit
+/// for them. Names nobody routes stay allowed (ownership is not verified,
+/// see `docs/decisions.md`). Takes the hostname locks of every name and
+/// its covering wildcard, as one sorted set.
+///
+/// # Errors
+///
+/// `Conflict` naming the refused name; database errors.
+pub async fn check_certificate_names(
+    conn: &mut PgConnection,
+    org: OrgId,
+    names: &[String],
+    settings: &db::RoutingSettings,
+    public_host: Option<&str>,
+) -> Result<(), CoreError> {
+    let mut locks: Vec<String> = names
+        .iter()
+        .flat_map(|n| std::iter::once(n.clone()).chain(covering_wildcard(n)))
+        .collect();
+    locks.sort_unstable();
+    locks.dedup();
+    for n in &locks {
+        db::lock_hostname(conn, n).await?;
+    }
+    for name in names {
+        let routed = db::by_hostname(&mut *conn, name).await?;
+        let aliased = db::alias_owners(&mut *conn, name).await?;
+        if routed.iter().chain(aliased.iter()).any(|d| d.org_id != org) {
+            return Err(CoreError::Conflict(format!(
+                "'{name}' is routed by another organization; only it can order a certificate for \
+                 that name"
+            )));
+        }
+        check_ownership(conn, org, name, settings, public_host)
+            .await
+            .map_err(|e| match e {
+                CoreError::Conflict(m) => {
+                    CoreError::Conflict(format!("no certificate for '{name}': {m}"))
+                }
+                other => other,
+            })?;
+    }
+    Ok(())
+}
+
 /// The instance-name check of a name the instance takes for itself (panel
 /// domain, pending panel domain, wildcard base): refused when an org
 /// already owns it or would serve it (an org's domain with that name or

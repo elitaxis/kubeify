@@ -2,12 +2,13 @@ import { mkdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { expect, test, type Page } from "@playwright/test"
-import { sql } from "../support/backend"
+import { sql, stateDir } from "../support/backend"
 import { review, settledPage } from "../support/ui"
 
 // Settings → Updates (Phase 8, Kubeify's own self-update) against the real API. The suite has no release
-// source and no agents: a release signed with the throwaway key in fixtures/selfupdate (the backend trusts
-// it as its development key) is uploaded through the UI, and a finished run is seeded in the database.
+// source and no agents: a release built from fixtures/selfupdate/manifest.template.json with the current
+// migrations and signed with a key generated when the backend starts (scripts/selfupdate-fixture.mjs; the
+// backend trusts it as its development key) is uploaded through the UI, and a finished run is seeded.
 // The rolling update itself is covered by `crates/server/tests/self_update.rs` and on a server by
 // `deploy/test/remote-selfupdate.sh`.
 test.describe.configure({ mode: "serial" })
@@ -15,9 +16,9 @@ test.describe.configure({ mode: "serial" })
 const shots = `${path.resolve(__dirname, "../../../../docs/screenshots/phase-8")}/`
 mkdirSync(shots, { recursive: true })
 
-const fixtures = path.resolve(__dirname, "../fixtures/selfupdate")
-const manifest = readFileSync(path.join(fixtures, "manifest.json"), "utf8")
-const signature = readFileSync(path.join(fixtures, "manifest.json.minisig"), "utf8")
+// Written by the backend's start (scripts/e2e-backend.mjs), so read once the suite runs.
+const fixtures = path.join(stateDir, "selfupdate")
+const fixture = (name: string) => readFileSync(path.join(fixtures, name), "utf8")
 const runId = randomUUID()
 
 async function open(page: Page) {
@@ -46,6 +47,8 @@ test("Updates shows the running release and that it is current", async ({ page }
 })
 
 test("a tampered manifest is refused and the signed one becomes the available release", async ({ page }) => {
+  const manifest = fixture("manifest.json")
+  const signature = fixture("manifest.json.minisig")
   await open(page)
   await page.getByRole("button", { name: "Upload a release" }).click()
   const dialog = page.getByRole("dialog", { name: "Upload a release" })

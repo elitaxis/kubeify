@@ -17,12 +17,20 @@ use std::collections::BTreeSet;
 /// Host ports Kubeify itself (or the system) uses; never assigned to
 /// workloads: SSH, DNS, HTTP/HTTPS (edge router), the Docker API, Postgres,
 /// the Kubernetes API, the bootstrap/enrollment/control/relay ports, the
-/// managed registry, the k3s nodes' HTTP-01 relay (8448), the kubelet,
-/// WireGuard and Swarm.
+/// managed registry (8447), the k3s nodes' HTTP-01 relay (8448), the
+/// agents' mesh backup store (8449), the kubelet, WireGuard and Swarm.
 pub const RESERVED_HOST_PORTS: &[u16] = &[
-    22, 53, 80, 443, 2375, 2376, 2377, 5432, 6443, 7946, 8443, 8444, 8445, 8446, 8447, 8448, 10250,
-    51820,
+    22, 53, 80, 443, 2375, 2376, 2377, 5432, 6443, 7946, 8443, 8444, 8445, 8446, 8447, 8448, 8449,
+    10250, 51820,
 ];
+
+/// Default port of the managed registry on the mesh address.
+pub const REGISTRY_PORT: u16 = 8447;
+
+/// Default port of an agent's mesh backup store on its mesh address. Not
+/// the registry's: the registry host (by default the control-plane host)
+/// is often a mesh backup destination too.
+pub const MESH_BACKUP_STORE_PORT: u16 = 8449;
 
 /// Default per-server range for assigned host ports.
 pub const DEFAULT_RANGE: (u16, u16) = (20000, 29999);
@@ -143,7 +151,8 @@ mod tests {
             Err(PortAllocError::Exhausted(20000, 20002))
         );
         // Reserved ports inside a range are skipped.
-        assert_eq!(pick(8443, 8449, &BTreeSet::new()), Ok(8449));
+        assert_eq!(pick(8443, 8450, &BTreeSet::new()), Ok(8450));
+        assert_ne!(REGISTRY_PORT, MESH_BACKUP_STORE_PORT);
         assert_eq!(
             check_explicit(20000, &taken),
             Err(PortAllocError::Taken(20000))

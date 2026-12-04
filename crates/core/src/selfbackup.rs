@@ -195,6 +195,12 @@ pub struct InstallSettings {
     pub firewall: Option<bool>,
     /// The control-plane host's own server ID (its agent).
     pub local_agent: Option<String>,
+    /// `--jobs-class` entries (`jobs.classes` of the server).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jobs_classes: Vec<String>,
+    /// `--jobs-class-kind` entries (`jobs.class_kinds` of the server).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jobs_class_kinds: Vec<String>,
 }
 
 /// Current [`InstallSettings::format`].
@@ -326,6 +332,7 @@ mod tests {
             format: INSTALL_SETTINGS_FORMAT,
             prefix: "kubeify".into(),
             mesh_cidr: Some("10.210.0.0/16".into()),
+            jobs_classes: vec!["workload=8/3".into()],
             ..InstallSettings::default()
         };
         let back: InstallSettings =

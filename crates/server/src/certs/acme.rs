@@ -540,13 +540,36 @@ pub const DNS_RECORD_STALE: time::Duration = time::Duration::minutes(30);
 /// refusing; they are logged).
 pub const DNS_RECORD_GIVE_UP: time::Duration = time::Duration::days(7);
 
+/// How long one sweep of leftover DNS-01 records may take (it runs in the
+/// certificate reconcile pass, DS 5 #3).
+pub const DNS_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Removes DNS-01 records left behind by orders that never cleaned up (the
 /// process died between creating a record and the order's end). Returns
-/// how many were removed.
+/// how many were removed. Bounded by [`DNS_SWEEP_BUDGET`].
 pub async fn sweep_dns_records(state: &AppState) -> Result<usize, kubeify_db::DbError> {
+    sweep_dns_records_within(state, DNS_SWEEP_BUDGET).await
+}
+
+/// [`sweep_dns_records`] within `budget`: each removal gets what is left of
+/// it, and a provider that fails once is not asked again in this sweep.
+/// Records not tried stay claimed, so the next try is ten minutes later.
+pub async fn sweep_dns_records_within(
+    state: &AppState,
+    budget: std::time::Duration,
+) -> Result<usize, kubeify_db::DbError> {
     let now = OffsetDateTime::now_utc();
+    let started = std::time::Instant::now();
+    let mut failing = std::collections::HashSet::new();
     let mut removed = 0;
     for row in db::claim_stale_dns_records(&state.pool, now - DNS_RECORD_STALE).await? {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        if failing.contains(&row.provider_id) {
+            continue;
+        }
         let Ok(rec) = serde_json::from_value::<TxtRecord>(row.record.clone()) else {
             db::delete_dns_record(&state.pool, row.id).await?;
             continue;
@@ -559,9 +582,15 @@ pub async fn sweep_dns_records(state: &AppState) -> Result<usize, kubeify_db::Db
             }
         };
         let result = match provider {
-            Ok(p) => p.cleanup(&rec).await.map_err(|e| e.to_string()),
+            Ok(p) => match tokio::time::timeout(left, p.cleanup(&rec)).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("the DNS provider did not answer in time".to_owned()),
+            },
             Err(e) => Err(e.to_string()),
         };
+        if result.is_err() {
+            failing.insert(row.provider_id);
+        }
         match result {
             Ok(()) => {
                 db::delete_dns_record(&state.pool, row.id).await?;
@@ -606,6 +635,34 @@ async fn run_order(
 ) -> Result<Issued, IssueError> {
     if cert.domains.is_empty() {
         return Err(IssueError::Config("the certificate has no names".into()));
+    }
+    // An org's own certificate: its names are checked again at every order
+    // (another org may route one by now; DS 5 #1). Automatic certificates
+    // follow the org's own domains.
+    if let Some(org) = cert.org_id
+        && !cert.auto
+    {
+        let mut tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        let settings = kubeify_db::routing::settings(&mut *tx).await?;
+        let public_host = crate::routing::public_base_host(state);
+        match crate::routing::domains::check_certificate_names(
+            &mut tx,
+            org,
+            &cert.domains,
+            &settings,
+            public_host.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(kubeify_core::Error::Conflict(m)) => return Err(IssueError::Config(m)),
+            Err(e) => return Err(IssueError::Internal(e.to_string())),
+        }
+        tx.commit().await.map_err(kubeify_db::DbError::from)?;
     }
     progress(ctx, 5, "contacting the CA").await;
     let (acct, account_id) = account(state, eff).await?;

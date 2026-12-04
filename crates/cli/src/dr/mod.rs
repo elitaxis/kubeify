@@ -522,6 +522,8 @@ pub fn install_settings(st: &InstallState, postgres_image: Option<String>) -> In
         postgres_image,
         firewall: st.firewall,
         local_agent: st.local_agent.clone(),
+        jobs_classes: st.jobs_classes.clone(),
+        jobs_class_kinds: st.jobs_class_kinds.clone(),
     }
 }
 
@@ -637,6 +639,7 @@ pub fn restored_state(
         database,
         kubeconfig: None,
         master_key_created_at: Some(now),
+        vault_transit: None,
         setup_token_issued_at: Some(now),
         join_port: install.join_port,
         local_agent: None,
@@ -647,6 +650,8 @@ pub fn restored_state(
         mesh_port: install.mesh_port,
         firewall: None,
         firewall_pending: false,
+        jobs_classes: install.jobs_classes.clone(),
+        jobs_class_kinds: install.jobs_class_kinds.clone(),
         prerequisites_installed: Vec::new(),
         installed_at: now,
         updated_at: now,

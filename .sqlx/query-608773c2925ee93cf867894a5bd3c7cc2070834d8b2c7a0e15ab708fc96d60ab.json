@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.id, p.org_id AS \"org_id: OrgId\", p.project_id AS \"project_id: ProjectId\",\n                  p.template_environment_id AS \"template_environment_id: EnvironmentId\",\n                  p.environment_id AS \"environment_id: EnvironmentId\", p.installation_ref,\n                  p.repository_id, p.repository, p.pull_request, p.head_sha, p.head_ref, p.fork,\n                  p.secrets_included, p.state, p.note, p.comment_id, p.comment_hash, p.url,\n                  p.last_event_at, p.created_at, p.updated_at, p.closed_at\n           FROM github_previews p\n           LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id\n           WHERE p.state = 'active' AND p.secrets_included\n             AND (s.environment_id IS NULL OR NOT s.enabled OR NOT s.include_secrets)\n           LIMIT 100",
+  "query": "SELECT p.id, p.org_id AS \"org_id: OrgId\", p.project_id AS \"project_id: ProjectId\",\n                  p.template_environment_id AS \"template_environment_id: EnvironmentId\",\n                  p.environment_id AS \"environment_id: EnvironmentId\", p.installation_ref,\n                  p.repository_id, p.repository, p.pull_request, p.head_sha, p.head_ref, p.fork,\n                  p.secrets_included, p.state, p.note, p.comment_id, p.comment_hash, p.url,\n                  p.last_event_at, p.created_at, p.updated_at, p.closed_at\n           FROM github_previews p\n           LEFT JOIN github_preview_settings s ON s.environment_id = p.template_environment_id\n           WHERE p.state = 'active' AND p.secrets_included\n             AND (s.environment_id IS NULL OR NOT s.enabled OR NOT s.include_secrets)\n             AND ($1::uuid IS NULL OR p.template_environment_id = $1)\n           LIMIT 100",
   "describe": {
     "columns": [
       {
@@ -247,7 +247,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -274,5 +276,5 @@
       true
     ]
   },
-  "hash": "b4b2a0e47ca2e433ea05ad25764991bfb14bfc37cc0206b630822f1120dac9cd"
+  "hash": "608773c2925ee93cf867894a5bd3c7cc2070834d8b2c7a0e15ab708fc96d60ab"
 }

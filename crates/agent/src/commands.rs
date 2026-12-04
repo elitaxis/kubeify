@@ -71,6 +71,9 @@ type Sink = mpsc::Sender<pb::Envelope>;
 
 struct Running {
     cancel: CancellationToken,
+    /// Set once the command started writing something that must not be
+    /// dropped half-way (a restore writing its target, DS 7–8 N2).
+    write_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -109,6 +112,24 @@ pub struct Executor {
 /// cancellation or its timeout to clean up after itself.
 pub const CLEANUP_GRACE: Duration = Duration::from_secs(120);
 
+/// Resolves when a cancelled (or timed-out) command may be dropped: `grace`
+/// after cancellation, unless the command latched `write_started` by then
+/// (a restore writing its target): such a command is never dropped
+/// mid-write, it gets [`crate::hostmaint::NEVER_INTERRUPT`] like a package
+/// operation. Cancellation before the write still ends it (the restore
+/// checks the token right after latching and returns `cancelled`).
+async fn interruption(
+    cancel: &CancellationToken,
+    grace: Duration,
+    write_started: &std::sync::atomic::AtomicBool,
+) {
+    cancel.cancelled().await;
+    tokio::time::sleep(grace).await;
+    if write_started.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(crate::hostmaint::NEVER_INTERRUPT).await;
+    }
+}
+
 /// Routes Docker progress and output to the control plane.
 struct ExecReport {
     exec: Executor,
@@ -119,6 +140,10 @@ struct ExecReport {
 impl crate::docker::Report for ExecReport {
     fn progress(&self, percent: Option<u32>, message: String) {
         self.exec.progress(&self.request_id, percent, message);
+    }
+
+    fn write_started(&self) {
+        self.exec.latch_write_started(&self.request_id);
     }
 
     fn log(&self, stream: pb::log_chunk::Stream, line: &str) {
@@ -311,6 +336,7 @@ impl Executor {
         }
         let key = command.idempotency_key.clone();
         let cancel = CancellationToken::new();
+        let write_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let Ok(mut s) = self.state.lock() else {
                 return;
@@ -331,6 +357,7 @@ impl Executor {
                 request_id.clone(),
                 Running {
                     cancel: cancel.clone(),
+                    write_started: write_started.clone(),
                 },
             );
         }
@@ -376,10 +403,9 @@ impl Executor {
             let work = exec.execute(&request_id, command, cancel.clone());
             let mut r = tokio::select! {
                 r = work => r,
-                () = async {
-                    cancel.cancelled().await;
-                    tokio::time::sleep(grace).await;
-                } => result(pb::command_result::Status::Cancelled, "cancelled", "cancelled"),
+                () = interruption(&cancel, grace, &write_started) => {
+                    result(pb::command_result::Status::Cancelled, "cancelled", "cancelled")
+                }
             };
             if let Some(t) = timer {
                 t.abort();
@@ -399,6 +425,17 @@ impl Executor {
             }
             exec.emit(envelope(&request_id, Payload::CommandResult(r)));
         });
+    }
+
+    /// A running command started a write that must finish (see
+    /// [`interruption`]).
+    fn latch_write_started(&self, request_id: &str) {
+        if let Ok(s) = self.state.lock()
+            && let Some(r) = s.running.get(request_id)
+        {
+            r.write_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Requests cancellation of one command.
@@ -1168,6 +1205,66 @@ mod tests {
                 i32::from(pb::command_result::Status::Unsupported)
             )
         );
+    }
+
+    /// Council R2 (DS 7–8 N2): a cancelled restore that already started
+    /// writing its target is not dropped after the cleanup grace; one
+    /// cancelled before writing still is.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_write_outlives_the_cleanup_grace() {
+        use crate::docker::Report as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // A slow restore: latches, ignores cancellation, writes for 10 min.
+        let slow_restore = |latch: Arc<AtomicBool>| async move {
+            latch.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            "written"
+        };
+        let cancel = CancellationToken::new();
+        let latch = Arc::new(AtomicBool::new(false));
+        cancel.cancel();
+        let r = tokio::select! {
+            r = slow_restore(latch.clone()) => Some(r),
+            () = interruption(&cancel, CLEANUP_GRACE, &latch) => None,
+        };
+        assert_eq!(r, Some("written"), "the write finished");
+
+        // Not latched (still downloading, ignoring the token): dropped
+        // after the grace.
+        let latch = Arc::new(AtomicBool::new(false));
+        let started = tokio::time::Instant::now();
+        let r = tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(600)) => Some("written"),
+            () = interruption(&cancel, CLEANUP_GRACE, &latch) => None,
+        };
+        assert_eq!(r, None);
+        assert_eq!(started.elapsed().as_secs(), CLEANUP_GRACE.as_secs());
+
+        // Through the executor: the report's latch reaches the wrapper.
+        let ex = Executor::new(src());
+        let sleep = pb::command::Kind::Sleep(pb::Sleep {
+            duration: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
+        });
+        ex.start("w".into(), cmd(sleep, None, ""));
+        tokio::task::yield_now().await;
+        ExecReport {
+            exec: ex.clone(),
+            request_id: "w".into(),
+            offset: Mutex::new(0),
+        }
+        .write_started();
+        let flag = ex
+            .state
+            .lock()
+            .unwrap()
+            .running
+            .get("w")
+            .map(|r| r.write_started.load(Ordering::SeqCst));
+        assert_eq!(flag, Some(true));
+        ex.cancel("w");
     }
 
     #[tokio::test]
