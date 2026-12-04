@@ -71,8 +71,8 @@ use crate::state::AppState;
             `403 permission_denied` naming the missing permission, or `404` when the caller \
             may not know the object exists. Every mutation is recorded in the audit log.\n\n\
             `GET /jobs/{id}` needs an authenticated caller allowed to read the object the \
-            job belongs to (a deployment, backup, restore, cron run, self-backup, update run \
-            or cluster operation). The other `jobs` routes and `dev` routes are served only \
+            job belongs to (a deployment, backup, restore, retention run, cron run, \
+            resource teardown, certificate order, self-backup, update run or cluster operation). The other `jobs` routes and `dev` routes are served only \
             when `server.dev_endpoints` is enabled, and need an instance admin.",
         license(name = "MIT", identifier = "MIT"),
     ),
@@ -103,7 +103,7 @@ use crate::state::AppState;
         (name = "maintenance", description = "Host maintenance (Phase 8): per-server update detection (OS packages with security updates flagged, Docker Engine, containerd, k3s, Traefik, WireGuard/Tailscale, the Kubeify agent — current vs latest with changelog links), update runs now or in a maintenance window (durable, cancellable, one server at a time per cluster or pool by default; Docker-mode drain = ordered stop/start with typed confirmation; k3s through the node-by-node cluster upgrade; health verification and rollback), reboots (only with a separate typed confirmation), weekly maintenance windows per server or cluster, the maintenance policy, disk usage and Docker prune (exact plan first, then a confirmed subset). Reads need `instance:servers` or `server:read`; changes need `instance:servers`. Guide: `docs/api.md` (Updates screens)."),
         (name = "updates", description = "Kubeify self-update (Phase 8, `instance:update`): the running release and live control-plane instances, channel (stable/beta) and the optional automatic-update window, available releases (discovered on the channel or uploaded for air-gapped installs; minisign-verified with the embedded release key), the plan preview (images by digest, expand/contract migrations, hosts, agent batches), rolling update runs with per-step progress and logs, cancel before the point of no return, rollback while the contract migrations have not run, and every server's agent version with \"update this agent\". Guide: `docs/api.md` (Settings → Updates)."),
         (name = "notifications", description = "Notifications (Phase 9): org channels (email, Slack, Discord, Telegram, generic webhooks with HMAC-signed payloads; credentials encrypted and write-only), test sends, routing rules (org defaults and per-project rules by event kind/group and minimum severity), personal email settings, the event catalogue and the delivery log (status, attempts, last error). Channels and org rules need `notification:manage`; project rules `notification:manage` or `project:update`. Guide and webhook verification: `docs/api.md` (Notifications)."),
-        (name = "jobs", description = "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."),
+        (name = "jobs", description = "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, certificate order, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."),
         (name = "dev", description = "Development-only helpers. **Served only when `server.dev_endpoints` is enabled, to instance admins. Never enable in production.**"),
     ),
     components(schemas(

@@ -2182,7 +2182,9 @@ pub async fn restore_test(
         .enqueue_in(
             m.conn(),
             &brestore::RestoreTestJob { backup_id: id },
-            kubeify_db::queue::EnqueueOptions::new(),
+            // Under the org's share of the `backup` class (DeepSeek final
+            // F1): one org's tests never hold every slot.
+            kubeify_db::queue::EnqueueOptions::new().fairness_key(crate::jobs::org_key(b.org_id)),
         )
         .await?;
     // The current test: its command is keyed by this job, so a re-test
@@ -2258,9 +2260,82 @@ pub struct RestoreRequest {
     /// data for good: type [`NO_SAFETY_BACKUP_PHRASE`] here to confirm.
     #[serde(default)]
     pub confirm_no_safety_backup: Option<String>,
-    /// Volume backups into another resource: its mount name.
+    /// Volume backups: the target's volume (mount name) to overwrite
+    /// (default: the backed-up volume's name; a `volume` resource has only
+    /// its own). It must be one of the target's own volumes; the safety
+    /// backup and the write both use it. In Kubernetes environments its
+    /// claim must carry the target's ownership labels.
     #[serde(default)]
     pub target_volume: Option<String>,
+}
+
+/// The one volume (mount name) a volume restore backs up and overwrites
+/// in `target` (final council Sol #3): `requested`, else the backed-up
+/// volume's name; a `volume` resource's own volume; for apps and
+/// databases one of the target's own (not shared) volumes. `None` for
+/// database dumps.
+fn restore_volume(
+    b: &Backup,
+    target: &Resource,
+    requested: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if b.source_kind != "volume" {
+        if requested.is_some() {
+            return Err(ApiError::invalid_field(
+                "target_volume",
+                "not_a_volume_backup",
+                "only volume backups restore into a chosen volume",
+            ));
+        }
+        return Ok(None);
+    }
+    if target.kind == "volume" {
+        return match requested {
+            Some(v) if v != target.slug => Err(ApiError::invalid_field(
+                "target_volume",
+                "volume_unknown",
+                format!(
+                    "{} is a volume resource; it has only its own volume",
+                    target.slug
+                ),
+            )),
+            _ => Ok(Some(target.slug.clone())),
+        };
+    }
+    let mut names: Vec<String> =
+        serde_json::from_value::<kubeify_core::deploy::spec::ResourceSpec>(target.spec.clone())
+            .map(|s| {
+                s.volumes
+                    .into_iter()
+                    .filter(|v| !v.shared)
+                    .map(|v| v.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+    if target.kind == "database" && !names.iter().any(|n| n == "data") {
+        names.push("data".into());
+    }
+    let v = requested
+        .map(str::to_owned)
+        .or_else(|| b.volume.clone())
+        .unwrap_or_else(|| "data".to_owned());
+    if names.contains(&v) {
+        Ok(Some(v))
+    } else {
+        Err(ApiError::invalid_field(
+            "target_volume",
+            "volume_unknown",
+            if names.is_empty() {
+                format!("{} has no volume of its own to restore into", target.slug)
+            } else {
+                format!(
+                    "{v} is not a volume of {}; choose one of: {}",
+                    target.slug,
+                    names.join(", ")
+                )
+            },
+        ))
+    }
 }
 
 /// Typed to restore a volume or Redis backup over live data without a
@@ -2518,9 +2593,24 @@ pub async fn restore_backup(
             "a snapshot restores only within its own environment; restore an archive elsewhere",
         ));
     }
+    let volume = restore_volume(&b, &target, req.target_volume.as_deref())?;
     if !matches!(req.mode, RestoreMode::New) {
         caller.authorize(Permission::BackupRestore, &resource_target(&target))?;
-        super::common::check_confirm(req.confirm.as_deref().unwrap_or(""), &target.slug)?;
+        // The typed name confirms the target; its message names the one
+        // volume that is backed up and overwritten.
+        if req.confirm.as_deref().unwrap_or("").trim() != target.slug {
+            return Err(ApiError::invalid_field(
+                "confirm",
+                "confirmation_mismatch",
+                match &volume {
+                    Some(v) => format!(
+                        "type {} to back up and overwrite its volume {v}",
+                        target.slug
+                    ),
+                    None => format!("type {} to confirm", target.slug),
+                },
+            ));
+        }
         // A volume or Redis restore replaces the data in place: without a
         // safety backup nothing can bring it back (GLM R1 low 9).
         let unrecoverable =
@@ -2567,7 +2657,7 @@ pub async fn restore_backup(
     let job = brestore::RestoreJob {
         restore_id: r.id,
         safety_backup: req.safety_backup.unwrap_or(true) && !matches!(req.mode, RestoreMode::New),
-        target_volume: req.target_volume.clone(),
+        target_volume: volume.clone(),
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     // Under the target's backup lock (backups take it too, DS F7).
@@ -2587,11 +2677,13 @@ pub async fn restore_backup(
         return Err(conflict("the backup is being removed by retention"));
     }
     db::insert_restore(m.conn(), &r).await?;
+    db::set_restore_target_volume(m.conn(), r.id, volume.as_deref()).await?;
     brestore::queue_restore(&state, m.conn(), &r, &job).await?;
     m.commit(
         AuditEntry::new("restore.create", resource_audit(&target)).metadata(json!({
             "restore_id": r.id, "backup_id": b.id, "mode": r.mode, "source_resource": b.resource_name,
             "backup_created_at": b.created_at.unix_timestamp(), "safety_backup": job.safety_backup,
+            "target_volume": volume,
             "over_live_data": !matches!(req.mode, RestoreMode::New),
         })),
     )

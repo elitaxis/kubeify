@@ -831,7 +831,7 @@ pub async fn finish(
     }
     if matches!(fresh.status.as_str(), "succeeded" | "partial") {
         if fresh.restore_test_status.as_deref() == Some("pending") {
-            super::restore::queue_restore_test(state, fresh.id).await?;
+            super::restore::queue_restore_test(state, fresh.id, fresh.org_id).await?;
         }
         if let Some(p) = fresh.policy_id {
             super::schedule::queue_prune(state, p).await?;

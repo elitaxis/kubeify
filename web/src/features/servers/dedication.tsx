@@ -2,7 +2,7 @@
 
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { FormField, SelectInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, SelectInput } from "@/components/ui/forms"
 import { Notice } from "@/components/ui/notice"
 import { Section } from "@/components/ui/section"
 import { notify } from "@/components/ui/toast"
@@ -44,6 +44,10 @@ export function DedicationSection({
   const list = orgs.data?.items ?? []
   const [choice, setChoice] = useState<string>(orgId ?? SHARED)
   const [saving, setSaving] = useState(false)
+  // Set when the API asks to acknowledge that the dedicated org could use
+  // host-level access here (its workloads may have changed the host).
+  const [hostAccess, setHostAccess] = useState<string | null>(null)
+  const [acknowledged, setAcknowledged] = useState(false)
   const dirty = choice !== (orgId ?? SHARED)
   const options = [{ value: SHARED, label: "Shared by every org" }, ...list.map((o) => ({ value: o.id, label: o.name }))]
   return (
@@ -59,9 +63,32 @@ export function DedicationSection({
     >
       {canManage ? (
         <div className={shared.form}>
-          <FormField label="Dedicated to" description={`Changing it is refused while another org has ${kind === "server" ? "apps on this server" : "environments on this cluster"}.`}>
-            <SelectInput value={choice} onValueChange={(value: string | null) => setChoice(value ?? SHARED)} options={options} aria-label="Dedicated to" />
+          <FormField
+            label="Dedicated to"
+            description={`Changing it is refused while another org has ${kind === "server" ? "apps or builds on this server" : "environments on this cluster or apps on its servers"}, and while the dedicated org runs privileged or host-access workloads here.`}
+          >
+            <SelectInput
+              value={choice}
+              onValueChange={(value: string | null) => {
+                setChoice(value ?? SHARED)
+                setHostAccess(null)
+                setAcknowledged(false)
+              }}
+              options={options}
+              aria-label="Dedicated to"
+            />
           </FormField>
+          {hostAccess ? (
+            <Notice tone="warning" title="Its org could change the host itself">
+              {hostAccess}
+              <CheckboxField
+                label={kind === "server" ? "The server was reprovisioned, or I accept the risk" : "The nodes were reprovisioned, or I accept the risk"}
+                description="Recorded in the audit log."
+                checked={acknowledged}
+                onCheckedChange={setAcknowledged}
+              />
+            </Notice>
+          ) : null}
           {controlPlane && choice !== SHARED ? (
             <Notice tone="warning" title="This is the control-plane server">
               Its org’s admins could run privileged containers next to Kubeify itself and take over the instance. Dedicate it only to an org whose admins are instance admins.
@@ -70,17 +97,31 @@ export function DedicationSection({
           <div className={shared.formActions}>
             <Button
               variant="primary"
-              disabled={!dirty || saving}
+              disabled={!dirty || saving || (hostAccess !== null && !acknowledged)}
               aria-busy={saving || undefined}
               onClick={async () => {
                 setSaving(true)
                 try {
-                  await api.put(`${path}/dedication`, { org_id: choice === SHARED ? null : choice })
+                  await api.put(`${path}/dedication`, {
+                    org_id: choice === SHARED ? null : choice,
+                    acknowledge_host_access: hostAccess !== null && acknowledged,
+                  })
                   notify.success(choice === SHARED ? `${name} is shared again` : `${name} is dedicated to ${dedicationLabel(choice, list)}`)
+                  setHostAccess(null)
+                  setAcknowledged(false)
                   await onSaved()
                 } catch (caught) {
-                  const busy = caught instanceof ApiError && caught.status === 409
-                  notify.error(busy ? "Another org still uses it" : "Couldn’t save", { description: errorMessage(caught) })
+                  if (caught instanceof ApiError && caught.reason === "host_access_acknowledgement_required") {
+                    setHostAccess(errorMessage(caught))
+                    return
+                  }
+                  const title =
+                    caught instanceof ApiError && caught.status === 409
+                      ? caught.reason === "relaxed_workloads_present" || caught.reason === "builds_running"
+                        ? "Its org still runs work here"
+                        : "It is still in use"
+                      : "Couldn’t save"
+                  notify.error(title, { description: errorMessage(caught) })
                 } finally {
                   setSaving(false)
                 }

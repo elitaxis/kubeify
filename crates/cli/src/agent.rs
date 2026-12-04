@@ -468,6 +468,19 @@ pub fn firewall_managed(layout: &AgentLayout) -> bool {
 /// Runs `kubeify-agent enroll` (the token goes through the environment,
 /// never the command line).
 pub fn enroll(layout: &AgentLayout, token: &str, server: &str, force: bool) -> Result<Enrolled> {
+    enroll_as(layout, token, server, force, false)
+}
+
+/// [`enroll`]; `shared`: other orgs' work runs on this server
+/// (`--shared`: the host shell and privileged workloads are turned off in
+/// `agent.toml`).
+pub fn enroll_as(
+    layout: &AgentLayout,
+    token: &str,
+    server: &str,
+    force: bool,
+    shared: bool,
+) -> Result<Enrolled> {
     let mut cmd = Command::new(&layout.binary);
     cmd.arg("--config-dir")
         .arg(&layout.config_dir)
@@ -479,6 +492,9 @@ pub fn enroll(layout: &AgentLayout, token: &str, server: &str, force: bool) -> R
         .stdin(Stdio::null());
     if force {
         cmd.arg("--force");
+    }
+    if shared {
+        cmd.arg("--shared");
     }
     let out = cmd.output().map_err(|e| Error::io(&layout.binary, e))?;
     if !out.status.success() {

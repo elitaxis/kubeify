@@ -1382,6 +1382,37 @@ pub async fn restore_run_state<'e>(
     )
 }
 
+/// Records the one volume (mount name) a restore backs up and overwrites,
+/// resolved when it was requested.
+pub async fn set_restore_target_volume<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    volume: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backup_restores SET target_volume = $2 WHERE id = $1",
+        id,
+        volume
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// See [`set_restore_target_volume`].
+pub async fn restore_target_volume<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT target_volume FROM backup_restores WHERE id = $1",
+        id
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
+}
+
 /// Restores stuck in `queued`/`running` whose job ended. The caller
 /// leaves those alone whose agent command is still live (the agent may be
 /// writing the target) and finishes the others from their command.

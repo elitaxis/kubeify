@@ -380,6 +380,14 @@ pub async fn update_server(
 pub struct DedicationRequest {
     /// The org (`null`: shared by every org).
     pub org_id: Option<Uuid>,
+    /// Confirms changing the dedication of a target where the dedicated
+    /// org's workloads could use host-level access (privileged, host
+    /// network, host paths, runtime sockets): they may have changed the
+    /// host itself, which should be reprovisioned before it is shared.
+    /// Audited. Without it such a change is refused (409, `reason:
+    /// host_access_acknowledgement_required`).
+    #[serde(default)]
+    pub acknowledge_host_access: bool,
 }
 
 /// Checks a dedication target org (live).
@@ -404,8 +412,15 @@ pub(crate) async fn dedication_org(
 /// (`instance:servers`). On a dedicated server only that org's resources
 /// are placed and built, and its runtime policy may loosen the host-escape
 /// rules (privileged, host paths, host network, runtime sockets); on a
-/// shared server those rules always apply. Refused (409, `reason:
-/// other_orgs_present`) while resources of another org are placed on it.
+/// shared server those rules always apply. Refused (409) with a `reason`:
+/// `other_orgs_present` while resources or builds of another org are on
+/// it; `server_in_cluster` for a node of a cluster (its dedication is the
+/// cluster's); `relaxed_workloads_present` while workloads of the
+/// dedicated org that use host-level access run or are being deployed
+/// there, `builds_running` while its builds run there (stop or move them
+/// first); `host_access_acknowledgement_required` when the dedicated
+/// org's workloads could use host-level access there at any time (confirm
+/// with `acknowledge_host_access` after reprovisioning the host).
 /// Dedicating a control-plane host gives that org's admins the means to
 /// take over the instance (they could run privileged containers next to
 /// the control plane): do it only for an org whose admins are instance
@@ -417,7 +432,7 @@ pub(crate) async fn dedication_org(
     responses(
         (status = 200, description = "Updated.", body = ServerView),
         (status = 404, description = "Unknown or removed server.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Another org has resources on the server.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another org uses the server, it is a cluster node, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Unknown org.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -434,24 +449,43 @@ pub async fn set_server_dedication(
         .await?
         .filter(|s| s.removed_at.is_none())
         .ok_or_else(|| not_found(server_id))?;
-    if let Some(o) = org {
-        let others = db::orgs_on_server(&mut *m.conn(), current.id)
-            .await?
-            .into_iter()
-            .filter(|x| *x != o)
-            .count();
-        if others > 0 {
-            return Err(ApiError::new(
-                kubeify_core::ErrorCode::Conflict,
-                format!(
-                    "resources of {others} other org(s) are placed on {}; move or delete them first",
-                    current.name
-                ),
-            )
-            .with_extension("reason", serde_json::Value::String("other_orgs_present".into())));
-        }
+    // A cluster node carries its cluster's dedication (the hosts are
+    // shared by the cluster's pods): change the cluster's instead.
+    if let Some((_, cluster, _)) =
+        kubeify_db::dedication::cluster_of_server(&mut *m.conn(), current.id).await?
+        && org != current.dedicated_org_id
+    {
+        return Err(ApiError::new(
+            kubeify_core::ErrorCode::Conflict,
+            format!(
+                "{} is a node of cluster {cluster}, whose dedication it carries; change the                  cluster's dedication instead",
+                current.name
+            ),
+        )
+        .with_extension(
+            "reason",
+            serde_json::Value::String("server_in_cluster".into()),
+        ));
     }
+    let change = crate::deploy::dedication::check_change(
+        m.conn(),
+        &crate::deploy::dedication::Target::Server {
+            id: current.id,
+            name: current.name.clone(),
+        },
+        current.dedicated_org_id,
+        org,
+        req.acknowledge_host_access,
+    )
+    .await?;
     db::set_dedicated_org(&mut *m.conn(), current.id, org).await?;
+    if change.acknowledged_host_access {
+        kubeify_db::dedication::clear_server_host_access(&mut *m.conn(), current.id).await?;
+    }
+    let mut after = serde_json::json!({"dedicated_org_id": org});
+    if change.acknowledged_host_access {
+        after["acknowledged_host_access"] = serde_json::Value::Bool(true);
+    }
     m.commit(
         AuditEntry::new(
             "server.dedicate",
@@ -459,7 +493,7 @@ pub async fn set_server_dedication(
         )
         .diff(
             Some(&serde_json::json!({"dedicated_org_id": current.dedicated_org_id})),
-            Some(&serde_json::json!({"dedicated_org_id": org})),
+            Some(&after),
         ),
     )
     .await?;
@@ -864,6 +898,12 @@ pub struct CreateJoinTokenRequest {
     /// `agent.join_address`).
     #[serde(default)]
     pub join_address: Option<String>,
+    /// Whether other orgs' apps or builds may run on the server. `true`
+    /// puts `--shared` in the join command: the agent then turns off the
+    /// dashboard's host shell and privileged workloads in `agent.toml`.
+    /// Default: `true` when the instance has more than one org.
+    #[serde(default)]
+    pub shared: Option<bool>,
 }
 
 /// The created token. `token` and `command` contain the secret and are
@@ -877,6 +917,9 @@ pub struct CreatedJoinToken {
     pub secret: String,
     /// The one-line command to run on the new server as root.
     pub command: String,
+    /// Whether the command joins the server as shared between orgs
+    /// (`--shared`).
+    pub shared: bool,
 }
 
 /// The `install.sh` URL of this release.
@@ -892,11 +935,19 @@ pub fn install_script_url(hub: &AgentHub) -> String {
 
 /// The one-line join command. The token travels in the environment
 /// (`KUBEIFY_JOIN_TOKEN`), never on a command line, so other users cannot
-/// read it from the process list.
+/// read it from the process list. It answers the shared-server question
+/// (`--shared` / `--shared=false`).
 #[must_use]
-pub fn join_command(install_url: &str, version: &str, token: &str, address: &str) -> String {
+pub fn join_command(
+    install_url: &str,
+    version: &str,
+    token: &str,
+    address: &str,
+    shared: bool,
+) -> String {
+    let shared = if shared { "--shared" } else { "--shared=false" };
     format!(
-        "curl -fsSL '{install_url}' | KUBEIFY_JOIN_TOKEN='{token}' sh -s -- --version {version} join --server '{address}'"
+        "curl -fsSL '{install_url}' | KUBEIFY_JOIN_TOKEN='{token}' sh -s -- --version {version} join --server '{address}' {shared}"
     )
 }
 
@@ -1033,6 +1084,11 @@ pub async fn create_join_token(
         None => None,
     };
     fields.finish()?;
+    // A second org makes "shared" the safe default (GLM final F1).
+    let shared = match req.shared {
+        Some(v) => v,
+        None => kubeify_db::tenancy::count_orgs(&state.pool).await? > 1,
+    };
     let opts = IssueOptions {
         server_name,
         labels: req.labels,
@@ -1065,6 +1121,7 @@ pub async fn create_join_token(
             "expires_at": row.expires_at.unix_timestamp(),
             "labels": view.labels,
             "join_address": row.join_address,
+            "shared": shared,
         })),
     )
     .await?;
@@ -1073,12 +1130,14 @@ pub async fn create_join_token(
         crate::build_info::VERSION,
         secret.expose(),
         &row.join_address,
+        shared,
     );
     Ok((
         StatusCode::CREATED,
         Json(CreatedJoinToken {
             token: view,
             secret: secret.expose().to_owned(),
+            shared,
             command,
         }),
     ))
@@ -1139,10 +1198,15 @@ mod tests {
             "1.2.3",
             "kbj1_abc",
             "203.0.113.7:443",
+            false,
         );
         assert_eq!(
             c,
-            "curl -fsSL 'https://example/install.sh' | KUBEIFY_JOIN_TOKEN='kbj1_abc' sh -s -- --version 1.2.3 join --server '203.0.113.7:443'"
+            "curl -fsSL 'https://example/install.sh' | KUBEIFY_JOIN_TOKEN='kbj1_abc' sh -s -- --version 1.2.3 join --server '203.0.113.7:443' --shared=false"
+        );
+        assert!(
+            join_command("u", "1", "kbj1_x", "a:443", true)
+                .ends_with(" join --server 'a:443' --shared")
         );
         // The token is never an argument of any process.
         let argv_part = c.split(" sh -s -- ").nth(1).unwrap();

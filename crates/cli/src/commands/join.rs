@@ -172,13 +172,22 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
     ui::step(3, total, s);
     let name = match enroll_with {
         Some((token, address)) => {
+            let shared = shared_answer(args).map_err(|e| e.in_step(s))?;
+            if shared {
+                ui::detail(
+                    "shared server: the dashboard's host shell and privileged workloads are \
+                     turned off on it (agent.toml)",
+                );
+            }
             let enrolled = {
                 let layout = layout.clone();
                 let force = args.force || layout.config_dir.exists();
-                tokio::task::spawn_blocking(move || agent::enroll(&layout, &token, &address, force))
-                    .await
-                    .map_err(|e| Error::Invalid(format!("enroll task failed: {e}")).in_step(s))?
-                    .map_err(|e| e.in_step(s))?
+                tokio::task::spawn_blocking(move || {
+                    agent::enroll_as(&layout, &token, &address, force, shared)
+                })
+                .await
+                .map_err(|e| Error::Invalid(format!("enroll task failed: {e}")).in_step(s))?
+                .map_err(|e| e.in_step(s))?
             };
             ui::detail(&format!(
                 "enrolled as {} ({}); the private key never left this server",
@@ -276,6 +285,22 @@ async fn join(cli: &Cli, args: &JoinArgs) -> Result<ExitCode> {
 }
 
 /// The built-in mesh needs `wg` (wireguard-tools) on every server. Offers to
+/// Whether other orgs' work runs on this server (GLM final F1): `--shared`
+/// or `--shared=false`, else asked on the terminal (default no; no
+/// terminal or `--yes`: no, today's default for single-org installs).
+fn shared_answer(args: &JoinArgs) -> Result<bool> {
+    if let Some(v) = args.shared {
+        return Ok(v);
+    }
+    if args.yes {
+        return Ok(false);
+    }
+    crate::prompt::confirm_destructive(
+        "Will other organizations' apps or builds run on this server? (yes turns off the host \
+         shell and privileged workloads here)",
+    )
+}
+
 /// install it from the distribution's repository (asks first; `--yes`
 /// accepts). Servers of a Tailscale installation do not need it, so a
 /// declined or impossible install is only a warning.

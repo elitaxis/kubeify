@@ -266,6 +266,8 @@ async fn vault_transit_master_key_lifecycle() {
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_TOKEN_FILE", &tf),
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_RETRIES", "1"),
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_TIMEOUT", "3s"),
+        // The OpenBao dev server speaks plain HTTP (development opt-in).
+        ("KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP", "true"),
     ];
     let with = |extra: &[(&'static str, &str)]| -> Vec<(String, String)> {
         vault
@@ -412,6 +414,10 @@ async fn vault_transit_master_key_lifecycle() {
             role_id.clone(),
         ),
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_SECRET_ID_FILE".into(), sf),
+        (
+            "KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP".into(),
+            "true".into(),
+        ),
     ]);
     let keyring = Keyring::load(db.pool.clone(), &approle).await.unwrap();
     assert_all(&keyring, &stored).await;
@@ -581,7 +587,8 @@ async fn admin_master_key_commands() {
         &config,
         format!(
             "# Written by kubeify install (no secrets).\n[secrets.vault_transit]\n\
-             address = \"{}\"\nmount = \"transit\"\nkey = \"kubeify\"\ntoken_file = \"{}\"\n",
+             address = \"{}\"\nmount = \"transit\"\nkey = \"kubeify\"\ntoken_file = \"{}\"\n\
+             allow_insecure_http = true\n",
             bao.addr,
             token_file.display()
         ),
@@ -633,6 +640,7 @@ async fn admin_master_key_commands() {
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS", bao.addr.as_str()),
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify"),
         ("KUBEIFY_SECRETS_VAULT_TRANSIT_TOKEN_FILE", tf.as_str()),
+        ("KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP", "true"),
     ];
     let (ok, v, err) = server_bin(&kms_env, &["admin", "master-key", "status"]);
     assert!(ok, "{err}");

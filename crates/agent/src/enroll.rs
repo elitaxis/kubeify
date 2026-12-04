@@ -30,6 +30,22 @@ pub struct Enrolled {
     pub mesh_error: Option<String>,
 }
 
+/// The hardening switches `agent.toml` gets at enrollment
+/// (`allow_host_shell`, `allow_privileged_workloads`): both off on a
+/// server other orgs' work runs on (`shared`, the join question; GLM final
+/// F1), else what an earlier registration of this host had (an admin's
+/// hardening survives a re-join), else on.
+#[must_use]
+pub fn hardening(previous: Option<&AgentConfig>, shared: bool) -> (bool, bool) {
+    if shared {
+        return (false, false);
+    }
+    (
+        previous.is_none_or(|p| p.allow_host_shell),
+        previous.is_none_or(|p| p.allow_privileged_workloads),
+    )
+}
+
 /// Enrolls this host. `server` overrides the join address embedded in the
 /// token. Writes the identity and `agent.toml`. Refuses when an identity
 /// already exists unless `force` (re-enrollment after removal).
@@ -39,6 +55,20 @@ pub async fn enroll(
     server: Option<&str>,
     mesh: &dyn MeshAgent,
     force: bool,
+) -> Result<Enrolled, AgentError> {
+    enroll_with(paths, token_text, server, mesh, force, false).await
+}
+
+/// [`enroll`]; `shared`: other orgs' work runs on this server, so the
+/// host shell and privileged workloads are turned off in `agent.toml`
+/// ([`hardening`]).
+pub async fn enroll_with(
+    paths: &Paths,
+    token_text: &str,
+    server: Option<&str>,
+    mesh: &dyn MeshAgent,
+    force: bool,
+    shared: bool,
 ) -> Result<Enrolled, AgentError> {
     let token = JoinToken::parse(token_text).map_err(|e| AgentError::Config(e.to_string()))?;
     if Identity::exists(paths) && !force {
@@ -113,8 +143,10 @@ pub async fn enroll(
         ));
     }
     id.store(paths)?;
-    // A re-join keeps the host's hardening switches.
+    // A re-join keeps the host's hardening switches; a shared server gets
+    // both off.
     let previous = AgentConfig::load(paths).ok();
+    let (allow_host_shell, allow_privileged_workloads) = hardening(previous.as_ref(), shared);
     let cfg = AgentConfig {
         server_id: resp.server_id.clone(),
         server_name: resp.server_name.clone(),
@@ -131,10 +163,8 @@ pub async fn enroll(
         mesh_endpoint: None,
         mesh_listen_port: None,
         firewall: crate::firewall::Settings::default(),
-        allow_host_shell: previous.as_ref().is_none_or(|p| p.allow_host_shell),
-        allow_privileged_workloads: previous
-            .as_ref()
-            .is_none_or(|p| p.allow_privileged_workloads),
+        allow_host_shell,
+        allow_privileged_workloads,
     };
     cfg.save(paths)?;
     // A new registration starts the control plane's routing and
@@ -168,4 +198,26 @@ pub async fn enroll(
         ca_fingerprint: token.ca_fingerprint_text(),
         mesh_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_servers_join_hardened() {
+        let base = "server_id = \"s\"\njoin_address = \"cp:443\"\n";
+        let open: AgentConfig = toml::from_str(base).unwrap();
+        let hardened: AgentConfig = toml::from_str(&format!(
+            "{base}allow_host_shell = false\nallow_privileged_workloads = false\n"
+        ))
+        .unwrap();
+        // A first join: today's default unless the server is shared.
+        assert_eq!(hardening(None, false), (true, true));
+        assert_eq!(hardening(None, true), (false, false));
+        // A re-join keeps an admin's hardening; `--shared` always hardens.
+        assert_eq!(hardening(Some(&hardened), false), (false, false));
+        assert_eq!(hardening(Some(&open), false), (true, true));
+        assert_eq!(hardening(Some(&open), true), (false, false));
+    }
 }

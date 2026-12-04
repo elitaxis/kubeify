@@ -6,11 +6,11 @@ import { useState } from "react"
 import { buttonClass } from "@/components/ui/button"
 import { Copyable } from "@/components/ui/copyable"
 import { DialogDone, TaskDialog } from "@/components/ui/dialog"
-import { FormField, LabelsInput, Segmented, TextInput } from "@/components/ui/forms"
+import { CheckboxField, FormField, LabelsInput, Segmented, TextInput } from "@/components/ui/forms"
 import { Status } from "@/components/ui/status"
 import { api } from "@/lib/api"
 import { fieldErrors } from "@/lib/api/messages"
-import type { CreatedJoinToken, JoinToken, Server } from "@/lib/api/types"
+import type { CreatedJoinToken, ItemList, JoinToken, Org, Server } from "@/lib/api/types"
 import { invalidate, useApi, useNow, usePolling } from "@/lib/data"
 import { countdown, JOIN_TOKENS_KEY } from "./join-tokens"
 import { parseLabel } from "./model"
@@ -57,6 +57,7 @@ function JoinCommand({ token }: { token: CreatedJoinToken }) {
     <div className={styles.joinResult}>
       <p className={styles.joinLead}>Run this as root on the new server. It works once; it isn’t shown again after you close this.</p>
       <Copyable value={token.command} label="join command" variant="block" />
+      {token.shared ? <p className={styles.joinMeta}>Joins as a shared server: no host shell and no privileged workloads on it.</p> : null}
       <p className={styles.joinMeta}>
         The agent pins the CA <span className="mono">{token.ca_fingerprint}</span>.
       </p>
@@ -91,6 +92,10 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
   const [name, setName] = useState("")
   const [labels, setLabels] = useState<string[]>([])
   const [ttl, setTtl] = useState("900")
+  // Untouched: shared when the instance has more than one org.
+  const [sharedChoice, setSharedChoice] = useState<boolean | null>(null)
+  const orgs = useApi<ItemList<Org>>(open ? "/instance/orgs" : null)
+  const shared = sharedChoice ?? (orgs.data?.items.length ?? 0) > 1
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [created, setCreated] = useState<CreatedJoinToken | null>(null)
   const [generation, setGeneration] = useState(0)
@@ -99,6 +104,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
     setName("")
     setLabels([])
     setTtl("900")
+    setSharedChoice(null)
     setErrors({})
     setCreated(null)
     setGeneration((value) => value + 1)
@@ -128,6 +134,7 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
             server_name: name.trim() || null,
             labels: parsed.labels,
             ttl_seconds: Number(ttl),
+            shared,
           })
           setCreated(token)
           void invalidate(JOIN_TOKENS_KEY)
@@ -150,6 +157,12 @@ export function AddServerDialog({ open, onOpenChange }: { open: boolean; onOpenC
           <FormField label="Labels" description="key=value, like role=builder. Space or Enter adds one." error={errors.labels || undefined}>
             <LabelsInput key={generation} onValueChange={setLabels} placeholder="role=builder" />
           </FormField>
+          <CheckboxField
+            label="Other orgs’ apps or builds may run here"
+            description="Turns off the host shell and privileged workloads (privileged containers, host paths, the host network) on this server. Leave it off only for a server one org uses, or one you will dedicate."
+            checked={shared}
+            onCheckedChange={setSharedChoice}
+          />
           <div className={styles.choice}>
             <span className={styles.choiceLabel} aria-hidden="true">
               Expires after

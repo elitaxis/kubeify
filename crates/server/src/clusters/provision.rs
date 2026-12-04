@@ -666,6 +666,7 @@ async fn migrate_credentials(
     run: &Run,
     admin_kubeconfig: &str,
     api_url: &str,
+    why: AdminRecovery,
 ) -> Result<(), OpError> {
     let policy = kube_access::AddressPolicy::of(&run.state.config);
     let (client, validated) = kube_access::client_from_kubeconfig(admin_kubeconfig, None, &policy)
@@ -695,14 +696,80 @@ async fn migrate_credentials(
     run.event(
         None,
         "info",
-        if removed {
-            "Kubeify now uses short-lived tokens; the long-lived token Secret was deleted"
-        } else {
-            "Kubeify now uses short-lived tokens"
+        match (why, removed) {
+            (AdminRecovery::Expired, _) => {
+                "Kubeify's access token had expired; a new one was issued with a server's \
+                 admin credentials"
+            }
+            (AdminRecovery::Rejected, _) => {
+                "The cluster rejected Kubeify's access token; a new one was issued with a \
+                 server's admin credentials"
+            }
+            (AdminRecovery::Legacy, true) => {
+                "Kubeify now uses short-lived tokens; the long-lived token Secret was deleted"
+            }
+            (AdminRecovery::Legacy, false) => "Kubeify now uses short-lived tokens",
         },
     )
     .await;
     Ok(())
+}
+
+/// Why a `reconfigure` must (re)issue Kubeify's token with the admin
+/// kubeconfig a server hands over (sealed), instead of with the token
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRecovery {
+    /// Still on the long-lived token Secret (no expiry recorded).
+    Legacy,
+    /// The token expired (the control plane was down past its expiry, so
+    /// the leader could not renew it).
+    Expired,
+    /// The API server answers `401` to the token (revoked, or the
+    /// service account was recreated).
+    Rejected,
+}
+
+/// Under this much remaining lifetime the stored token counts as expired
+/// (a request started now may outlive it).
+pub const TOKEN_EXPIRED_MARGIN: Duration = Duration::from_secs(300);
+
+/// How long the `401` probe of [`admin_recovery`] waits for the API server.
+const TOKEN_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether a token expiring at `expires` is (about to be) expired at `now`.
+#[must_use]
+pub fn token_expired(expires: time::OffsetDateTime, now: time::OffsetDateTime) -> bool {
+    expires - now <= time::Duration::try_from(TOKEN_EXPIRED_MARGIN).unwrap_or_default()
+}
+
+/// Whether the API server rejects `client`'s credentials (`401`). Other
+/// failures (unreachable, timeouts, `403`) are not a credential problem.
+pub async fn token_rejected(client: &kube::Client) -> bool {
+    match tokio::time::timeout(TOKEN_PROBE_TIMEOUT, client.apiserver_version()).await {
+        Ok(Err(kube::Error::Api(e))) => e.code == 401,
+        _ => false,
+    }
+}
+
+/// Whether (and why) Kubeify's token must be reissued with a server's
+/// admin kubeconfig: no expiry recorded (legacy Secret token), expired, or
+/// rejected by the API server (`client` probes it; `None`: no client).
+pub async fn admin_recovery(
+    expires: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+    client: Option<&kube::Client>,
+) -> Option<AdminRecovery> {
+    let Some(expires) = expires else {
+        return Some(AdminRecovery::Legacy);
+    };
+    if token_expired(expires, now) {
+        return Some(AdminRecovery::Expired);
+    }
+    match client {
+        Some(c) if token_rejected(c).await => Some(AdminRecovery::Rejected),
+        _ => None,
+    }
 }
 
 /// Mints a new token with the current one (clusters leader, before it
@@ -1135,8 +1202,37 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
     nodes.sort_by(|a, b| (a.role != "agent", &a.name).cmp(&(b.role != "agent", &b.name)));
     let total = nodes.len().max(1);
     // A cluster still on the long-lived token Secret moves to short-lived
-    // tokens with the admin kubeconfig of its first server (once).
-    let mut migrate = cluster.credential_expires_at.is_none();
+    // tokens with the admin kubeconfig of its first server (once); an
+    // expired or rejected token is reissued the same way (the control
+    // plane was down past its expiry: renewing needs a valid token).
+    let client = kube_access::client(&run.state, run.cluster).await.ok();
+    let mut migrate = admin_recovery(
+        cluster.credential_expires_at,
+        time::OffsetDateTime::now_utc(),
+        client.as_ref(),
+    )
+    .await;
+    if migrate.is_some()
+        && let Some(first) = nodes.iter().position(|n| n.role == "server")
+    {
+        // That server goes first: the readiness waits after the other
+        // nodes' restarts need a working token.
+        let server = nodes.remove(first);
+        nodes.insert(0, server);
+    }
+    if let Some(why @ (AdminRecovery::Expired | AdminRecovery::Rejected)) = migrate {
+        run.event(
+            None,
+            "warning",
+            if why == AdminRecovery::Expired {
+                "Kubeify's access token expired; recovering it with a server's admin credentials"
+            } else {
+                "The cluster rejects Kubeify's access token; recovering it with a server's \
+                 admin credentials"
+            },
+        )
+        .await;
+    }
     for (i, rec) in nodes.iter().enumerate() {
         run.check_cancelled()?;
         let percent = u8::try_from(5 + 90 * i / total).unwrap_or(90);
@@ -1146,7 +1242,7 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
             &format!("Updating the registry settings of {}", rec.name),
         )
         .await;
-        let mode = if migrate && rec.role == "server" {
+        let mode = if migrate.is_some() && rec.role == "server" {
             Mode::ReconfigureWithAdmin
         } else {
             Mode::Reconfigure
@@ -1154,9 +1250,10 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
         let out = install_node(run, &cluster, rec, &secrets, &join, &version, mode)
             .await
             .map_err(|e| OpError(format!("{}: {}", rec.name, e.0)))?;
-        if let Some(admin) = &out.admin_kubeconfig {
-            migrate = false;
-            migrate_credentials(run, admin, &cluster.api_url).await?;
+        if let Some(admin) = &out.admin_kubeconfig
+            && let Some(why) = migrate.take()
+        {
+            migrate_credentials(run, admin, &cluster.api_url, why).await?;
         }
         if out.out.changed
             && let Ok(client) = kube_access::client(&run.state, run.cluster).await
@@ -1167,6 +1264,15 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
                     OpError(format!("{} is not Ready after the restart: {e}", rec.name))
                 })?;
         }
+    }
+    if let Some(AdminRecovery::Expired | AdminRecovery::Rejected) = migrate {
+        // Without a working token nothing else can reach the cluster: fail
+        // so the leader queues another attempt.
+        return Err(OpError(
+            "no server handed over its admin credentials, so Kubeify's expired or rejected \
+             access token could not be reissued"
+                .into(),
+        ));
     }
     kubeify_db::cluster_registry::set_node_config_hash(&run.state.pool, run.cluster, &desired.hash)
         .await?;
@@ -1180,6 +1286,66 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
 mod tests {
     use super::*;
     use crate::k8s::render::Kind;
+
+    /// A kube client whose API server answers every request with `status`.
+    fn fake_api(status: u16) -> kube::Client {
+        let svc = tower::service_fn(move |_req: http::Request<kube::client::Body>| async move {
+            let body = if status == 200 {
+                r#"{"major":"1","minor":"36","gitVersion":"v1.36.6+k3s1","gitCommit":"","gitTreeState":"","buildDate":"","goVersion":"","compiler":"","platform":"linux/amd64"}"#.to_owned()
+            } else {
+                format!(
+                    r#"{{"kind":"Status","apiVersion":"v1","metadata":{{}},"status":"Failure","message":"m","reason":"Unauthorized","code":{status}}}"#
+                )
+            };
+            http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        });
+        kube::Client::new(svc, "default")
+    }
+
+    /// An expired or rejected token is recovered with a server's admin
+    /// kubeconfig on the next reconfigure (not only a legacy Secret token):
+    /// the control plane was down past the expiry recorded in the database.
+    #[tokio::test]
+    async fn expired_or_rejected_token_needs_admin_recovery() {
+        let now = time::OffsetDateTime::now_utc();
+        let day = time::Duration::days(1);
+        assert_eq!(
+            admin_recovery(None, now, None).await,
+            Some(AdminRecovery::Legacy)
+        );
+        // Expiry recorded, in the past (and within the margin).
+        assert_eq!(
+            admin_recovery(Some(now - day), now, None).await,
+            Some(AdminRecovery::Expired)
+        );
+        assert_eq!(
+            admin_recovery(
+                Some(now + time::Duration::minutes(2)),
+                now,
+                Some(&fake_api(200))
+            )
+            .await,
+            Some(AdminRecovery::Expired)
+        );
+        // Still valid: a working client, or none to probe with.
+        assert_eq!(admin_recovery(Some(now + day), now, None).await, None);
+        assert_eq!(
+            admin_recovery(Some(now + day), now, Some(&fake_api(200))).await,
+            None
+        );
+        // Valid on paper but the API server answers 401 (revoked).
+        assert_eq!(
+            admin_recovery(Some(now + day), now, Some(&fake_api(401))).await,
+            Some(AdminRecovery::Rejected)
+        );
+        // 403 / 5xx are not a credential problem.
+        assert!(!token_rejected(&fake_api(403)).await);
+        assert!(!token_rejected(&fake_api(503)).await);
+    }
 
     fn allows(role: &serde_json::Value, group: &str, resource: &str, verb: &str) -> bool {
         role["rules"].as_array().into_iter().flatten().any(|r| {

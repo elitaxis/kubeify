@@ -12,6 +12,10 @@
 //! - a PVC archive of an app's volume: restore over it, into a new volume
 //!   resource (new claim), and a restore test;
 //! - CSI snapshots refused with the reason (local-path has none);
+//! - final council (Sol #2, #3): a claim that carries another resource's
+//!   label is never backed up or overwritten; restores record their plan
+//!   before the first change and resume from their steps after a crash
+//!   (archive: after scaling down; CSI: after deleting the claim);
 //! - no per-run access objects, helper pods or restore-test namespaces
 //!   are left behind.
 //!
@@ -431,6 +435,8 @@ async fn takeover_cleanup(
     assert!(helper.starts_with("kubeify-backup-"), "{rs}");
     assert_eq!(k["grant"], helper, "{rs}");
     assert_eq!(k["scaled"], json!([["StatefulSet", "cache", 1]]), "{rs}");
+    // Each step recorded as it was done (final council Sol #2).
+    assert_eq!(k["steps"], json!(["scaled", "helper", "grant"]), "{rs}");
     let command: Uuid =
         sqlx::query_scalar("SELECT agent_command_id FROM backup_restores WHERE id = $1")
             .bind(restore)
@@ -502,6 +508,272 @@ async fn takeover_cleanup(
         "scaled back"
     );
     assert_no_leftovers(kube, ns).await;
+}
+
+/// A restore row of `backup` over the `files` app, `running`, with a
+/// recorded run state and `job` (a dead one for the sweep; none for a
+/// re-run, which [`rerun`] queues).
+async fn restore_row(
+    db: &TestDatabase,
+    backup: Uuid,
+    target: &str,
+    run_state: &Value,
+    job: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_restores (id, org_id, backup_id, target_resource_id,
+             target_resource_name, mode, status, job_id, run_state, started_at, created_at)
+         SELECT $1, org_id, id, $2, 'files', 'same', 'running', $3, $4, now(),
+                now() - interval '5 minutes'
+         FROM backups WHERE id = $5",
+    )
+    .bind(id)
+    .bind(target.parse::<Uuid>().unwrap())
+    .bind(job)
+    .bind(run_state)
+    .bind(backup)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Queues the restore job for a row (a re-run after a restart).
+async fn rerun(s: &kubeify_server::RunningServer, db: &TestDatabase, restore: Uuid) {
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::backup::restore::RestoreJob;
+    let job = s
+        .state()
+        .queue
+        .enqueue(
+            &RestoreJob {
+                restore_id: restore,
+                safety_backup: false,
+                target_volume: None,
+            },
+            EnqueueOptions::new(),
+        )
+        .await
+        .unwrap();
+    kubeify_db::backups::set_restore_job(&db.pool, restore, job.id().as_uuid())
+        .await
+        .unwrap();
+}
+
+async fn restore_state(db: &TestDatabase, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, error FROM backup_restores WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// Final council: Sol #3 (a claim with the target's name but another
+/// resource's label is refused before anything changes) and Sol #2
+/// (restores resume from the steps they recorded: an archive restore
+/// that died after scaling down, a CSI restore that died after deleting
+/// the claim — re-run and swept — and one that died before deleting it).
+#[allow(clippy::too_many_arguments)]
+async fn final_council_restores(
+    db: &TestDatabase,
+    s: &kubeify_server::RunningServer,
+    api: &Http,
+    kube: &kube::Client,
+    ns: &str,
+    files: &str,
+    vb_id: &str,
+    cluster: &Value,
+) {
+    use kube::api::{Patch, PatchParams};
+    let deps: Api<Deployment> = Api::namespaced(kube.clone(), ns);
+    let claims: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), ns);
+    let replicas = || {
+        let deps = deps.clone();
+        async move { deps.get("files").await.unwrap().spec.unwrap().replicas }
+    };
+    let scale = |n: i32| {
+        let deps = deps.clone();
+        async move {
+            deps.patch(
+                "files",
+                &PatchParams::default(),
+                &Patch::Merge(json!({"spec": {"replicas": n}})),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let owner_label =
+        |v: &str| Patch::Merge(json!({"metadata": {"labels": {"kubeify.dev/resource-id": v}}}));
+    let vb: Uuid = vb_id.parse().unwrap();
+
+    // Sol #3: `files-data` labelled as another resource's claim.
+    claims
+        .patch(
+            "files-data",
+            &PatchParams::default(),
+            &owner_label(&Uuid::now_v7().to_string()),
+        )
+        .await
+        .unwrap();
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/backups/{vb_id}/restore"),
+            json!({"mode": "same", "confirm": "files"}),
+        )
+        .await,
+        202,
+    );
+    let r = wait_restore(api, r["id"].as_str().unwrap()).await;
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to another resource"),
+        "{r}"
+    );
+    assert!(
+        r["safety_backup_id"].is_null(),
+        "no safety backup of it: {r}"
+    );
+    assert_eq!(replicas().await, Some(1), "nothing was stopped");
+    claims
+        .patch("files-data", &PatchParams::default(), &owner_label(files))
+        .await
+        .unwrap();
+
+    // Sol #2, archive: died right after scaling down (no helper yet).
+    let after_scale = |name: &str| {
+        json!({"server_id": null, "kubernetes": {"cluster_id": cluster, "namespace": ns,
+               "grant": name, "helper": name, "scaled": [["Deployment", "files", 1]],
+               "steps": ["scaled"]}})
+    };
+    scale(0).await;
+    let id = restore_row(
+        db,
+        vb,
+        files,
+        &after_scale("kubeify-backup-crash1"),
+        Some(Uuid::now_v7()),
+    )
+    .await;
+    kubeify_server::backup::restore::finish_stuck(s.state(), id)
+        .await
+        .unwrap();
+    assert_eq!(
+        restore_state(db, id).await.0,
+        "failed",
+        "nothing was written"
+    );
+    assert_eq!(replicas().await, Some(1), "the recorded replicas, not 0");
+    // ... and a re-run of its job completes the restore.
+    scale(0).await;
+    let id = restore_row(db, vb, files, &after_scale("kubeify-backup-crash2"), None).await;
+    rerun(s, db, id).await;
+    let r = wait_restore(api, &id.to_string()).await;
+    assert_eq!(r["status"], "succeeded", "{r}");
+    assert_eq!(replicas().await, Some(1));
+    eventually(kube, ns, "files", "cat /data/docs/a.txt", "original").await;
+    assert_no_leftovers(kube, ns).await;
+
+    // Sol #2, CSI: the replacement claim as recorded before the original
+    // was deleted (local-path has no snapshots: a plain claim stands in).
+    let snap = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name,
+             trigger, source_kind, volume, method, status, dir, finished_at)
+         SELECT $1, org_id, project_id, environment_id, id, slug, 'manual', 'volume', 'data',
+                'snapshot', 'succeeded', '', now()
+         FROM resources WHERE id = $2",
+    )
+    .bind(snap)
+    .bind(files.parse::<Uuid>().unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let current = claims.get("files-data").await.unwrap();
+    let mut spec = serde_json::to_value(current.spec.unwrap()).unwrap();
+    spec.as_object_mut().unwrap().remove("volumeName");
+    let object = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "files-data", "namespace": ns, "labels": current.metadata.labels},
+        "spec": spec});
+    let csi = |steps: Value| {
+        json!({"kubernetes": {"cluster_id": cluster, "namespace": ns,
+               "scaled": [["Deployment", "files", 1]], "steps": steps,
+               "claim": {"name": "files-data", "object": object, "replace": true}}})
+    };
+    let delete_claim = || async {
+        scale(0).await;
+        kubeify_server::backup::kube::delete_claim(kube, ns, "files-data")
+            .await
+            .unwrap();
+    };
+    let restored = || async {
+        let c = claims.get("files-data").await.unwrap();
+        assert_eq!(
+            c.metadata.labels.unwrap()["kubeify.dev/resource-id"],
+            files,
+            "the recorded claim"
+        );
+        assert_eq!(replicas().await, Some(1), "scaled back");
+        ready_pod(kube, ns, "files").await;
+    };
+    // Died after deleting the claim; the job runs again.
+    delete_claim().await;
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled", "claim_deleted"])),
+        None,
+    )
+    .await;
+    rerun(s, db, id).await;
+    let r = wait_restore(api, &id.to_string()).await;
+    assert_eq!(r["status"], "succeeded", "{r}");
+    restored().await;
+    // Died after deleting the claim; the job died too (the sweep).
+    delete_claim().await;
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled", "claim_deleted"])),
+        Some(Uuid::now_v7()),
+    )
+    .await;
+    kubeify_server::backup::restore::finish_stuck(s.state(), id)
+        .await
+        .unwrap();
+    assert_eq!(
+        restore_state(db, id).await.0,
+        "succeeded",
+        "completed from its record"
+    );
+    restored().await;
+    // Died after scaling down, before deleting: the sweep leaves the claim.
+    let uid = claims.get("files-data").await.unwrap().metadata.uid;
+    scale(0).await;
+    let id = restore_row(
+        db,
+        snap,
+        files,
+        &csi(json!(["scaled"])),
+        Some(Uuid::now_v7()),
+    )
+    .await;
+    kubeify_server::backup::restore::finish_stuck(s.state(), id)
+        .await
+        .unwrap();
+    assert_eq!(restore_state(db, id).await.0, "failed");
+    assert_eq!(
+        claims.get("files-data").await.unwrap().metadata.uid,
+        uid,
+        "untouched"
+    );
+    assert_eq!(replicas().await, Some(1));
 }
 
 /// Council R5 (DS 7–8 note 1): a restore test whose job died after its
@@ -665,8 +937,28 @@ async fn restore(api: &Http, backup: &str, body: Value) -> Value {
     r
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn kubernetes_backups_end_to_end() {
+// The body's poll frame outgrows a test thread's 2 MiB stack in debug
+// builds (one slot per awaited future): it runs on its own thread.
+#[test]
+fn kubernetes_backups_end_to_end() {
+    let body = std::thread::Builder::new()
+        .name("k8s-backups-e2e".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(end_to_end());
+        })
+        .unwrap();
+    if let Err(e) = body.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+async fn end_to_end() {
     if docker(&["version"]).is_err() {
         eprintln!("docker unavailable; skipping");
         return;
@@ -942,6 +1234,11 @@ async fn kubernetes_backups_end_to_end() {
     eventually(&kube, &ns_prod, "cache", &cli("EXISTS extra"), "0").await;
     assert_no_leftovers(&kube, &ns_prod).await;
     let rr_id: Uuid = rr["id"].as_str().unwrap().parse().unwrap();
+    let cluster_id = kubeify_db::backups::restore_run_state(&db.pool, rr_id)
+        .await
+        .unwrap()
+        .unwrap()["kubernetes"]["cluster_id"]
+        .clone();
     Box::pin(takeover_cleanup(&db, &s, &kube, &ns_prod, rr_id)).await;
     eventually(&kube, &ns_prod, "cache", &cli("GET greeting"), "hello").await;
 
@@ -1075,6 +1372,18 @@ async fn kubernetes_backups_end_to_end() {
     let (out, _) = sh(&kube, &ns_prod, "reader", "app", "cat /v/docs/a.txt").await;
     assert_eq!(out.trim(), "original");
     assert_no_leftovers(&kube, &ns_prod).await;
+
+    Box::pin(final_council_restores(
+        &db,
+        &s,
+        &api,
+        &kube,
+        &ns_prod,
+        &app,
+        &vb_id,
+        &cluster_id,
+    ))
+    .await;
 
     stop.cancel();
     let _ = agent.await;

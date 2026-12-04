@@ -1004,6 +1004,7 @@ pub(crate) mod tests {
             namespace: None,
             auth: crate::kms::VaultAuthKind::Token,
             ca: false,
+            allow_insecure_http: false,
         });
         let s = server_container(&cfg, "img");
         assert!(

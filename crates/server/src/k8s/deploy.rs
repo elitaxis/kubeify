@@ -1067,8 +1067,11 @@ async fn run_locked(
         Trigger::Start | Trigger::Scale | Trigger::Restart => current.as_ref(),
         _ => None,
     };
+    let published_now = publishing
+        .map(|r| super::edge::published_of(&r.spec))
+        .unwrap_or_default();
     if let Some(r) = publishing
-        && !super::edge::published_of(&r.spec).is_empty()
+        && !published_now.is_empty()
     {
         let taken =
             super::edge::published_ports(state, target.cluster.cluster_id, Some(resource.id))
@@ -1152,6 +1155,26 @@ async fn run_locked(
         // Its published ports reach the nodes' firewalls without waiting
         // for the next clusters round (DS 6 N2).
         crate::clusters::registry::wake();
+        // The check above and a concurrent deploy's can both pass
+        // (`decisions.md` n38 (3)): name a collision now that both are
+        // recorded, on the deployment and in the cluster's events.
+        if !published_now.is_empty()
+            && let Ok(taken) =
+                super::edge::published_ports(state, target.cluster.cluster_id, Some(resource.id))
+                    .await
+        {
+            for m in super::edge::lost_races(&published_now, &taken) {
+                run.log(&format!("warning: {m}")).await;
+                let _ = kubeify_db::clusters::insert_event(
+                    &state.pool,
+                    kubeify_core::cluster::ClusterId::from_uuid(target.cluster.cluster_id),
+                    None,
+                    "warning",
+                    &format!("Published port collision (resource {}): {m}", resource.id),
+                )
+                .await;
+            }
+        }
     }
     super::status::record(state, &run.client, &target.namespace, resource).await;
     if job.cancel_reason().is_some() && out.end.state != DeploymentState::Succeeded {

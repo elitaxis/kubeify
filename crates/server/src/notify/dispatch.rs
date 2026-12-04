@@ -135,6 +135,42 @@ async fn subject_orgs(conn: &mut PgConnection, user: Uuid) -> Result<Vec<Uuid>, 
         .collect())
 }
 
+/// Why a planned personal email may no longer be sent: the planner's
+/// authorization check again, with the recipient's current grants (a
+/// membership or role revoked while the delivery was queued or retrying).
+async fn recipient_revoked(
+    conn: &mut PgConnection,
+    user: &kubeify_db::tenancy::User,
+    ev: &StoredEvent,
+) -> Result<Option<&'static str>, DbError> {
+    let grants = kubeify_db::tenancy::load_grants(&mut *conn, user.id).await?;
+    let actor = Actor::new(
+        Identity::User { user_id: user.id },
+        user.instance_admin,
+        grants,
+    );
+    Ok((!may_receive(&actor, ev)).then_some(
+        "the recipient may no longer see this event (access revoked after it was planned)",
+    ))
+}
+
+/// Why a planned channel delivery may no longer be sent: a user's own
+/// security event reaches only the channels of orgs that user still
+/// administers (rights lost after planning: skipped).
+async fn channel_revoked(
+    conn: &mut PgConnection,
+    channel_org: Uuid,
+    ev: &StoredEvent,
+) -> Result<Option<&'static str>, DbError> {
+    let (None, Some(subject)) = (ev.org_id, ev.subject_user_id) else {
+        return Ok(None);
+    };
+    Ok((!subject_orgs(conn, subject).await?.contains(&channel_org)).then_some(
+        "the account's owner no longer administers this organization (eligibility revoked after \
+         the event was planned)",
+    ))
+}
+
 /// Plans and queues the deliveries of one event (no-op when it was already
 /// dispatched). Returns how many deliveries were queued.
 ///
@@ -357,6 +393,16 @@ impl JobHandler for DeliverHandler {
                 .await?;
                 return Ok(());
             }
+            // Authorization is checked again on every attempt (retries
+            // too): planning may be minutes or hours old.
+            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+            if let Some(why) = channel_revoked(&mut conn, ch.org_id, &ev).await? {
+                drop(conn);
+                db::record_attempt(&state.pool, d.id, "skipped", Some(why), false).await?;
+                tracing::info!(delivery = %d.id, "notification delivery skipped: {why}");
+                return Ok(());
+            }
+            drop(conn);
             // A slot of the channel's per-minute limit is reserved under a
             // lock, so concurrent workers never exceed it together. On the
             // last attempt it is sent anyway rather than lost.
@@ -389,6 +435,13 @@ impl JobHandler for DeliverHandler {
                 Some(u) if u.status == kubeify_db::tenancy::UserStatus::Active => {
                     let cfg = &state.config.notifications;
                     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+                    // Checked again on every attempt (retries too).
+                    if let Some(why) = recipient_revoked(&mut conn, &u, &ev).await? {
+                        drop(conn);
+                        db::record_attempt(&state.pool, d.id, "skipped", Some(why), false).await?;
+                        tracing::info!(delivery = %d.id, "notification email skipped: {why}");
+                        return Ok(());
+                    }
                     match db::reserve_email_slot(
                         &mut conn,
                         uid,

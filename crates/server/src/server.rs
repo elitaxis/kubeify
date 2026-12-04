@@ -263,6 +263,13 @@ impl Server {
         tasks.extend(crate::selfbackup::start(&state, &background));
         tasks.extend(crate::selfupdate::start(&state, &background));
         tasks.extend(crate::notify::start(&state, &background));
+        // Cached data keys of orgs deleted or keys rotated on any instance.
+        tasks.push(tokio::spawn(
+            state
+                .keyring
+                .clone()
+                .run_eviction_listener(background.clone()),
+        ));
 
         let app = crate::http::router(state.clone());
         let http = tokio::spawn(

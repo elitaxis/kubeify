@@ -40,6 +40,7 @@ pub mod builds;
 pub mod certs;
 pub mod cluster_registry;
 pub mod clusters;
+pub mod dedication;
 pub mod deploy;
 pub mod deploy_controls;
 pub mod error;

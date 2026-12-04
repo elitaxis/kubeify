@@ -330,8 +330,10 @@ pub async fn woken() {
 
 /// Clusters leader, every round: provisioned clusters rotate their node
 /// credential when due, and their nodes are reconfigured (an operation)
-/// when what they should hold changed — at most one attempt per 10
-/// minutes after a failed one, never while another operation runs.
+/// when what they should hold changed, or when Kubeify's own token expired
+/// or is rejected (the reconfigure reissues it with a server's admin
+/// kubeconfig) — at most one attempt per 10 minutes after a failed one,
+/// never while another operation runs.
 ///
 /// # Errors
 ///
@@ -343,11 +345,42 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
     for c in kubeify_db::clusters::list_clusters(&state.pool).await? {
         if c.kind != "k3s"
             || !c.has_credentials
-            || !matches!(c.status.as_str(), "ready" | "degraded")
+            || !matches!(c.status.as_str(), "ready" | "degraded" | "unreachable")
             || kubeify_db::clusters::active_operation(&state.pool, c.id)
                 .await?
                 .is_some()
         {
+            continue;
+        }
+        // Kubeify's own token is lost (it expired while the control plane
+        // was down, or the API server rejects it): renewing needs a valid
+        // token, so a reconfigure reissues it with a server's admin
+        // kubeconfig (the cluster then reports unreachable until it ran).
+        if let Some(why) = token_lost(state, &c, now).await {
+            if !reconfigure_failed_recently(state, c.id, now).await?
+                && queue_reconfigure(state, c.id).await?
+            {
+                let _ = kubeify_db::clusters::insert_event(
+                    &state.pool,
+                    c.id,
+                    None,
+                    "warning",
+                    match why {
+                        super::provision::AdminRecovery::Rejected => {
+                            "The cluster rejects Kubeify's access token; reconfiguring the \
+                             nodes to reissue it with a server's admin credentials"
+                        }
+                        _ => {
+                            "Kubeify's access token expired; reconfiguring the nodes to \
+                             reissue it with a server's admin credentials"
+                        }
+                    },
+                )
+                .await;
+            }
+            continue;
+        }
+        if c.status == "unreachable" {
             continue;
         }
         if let Some(cur) = db::current(&state.pool, c.id).await?
@@ -403,28 +436,72 @@ pub async fn maintain(state: &AppState) -> Result<(), CoreError> {
         if !legacy_token && applied.as_deref() == Some(desired.hash.as_str()) {
             continue;
         }
-        let ops = kubeify_db::clusters::list_operations(&state.pool, c.id, 10).await?;
-        if let Some(last) = ops.iter().find(|o| o.kind == "reconfigure")
-            && last.state != "succeeded"
-            && last
-                .finished_at
-                .is_some_and(|t| now - t < time::Duration::minutes(10))
-        {
+        if reconfigure_failed_recently(state, c.id, now).await? {
             continue;
         }
-        let mut conn = state
-            .pool
-            .acquire()
-            .await
-            .map_err(kubeify_db::DbError::from)?;
-        match super::queue_operation(state, &mut conn, c.id, &super::OpRequest::Reconfigure, None)
-            .await
-        {
-            Ok(_) | Err(CoreError::Conflict(_)) => {}
-            Err(e) => return Err(e),
-        }
+        queue_reconfigure(state, c.id).await?;
     }
     Ok(())
+}
+
+/// Whether Kubeify's token for a provisioned cluster is lost: expired
+/// (or about to), or answered `401` while the cluster reports unreachable.
+/// `None` for a legacy Secret token (no expiry; its reconfigure is queued
+/// anyway) and a working token.
+async fn token_lost(
+    state: &AppState,
+    c: &kubeify_db::clusters::Cluster,
+    now: OffsetDateTime,
+) -> Option<super::provision::AdminRecovery> {
+    let expires = c.credential_expires_at?;
+    // Probe only a cluster that already looks unreachable (a 401 is
+    // reported that way): no extra request per round for a healthy one.
+    let client = if c.status == "unreachable" {
+        crate::kube_access::client(state, c.id).await.ok()
+    } else {
+        None
+    };
+    super::provision::admin_recovery(Some(expires), now, client.as_ref()).await
+}
+
+/// At most one reconfigure attempt per 10 minutes after a failed one.
+async fn reconfigure_failed_recently(
+    state: &AppState,
+    cluster: ClusterId,
+    now: OffsetDateTime,
+) -> Result<bool, CoreError> {
+    let ops = kubeify_db::clusters::list_operations(&state.pool, cluster, 10).await?;
+    Ok(ops
+        .iter()
+        .find(|o| o.kind == "reconfigure")
+        .is_some_and(|last| {
+            last.state != "succeeded"
+                && last
+                    .finished_at
+                    .is_some_and(|t| now - t < time::Duration::minutes(10))
+        }))
+}
+
+/// Queues a reconfigure; `false` when another operation won the race.
+async fn queue_reconfigure(state: &AppState, cluster: ClusterId) -> Result<bool, CoreError> {
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    match super::queue_operation(
+        state,
+        &mut conn,
+        cluster,
+        &super::OpRequest::Reconfigure,
+        None,
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(CoreError::Conflict(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether `image` lives in the managed registry.

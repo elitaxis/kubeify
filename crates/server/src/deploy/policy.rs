@@ -261,18 +261,36 @@ pub async fn effective_detail(
     server: Option<ServerId>,
 ) -> Result<Effective, DbError> {
     let mut policy = org_and_project(pool, org, project).await?;
-    let (dedicated, target) =
+    let (dedicated, target, place) =
         match kubeify_db::clusters::environment_cluster(pool, environment).await? {
             Some((cluster, _)) => (
                 kubeify_db::clusters::dedicated_org(pool, cluster).await?,
                 "cluster",
+                Some(Place::Cluster(cluster)),
             ),
             None => match server {
-                Some(s) => (kubeify_db::servers::dedicated_org(pool, s).await?, "server"),
-                None => (None, "server"),
+                Some(s) => (
+                    kubeify_db::servers::dedicated_org(pool, s).await?,
+                    "server",
+                    Some(Place::Server(s)),
+                ),
+                None => (None, "server", None),
             },
         };
-    let capped = if dedicated == Some(org) {
+    // The org may loosen the host-escape rules here: record it on the
+    // target before anything runs (a later change of the dedication needs
+    // an acknowledgement, final council Sol #1). The conditional write
+    // also re-reads the dedication: one changed meanwhile caps the policy.
+    let relaxable = {
+        let mut p = policy;
+        !cap(&mut p).is_empty()
+    };
+    let dedicated_here = dedicated == Some(org)
+        && match (relaxable, place) {
+            (false, _) | (true, None) => true,
+            (true, Some(p)) => note_host_access(pool, p, org).await?,
+        };
+    let capped = if dedicated_here {
         Vec::new()
     } else {
         cap(&mut policy)
@@ -282,6 +300,41 @@ pub async fn effective_detail(
         capped,
         target,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    Server(ServerId),
+    Cluster(kubeify_core::cluster::ClusterId),
+}
+
+/// Records that `org` may use host-level access on a target dedicated to
+/// it (once; a cheap read first). False when the target is no longer
+/// dedicated to `org`.
+async fn note_host_access(pool: &PgPool, place: Place, org: OrgId) -> Result<bool, DbError> {
+    use kubeify_db::dedication as dd;
+    match place {
+        Place::Server(s) => {
+            if dd::server_host_access(pool, s)
+                .await?
+                .is_some_and(|h| h.org_id == Some(org))
+                && kubeify_db::servers::dedicated_org(pool, s).await? == Some(org)
+            {
+                return Ok(true);
+            }
+            dd::note_server_host_access(pool, s, org).await
+        }
+        Place::Cluster(c) => {
+            if dd::cluster_host_access(pool, c)
+                .await?
+                .is_some_and(|h| h.org_id == Some(org))
+                && kubeify_db::clusters::dedicated_org(pool, c).await? == Some(org)
+            {
+                return Ok(true);
+            }
+            dd::note_cluster_host_access(pool, c, org).await
+        }
+    }
 }
 
 /// The effective policy for workloads in an environment (org toggles with

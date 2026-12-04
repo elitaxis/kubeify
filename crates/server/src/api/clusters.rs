@@ -782,6 +782,53 @@ async fn plan_nodes(
     Ok(out)
 }
 
+/// The dedication the planned nodes take (final council Sol #1): an
+/// existing cluster's (`cluster_org`), or for a new cluster (`None`) the
+/// one org its servers are dedicated to. Checked under the servers' row
+/// locks: each server must be dedicated to that org or shared, and a
+/// shared server joining a dedicated cluster must host nothing of other
+/// orgs (422 per node otherwise).
+async fn node_dedication(
+    m: &mut Mutation<'_>,
+    planned: &[PlannedNode],
+    cluster_org: Option<Option<kubeify_core::OrgId>>,
+) -> Result<Option<kubeify_core::OrgId>, ApiError> {
+    let mut servers = Vec::new();
+    for p in planned {
+        if let Some(s) =
+            servers_db::lock_server(m.conn(), ServerId::from_uuid(p.spec.server_id)).await?
+        {
+            servers.push(s);
+        }
+    }
+    let org = match cluster_org {
+        Some(o) => o,
+        None => {
+            let orgs: std::collections::BTreeSet<_> =
+                servers.iter().filter_map(|s| s.dedicated_org_id).collect();
+            if orgs.len() > 1 {
+                return Err(ApiError::invalid_field(
+                    "nodes",
+                    "servers_dedicated_to_different_orgs",
+                    "the servers are dedicated to different orgs; a cluster's nodes share one dedication",
+                ));
+            }
+            orgs.into_iter().next()
+        }
+    };
+    let mut fields = Fields::default();
+    for (i, s) in servers.iter().enumerate() {
+        if let Some((code, msg)) =
+            crate::deploy::dedication::check_join(m.conn(), s.id, &s.name, s.dedicated_org_id, org)
+                .await?
+        {
+            fields.push(&format!("nodes[{i}]"), code, msg);
+        }
+    }
+    fields.finish()?;
+    Ok(org)
+}
+
 async fn insert_nodes(
     m: &mut Mutation<'_>,
     cluster: ClusterId,
@@ -966,7 +1013,13 @@ pub async fn provision_cluster(
         }
         Err(e) => return Err(e.into()),
     }
+    let dedicated = node_dedication(&mut m, &planned, None).await?;
     insert_nodes(&mut m, id, &planned).await?;
+    if dedicated.is_some() {
+        db::set_dedicated_org(&mut *m.conn(), id, dedicated).await?;
+        kubeify_db::dedication::set_member_servers_dedication(&mut *m.conn(), id, dedicated)
+            .await?;
+    }
     let op = queue_operation(
         &state,
         m.conn(),
@@ -996,6 +1049,7 @@ pub async fn provision_cluster(
                 "name": name, "version": version, "load_balancer": lb.as_str(),
                 "nodes": planned.iter().map(|p| json!({"server_id": p.spec.server_id, "name": p.name, "role": p.spec.role.as_str()})).collect::<Vec<_>>(),
                 "longhorn": req.longhorn,
+                "dedicated_org_id": dedicated,
             })),
         ),
     )
@@ -1013,9 +1067,19 @@ pub async fn provision_cluster(
 /// (`instance:servers`). Only the dedicated org's environments bind to
 /// it, and only there may its runtime policy loosen the host-escape rules
 /// (privileged, host paths, host network): on a shared cluster any such
-/// pod could take over the nodes and every org's namespaces. Refused (409,
-/// `reason: other_orgs_present`) while environments of another org are
-/// bound to it.
+/// pod could take over the nodes and every org's namespaces. The
+/// cluster's node servers take the same dedication (Docker placement and
+/// builds on those hosts follow it). Refused (409) with a `reason`:
+/// `other_orgs_present` while environments of another org are bound to it
+/// or its node servers host another org's resources or builds;
+/// `server_dedicated_elsewhere` when a node server is dedicated to
+/// another org; `relaxed_workloads_present` while workloads of the
+/// dedicated org that use host-level access run or are being deployed on
+/// the cluster or its servers, `builds_running` while its builds run on
+/// them (stop or move them first); `host_access_acknowledgement_required`
+/// when the dedicated org's workloads could use host-level access there at
+/// any time (confirm with `acknowledge_host_access` after reprovisioning
+/// the nodes).
 #[utoipa::path(
     put, path = "/api/v1/clusters/{cluster_id}/dedication", tag = "clusters", operation_id = "setClusterDedication",
     params(("cluster_id" = Uuid, Path, description = "Cluster ID.")),
@@ -1023,7 +1087,7 @@ pub async fn provision_cluster(
     responses(
         (status = 200, description = "Updated.", body = ClusterDetail),
         (status = 404, description = "Unknown cluster.", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Another org's environments are bound to it.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another org uses the cluster or its servers, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Unknown org.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -1040,24 +1104,34 @@ pub async fn set_cluster_dedication(
         .await?
         .filter(|c| c.deleted_at.is_none())
         .ok_or_else(|| not_found(cluster_id))?;
-    if let Some(o) = org {
-        let others = db::orgs_on_cluster(&mut *m.conn(), c.id)
-            .await?
-            .into_iter()
-            .filter(|x| *x != o)
-            .count();
-        if others > 0 {
-            return Err(reason(
-                kubeify_core::ErrorCode::Conflict,
-                format!(
-                    "environments of {others} other org(s) are bound to {}; move them first",
-                    c.name
-                ),
-                "other_orgs_present",
-            ));
+    // The node servers' rows too (after the cluster's, like a node join;
+    // a server's own dedication change takes them).
+    for (s, _, _) in kubeify_db::dedication::member_servers(&mut *m.conn(), c.id).await? {
+        servers_db::lock_server(m.conn(), s).await?;
+    }
+    let change = crate::deploy::dedication::check_change(
+        m.conn(),
+        &crate::deploy::dedication::Target::Cluster {
+            id: c.id,
+            name: c.name.clone(),
+        },
+        c.dedicated_org_id,
+        org,
+        req.acknowledge_host_access,
+    )
+    .await?;
+    db::set_dedicated_org(&mut *m.conn(), c.id, org).await?;
+    kubeify_db::dedication::set_member_servers_dedication(&mut *m.conn(), c.id, org).await?;
+    if change.acknowledged_host_access {
+        kubeify_db::dedication::clear_cluster_host_access(&mut *m.conn(), c.id).await?;
+        for (s, _, _) in kubeify_db::dedication::member_servers(&mut *m.conn(), c.id).await? {
+            kubeify_db::dedication::clear_server_host_access(&mut *m.conn(), s).await?;
         }
     }
-    db::set_dedicated_org(&mut *m.conn(), c.id, org).await?;
+    let mut after = json!({"dedicated_org_id": org});
+    if change.acknowledged_host_access {
+        after["acknowledged_host_access"] = Value::Bool(true);
+    }
     m.commit(
         AuditEntry::new(
             "cluster.dedicate",
@@ -1065,7 +1139,7 @@ pub async fn set_cluster_dedication(
         )
         .diff(
             Some(&json!({"dedicated_org_id": c.dedicated_org_id})),
-            Some(&json!({"dedicated_org_id": org})),
+            Some(&after),
         ),
     )
     .await?;
@@ -1764,7 +1838,16 @@ pub async fn add_nodes(
     }
     fields.finish()?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // The cluster's row lock orders this against a dedication change.
+    let dedicated = db::lock_cluster(m.conn(), c.id)
+        .await?
+        .and_then(|c| c.dedicated_org_id);
+    let dedicated = node_dedication(&mut m, &planned, Some(dedicated)).await?;
     insert_nodes(&mut m, c.id, &planned).await?;
+    if dedicated.is_some() {
+        kubeify_db::dedication::set_member_servers_dedication(&mut *m.conn(), c.id, dedicated)
+            .await?;
+    }
     let op = queue_operation(
         &state,
         m.conn(),
@@ -2000,6 +2083,12 @@ pub async fn remove_node(
         }
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // The server leaves with the cluster's dedication (its own column
+    // already) and its record of host access: changing either later goes
+    // through the server's dedication checks.
+    if let Some(s) = node.server_id {
+        kubeify_db::dedication::inherit_cluster_host_access(&mut *m.conn(), c.id, s).await?;
+    }
     let op = queue_operation(
         &state,
         m.conn(),

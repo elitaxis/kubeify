@@ -937,8 +937,10 @@ fn git_error(stderr: &str) -> RuntimeError {
 
 /// Refuses a Git or registry host that resolves to an address Kubeify
 /// never connects user-supplied hosts to (loopback, link-local/metadata)
-/// or to its private networks (`internal`) unless `allowed`. Names that do
-/// not resolve are left to the tool, which reports them.
+/// or to its private networks (`internal`) unless `allowed`. A name the
+/// guard cannot resolve (DNS error, timeout, no address) is refused too,
+/// with a retryable "unreachable" code: letting the tool resolve it first
+/// would skip the check (a transient or split-horizon DNS failure).
 async fn check_host(
     what: &str,
     host: &str,
@@ -946,19 +948,54 @@ async fn check_host(
     internal: &[String],
     allowed: &[String],
 ) -> Result<(), RuntimeError> {
-    use kubeify_core::validate::net;
     let bare = host.trim_matches(['[', ']']);
-    let addrs: Vec<std::net::IpAddr> = match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => vec![ip],
+    let addrs = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => Ok(vec![ip]),
         Err(_) => match tokio::time::timeout(
             Duration::from_secs(10),
             tokio::net::lookup_host((bare, port)),
         )
         .await
         {
-            Ok(Ok(it)) => it.map(|a| a.ip()).collect(),
-            _ => return Ok(()),
+            Ok(Ok(it)) => Ok(it.map(|a| a.ip()).collect()),
+            Ok(Err(e)) => Err(kubeify_core::validate::net::short_summary(
+                &e.to_string(),
+                120,
+            )),
+            Err(_) => Err("the lookup timed out".to_owned()),
         },
+    };
+    guard_addresses(what, bare, port, addrs, internal, allowed)
+}
+
+/// [`check_host`] after the lookup: `addrs` is what the name resolved to,
+/// or why it did not.
+fn guard_addresses(
+    what: &str,
+    bare: &str,
+    port: u16,
+    addrs: Result<Vec<std::net::IpAddr>, String>,
+    internal: &[String],
+    allowed: &[String],
+) -> Result<(), RuntimeError> {
+    use kubeify_core::validate::net;
+    let unresolved = |why: &str| {
+        RuntimeError::new(
+            if what.starts_with("Git") {
+                "git_unreachable"
+            } else {
+                "registry_unreachable"
+            },
+            format!(
+                "could not resolve the {what} {bare} to check where it points ({why}); nothing \
+                 was fetched. Try again when DNS answers"
+            ),
+        )
+    };
+    let addrs = match addrs {
+        Ok(a) if !a.is_empty() => a,
+        Ok(_) => return Err(unresolved("no address")),
+        Err(e) => return Err(unresolved(&e)),
     };
     // This host's own addresses (public, LAN, Docker bridge gateways):
     // builds run on its bridges, which the host firewall trusts.
@@ -2188,6 +2225,31 @@ mod tests {
             .await
             .is_err()
         );
+        // A name the guard cannot resolve fails closed (retryable code),
+        // instead of letting the tool's own lookup be the first one.
+        for (what, code) in [
+            ("Git host", "git_unreachable"),
+            ("registry", "registry_unreachable"),
+        ] {
+            for addrs in [
+                Err("temporary failure in name resolution".to_owned()),
+                Ok(vec![]),
+            ] {
+                let e = guard_addresses(what, "git.example.com", 443, addrs, &internal, &[])
+                    .unwrap_err();
+                assert_eq!(e.code, code, "{what}");
+                assert!(e.message.contains("could not resolve"), "{}", e.message);
+            }
+        }
+        guard_addresses(
+            "registry",
+            "registry.example.com",
+            443,
+            Ok(vec!["192.0.2.10".parse().unwrap()]),
+            &internal,
+            &[],
+        )
+        .unwrap();
         assert_eq!(registry_host("ghcr.io"), ("ghcr.io".into(), 443));
         assert_eq!(registry_host("10.0.0.5:5000"), ("10.0.0.5".into(), 5000));
         assert_eq!(registry_host("[fd00::1]:5000"), ("fd00::1".into(), 5000));

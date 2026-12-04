@@ -1572,3 +1572,164 @@ async fn rate_limit_holds_are_not_coalesced_repeats() {
     );
     assert_eq!(ndb::emails_held_since_last(&db.pool, uid).await.unwrap(), 2);
 }
+
+/// Final council: authorization is checked again when a queued delivery
+/// is sent (and on every retry), not only when it was planned. A personal
+/// email to someone removed from the org after planning, and a user's own
+/// security event to the channel of an org they no longer administer, are
+/// skipped with a reason; still-authorized targets get theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_deliveries_recheck_authorization_before_sending() {
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::notify::dispatch::DeliverJob;
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    let org_a = org_a.to_string();
+    let smtp = MockSmtp::start().await;
+    let (rx, base) = Receiver::start(0).await;
+    let s = start(&db, &format!("{base}/telegram"), &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    configure_mail(&o, &smtp).await;
+    let org_b = expect(
+        &o.post("/api/v1/orgs", json!({"name": "Tenant B"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let stays = common::user(&db, "stays@example.com").await;
+    let leaves = common::user(&db, "leaves@example.com").await;
+    let victim = common::user(&db, "victim@example.com").await;
+    let add = |org: String, user: Uuid, role: BuiltinRole| {
+        let o = &o;
+        async move {
+            common::add_member(
+                o,
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": user, "role_id": role.id().to_string()}),
+            )
+            .await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    add(org_a.clone(), stays.id.as_uuid(), BuiltinRole::Viewer).await;
+    let leaves_m = add(org_a.clone(), leaves.id.as_uuid(), BuiltinRole::Viewer).await;
+    add(org_a.clone(), victim.id.as_uuid(), BuiltinRole::Admin).await;
+    let victim_b = add(org_b.clone(), victim.id.as_uuid(), BuiltinRole::Admin).await;
+    let mut hooks = HashMap::new();
+    for (org, path) in [(&org_a, "/hook/a"), (&org_b, "/hook/b")] {
+        let hook = channel(
+            &o,
+            org,
+            "webhook",
+            "Sink",
+            json!({"url": format!("{base}{path}")}),
+        )
+        .await;
+        hooks.insert(
+            path,
+            Uuid::parse_str(hook["channel"]["id"].as_str().unwrap()).unwrap(),
+        );
+    }
+
+    // Planned while everyone was authorized (rows as the dispatcher
+    // writes them; the events are already dispatched).
+    let org_event = Uuid::now_v7();
+    let subject_event = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_events (id, version, kind, severity, title, org_id, dispatched_at)
+         VALUES ($1, 1, 'certificate.expiring', 'warning', 'Certificate expiring', $2, now())",
+    )
+    .bind(org_event)
+    .bind(Uuid::parse_str(&org_a).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_events (id, version, kind, severity, title, subject_user_id,
+                                          dispatched_at)
+         VALUES ($1, 1, 'security.brute_force', 'critical', 'Repeated failed sign-ins', $2, now())",
+    )
+    .bind(subject_event)
+    .bind(victim.id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let delivery = |event: Uuid, org: Option<&str>, channel: Option<Uuid>, user: Option<Uuid>| {
+        let pool = db.pool.clone();
+        let org = org.map(|o| Uuid::parse_str(o).unwrap());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO notification_deliveries (id, event_id, org_id, channel_id, user_id,
+                                                      status)
+                 VALUES ($1, $2, $3, $4, $5, 'pending')",
+            )
+            .bind(id)
+            .bind(event)
+            .bind(org)
+            .bind(channel)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let d_stays = delivery(org_event, Some(&org_a), None, Some(stays.id.as_uuid())).await;
+    let d_leaves = delivery(org_event, Some(&org_a), None, Some(leaves.id.as_uuid())).await;
+    let d_hook_a = delivery(subject_event, Some(&org_a), Some(hooks["/hook/a"]), None).await;
+    let d_hook_b = delivery(subject_event, Some(&org_b), Some(hooks["/hook/b"]), None).await;
+
+    // Revoked while queued: `leaves` leaves org A, the victim leaves B.
+    for m in [&leaves_m, &victim_b] {
+        let (st, body) = o.delete(&format!("/api/v1/memberships/{m}"), None).await;
+        assert!(st.is_success(), "{st} {body}");
+    }
+    for d in [d_stays, d_leaves, d_hook_a, d_hook_b] {
+        s.state()
+            .queue
+            .enqueue(&DeliverJob { delivery_id: d }, EnqueueOptions::new())
+            .await
+            .unwrap();
+    }
+    settle(&db).await;
+
+    let status = |d: Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, last_error FROM notification_deliveries WHERE id = $1",
+            )
+            .bind(d)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(status(d_stays).await.0, "sent");
+    assert_eq!(status(d_hook_a).await.0, "sent");
+    let (st, why) = status(d_leaves).await;
+    assert_eq!(st, "skipped");
+    assert!(why.unwrap_or_default().contains("revoked"));
+    let (st, why) = status(d_hook_b).await;
+    assert_eq!(st, "skipped");
+    assert!(why.unwrap_or_default().contains("revoked"));
+
+    // Only the notification emails (the invitations went to everyone).
+    let to: Vec<String> = smtp
+        .received()
+        .iter()
+        .filter(|m| m.data.contains("Certificate expiring"))
+        .flat_map(|m| m.to.clone())
+        .collect();
+    assert!(to.iter().any(|t| t.contains("stays@")), "{to:?}");
+    assert!(!to.iter().any(|t| t.contains("leaves@")), "{to:?}");
+    assert_eq!(rx.ok_hits("/hook/a").len(), 1);
+    assert!(rx.hits("/hook/b").is_empty(), "org B's channel was sent to");
+    s.shutdown().await;
+}

@@ -28,6 +28,7 @@
 
 pub mod build;
 pub mod controls;
+pub mod dedication;
 pub mod git;
 pub mod job;
 pub mod ops;

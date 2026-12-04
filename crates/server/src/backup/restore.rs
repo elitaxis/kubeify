@@ -89,9 +89,14 @@ fn restore_test_key(backup: Uuid, run: Option<Uuid>) -> String {
 /// (`backup_restores.run_state`), recorded before the command is
 /// dispatched (DS 7–8 N12): the server the command goes to and, in
 /// Kubernetes mode, what to clean up once the agent answered.
+///
+/// Kubernetes restores record their plan before the first change to the
+/// cluster and each step after it ([`super::kube_run::Journal`], final
+/// council Sol #2); CSI snapshot restores have no server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RunState {
-    server_id: Uuid,
+    #[serde(default)]
+    server_id: Option<Uuid>,
     #[serde(default)]
     kubernetes: Option<super::kube_run::CleanupRecord>,
 }
@@ -116,29 +121,82 @@ async fn dispatched(
     if let Some(c) = sdb::live_command_by_key(&state.pool, &key).await? {
         return Ok(Some(c));
     }
-    match run_state(state, r.id).await? {
-        Some(rs) => {
-            sdb::command_id_by_key(&state.pool, ServerId::from_uuid(rs.server_id), &key).await
+    match run_state(state, r.id).await?.and_then(|rs| rs.server_id) {
+        Some(server) => {
+            sdb::command_id_by_key(&state.pool, ServerId::from_uuid(server), &key).await
         }
         None => Ok(None),
     }
 }
 
 /// Runs the cleanup an attempt of the restore recorded (helper pod, exec
-/// grant, scaled-down workloads). Best effort and idempotent.
-async fn recorded_cleanup(state: &AppState, id: Uuid) {
+/// grant, scaled-down workloads back to their recorded replicas; a claim
+/// replacement whose original is gone is completed). Best effort and
+/// idempotent. True when the target now holds the restored claim (a CSI
+/// snapshot restore that got that far).
+async fn recorded_cleanup(state: &AppState, id: Uuid) -> bool {
     let rs = match run_state(state, id).await {
         Ok(rs) => rs,
         Err(e) => {
             tracing::warn!(restore = %id, error = %e, "cannot read the restore's cleanup state");
-            return;
+            return false;
         }
     };
-    if let Some(k) = rs.and_then(|rs| rs.kubernetes)
-        && let Some(c) = super::kube_run::Cleanup::from_record(state, &k).await
-    {
-        c.run().await;
+    match rs.and_then(|rs| rs.kubernetes) {
+        Some(k) => match super::kube_run::Cleanup::from_record(state, &k).await {
+            Some(c) => c.run().await,
+            None => false,
+        },
+        None => false,
     }
+}
+
+/// The one volume (mount name) a restore backs up and overwrites:
+/// resolved and checked when it was requested
+/// (`backup_restores.target_volume`, final council Sol #3); restores
+/// queued by older releases carry it in their job. Database backups
+/// (Redis/Valkey rewrite the `data` volume) have none of their own.
+fn restore_volume(
+    source_kind: &str,
+    backed_up: Option<&str>,
+    recorded: Option<String>,
+    job: Option<&str>,
+) -> String {
+    if source_kind != "volume" {
+        return "data".to_owned();
+    }
+    recorded
+        .or_else(|| job.or(backed_up).map(str::to_owned))
+        .unwrap_or_else(|| "data".to_owned())
+}
+
+/// Checks, in Kubernetes mode, that the claim a restore replaces belongs
+/// to the target (before the safety backup reads it): the claim's name
+/// alone can match another resource's.
+async fn check_target_claim(
+    state: &AppState,
+    b: &Backup,
+    target: &Resource,
+    volume: &str,
+) -> Result<(), String> {
+    let claim_backed =
+        b.source_kind == "volume" || matches!(b.engine.as_deref(), Some("redis" | "valkey"));
+    if !claim_backed {
+        return Ok(());
+    }
+    // Docker mode: the agent checks the volume's labels before it reads
+    // or writes it.
+    let Some(site) = super::kube::site(state, target.environment_id).await? else {
+        return Ok(());
+    };
+    super::kube::owned_claim(
+        &site.client,
+        site.ns(),
+        &super::kube::claim_of(target, volume),
+        target,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Restore-tests one backup.
@@ -168,13 +226,20 @@ pub struct RestoreTestHandler {
 }
 
 /// Queues a restore test of a backup and records it as the backup's
-/// current test.
-pub async fn queue_restore_test(state: &AppState, backup_id: Uuid) -> Result<(), CoreError> {
+/// current test. It counts against its org's share of the `backup` class
+/// (`org`: the backup's org, DeepSeek final F1).
+pub async fn queue_restore_test(
+    state: &AppState,
+    backup_id: Uuid,
+    org: Uuid,
+) -> Result<(), CoreError> {
     let q = state
         .queue
         .enqueue(
             &RestoreTestJob { backup_id },
-            EnqueueOptions::new().idempotency_key(format!("backup-restore-test:{backup_id}")),
+            EnqueueOptions::new()
+                .idempotency_key(format!("backup-restore-test:{backup_id}"))
+                .fairness_key(crate::jobs::org_key(org)),
         )
         .await?;
     db::set_restore_test_run(&state.pool, backup_id, q.id().as_uuid()).await?;
@@ -250,12 +315,13 @@ pub async fn pick_copy(
     })
 }
 
-/// The restore target of a backup in `target`.
+/// The restore target of a backup in `target` (`volume`: the restore's
+/// one target volume).
 async fn target_for(
     state: &AppState,
     b: &Backup,
     target: &Resource,
-    target_volume: Option<&str>,
+    volume: &str,
 ) -> Result<pb::BackupRestoreArtifact, String> {
     let manifest = manifest_of(b)?;
     match b.source_kind.as_str() {
@@ -313,25 +379,19 @@ async fn target_for(
                 }),
             }
         }
-        "volume" => {
-            let v = target_volume
-                .or(b.volume.as_deref())
-                .unwrap_or("data")
-                .to_owned();
-            Ok(pb::BackupRestoreArtifact {
-                name: engines::VOLUME_ARTIFACT.into(),
-                target: Some(pb::backup_restore_artifact::Target::Volume(
-                    pb::BackupVolumeTarget {
-                        volume: run::docker_volume(target, &v),
-                        resource_id: target.id.to_string(),
-                        helper_image: super::HELPER_IMAGE.into(),
-                        mode: "tar".into(),
-                        stop_containers: true,
-                        ..Default::default()
-                    },
-                )),
-            })
-        }
+        "volume" => Ok(pb::BackupRestoreArtifact {
+            name: engines::VOLUME_ARTIFACT.into(),
+            target: Some(pb::backup_restore_artifact::Target::Volume(
+                pb::BackupVolumeTarget {
+                    volume: run::docker_volume(target, volume),
+                    resource_id: target.id.to_string(),
+                    helper_image: super::HELPER_IMAGE.into(),
+                    mode: "tar".into(),
+                    stop_containers: true,
+                    ..Default::default()
+                },
+            )),
+        }),
         other => Err(format!("unknown backup source {other}")),
     }
 }
@@ -586,7 +646,13 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
         },
         None => Err("the restore was interrupted".to_owned()),
     };
-    recorded_cleanup(state, id).await;
+    let restored = recorded_cleanup(state, id).await;
+    // No command: a CSI snapshot restore whose original claim was already
+    // replaced (the cleanup completed it) did restore the target.
+    let outcome = match outcome {
+        Err(_) if restored => Ok(pb::BackupRestoreResult::default()),
+        o => o,
+    };
     match db::get_backup(&state.pool, r.backup_id).await? {
         Some(b) => finalize(state, &r, &b, outcome).await,
         None => db::finish_restore(
@@ -610,7 +676,15 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
 /// (after this ran the recorded cleanup of a prepare that got that far).
 pub async fn cancel_orphaned(state: &AppState, r: &Restore) -> Result<bool, kubeify_db::DbError> {
     let Some(c) = dispatched(state, r).await? else {
-        recorded_cleanup(state, r.id).await;
+        // A CSI snapshot restore past the deletion of the original claim
+        // cannot be stopped: the cleanup completes it, and that is what
+        // gets recorded.
+        if recorded_cleanup(state, r.id).await
+            && let Some(b) = db::get_backup(&state.pool, r.backup_id).await?
+        {
+            finalize(state, r, &b, Ok(pb::BackupRestoreResult::default())).await?;
+            return Ok(true);
+        }
         return Ok(false);
     };
     match sdb::get_command(&state.pool, c).await? {
@@ -669,9 +743,34 @@ impl JobHandler for RestoreHandler {
             finalize(state, &r, &b, outcome).await?;
             return Ok(());
         }
+        let prior = run_state(state, r.id).await?.and_then(|rs| rs.kubernetes);
+        let journal = super::kube_run::Journal {
+            state,
+            restore: r.id,
+            server: None,
+        };
+        // A CSI snapshot restore that started changing the target finishes
+        // from its record: the replacement claim recorded before the
+        // original was touched, the original replica counts (final council
+        // Sol #2).
+        if let Some(k) = prior.as_ref().filter(|k| k.claim_started()) {
+            db::start_restore(&state.pool, r.id, None, None).await?;
+            let outcome = super::kube_run::resume_snapshot(state, k, &journal)
+                .await
+                .map(|()| pb::BackupRestoreResult::default());
+            finalize(state, &r, &b, outcome).await?;
+            return Ok(());
+        }
         // An earlier attempt that prepared but never dispatched: undo what
-        // it set up (it wrote nothing) before preparing again.
+        // it set up (it wrote nothing) before preparing again; the replica
+        // counts it recorded still win over what runs now.
         recorded_cleanup(state, r.id).await;
+        let volume = restore_volume(
+            &b.source_kind,
+            b.volume.as_deref(),
+            db::restore_target_volume(&state.pool, r.id).await?,
+            job.target_volume.as_deref(),
+        );
         let mut interrupted = false;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             let target_id = r
@@ -694,18 +793,20 @@ impl JobHandler for RestoreHandler {
             if target.deleted_at.is_some() {
                 return Err("the target resource was deleted".into());
             }
+            if r.mode != "new" {
+                check_target_claim(state, &b, &target, &volume).await?;
+            }
             // CSI snapshots restore inside the cluster (no agent, no data
             // through Kubeify): a safety snapshot first, then the claim is
             // replaced by one restored from the snapshot.
             if b.method == "snapshot" {
                 if job.safety_backup && r.mode != "new" {
-                    let sb = safety_backup(state, &b, &target, Vec::new(), &r).await?;
+                    let sb = safety_backup(state, &b, &target, Vec::new(), &r, &volume).await?;
                     db::start_restore(&state.pool, r.id, None, Some(sb))
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                super::kube_run::restore_snapshot(state, &b, &target, job.target_volume.as_deref())
-                    .await?;
+                super::kube_run::restore_snapshot(state, &b, &target, &volume, &journal).await?;
                 return Ok(pb::BackupRestoreResult::default());
             }
             // Kubernetes mode: the pipeline runs on a runner agent.
@@ -721,7 +822,7 @@ impl JobHandler for RestoreHandler {
             // target still runs).
             let mut safety = None;
             if job.safety_backup && r.mode != "new" {
-                let sb = safety_backup(state, &b, &target, vec![source.id], &r).await?;
+                let sb = safety_backup(state, &b, &target, vec![source.id], &r, &volume).await?;
                 safety = Some(sb);
             }
             let (artifact, cleanup) = match &site {
@@ -745,23 +846,25 @@ impl JobHandler for RestoreHandler {
                         &b,
                         &source_db,
                         &target,
-                        job.target_volume.as_deref(),
+                        &volume,
                         site,
                         r.id,
+                        &super::kube_run::Journal {
+                            server: Some(server.as_uuid()),
+                            ..journal
+                        },
+                        prior.as_ref(),
                     )
                     .await?;
                     (p.artifact, Some(p.cleanup))
                 }
-                None => (
-                    target_for(state, &b, &target, job.target_volume.as_deref()).await?,
-                    None,
-                ),
+                None => (target_for(state, &b, &target, &volume).await?, None),
             };
             let res = async {
                 // Recorded before the dispatch, so any instance can take
                 // the restore over and clean up (DS 7–8 N12).
                 let rs = RunState {
-                    server_id: server.as_uuid(),
+                    server_id: Some(server.as_uuid()),
                     kubernetes: cleanup.as_ref().and_then(super::kube_run::Cleanup::record),
                 };
                 let rs = serde_json::to_value(&rs).map_err(|e| e.to_string())?;
@@ -807,7 +910,8 @@ impl JobHandler for RestoreHandler {
 }
 
 /// Backs the target up (to the destination the restore reads from; a
-/// snapshot for snapshot restores) before it is overwritten. Returns the
+/// snapshot for snapshot restores) before it is overwritten: the same
+/// volume the restore writes (`volume`, final council Sol #3). Returns the
 /// safety backup's ID.
 async fn safety_backup(
     state: &AppState,
@@ -815,12 +919,17 @@ async fn safety_backup(
     target: &Resource,
     destinations: Vec<Uuid>,
     r: &Restore,
+    volume: &str,
 ) -> Result<Uuid, String> {
     let nb = run::NewBackup {
         trigger: "pre_restore",
         policy_id: None,
         source_kind: b.source_kind.clone(),
-        volume: b.volume.clone(),
+        volume: if b.source_kind == "volume" {
+            Some(volume.to_owned())
+        } else {
+            b.volume.clone()
+        },
         destinations,
         scheduled_for: None,
         requested_by: r.requested_by,
@@ -1078,9 +1187,9 @@ pub async fn finish_stuck_test(state: &AppState, backup: Uuid) -> Result<(), kub
     .await
     {
         Ok(Some(site)) => {
-            super::kube_run::restore_test_cleanup(&site, b.id)
+            let _ = super::kube_run::restore_test_cleanup(&site, b.id)
                 .run()
-                .await
+                .await;
         }
         Ok(None) => {}
         Err(e) => {
@@ -1094,4 +1203,51 @@ pub async fn finish_stuck_test(state: &AppState, backup: Uuid) -> Result<(), kub
         test_event(state, &b, status, &msg, output.as_deref()).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_volume_per_restore() {
+        let up = Some("uploads");
+        // Recorded on the restore row: that one, whatever else says.
+        assert_eq!(
+            restore_volume("volume", up, Some("cache".into()), Some("x")),
+            "cache"
+        );
+        // Queued by an older release: the job's, else the backup's.
+        assert_eq!(restore_volume("volume", up, None, Some("logs")), "logs");
+        assert_eq!(restore_volume("volume", up, None, None), "uploads");
+        assert_eq!(restore_volume("volume", None, None, None), "data");
+        // Redis/Valkey dumps rewrite the `data` volume.
+        assert_eq!(
+            restore_volume("database", None, Some("x".into()), None),
+            "data"
+        );
+    }
+
+    #[test]
+    fn run_states_of_older_releases_still_read() {
+        let server = Uuid::now_v7();
+        let old: RunState = serde_json::from_value(json!({
+            "server_id": server,
+            "kubernetes": {"cluster_id": Uuid::nil(), "namespace": "ns", "grant": "g",
+                           "helper": "g", "scaled": [["StatefulSet", "db", 1]]},
+        }))
+        .unwrap();
+        assert_eq!(old.server_id, Some(server));
+        let k = old.kubernetes.unwrap();
+        assert!(k.steps.is_empty() && k.claim.is_none() && !k.claim_started());
+        // A CSI restore has no server.
+        let csi: RunState = serde_json::from_value(json!({
+            "server_id": null,
+            "kubernetes": {"cluster_id": Uuid::nil(), "namespace": "ns",
+                           "steps": ["scaled"],
+                           "claim": {"name": "c", "object": {}, "replace": true}},
+        }))
+        .unwrap();
+        assert!(csi.server_id.is_none() && csi.kubernetes.unwrap().claim_started());
+    }
 }

@@ -481,6 +481,9 @@ pub async fn delete_org(
         ));
     }
     tenancy::delete_org(&mut *m.conn(), org.id).await?;
+    // Every other instance drops the org's cached data keys when this
+    // commits (crypto-shredding across control-plane instances).
+    crate::secrets::notify_eviction(m.conn(), crate::secrets::KeyOwner::Org(org.id)).await?;
     let before = OrgView::from(org.clone());
     // Recorded in the instance log: the org's own log is no longer
     // reachable through the API once the org is gone (its rows stay in the

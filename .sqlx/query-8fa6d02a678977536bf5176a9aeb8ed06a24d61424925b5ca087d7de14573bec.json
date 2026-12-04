@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.slug AS \"slug!\", r.spec AS \"spec!\", d.config AS \"config?\"\n           FROM resources r\n           JOIN environments e ON e.id = r.environment_id\n           LEFT JOIN deployments d ON d.id = r.current_deployment_id\n           WHERE e.cluster_id = $1 AND e.deleted_at IS NULL AND r.org_id = $2\n             AND r.deleted_at IS NULL AND r.desired_state <> 'stopped'\n           UNION ALL\n           SELECT r.slug, r.spec, d.config\n           FROM deployments d\n           JOIN resources r ON r.id = d.resource_id\n           JOIN environments e ON e.id = d.environment_id\n           WHERE e.cluster_id = $1 AND d.org_id = $2\n             AND d.state IN ('queued', 'building', 'pushing', 'deploying')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "slug!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "spec!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "config?",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8fa6d02a678977536bf5176a9aeb8ed06a24d61424925b5ca087d7de14573bec"
+}

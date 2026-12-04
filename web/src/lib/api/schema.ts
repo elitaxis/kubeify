@@ -680,9 +680,19 @@ export interface paths {
          *     (`instance:servers`). Only the dedicated org's environments bind to
          *     it, and only there may its runtime policy loosen the host-escape rules
          *     (privileged, host paths, host network): on a shared cluster any such
-         *     pod could take over the nodes and every org's namespaces. Refused (409,
-         *     `reason: other_orgs_present`) while environments of another org are
-         *     bound to it.
+         *     pod could take over the nodes and every org's namespaces. The
+         *     cluster's node servers take the same dedication (Docker placement and
+         *     builds on those hosts follow it). Refused (409) with a `reason`:
+         *     `other_orgs_present` while environments of another org are bound to it
+         *     or its node servers host another org's resources or builds;
+         *     `server_dedicated_elsewhere` when a node server is dedicated to
+         *     another org; `relaxed_workloads_present` while workloads of the
+         *     dedicated org that use host-level access run or are being deployed on
+         *     the cluster or its servers, `builds_running` while its builds run on
+         *     them (stop or move them first); `host_access_acknowledgement_required`
+         *     when the dedicated org's workloads could use host-level access there at
+         *     any time (confirm with `acknowledge_host_access` after reprovisioning
+         *     the nodes).
          */
         put: operations["setClusterDedication"];
         post?: never;
@@ -2909,8 +2919,11 @@ export interface paths {
         };
         /**
          * Fetches a job (progress of a deployment, backup, restore, restore test,
-         *     cron run, self-backup, update run, cluster operation or registry
-         *     garbage collection), for callers allowed to read that object.
+         *     backup retention run, cron run, resource teardown, certificate order,
+         *     self-backup, update run, cluster operation or registry garbage
+         *     collection), for callers allowed to read that object. Other kinds
+         *     (mail, notification deliveries, webhooks, certificate delivery) are
+         *     internal: `404`.
          */
         get: operations["getJob"];
         put?: never;
@@ -5637,8 +5650,15 @@ export interface paths {
          *     (`instance:servers`). On a dedicated server only that org's resources
          *     are placed and built, and its runtime policy may loosen the host-escape
          *     rules (privileged, host paths, host network, runtime sockets); on a
-         *     shared server those rules always apply. Refused (409, `reason:
-         *     other_orgs_present`) while resources of another org are placed on it.
+         *     shared server those rules always apply. Refused (409) with a `reason`:
+         *     `other_orgs_present` while resources or builds of another org are on
+         *     it; `server_in_cluster` for a node of a cluster (its dedication is the
+         *     cluster's); `relaxed_workloads_present` while workloads of the
+         *     dedicated org that use host-level access run or are being deployed
+         *     there, `builds_running` while its builds run there (stop or move them
+         *     first); `host_access_acknowledgement_required` when the dedicated
+         *     org's workloads could use host-level access there at any time (confirm
+         *     with `acknowledge_host_access` after reprovisioning the host).
          *     Dedicating a control-plane host gives that org's admins the means to
          *     take over the instance (they could run privileged containers next to
          *     the control plane): do it only for an org whose admins are instance
@@ -7931,6 +7951,13 @@ export interface components {
             /** @description Name for the server (default: its host name). */
             server_name?: string | null;
             /**
+             * @description Whether other orgs' apps or builds may run on the server. `true`
+             *     puts `--shared` in the join command: the agent then turns off the
+             *     dashboard's host shell and privileged workloads in `agent.toml`.
+             *     Default: `true` when the instance has more than one org.
+             */
+            shared?: boolean | null;
+            /**
              * Format: int32
              * @description Lifetime in seconds (60–86400; default `agent.join_token_ttl`, 15 min).
              */
@@ -8076,6 +8103,11 @@ export interface components {
             command: string;
             /** @description The token (`kbj1_...`). Shown once. */
             secret: string;
+            /**
+             * @description Whether the command joins the server as shared between orgs
+             *     (`--shared`).
+             */
+            shared: boolean;
         };
         /** @description A new token: `token` is shown once. */
         CreatedToken: components["schemas"]["ApiTokenView"] & {
@@ -8340,6 +8372,15 @@ export interface components {
          *     pool.
          */
         DedicationRequest: {
+            /**
+             * @description Confirms changing the dedication of a target where the dedicated
+             *     org's workloads could use host-level access (privileged, host
+             *     network, host paths, runtime sockets): they may have changed the
+             *     host itself, which should be reprovisioned before it is shared.
+             *     Audited. Without it such a change is refused (409, `reason:
+             *     host_access_acknowledgement_required`).
+             */
+            acknowledge_host_access?: boolean;
             /**
              * Format: uuid
              * @description The org (`null`: shared by every org).
@@ -13799,7 +13840,13 @@ export interface components {
              * @description `other`: the target resource.
              */
             target_resource_id?: string | null;
-            /** @description Volume backups into another resource: its mount name. */
+            /**
+             * @description Volume backups: the target's volume (mount name) to overwrite
+             *     (default: the backed-up volume's name; a `volume` resource has only
+             *     its own). It must be one of the target's own volumes; the safety
+             *     backup and the write both use it. In Kubernetes environments its
+             *     claim must carry the target's ownership labels.
+             */
             target_volume?: string | null;
         };
         /** @description A step of a restore. */
@@ -18313,7 +18360,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Another org's environments are bound to it. */
+            /** @description Another org uses the cluster or its servers, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -32314,7 +32361,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Another org has resources on the server. */
+            /** @description Another org uses the server, it is a cluster node, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`). */
             409: {
                 headers: {
                     [name: string]: unknown;

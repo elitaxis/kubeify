@@ -81,6 +81,10 @@ pub struct VaultTransitState {
     /// A private CA bundle is installed.
     #[serde(default)]
     pub ca: bool,
+    /// The address is plain `http://` (`--vault-allow-insecure-http`,
+    /// development only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
 }
 
 /// Credentials given on this run (file contents), written in step 6.
@@ -171,7 +175,8 @@ pub fn resolve(
         || args.vault_token_file.is_some()
         || args.vault_approle_role_id_file.is_some()
         || args.vault_approle_secret_id_file.is_some()
-        || args.vault_ca_file.is_some();
+        || args.vault_ca_file.is_some()
+        || args.vault_allow_insecure_http;
     let kms = match args.master_key_provider {
         Some(MasterKeyProviderArg::VaultTransit) => true,
         Some(MasterKeyProviderArg::File) => false,
@@ -218,6 +223,23 @@ pub fn resolve(
             ));
         }
     };
+    // The Vault token and the unwrapped master key cross this connection:
+    // cleartext only with the explicit development opt-in (remembered
+    // while the address stays http://).
+    let allow_insecure_http = !address
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if allow_insecure_http
+        && !args.vault_allow_insecure_http
+        && !prev.is_some_and(|p| p.allow_insecure_http)
+    {
+        return Err(Error::Invalid(format!(
+            "--vault-addr: '{address}' is plain http: the Vault token and the unwrapped \
+             master key would cross the network in cleartext. Use https:// (with \
+             --vault-ca-file for a private CA); for a local development server only, add \
+             --vault-allow-insecure-http"
+        )));
+    }
     let key = args
         .vault_transit_key
         .clone()
@@ -303,6 +325,7 @@ pub fn resolve(
             namespace,
             auth,
             ca,
+            allow_insecure_http,
         }),
         credentials,
         transition: if installed && prev.is_none() {
@@ -343,6 +366,9 @@ pub fn server_env(v: &VaultTransitState) -> Vec<String> {
         env.push(format!(
             "KUBEIFY_SECRETS_VAULT_TRANSIT_CA_FILE={SECRETS_MOUNT}/{CA_FILE}"
         ));
+    }
+    if v.allow_insecure_http {
+        env.push("KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP=true".to_owned());
     }
     env
 }
@@ -397,6 +423,9 @@ pub fn migrate_config(v: &VaultTransitState) -> String {
             "ca_file = {}\n",
             toml_str(&format!("{SECRETS_MOUNT}/{CA_FILE}"))
         ));
+    }
+    if v.allow_insecure_http {
+        s.push_str("allow_insecure_http = true\n");
     }
     s
 }
@@ -798,7 +827,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = args();
         a.master_key_provider = Some(MasterKeyProviderArg::VaultTransit);
-        a.vault_addr = Some("http://10.0.0.5:8200".into());
+        a.vault_addr = Some("https://10.0.0.5:8200".into());
         a.vault_transit_key = Some("kubeify".into());
         a.vault_transit_mount = Some("/kms/transit/".into());
         a.vault_namespace = Some("team-a".into());
@@ -833,6 +862,45 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_vault_needs_the_development_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args();
+        a.master_key_provider = Some(MasterKeyProviderArg::VaultTransit);
+        a.vault_addr = Some("http://openbao:8200".into());
+        a.vault_transit_key = Some("kubeify".into());
+        a.vault_token_file = Some(write(&dir, "t", "tok"));
+        let err = resolve(&a, false, None).unwrap_err().to_string();
+        assert!(err.contains("--vault-allow-insecure-http"), "{err}");
+
+        a.vault_allow_insecure_http = true;
+        let v = resolve(&a, false, None).unwrap().target.unwrap();
+        assert!(v.allow_insecure_http);
+        assert!(
+            server_env(&v)
+                .contains(&"KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP=true".to_owned())
+        );
+        assert!(migrate_config(&v).contains("allow_insecure_http = true"));
+        // Remembered on a repair without flags.
+        let r = resolve(&args(), true, Some(&v)).unwrap();
+        assert!(r.target.unwrap().allow_insecure_http);
+        // Dropped once the address is https.
+        let mut tls = args();
+        tls.vault_addr = Some("https://openbao:8200".into());
+        tls.master_key_provider = Some(MasterKeyProviderArg::VaultTransit);
+        let t = resolve(&tls, true, Some(&v)).unwrap().target.unwrap();
+        assert!(!t.allow_insecure_http);
+        assert!(!server_env(&t).join(" ").contains("ALLOW_INSECURE_HTTP"));
+        assert!(!migrate_config(&t).contains("allow_insecure_http"));
+        // Not recorded in the state file when off.
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("allow_insecure_http"), "{json}");
+        // The flag alone (file provider) is refused like the other --vault-* flags.
+        let mut only = args();
+        only.vault_allow_insecure_http = true;
+        assert!(resolve(&only, false, None).is_err());
+    }
+
+    #[test]
     fn credential_files_are_written_and_checked() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path());
@@ -847,6 +915,7 @@ mod tests {
             namespace: None,
             auth: VaultAuthKind::Token,
             ca: false,
+            allow_insecure_http: false,
         };
         // Recorded but missing.
         assert!(write_files(&writer, &layout, &v, &Credentials::default()).is_err());
