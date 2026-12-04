@@ -358,6 +358,31 @@ pub fn spec_problems(
     out
 }
 
+/// Published ports per release (GLM 6 N2): a release's snapshot never
+/// changes, so the clusters leader reads and opens each one once instead of
+/// on every pass. Bounded: cleared when it grows past [`RELEASE_PORTS_MAX`].
+type ReleasePorts = std::sync::Arc<Vec<(u16, String)>>;
+static RELEASE_PORTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, ReleasePorts>>,
+> = std::sync::LazyLock::new(Default::default);
+const RELEASE_PORTS_MAX: usize = 4096;
+
+fn release_ports_cached(release: Uuid) -> Option<ReleasePorts> {
+    RELEASE_PORTS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&release).cloned())
+}
+
+fn cache_release_ports(release: Uuid, ports: ReleasePorts) {
+    if let Ok(mut m) = RELEASE_PORTS.lock() {
+        if m.len() >= RELEASE_PORTS_MAX {
+            m.clear();
+        }
+        m.insert(release, ports);
+    }
+}
+
 /// The ports a resource's **deployed** release publishes on a cluster
 /// (`None`: nothing deployed): what its `-public` Service holds, whatever
 /// the saved (undeployed) spec says. Ports the cluster would refuse are
@@ -370,14 +395,22 @@ async fn deployed_ports(
     let Some(release) = w.release_id else {
         return Ok(Vec::new());
     };
-    let Some(d) = kubeify_db::deploy::get_deployment(&state.pool, release).await? else {
-        return Ok(Vec::new());
+    let published = match release_ports_cached(release.into()) {
+        Some(p) => p,
+        None => {
+            let Some(d) = kubeify_db::deploy::get_deployment(&state.pool, release).await? else {
+                return Ok(Vec::new());
+            };
+            let Ok(spec) = crate::deploy::snapshot::spec_of(&d.config) else {
+                return Ok(Vec::new());
+            };
+            let p = std::sync::Arc::new(published_of(&spec));
+            cache_release_ports(release.into(), p.clone());
+            p
+        }
     };
-    let Ok(spec) = crate::deploy::snapshot::spec_of(&d.config) else {
-        return Ok(Vec::new());
-    };
-    Ok(published_of(&spec)
-        .into_iter()
+    Ok(published
+        .iter()
         .filter(
             |(port, proto)| match port_problem(*port, proto, load_balancer) {
                 Ok(()) => true,
@@ -387,6 +420,7 @@ async fn deployed_ports(
                 }
             },
         )
+        .cloned()
         .collect())
 }
 
@@ -664,6 +698,18 @@ pub async fn cluster_pass(state: &AppState, target: &ClusterTarget, client: &kub
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Council R2 (GLM 6 N2): a release's published ports are read once.
+    #[test]
+    fn release_ports_are_cached_per_release() {
+        let r = Uuid::now_v7();
+        assert!(release_ports_cached(r).is_none());
+        cache_release_ports(r, std::sync::Arc::new(vec![(8080, "tcp".into())]));
+        assert_eq!(
+            release_ports_cached(r).as_deref(),
+            Some(&vec![(8080, "tcp".to_owned())])
+        );
+    }
 
     fn cluster() -> ClusterTarget {
         ClusterTarget {

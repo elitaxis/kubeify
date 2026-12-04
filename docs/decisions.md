@@ -1,5 +1,49 @@
 # Agreed decisions (override `docs/spec.md` where they differ)
 
+This file has three parts: a summary of where the build **currently**
+differs from [`spec.md`](spec.md) (below), the decisions approved before
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n44`,
+kept as history; a later note says when it supersedes an earlier one).
+[`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
+requirement and lists the gaps no decision covers yet.
+
+## Current deviations
+
+Where the running system differs from the spec's wording today. Decisions
+that only fill in something the spec leaves open (approval rules, retention
+semantics, event names) are not repeated here; they are in the notes.
+
+| Area (spec) | Current deviation | Decision |
+|---|---|---|
+| Components (§1, §2) | The agent is a static binary under systemd, as root; there is no `kubeify-agent` image. | D5 |
+| Signing (§1, §2) | `install.sh` checks SHA-256 and cosign only when `cosign` is installed; releases are trusted through a minisign manifest with an embedded key; the updater binds images by digest and does not check cosign (needs online Sigstore). | D6, [n32](#n32) |
+| Exposure (§1) | Public: WireGuard UDP, the join endpoint on 443, the bootstrap port (8443), and the agent control endpoint until the control-plane host's mesh is up. | D7, [n4](#n4) |
+| Dashboard access (§2) | Bootstrap port with the installer's **self-signed** certificate (fingerprint printed), not an internal-CA one; "disable the bootstrap port" closes the dashboard, not the socket. | D8, [n2](#n2), [n16](#n16) |
+| Tenancy (§4) | An install-wide instance admin level above orgs (providers, mail, registration, updates, server pool). | D4 |
+| HA (§1) | The bundled Postgres is single-node; several control-plane instances need an external HA Postgres, and a second instance is added by hand. | D10, [n32](#n32) |
+| Mesh relay (§1) | Relayed pairs must share a control-plane instance. | [n3](#n3) |
+| Docker-mode placement (§5) | Each app runs on exactly one server; spread and failover are Kubernetes-mode features. | D11 |
+| Builds (§5) | One BuildKit daemon per org per build server; orgs still share the build server's kernel and privileged daemons (untrusted tenants get their own build servers). | [n5](#n5) |
+| Registry (§5) | The managed registry's token realm is plain HTTP on the WireGuard mesh; imported clusters cannot pull from it. | [n29](#n29), [n34](#n34) |
+| Secrets (§5, §10) | Secret values under 4 bytes are accepted with a warning but not masked in logs. Shared variable groups resolve only when attached to the resource. | [n11](#n11), [n7](#n7) |
+| Compose (§5) | Compose domains live in the Domains model; compose stacks are refused in Kubernetes mode. | [n17](#n17), [n23](#n23) |
+| Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
+| Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. | [n13](#n13), [n14](#n14), [n15](#n15) |
+| Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
+| Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port. | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38) |
+| Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
+| Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
+| Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
+| Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
+| Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
+| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` default to `true`; turning them off is the hardening for servers shared between orgs. | [n37](#n37), [n38](#n38) |
+| Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
+| UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
+| Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
+| Secrets (§5) | The external KMS for the master key is Vault/OpenBao Transit only, and it wraps the master key, which each instance holds unwrapped in memory. | [n44](#n44) |
+
+## Decisions before Phase 0
+
 Approved by the project owner on 2026-12-01, before Phase 0.
 
 | # | Topic | Decision |
@@ -21,12 +65,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
 
 ## Notes
 
-- **2026-12-02, D8**: until Phase 2 ships the internal Kubeify CA, the
+- <a id="n1"></a>**2026-12-02, D8**: until Phase 2 ships the internal Kubeify CA, the
   bootstrap port is served with a **self-signed** certificate generated
   by the installer; the CLI still prints its SHA-256 fingerprint to verify
   on first visit. The decision itself is unchanged: the bootstrap
   certificate moves to the internal CA in Phase 2.
-- **2026-12-02, D8 (after the Phase 2 review)**: the bootstrap port keeps
+- <a id="n2"></a>**2026-12-02, D8 (after the Phase 2 review)**: the bootstrap port keeps
   the installer's **self-signed** certificate for now; the CLI prints its
   SHA-256 fingerprint (`kubeify install`, `kubeify status`) to compare with
   the browser's warning on first visit. Why: Traefik must serve the
@@ -37,7 +81,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   first-visit check (compare a fingerprint) is the same. Agent traffic
   already uses the internal CA end to end. The decision is unchanged:
   moving the bootstrap certificate to the internal CA stays open.
-- **2026-12-02, D10 / spec §1 HA (after the Phase 2 review)**: the mesh
+- <a id="n3"></a>**2026-12-02, D10 / spec §1 HA (after the Phase 2 review)**: the mesh
   relay forwards packets between nodes connected to the **same**
   control-plane instance only. Two NAT'd nodes that cannot reach each other
   directly and whose relay streams land on different instances get no
@@ -45,7 +89,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   jitter). Accepted trade-off while multi-instance control planes need an
   external HA Postgres (D10) and are not the default; cross-instance
   forwarding is listed under "Not yet built" in `docs/security.md`.
-- **2026-12-02, D7 (after the Phase 2 review): public control endpoint
+- <a id="n4"></a>**2026-12-02, D7 (after the Phase 2 review): public control endpoint
   before the mesh is up.** D7 says the control channel is mesh-only. Until
   the control-plane host's own agent has a mesh address, the installer
   keeps a TLS-passthrough route for SNI `control.kubeify.internal` on the
@@ -70,7 +114,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   switch, an agent that lost its way uses the stable public join endpoint
   only to *look up* the control endpoints (`LocateControl`, node
   certificate required), never to carry the control stream.
-- **2026-12-02, D11 / spec §5 (after the Phase 3 backend review): build
+- <a id="n5"></a>**2026-12-02, D11 / spec §5 (after the Phase 3 backend review): build
   isolation is per org on a shared build server.** Each org builds on its
   own BuildKit daemon (`kubeify-buildkitd-<org>`) with its own state
   volume, so the layer cache and `RUN --mount=type=cache` mounts never
@@ -86,7 +130,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   internet, and the private mesh only on the managed registry's port,
   which BuildKit pushes to. Workload networks never reach the mesh (host
   firewall, `docs/security.md`).
-- **2026-12-02, spec §6 (Phase 5 pending): published-port changes still
+- <a id="n6"></a>**2026-12-02, spec §6 (Phase 5 pending): published-port changes still
   blip the server's other raw ports.** The edge router holds every
   published host port in one Traefik container, and Docker cannot add a
   port binding to a running container, so adding or removing a published
@@ -99,7 +143,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   working route set and edge. Phase 5 moves raw ports to long-lived
   entrypoints and removes the blip. Deploys that only change backends
   never recreate the edge.
-- **2026-12-02, spec §5 variables (after the Phase 3 backend review):
+- <a id="n7"></a>**2026-12-02, spec §5 variables (after the Phase 3 backend review):
   `shared.GROUP.NAME` resolves only through attachment.** A reference
   reaches a group only when the group is attached to the resource being
   resolved (attaching requires `env:read` on the group); otherwise it is
@@ -110,7 +154,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   reference a group resolve for the resources that attach it. Accepted
   consequence: whoever controls a resource can read the groups attached to
   it (through its own variables or the running container).
-- **2026-12-02 (after the Phase 3 backend review): deviations kept.**
+- <a id="n8"></a>**2026-12-02 (after the Phase 3 backend review): deviations kept.**
   (1) Git and registry host checks resolve names on the build server right
   before use; git and BuildKit resolve again themselves, so DNS rebinding
   between the two lookups is not prevented (the check narrows probing; it
@@ -127,7 +171,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   uninstall --purge` recognises Kubeify's objects by `kubeify.managed=true`
   plus a resource/environment UUID or a Kubeify system role — a label
   check, not a cryptographic one.
-- **2026-12-03, D4 / spec §5 Sources 1 (Phase 4): GitHub Apps belong to
+- <a id="n9"></a>**2026-12-03, D4 / spec §5 Sources 1 (Phase 4): GitHub Apps belong to
   an org.** An org's owners and admins (`provider:manage`) register GitHub
   Apps (manifest flow, or import of an existing app for GitHub Enterprise
   Server); credentials are encrypted with the org's data key, and the
@@ -140,7 +184,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   `docs/install.md`, "Connecting GitHub"). Preview URLs are
   `http://<server address>:<published port>` until Phase 5 preview domains;
   `github_previews.url` is the reserved slot.
-- **2026-12-04, spec §4 "Controlling what gets deployed" (Phase 4): deploy
+- <a id="n10"></a>**2026-12-04, spec §4 "Controlling what gets deployed" (Phase 4): deploy
   controls, where the spec is open.**
   (1) *Which triggers need approval*: deploy and rollback into a protected
   environment (they change what runs). Redeploy re-runs the approved
@@ -192,13 +236,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (`deployment_request.*`) with project and environment set; the Activity
   feed reads them and Phase 9 notifications will subscribe to
   `deployment_request.create` ("approval requested").
-- **2026-12-03, short secrets (Phase 3 council review)**: secret values
+- <a id="n11"></a>**2026-12-03, short secrets (Phase 3 council review)**: secret values
   shorter than 4 bytes (`MIN_SCRUB_LEN`) are still accepted, but they are
   **not masked in logs**: masking every 1–3 byte string would redact
   ordinary output. The API answers such a write (create, update, import)
   with a warning (`too short to be masked in logs`) that the dashboard
   shows; use longer secrets where log exposure matters.
-- **2026-12-03, `${{ RESOURCE.NAME }}` access (Phase 3 council review)**:
+- <a id="n12"></a>**2026-12-03, `${{ RESOURCE.NAME }}` access (Phase 3 council review)**:
   a reference to another resource's variable needs `env:read` on that
   resource, and `env:read_secret` when the referenced value is secret.
   Checked when the variable is written (`reference_resource_forbidden`,
@@ -206,7 +250,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (last writer's) current access or the deploy initiator's; GitHub-triggered
   deploys have no human initiator and use the author's alone. Built-ins
   (`${{ api.KUBEIFY_HOSTNAME }}`) need no access.
-- **2026-12-03, spec §6 / D8 / D9 (Phase 5 routing): who owns 80 and 443.**
+- <a id="n13"></a>**2026-12-03, spec §6 / D8 / D9 (Phase 5 routing): who owns 80 and 443.**
   Every server's `kubeify-edge` serves domains on 80 and 443. On a
   control-plane host the installer's Traefik already owns 443 (join, relay,
   bootstrap-time control, the GitHub webhook route) and must keep it, so
@@ -218,7 +262,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   edge everywhere; only the panel domain terminates in the installer's
   Traefik. Requests without SNI (IP addresses) stay with the installer's
   routers.
-- **2026-12-03, spec §6 (Phase 5): the edge-recreate blip.** Resolves the
+- <a id="n14"></a>**2026-12-03, spec §6 (Phase 5): the edge-recreate blip.** Resolves the
   2026-12-02 note for everything but raw ports: domains, redirects,
   middlewares, certificates and backends are dynamic configuration (staged,
   renamed, confirmed) and never restart Traefik — measured: adding domains
@@ -233,14 +277,14 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   rollout are applied in one replacement. Accepted; a host-network edge
   with `SO_REUSEPORT` handover could remove it but would address replicas
   by IP (which changes on restart) — not worth it now.
-- **2026-12-03, spec §6 (Phase 5): sslip.io-style fallback off by
+- <a id="n15"></a>**2026-12-03, spec §6 (Phase 5): sslip.io-style fallback off by
   default.** Generated names use the org's or instance's wildcard base. An
   instance admin may enable `<label>.<ip-dashed>.sslip.io` names when there
   is no base: they need no DNS setup, but a third-party DNS service sees
   every lookup and the names are guessable from the IP, and certificates for
   them often fail (shared rate limits), so they are also served over plain
   HTTP (no HTTPS redirect).
-- **2026-12-03, D8 (Phase 5): "disable the bootstrap port" closes it for
+- <a id="n16"></a>**2026-12-03, D8 (Phase 5): "disable the bootstrap port" closes it for
   the dashboard, not the socket.** The bootstrap entrypoint also carries the
   agents' join endpoint (installs with `--join-port 0`) and the installer's
   health check, and only the installer may change Traefik's static
@@ -249,12 +293,12 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   check (valid certificate delivered to every control-plane Traefik, HTTPS
   answering with normal verification). Recovery: `kubeify-server admin
   open-bootstrap` inside the server container.
-- **2026-12-03, spec §5 compose (Phase 5): compose `services.<name>.domains`
+- <a id="n17"></a>**2026-12-03, spec §5 compose (Phase 5): compose `services.<name>.domains`
   is not routed.** That Phase 3 field stays accepted (so stored specs keep
   validating), but routing reads the Domains model only: a compose domain
   names its service and container port there (compose files are not parsed
   for ports). Generated domains skip compose stacks.
-- **2026-12-03, D12 (Phase 5 certificates): how the control plane does
+- <a id="n18"></a>**2026-12-03, D12 (Phase 5 certificates): how the control plane does
   ACME.** (1) *Account scope*: one ACME account per instance and directory
   URL, chosen by instance admins (Let's Encrypt by default; staging, ZeroSSL
   with external account binding, or any RFC 8555 directory). Rate limits
@@ -278,7 +322,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   removed. (7) *DNS-01 providers*: Cloudflare, Route 53 and RFC 2136 (TSIG)
   built in, per org or instance; an org's RFC 2136 server may not point at
   the host, link-local/metadata addresses, the mesh or the internal network.
-- **2026-12-03, D8 (Phase 5 certificates): the panel domain's
+- <a id="n19"></a>**2026-12-03, D8 (Phase 5 certificates): the panel domain's
   certificate.** Issued like any routed name (instance-owned, HTTP-01; the
   CA reaches the responder through the control-plane host's `kubeify-edge`
   on port 80) and delivered into the installer's Traefik
@@ -288,7 +332,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   self-signed certificate (it is reached by IP, which public CAs do not
   issue for). The panel switches to 443 / the bootstrap port can be closed
   once the certificate is valid and delivered (see the routing note above).
-- **2026-12-05, Phase 4 review (deploy controls, GitHub): where the review
+- <a id="n20"></a>**2026-12-05, Phase 4 review (deploy controls, GitHub): where the review
   left a choice.**
   (1) *Approved requests and the running release*: a request is approved
   against the release that ran when it was made. If another release runs
@@ -322,7 +366,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   private (ULA) range like `10.0.0.0/8` — allowed unless it is one of
   Kubeify's own networks; Google Cloud's `fd20:ce::/48` metadata range is
   always refused.
-- **2026-12-03, spec §4 / §10 / §12 (Phase 4 council R1, Phase 2 council
+- <a id="n21"></a>**2026-12-03, spec §4 / §10 / §12 (Phase 4 council R1, Phase 2 council
   R5): where the council left a choice.**
   (1) *Database create with a deploy*: `deploy` (default true) needs
   `deploy:create` as well as `resource:create`, checked before anything is
@@ -368,7 +412,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   skip re-run repair anything; nothing is applied or reverted. Revert
   timers are per apply (`kubeify-firewall-revert-<token>`), so an older
   timer never passes for a newer pending apply's.
-- **2026-12-03, spec §6 / D8 / D12 (Phase 5 review): where the review left
+- <a id="n22"></a>**2026-12-03, spec §6 / D8 / D12 (Phase 5 review): where the review left
   a choice.**
   (1) *Traefik's file provider renders Go templates*: every dynamic file is
   evaluated as a template before it is parsed, so no user-supplied string
@@ -406,7 +450,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   routing and certificate revisions over, so the agent forgets the
   revisions it applied for the earlier registration when it enrolls (the
   files stay until the new ones arrive).
-- **2026-12-03, spec §7 (Phase 6 workloads): where the spec leaves a
+- <a id="n23"></a>**2026-12-03, spec §7 (Phase 6 workloads): where the spec leaves a
   choice.**
   (1) *Canary error rate*: the share of 5xx answers of the canary's Traefik
   service between the start and end of each step, read from the cluster
@@ -455,7 +499,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   a cluster needs the routed-hosts registry and HTTP-01 path to cover
   clusters (follow-up with the clusters half). Without a certificate the
   route uses Traefik's default certificate.
-- **2026-12-03, spec §7 cluster lifecycle (Phase 6, clusters half): how
+- <a id="n24"></a>**2026-12-03, spec §7 cluster lifecycle (Phase 6, clusters half): how
   Kubeify runs k3s.**
   (1) *Ingress*: Kubeify installs and owns Traefik in every cluster
   (namespace `kubeify-system`, pinned CRDs and image, entry points
@@ -504,7 +548,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   after setup (the installer has no admin session, and a host-local
   kubeconfig usually names `127.0.0.1`, which the control-plane container
   cannot use).
-- **2026-12-03, spec §8 / D10 (Phase 7, Kubeify self-backups): offline
+- <a id="n25"></a>**2026-12-03, spec §8 / D10 (Phase 7, Kubeify self-backups): offline
   recovery key, not an exported master key.** Self-backups (and, when set,
   workload backups) carry their content key wrapped twice: for the instance
   data key and for an X25519 **recovery key** whose private half Kubeify
@@ -515,13 +559,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   secret into routine circulation, while a separate offline key can be
   rotated without re-encrypting anything and opens nothing but backups.
   Self-backups refuse to run without a recovery key.
-- **2026-12-03, spec §8 (Phase 7): a restore re-runs the installer.** `kubeify
+- <a id="n26"></a>**2026-12-03, spec §8 (Phase 7): a restore re-runs the installer.** `kubeify
   restore` rebuilds the install state from settings the installer records
   in the database, then runs the regular installer with a hook that loads
   the dump before the server first starts. The installer's version rules
   (no downgrade, upgrade path, same Postgres major) apply unchanged, and a
   restore into a newer release migrates the database on start.
-- **2026-12-03, spec §8 (Phase 7): the new control-plane host takes over the
+- <a id="n27"></a>**2026-12-03, spec §8 (Phase 7): the new control-plane host takes over the
   lost one.** After a disaster recovery the new host's agent enrolls as a
   new server; the old record is removed (certificate revoked, mesh address
   released), its placements move to the new host and the new host takes
@@ -530,7 +574,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   servers keep their identity and reconnect on their own, or after
   `kubeify-agent repoint` when the control plane's address changed.
 
-- **2026-12-03, spec §8 (Phase 7, workload backups): where the spec is
+- <a id="n28"></a>**2026-12-03, spec §8 (Phase 7, workload backups): where the spec is
   open.**
   (1) *Pipeline placement*: backups and restores run on the agent of the
   server holding the data (dump → zstd → client-side encryption →
@@ -571,7 +615,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (9) *Test images*: `mirror.gcr.io` does not carry `minio/minio`; the
   integration tests use a pinned community MinIO server build
   (`sourcemation/minio@sha256:5380…`) and `mirror.gcr.io/atmoz/sftp`.
-- **2026-12-03, D7 / D12 / spec §7 (Phase 6 finish): built images on
+- <a id="n29"></a>**2026-12-03, D7 / D12 / spec §7 (Phase 6 finish): built images on
   nodes, certificates for cluster-only names, ingress class.** Resolves
   (8) and (9) of the Phase 6 workloads note.
   (1) *Node pulls from the managed registry*: one node credential per
@@ -630,7 +674,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   single-host run (`remote-clusters.sh`, upgrade of the one node) and unit
   tests of the plan; a real two-host run needs a second disposable server.
 
-- **2026-12-03, spec §8 (Phase 7, Kubernetes-mode backups): where the
+- <a id="n30"></a>**2026-12-03, spec §8 (Phase 7, Kubernetes-mode backups): where the
   pipeline runs, what the cluster sees, snapshots.** Supersedes (7) of the
   workload-backups note above, which refused these backups.
   (1) *Pipeline placement*: unchanged from Docker mode: dump/archive →
@@ -685,7 +729,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   were `mirror.gcr.io` 429s ("Quota exceeded … per minute") on the Redis
   image, not memory limits (the exit 137 in its log is the deliberately
   crashing canary).
-- **2026-12-03, spec §9 / D11 (Phase 8, host maintenance): where the spec
+- <a id="n31"></a>**2026-12-03, spec §9 / D11 (Phase 8, host maintenance): where the spec
   leaves room.**
   (1) *"Drain or migrate" in Docker mode* is an ordered, verified planned
   outage: D11 puts every app on exactly one server, so there is nowhere to
@@ -740,7 +784,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   window are API-only (`PUT /host-maintenance/policy`,
   `POST /servers/{id}/reboot {when: window}`); cluster windows are API-only
   too (the server page shows them as "From its cluster").
-- **2026-12-03, spec §1 "Updates for Kubeify itself" / D6 / D9 / D10
+- <a id="n32"></a>**2026-12-03, spec §1 "Updates for Kubeify itself" / D6 / D9 / D10
   (Phase 8, self-update): where the spec is open, and the deviations.**
   (1) *Discovery*: releases are found through an unsigned channel pointer
   (`<base>/download/channel/<stable|beta>.json`, published by the release
@@ -795,7 +839,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   rotation (older installs reinstall with `install.sh` after a rotation);
   the second control-plane instance is still added by hand
   (`docs/install.md`).
-- **2026-12-03, spec §11 / §3 / §4 (Phase 9, notifications): where the
+- <a id="n33"></a>**2026-12-03, spec §11 / §3 / §4 (Phase 9, notifications): where the
   spec leaves room.**
   (1) *Outbox, not a bus*: every source calls `notify::emit` inside the
   transaction that records the change (and its audit entry); a
@@ -833,7 +877,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (7) *Not built*: digests, quiet hours, per-user chat channels, PagerDuty
   and similar integrations (a generic webhook covers them).
 
-- **2026-12-03, spec §4 / §7 (Phase 6 independent review fixes): override
+- <a id="n34"></a>**2026-12-03, spec §4 / §7 (Phase 6 independent review fixes): override
   allow-list, cluster isolation, declared deviations.** Supersedes (2) and
   (4) of the Phase 6 workloads note where they differ, (5) of the clusters
   half's note for new clusters, and corrects (5) of the Phase 6 finish note.
@@ -916,7 +960,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (13) *Deferred*: egress isolation between namespaces (pods may still
   open outbound connections anywhere the cluster network allows; Kubeify's
   NetworkPolicies restrict ingress only).
-- **2026-12-03, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
+- <a id="n35"></a>**2026-12-03, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
   independent review fixes): where the fixes chose or deviate.**
   (1) *Self-backup authenticity*: manifests are signed with an Ed25519 key
   generated with each recovery key; the control plane keeps it encrypted
@@ -963,7 +1007,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   behind the backup SSRF guard). The notifications client
   (`crates/server/src/notify/net.rs`, Phase 9) also resolves through a
   guarded resolver but honours proxy variables; left to that phase's owner.
-- **2026-12-03, Activity feed and phone layouts (Phase 9)**: (1) *One
+- <a id="n36"></a>**2026-12-03, Activity feed and phone layouts (Phase 9)**: (1) *One
   feed*: `/projects/{id}/activity` is the project's only history page; the
   overview shows its latest eight items and links to it. Per-resource lists
   that are needed to act stay (Deployments as rollback targets, backup
@@ -983,7 +1027,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (WCAG 2.5.8), standalone links grow their hit area without moving.
   (6) *Dialogs* are full-screen sheets below 768px. (7) *Sentence case*
   stays over the Vercel guideline's Title Case (owner's direction, 01-mono).
-- **2026-12-03, spec §2 / §10 / D4 / D5 (Phase 10 security review fixes,
+- <a id="n37"></a>**2026-12-03, spec §2 / §10 / D4 / D5 (Phase 10 security review fixes,
   auth and mesh)**: (1) *Joining an org needs consent.* Adding an existing
   user (`POST /orgs/{org}/members`) creates an invite instead of a
   membership; the person accepts under Account → Invitations (verified
@@ -1016,7 +1060,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   servers shared between orgs. (9) *Panel CSP* is set per request by the
   web app's proxy (nonce; the pages render per request), HSTS only on the
   panel domain (Traefik), never on the bootstrap port.
-- **2026-12-04, spec §4 / §7 / D11 (Phase 6 council round 1 fixes, with
+- <a id="n38"></a>**2026-12-04, spec §4 / §7 / D11 (Phase 6 council round 1 fixes, with
   Phase 10 security review B #1, #2, #5): dedication, isolation, Kubeify's
   cluster credential.** Supersedes (7) "clusters belong to the pool" of the
   clusters half's note where it differs, (8), (10), (11) and (13) of the
@@ -1091,7 +1135,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   annotation and label keys naming a reserved owner are refused; the
   claim browser is a documented root exception (`DAC_OVERRIDE` only).
   (10) *Not done*: a two-node vps3 run (unchanged, finish note (6)).
-- **2026-12-04, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
+- <a id="n39"></a>**2026-12-04, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
   council round 1 fixes): where the fixes chose or deviate.**
   (1) *Mesh store root*: the mesh backup store opens its namespaces under
   the agent's state directory with the program-chosen-root constructor;
@@ -1181,7 +1225,7 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   stuck-restore sweep ends the restore (no recorded replica list);
   expired restore-test namespaces are swept before the next restore test
   on that cluster, not on a timer.
-- **2026-12-04, spec §6 / §10 / D8 / D12 (Phase 5 council round 1 fixes).**
+- <a id="n40"></a>**2026-12-04, spec §6 / §10 / D8 / D12 (Phase 5 council round 1 fixes).**
   (1) *One route never blocks a server's routing*: a route whose
   environment network does not exist (placed, never deployed) is left
   unattached and answers 503 with a per-route warning; the rest of the
@@ -1227,3 +1271,127 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (typed directory host, audited; the old account stays at the CA). (12)
   DNS-01 propagation checks query name servers a zone owner chooses
   (bounded, blind) — documented, not filtered.
+- <a id="n41"></a>**2026-12-04, spec §1 / §4 / §6 / §8 / §9 / D8 / D11 (council round 2
+  follow-ups for Phases 4–9).** (1) *Self-backups count only when
+  verified*: `self_backups.verified` is set when the control plane checked
+  the written manifest's signature (and by `kubeify restore` for the
+  backup it restored); rows recorded before (possibly unsigned) stay
+  unverified, so `last_success_at` and the update preflight ignore them.
+  The restore fix-up promotes only a row that was in flight in the dump;
+  an ended row keeps its status (only `restored_at`). (2) *A restore that
+  started writing is never dropped*: the agent's command wrapper keeps a
+  restore that latched "write started" past the 120 s cleanup grace, like
+  a package operation; cancelling before the write still ends it. (3)
+  *`kubeify update` without an answering control plane* needs `--force
+  --reason` (host count and run state unknown), also on one host; a known
+  active run refuses. (4) *Plain upgrades* (`install.sh`/`kubeify install`
+  with another release) take the replacement lease from the running
+  release and change nothing when it is refused; when the running control
+  plane cannot be asked they go ahead with a warning (the install is the
+  repair tool and has no `--force`). "Update this agent" waits while the
+  lease is held (checked under the same lock). (5) *Backup prunes* refresh
+  their marker before and after each copy; backups outside every policy
+  whose copies are all gone are marked pruned. (6) *Imported clusters
+  record their pod and Service networks* (nodes' `podCIDR`s, `ServiceCIDR`
+  objects, the k3s defaults for a detected k3s, else required fields)
+  for the egress policy; clusters imported earlier keep the weaker policy
+  (documented). A kept Traefik configured by flags must serve the given
+  class and have `web`/`websecure` entry points. A recorded release wakes
+  the node-registry refresh in the same process (other instances' leaders:
+  next round). Kubeify's role keeps `serviceaccounts/token` cluster-wide
+  (RBAC cannot grant it per namespace without Kubeify holding it) —
+  documented with Traefik's all-Secrets read. An environment's runtime does
+  not change while deleted resources can still be restored. A hand-edited
+  `kube-apiserver-arg` Kubeify cannot extend fails the reconfigure. (7)
+  *`deploy.edge_websecure_port` other than 443* is refused while
+  `agent.join_address` is on 443 (the installer's Traefik is the front
+  door then), rather than deciding the front door from any TLS port. The
+  installer Traefik trusts PROXY on `websecure` only when it publishes
+  neither its join nor its dashboard port on 443 (new installs and
+  repairs). (8) *Certificates for others' names*: an org's ACME
+  certificate may not name what another org routes or the instance's
+  names (checked at create and at every order of non-automatic org
+  certificates); unrouted names stay allowed. Binding HTTP-01 tokens to
+  the routed owner was not added (the name check closes the path). (9)
+  *Notifications*: a channel's last success is manager-only like the rest
+  of its health; rate-limit holds are not counted as coalesced repeats;
+  sends reuse the SSRF guard for 10 s and keep pooled clients for
+  allowlisted hosts (also GitHub); the per-channel limit's final-attempt
+  exception is documented. (10) *Preview secrets* are withdrawn in the
+  settings change's transaction. The one-time sweep for previews withdrawn
+  by the previous build (DS P4 N1) is not added: no release shipped that
+  build. (11) The DNS-01 leftover sweep has a 60 s budget per pass and
+  skips a provider after its first failure in that pass. (12) *The mesh
+  backup store moves to port 8449* (it shared 8447 with the managed
+  registry, and the registry host — by default the control-plane host — is
+  often a mesh destination): 8449 is reserved for workloads, settings that
+  would make the two ports equal are refused on both sides, and the agent
+  is never asked to listen on a colliding port. Installs that kept the old
+  default move without a data migration: rewriting the row in an expand
+  migration would change what the previous release reads during an update,
+  and a contract migration would leave upgraded installs colliding (builds
+  and mesh destinations refused) until it runs and make the update
+  irreversible for a cosmetic change. Instead the settings read a stored
+  8447 as 8449 while the registry is on 8447 too (fresh and upgraded
+  databases alike); changing the registry's port pins 8449 first, so the
+  mapping never flips back, and a store port an operator kept next to a
+  moved registry stays as it is. The agents get a mesh destination's
+  endpoint with the store's current port (the one recorded at creation may
+  be 8447 or an earlier setting), and the store is re-synced before each
+  use.
+- <a id="n42"></a>**2026-12-04, spec §14 Phase 1 "installer tested on fresh VMs,
+  both architectures, Ubuntu/Debian/Rocky/Alma" (gap G3).** The installer
+  is verified in CI in systemd containers of Ubuntu 22.04/24.04, Debian
+  12/13, Rocky 9/10 and Alma 9/10 on x86_64 and aarch64 runners (preflight,
+  dry run, Docker install; `installer-distros`, `deploy/test/distros.sh`),
+  plus full installs on a real Debian 13 x86_64 server. Containers share the runner's kernel and do not boot the
+  distribution's own kernel and firewall stack, so real VMs of every
+  distribution and both architectures stay on the
+  [owner checklist](owner-checklist.md) before a release. Why: fresh VMs
+  for eight distributions on two architectures are not available to CI
+  here; the container matrix covers package managers, prerequisites and
+  the systemd units, the real host covers the rest.
+- <a id="n43"></a>**2026-12-04, spec §13 "Playwright end-to-end tests for the core
+  flows (setup, connect GitHub, deploy, rollback, backup/restore)" (gap
+  G2).** A separate Playwright project, `core-flows`
+  (`web/playwright.core-flows.config.ts`, [testing/core-flows.md](testing/core-flows.md)),
+  drives the flows through the dashboard against a real runtime: the
+  server, a real agent on the local Docker Engine enrolled with the join
+  command from the UI, the GitHub mock as a GitHub Enterprise Server over
+  HTTPS, and MinIO. Its boundaries: (1) the runtime is a test harness
+  (`crates/server/examples/e2e_runtime.rs`) that runs the server and the
+  agent library in one process, built with the test dependencies like the
+  Rust end-to-end tests, not an installed stack — the agent has no mesh or
+  firewall manager, so the host is never changed; (2) the push from the
+  mock starts a deploy of the pushed commit, which ends saying no build
+  server is available: building from Git needs a build server, the managed
+  registry and a BuildKit that trusts the mock's CA, which
+  `crates/server/tests/github_e2e.rs` sets up in Docker-in-Docker (push →
+  scoped-token clone → build → rollout → commit status), so the browser run
+  stops at the deploy; (3) the database row is written and read with
+  `docker exec … psql` from the test, not the browser terminal. Installed
+  stacks with real hosts stay covered by `deploy/test/remote-*.sh`. Why: a
+  browser run that needs no disposable server fits CI on every pull
+  request; the parts it leaves out each have their own end-to-end test.
+- <a id="n44"></a>**2026-12-04, spec §5 Configuration "master key from a file,
+  env var, or external KMS" (gap G1).** The external KMS is **HashiCorp
+  Vault / OpenBao Transit** (`secrets.master_key_provider = vault_transit`,
+  `crates/server/src/kms/`; installer `--master-key-provider vault-transit`
+  with token or AppRole credentials). Transit **wraps the master key**,
+  not each data key: the wrapping (`vault:vN:…`) is stored in the database
+  (`master_key_wraps`, so every control-plane instance finds it), each
+  instance unwraps it once at start-up and fails closed when it cannot.
+  Moving between a key file and Vault (`kubeify-server admin master-key
+  migrate --to kms|file`, `forget-kms`; Transit key versions with
+  `rewrap`) never re-encrypts a secret, and each step is atomic with its
+  audit entry. Self-backups keep sealing the master key to the offline
+  recovery key, so disaster recovery needs the recovery key, not Vault,
+  and restores with a key file. Why Transit first: Kubeify is self-hosted,
+  and Vault/OpenBao is the KMS self-hosted operators run (OpenBao is open
+  source and testable here in Docker, which the tests do against a real
+  dev server); cloud KMSs fit installs inside one cloud. AWS KMS and GCP
+  KMS are future providers behind the same code path (a `kms` client with
+  encrypt/decrypt of a 32-byte key, or a `MasterKeyProvider` that wraps
+  each data key when the key must never be in memory). Holding the
+  unwrapped master key in memory is accepted: it is what a key file gives
+  too, and it keeps Vault off the request path.

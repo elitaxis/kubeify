@@ -311,6 +311,23 @@ pub async fn node_registry(
     Ok(out)
 }
 
+static WAKE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// A Kubernetes release was recorded (it may publish new ports): the
+/// clusters leader, when it runs in this process, refreshes the nodes'
+/// registry at once instead of on its next round (DS 6 N2). A leader in
+/// another instance picks it up on its next round
+/// (`clusters.health_interval`).
+pub fn wake() {
+    WAKE.notify_one();
+}
+
+/// Resolves after [`wake`].
+pub async fn woken() {
+    WAKE.notified().await;
+}
+
 /// Clusters leader, every round: provisioned clusters rotate their node
 /// credential when due, and their nodes are reconfigured (an operation)
 /// when what they should hold changed — at most one attempt per 10
@@ -917,5 +934,18 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(e.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    /// Council R2 (DS 6 N2): a recorded release wakes the registry refresh
+    /// (the permit is kept when the leader is busy).
+    #[tokio::test]
+    async fn a_recorded_release_wakes_the_refresh() {
+        super::wake();
+        tokio::time::timeout(std::time::Duration::from_secs(1), super::woken())
+            .await
+            .unwrap();
     }
 }

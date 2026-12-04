@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id FROM backups b\n           WHERE b.policy_id IS NULL AND b.method <> 'snapshot'\n             AND b.status IN ('succeeded', 'partial')\n             AND b.pruned_at IS NULL AND b.pruning_at IS NULL\n             AND b.finished_at < now() - interval '10 minutes'\n             AND NOT EXISTS (SELECT 1 FROM backup_copies c\n                             WHERE c.backup_id = b.id AND c.status = 'stored')\n           LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bb5fbed8c3c6b66c4fe520ad7985cc48eb12d8c77339fb29a55649acacabb39e"
+}

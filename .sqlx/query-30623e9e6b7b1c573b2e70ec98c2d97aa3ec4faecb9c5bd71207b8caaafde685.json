@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO master_key_wraps (id, provider, kms_key, master_key_id, ciphertext)\n           VALUES (1, $1, $2, $3, $4)\n           ON CONFLICT (id) DO UPDATE\n               SET provider = EXCLUDED.provider, kms_key = EXCLUDED.kms_key,\n                   master_key_id = EXCLUDED.master_key_id,\n                   ciphertext = EXCLUDED.ciphertext, created_at = now(), rewrapped_at = NULL\n           RETURNING provider, kms_key, master_key_id, ciphertext, created_at, rewrapped_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kms_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "kms_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "master_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "master_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ciphertext",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "rewrapped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "rewrapped_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "30623e9e6b7b1c573b2e70ec98c2d97aa3ec4faecb9c5bd71207b8caaafde685"
+}

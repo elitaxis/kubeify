@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { writeSelfupdateFixture } from "./selfupdate-fixture.mjs"
 
 const webRoot = fileURLToPath(new URL("..", import.meta.url))
 const repoRoot = path.resolve(webRoot, "..")
@@ -130,10 +131,9 @@ export async function start() {
     // (16 stays below the default database pool of 20.)
     KUBEIFY_JOBS_CONCURRENCY: "16",
     // Self-update (Phase 8): no release checks against GitHub from tests; the suite uploads a
-    // release signed with the throwaway key in tests/e2e/fixtures/selfupdate.
+    // release signed with a key generated for this run (scripts/selfupdate-fixture.mjs).
     KUBEIFY_UPDATES_ENABLED: process.env.KUBEIFY_UPDATES_ENABLED ?? "false",
-    KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE:
-      process.env.KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE ?? fileURLToPath(new URL("../tests/e2e/fixtures/selfupdate/dev-trust.pub", import.meta.url)),
+    KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE: writeSelfupdateFixture(path.join(stateDir, "selfupdate")).publicKey,
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })
   child.unref()

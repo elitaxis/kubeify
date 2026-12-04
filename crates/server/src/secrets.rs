@@ -1,7 +1,8 @@
 //! Envelope encryption of stored secrets (spec §5 "Secrets encryption").
 //!
 //! ```text
-//! master key (file/env; KMS later)        never stored in the database
+//! master key (file/env, or wrapped by     plaintext never stored in the database
+//!   Vault/OpenBao Transit: crate::kms)
 //!   └─wraps─▶ data keys (DEKs)             data_keys table, one active per owner
 //!               ├─ instance DEK            SMTP password, Resend key, OAuth client secrets
 //!               └─ per-org DEKs            org secrets (env vars, registry creds, ...)
@@ -24,6 +25,10 @@
 //!   the new key as `secrets.master_key_file` and the old one in
 //!   `secrets.previous_master_key_files`; start-up ([`Keyring::verify_and_rewrap`])
 //!   re-wraps every DEK with the new key, after which the old key can go.
+//! - **External KMS** (`secrets.master_key_provider = vault_transit`,
+//!   [`crate::kms`]): the master key is stored wrapped by a Transit key and
+//!   unwrapped in memory at start-up ([`Keyring::load`]); it is the same
+//!   kind of key, so DEKs and self-backups do not change.
 //! - Decrypted values are [`SecretBytes`]/[`SecretString`]: zeroed on drop,
 //!   never printed or serialized.
 
@@ -57,7 +62,7 @@ const MIN_LEN: usize = HEADER_LEN + NONCE_LEN + 16;
 pub enum CryptoError {
     /// No master key is configured.
     #[error(
-        "secrets encryption is not configured: set secrets.master_key_file (KUBEIFY_SECRETS_MASTER_KEY_FILE)"
+        "secrets encryption is not configured: set secrets.master_key_file (KUBEIFY_SECRETS_MASTER_KEY_FILE) or secrets.master_key_provider = vault_transit"
     )]
     NotConfigured,
     /// Authentication failed: wrong key, wrong context or tampered data.
@@ -89,6 +94,12 @@ pub enum CryptoError {
     /// be sealed into a Kubeify self-backup.
     #[error("the master key cannot be exported from its provider (self-backups need a local key)")]
     NotExportable,
+    /// The external KMS failed (unreachable, denied, ...).
+    #[error("master key provider vault_transit: {0}")]
+    Kms(#[from] crate::kms::KmsError),
+    /// The master key configuration does not fit the stored state.
+    #[error("secrets master key: {0}")]
+    MasterKey(String),
     /// Database error.
     #[error(transparent)]
     Db(#[from] kubeify_db::DbError),
@@ -97,7 +108,9 @@ pub enum CryptoError {
 impl From<CryptoError> for kubeify_core::Error {
     fn from(e: CryptoError) -> Self {
         match e {
-            CryptoError::NotConfigured => Self::Unavailable(e.to_string()),
+            CryptoError::NotConfigured | CryptoError::Kms(_) | CryptoError::MasterKey(_) => {
+                Self::Unavailable(e.to_string())
+            }
             CryptoError::Db(db) => db.into(),
             other => Self::internal(other),
         }
@@ -171,8 +184,10 @@ pub fn generate_master_key() -> Result<SecretString, CryptoError> {
     )))
 }
 
-/// Wraps and unwraps data keys. A local key today; a KMS implementation
-/// (AWS KMS, Vault transit, ...) only has to implement this trait.
+/// Wraps and unwraps data keys. Implemented by [`LocalMasterKey`] (from a
+/// file, an environment variable, or unwrapped by Vault Transit at start-up:
+/// [`crate::kms`]). A KMS that must wrap every data key itself (AWS KMS,
+/// GCP KMS, ...) would implement it directly.
 #[async_trait]
 pub trait MasterKeyProvider: Send + Sync + fmt::Debug {
     /// Stable ID recorded with every DEK it wraps.
@@ -374,8 +389,33 @@ impl Keyring {
         }
     }
 
-    /// A keyring from configuration.
+    /// A keyring from configuration, for every provider: the
+    /// `vault_transit` master key is unwrapped by Vault (or generated on a
+    /// fresh database) — fails closed when Vault cannot be used.
+    pub async fn load(pool: PgPool, cfg: &SecretsConfig) -> Result<Self, CryptoError> {
+        if cfg.provider != Some(crate::config::MasterKeyProviderKind::VaultTransit) {
+            return Self::from_config(pool, cfg);
+        }
+        let vault = cfg.vault_transit.as_ref().ok_or_else(|| {
+            CryptoError::MasterKey("secrets.vault_transit is not configured".to_owned())
+        })?;
+        let key = crate::kms::load_master_key(&pool, vault).await?;
+        let current = Arc::new(LocalMasterKey::new(key)?) as Arc<dyn MasterKeyProvider>;
+        let mut previous = Vec::new();
+        for k in &cfg.previous_master_keys {
+            previous.push(Arc::new(LocalMasterKey::new(k.clone())?) as Arc<dyn MasterKeyProvider>);
+        }
+        Ok(Self::new(pool, Some(current), previous))
+    }
+
+    /// A keyring from a `file`/`env` configuration (no I/O). The
+    /// `vault_transit` provider needs [`Self::load`].
     pub fn from_config(pool: PgPool, cfg: &SecretsConfig) -> Result<Self, CryptoError> {
+        if cfg.provider == Some(crate::config::MasterKeyProviderKind::VaultTransit) {
+            return Err(CryptoError::MasterKey(
+                "the vault_transit provider is loaded asynchronously (Keyring::load)".to_owned(),
+            ));
+        }
         let current = match &cfg.master_key {
             Some(k) => {
                 Some(Arc::new(LocalMasterKey::new(k.clone())?) as Arc<dyn MasterKeyProvider>)
@@ -461,7 +501,7 @@ impl Keyring {
         Ok(dk)
     }
 
-    async fn load(&self, id: DataKeyId) -> Result<Arc<DataKey>, CryptoError> {
+    async fn load_data_key(&self, id: DataKeyId) -> Result<Arc<DataKey>, CryptoError> {
         if let Some(k) = self.cached(id) {
             return Ok(k);
         }
@@ -554,7 +594,7 @@ impl Keyring {
         let (header, sealed) = ciphertext.split_at(HEADER_LEN);
         let id =
             DataKeyId::from_uuid(Uuid::from_slice(&header[1..]).map_err(|_| CryptoError::Format)?);
-        let key = self.load(id).await?;
+        let key = self.load_data_key(id).await?;
         if key.owner != ctx.owner.org() {
             return Err(CryptoError::Decrypt);
         }
@@ -681,6 +721,8 @@ mod tests {
         assert_eq!(a, master_key_id(&[1_u8; 32]));
         assert_ne!(a, master_key_id(&[2_u8; 32]));
         assert!(a.starts_with("mk-") && a.len() == 19);
+        // Pinned: `kubeify install` computes the same ID (crates/cli/src/kms.rs).
+        assert_eq!(master_key_id(&[1_u8; 32]), "mk-de78406f1e60a60c");
     }
 
     #[test]

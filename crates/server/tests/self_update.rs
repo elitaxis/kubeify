@@ -577,6 +577,18 @@ async fn host_replacements_are_serialized_with_runs() {
     let r = acquire_lease(pool, "cli:cp-2", false, None).await.unwrap();
     assert_eq!(r["acquired"], false, "{r}");
     assert!(r["reason"].as_str().unwrap().contains("cli:cp-1"), "{r}");
+    // Council R2 (DS 7–8 N4): "Update this agent" waits too (the host
+    // replacement swaps the agents itself).
+    let old = add_server(&s.db, "worker-old", false, "0.0.0", s.fake.instance).await;
+    let path = format!("/api/v1/servers/{}/agent-update", old.as_uuid());
+    let v = expect(&s.api.get(&path).await, 200);
+    assert_eq!(v["can_update"], false, "{v}");
+    assert!(
+        v["blocked_reason"].as_str().unwrap().contains("cli:cp-1"),
+        "{v}"
+    );
+    let (st, v) = s.api.post(&path, json!({})).await;
+    assert_eq!(st.as_u16(), 412, "{v}");
     // ...and so is a dashboard update run.
     let (st, v) = s
         .api
@@ -643,6 +655,92 @@ async fn host_replacements_are_serialized_with_runs() {
         "{r}"
     );
     let _ = wait_run(&s.api, run["id"].as_str().unwrap()).await;
+    s.server.shutdown().await;
+    teardown();
+}
+
+/// Council R2 (DS 7–8 N1): a `succeeded` self-backup recorded before the
+/// control plane checked manifest signatures (unverified) is not a
+/// restorable pre-update point: the update preflight refuses it.
+#[tokio::test]
+async fn an_unverified_self_backup_does_not_satisfy_the_preflight() {
+    let _g = SERIAL.lock().await;
+    if kubeify_release::trust::embedded().kind == kubeify_release::trust::BuildKind::Release {
+        return;
+    }
+    let s = setup(HostBehaviour::Succeeds).await;
+    let pool = &s.db.pool;
+    let target = env!("CARGO_PKG_VERSION");
+    let (m, sig) = s.key.sign(&manifest(target));
+    expect(
+        &s.api
+            .post(
+                "/api/v1/instance/updates/releases",
+                json!({"manifest": m, "signature": sig}),
+            )
+            .await,
+        200,
+    );
+    add_server(&s.db, "cp-1", true, "0.0.1", s.fake.instance).await;
+    expect(
+        &s.api
+            .put(
+                "/api/v1/instance/updates/settings",
+                json!({
+                    "channel": "stable", "auto_update": false,
+                    "window": {"weekdays": [], "start": "03:00", "minutes": 120, "timezone": "UTC"},
+                    "require_backup": true, "backup_max_age_hours": 24,
+                    "agent_batch_size": 2, "agent_batch_pause_seconds": 0, "agent_failure_threshold": 0
+                }),
+            )
+            .await,
+        200,
+    );
+    // A fresh `succeeded` row as a pre-signing release recorded it (the
+    // migration backfills `verified = false`).
+    let backup = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO self_backups (id, status, trigger, finished_at)
+         VALUES ($1, 'succeeded', 'manual', now())",
+    )
+    .bind(backup)
+    .execute(pool)
+    .await
+    .unwrap();
+    let last = kubeify_db::self_backup::last_outcome(pool).await.unwrap();
+    assert!(last.last_success_at.is_none(), "{last:?}");
+
+    // Refused when the run is requested (and by the preflight itself).
+    let (st, v) = s
+        .api
+        .post("/api/v1/instance/updates/runs", json!({"version": target}))
+        .await;
+    assert_eq!(st.as_u16(), 412, "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no successful Kubeify self-backup"),
+        "{v}"
+    );
+
+    // Once verified (a signed run, or the backup a restore came from) it
+    // counts.
+    sqlx::query("UPDATE self_backups SET verified = true WHERE id = $1")
+        .bind(backup)
+        .execute(pool)
+        .await
+        .unwrap();
+    let last = kubeify_db::self_backup::last_outcome(pool).await.unwrap();
+    assert!(last.last_success_at.is_some(), "{last:?}");
+    let run = expect(
+        &s.api
+            .post("/api/v1/instance/updates/runs", json!({"version": target}))
+            .await,
+        202,
+    );
+    let run = wait_run(&s.api, run["id"].as_str().unwrap()).await;
+    assert_eq!(step(&run, "preflight")["state"], "succeeded", "{run:#}");
     s.server.shutdown().await;
     teardown();
 }

@@ -857,3 +857,74 @@ async fn a_restored_host_takes_over_the_lost_one() {
     .unwrap();
     assert!(!same.retired);
 }
+
+/// Council R2 (DS 7–8 N5): the restore fix-up promotes only a row that
+/// was in flight in the dump; a backup that had already ended keeps its
+/// status (it only gets `restored_at`), so a failed run never starts to
+/// count as a success.
+#[tokio::test]
+async fn restore_fixup_promotes_only_in_flight_rows() {
+    use kubeify_db::self_backup as sdb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let insert = |status: &'static str| {
+        let row = sdb::NewSelfBackup {
+            id: Uuid::now_v7(),
+            status,
+            trigger: "manual",
+            scheduled_for: None,
+            requested_by: None,
+            missed_count: 0,
+            error: "",
+        };
+        let pool = db.pool.clone();
+        async move {
+            sdb::insert(&pool, &row).await.unwrap();
+            row.id
+        }
+    };
+    let in_flight = insert("running").await;
+    let failed = insert("failed").await;
+    sqlx::query("UPDATE self_backups SET error = 'agent offline' WHERE id = $1")
+        .bind(failed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    selfbackup::restore::restore_fixup(&db.pool, failed, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let row = sdb::get(&db.pool, failed).await.unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.error, "agent offline");
+    assert!(row.restored_at.is_some());
+    // Restoring from another backup interrupted the in-flight one.
+    assert_eq!(
+        sdb::get(&db.pool, in_flight).await.unwrap().unwrap().status,
+        "failed"
+    );
+    assert!(
+        sdb::last_outcome(&db.pool)
+            .await
+            .unwrap()
+            .last_success_at
+            .is_none()
+    );
+
+    // The in-flight case: promoted, and verified (`kubeify restore`
+    // checked its signature), so it counts as the newest success.
+    let restored = insert("running").await;
+    selfbackup::restore::restore_fixup(&db.pool, restored, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(
+        sdb::get(&db.pool, restored).await.unwrap().unwrap().status,
+        "succeeded"
+    );
+    assert!(
+        sdb::last_outcome(&db.pool)
+            .await
+            .unwrap()
+            .last_success_at
+            .is_some()
+    );
+}

@@ -346,6 +346,7 @@ pub async fn reap_stuck(state: &AppState) -> Result<usize, Error> {
                 stored_size: 0,
                 destinations: &serde_json::json!([]),
                 error: msg,
+                verified: false,
             },
         )
         .await?
@@ -759,6 +760,9 @@ pub async fn perform(
             stored_size: stored,
             destinations: &destinations,
             error: &error,
+            // `execute` returns an outcome only after `check_signed`
+            // accepted the written manifest.
+            verified: outcome.is_some() && matches!(status, "succeeded" | "partial"),
         },
     )
     .await

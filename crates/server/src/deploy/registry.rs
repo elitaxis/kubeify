@@ -256,9 +256,20 @@ pub async fn ensure(state: &AppState) -> Result<String, CoreError> {
             "the managed registry is disabled and the org has no external registry".into(),
         ));
     }
+    // Never on the mesh backup store's port (both listen on the mesh
+    // address; the registry host is often a mesh destination too).
+    let store_port = kubeify_db::backups::get_settings(&state.pool)
+        .await?
+        .mesh_store_port;
+    if store_port == reg.port {
+        return Err(CoreError::Conflict(format!(
+            "the managed registry and the mesh backup store would both use port {store_port} on \
+             the mesh address; change one of them"
+        )));
+    }
     let server = registry_server(state, reg.server_id).await?;
     let bind = bind_address(state, server).await?;
-    let port = u16::try_from(reg.port).unwrap_or(8447);
+    let port = u16::try_from(reg.port).unwrap_or(kubeify_core::deploy::ports::REGISTRY_PORT);
     let address = if bind.contains(':') {
         format!("[{bind}]:{port}")
     } else {

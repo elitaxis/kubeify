@@ -484,6 +484,19 @@ async fn crashed_prune_does_not_wedge_the_backup() {
             .unwrap()
     );
     drop(conn);
+
+    // Council R2 (GLM 7–8 info): a manual backup outside every policy
+    // whose copies are all gone (destinations deleted) is marked pruned
+    // by the tick; a just-finished one (`wedged`, above) is left alone.
+    let orphan = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET finished_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(orphan)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    tick(&state).await.unwrap();
+    assert!(pruned_at(orphan).await.is_some());
+    assert!(pruned_at(wedged).await.is_none());
     c.s.shutdown().await;
 }
 
@@ -841,5 +854,58 @@ async fn contract_waits_for_every_control_plane_host() {
             .await,
         412,
     );
+    c.s.shutdown().await;
+}
+
+/// The mesh backup store and the managed registry never share a port on
+/// the mesh address (the registry host is often a mesh destination): the
+/// defaults differ, and setting either to the other's port is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_store_and_registry_ports_never_collide() {
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let s = expect(&owner.get("/api/v1/instance/backup-settings").await, 200);
+    assert_eq!(s["mesh_store_port"], 8449, "{s}");
+    let reg = expect(&owner.get("/api/v1/instance/registry").await, 200);
+    assert_eq!(reg["port"], 8447, "{reg}");
+    let r = expect(
+        &owner
+            .put(
+                "/api/v1/instance/backup-settings",
+                json!({"allow_private_endpoints": false, "mesh_store_port": 8447}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(r["errors"][0]["code"], "port_in_use", "{r}");
+    expect(
+        &owner
+            .put(
+                "/api/v1/instance/backup-settings",
+                json!({"allow_private_endpoints": false, "mesh_store_port": 9447}),
+            )
+            .await,
+        200,
+    );
+    let r = expect(
+        &owner
+            .put(
+                "/api/v1/instance/registry",
+                json!({"enabled": true, "port": 9447}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(r["errors"][0]["code"], "port_in_use", "{r}");
+    // A collision that got into the database anyway is refused before an
+    // agent is asked to listen.
+    sqlx::query("UPDATE backup_settings SET mesh_store_port = 8447")
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let e = kubeify_server::backup::destinations::check_store_port(c.s.state(), 8447)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("8447"), "{e}");
     c.s.shutdown().await;
 }

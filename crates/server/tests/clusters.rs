@@ -166,6 +166,16 @@ async fn imported_cluster_end_to_end() {
         "{imported}"
     );
     assert_eq!(imported["cluster"]["capabilities"]["nodes:list"], true);
+    // Council R2 (GLM 6 N1): a detected k3s gets its pod and Service
+    // networks recorded (the tenant egress policy excludes them).
+    assert_eq!(
+        imported["cluster"]["cluster_cidr"], "10.42.0.0/16",
+        "{imported}"
+    );
+    assert_eq!(
+        imported["cluster"]["service_cidr"], "10.43.0.0/16",
+        "{imported}"
+    );
     let node = &imported["nodes"][0];
     assert_eq!(node["name"], "test-node", "{imported}");
     assert_eq!(node["status"]["label"], "Ready", "{node}");
@@ -546,6 +556,16 @@ async fn imported_cluster_end_to_end() {
     );
     assert_eq!(r["reason"], "cluster_in_use");
     sqlx::query("UPDATE resources SET deleted_at = now(), purge_after = now() WHERE id = $1")
+        .bind(rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Council R2 (DS 6 N1): a deleted resource still in its recovery
+    // window pins the target too (its namespace would leave every purge
+    // path); once purged, the runtime changes.
+    let r = expect(&o.put(&runtime, json!({"cluster_id": null})).await, 409);
+    assert_eq!(r["reason"], "environment_has_deleted_resources");
+    sqlx::query("DELETE FROM resources WHERE id = $1")
         .bind(rid)
         .execute(&db.pool)
         .await

@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT provider, kms_key, master_key_id, ciphertext, created_at, rewrapped_at\n           FROM master_key_wraps WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kms_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "kms_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "master_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "master_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ciphertext",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "ciphertext"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "rewrapped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "master_key_wraps",
+            "name": "rewrapped_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "08e2751e3e2c1165ad0c4e36f0d4044effd35f0f852683ac3fcf52f7fe24c9c3"
+}

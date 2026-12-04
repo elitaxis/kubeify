@@ -96,7 +96,8 @@ pub struct ChannelView {
     pub rate_limit_per_minute: i32,
     /// Failed deliveries in a row (`notification:manage` only).
     pub consecutive_failures: Option<i32>,
-    /// Last successful delivery (RFC 3339).
+    /// Last successful delivery (RFC 3339; `notification:manage` only,
+    /// like the rest of the delivery health).
     pub last_success_at: Option<String>,
     /// Last failed delivery (RFC 3339; `notification:manage` only).
     pub last_failure_at: Option<String>,
@@ -126,7 +127,7 @@ fn channel_view(c: &Channel, detail: bool) -> ChannelView {
         credentials_set: c.secret.is_some(),
         rate_limit_per_minute: c.rate_limit_per_minute,
         consecutive_failures: detail.then_some(c.consecutive_failures),
-        last_success_at: c.last_success_at.map(rfc3339),
+        last_success_at: detail.then(|| c.last_success_at.map(rfc3339)).flatten(),
         last_failure_at: detail.then(|| c.last_failure_at.map(rfc3339)).flatten(),
         last_error: if detail { c.last_error.clone() } else { None },
         created_at: rfc3339(c.created_at),

@@ -284,6 +284,90 @@ pub const KEYS: &[Key] = &[
         "Files with retired master keys, still accepted to unwrap data keys while rotating the master key (data keys are re-wrapped with the current key at start-up).",
     ),
     key(
+        "secrets.master_key_provider",
+        Kind::Str,
+        "",
+        "Where the master key comes from: `file` (secrets.master_key_file), `env` (secrets.master_key) or `vault_transit` (wrapped by a HashiCorp Vault / OpenBao Transit key, stored wrapped in the database, unwrapped at start-up). Default: `file` or `env`, whichever is set.",
+    ),
+    key(
+        "secrets.vault_transit.address",
+        Kind::Str,
+        "",
+        "Vault/OpenBao address for the `vault_transit` master key provider, e.g. https://vault.internal:8200.",
+    ),
+    key(
+        "secrets.vault_transit.mount",
+        Kind::Str,
+        "transit",
+        "Mount path of the Transit secrets engine.",
+    ),
+    key(
+        "secrets.vault_transit.key",
+        Kind::Str,
+        "",
+        "Name of the Transit key that wraps the master key (needs encrypt, decrypt and rewrap on it).",
+    ),
+    key(
+        "secrets.vault_transit.namespace",
+        Kind::Str,
+        "",
+        "Vault Enterprise / OpenBao namespace (X-Vault-Namespace), if any.",
+    ),
+    key(
+        "secrets.vault_transit.token",
+        Kind::Secret,
+        "",
+        "Vault token. Prefer secrets.vault_transit.token_file or AppRole.",
+    ),
+    key(
+        "secrets.vault_transit.token_file",
+        Kind::Path,
+        "",
+        "File containing the Vault token (re-read on every use, so an agent may rotate it).",
+    ),
+    key(
+        "secrets.vault_transit.approle_mount",
+        Kind::Str,
+        "approle",
+        "Mount path of the AppRole auth method.",
+    ),
+    key(
+        "secrets.vault_transit.role_id",
+        Kind::Str,
+        "",
+        "AppRole role ID (with secrets.vault_transit.secret_id_file), instead of a token.",
+    ),
+    key(
+        "secrets.vault_transit.role_id_file",
+        Kind::Path,
+        "",
+        "File containing the AppRole role ID.",
+    ),
+    key(
+        "secrets.vault_transit.secret_id_file",
+        Kind::Path,
+        "",
+        "File containing the AppRole secret ID (re-read on every login).",
+    ),
+    key(
+        "secrets.vault_transit.ca_file",
+        Kind::Path,
+        "",
+        "PEM bundle of extra CA certificates trusted for the Vault address (a private CA).",
+    ),
+    key(
+        "secrets.vault_transit.timeout",
+        Kind::Duration,
+        "10s",
+        "Timeout of one Vault request.",
+    ),
+    key(
+        "secrets.vault_transit.retries",
+        Kind::Int,
+        "3",
+        "Retries of a Vault request after a network error or a 5xx/429 answer (with backoff); 4xx answers fail at once.",
+    ),
+    key(
         "setup.token_hash_file",
         Kind::Path,
         "",
@@ -1359,18 +1443,114 @@ impl Default for AgentConfig {
 /// Secrets-encryption settings.
 #[derive(Clone, Default)]
 pub struct SecretsConfig {
-    /// The current master key (decoded, 32 bytes).
+    /// Where the master key comes from (`None`: no master key).
+    pub provider: Option<MasterKeyProviderKind>,
+    /// The current master key (decoded, 32 bytes): `file` and `env`.
     pub master_key: Option<kubeify_core::SecretBytes>,
     /// Retired master keys still accepted for unwrapping.
     pub previous_master_keys: Vec<kubeify_core::SecretBytes>,
+    /// Vault/OpenBao Transit settings: the `vault_transit` provider, and
+    /// `kubeify-server admin master-key migrate` (from `file`/`env`).
+    pub vault_transit: Option<VaultTransitConfig>,
 }
 
 impl fmt::Debug for SecretsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretsConfig")
+            .field("provider", &self.provider)
             .field("master_key", &self.master_key.as_ref().map(|_| "***"))
             .field("previous_master_keys", &self.previous_master_keys.len())
+            .field("vault_transit", &self.vault_transit)
             .finish()
+    }
+}
+
+/// Where the secrets master key comes from (`secrets.master_key_provider`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterKeyProviderKind {
+    /// `secrets.master_key_file`.
+    File,
+    /// `secrets.master_key` (`KUBEIFY_SECRETS_MASTER_KEY`).
+    Env,
+    /// Wrapped by a Vault/OpenBao Transit key, stored in the database.
+    VaultTransit,
+}
+
+impl MasterKeyProviderKind {
+    /// The configuration value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Env => "env",
+            Self::VaultTransit => "vault_transit",
+        }
+    }
+}
+
+/// How Kubeify authenticates to Vault/OpenBao.
+#[derive(Clone)]
+pub enum VaultAuth {
+    /// A token given inline (`secrets.vault_transit.token`).
+    Token(kubeify_core::SecretString),
+    /// A token file, re-read on every use.
+    TokenFile(PathBuf),
+    /// AppRole login (role ID + secret ID file) before every operation.
+    AppRole {
+        /// Auth method mount (`approle`).
+        mount: String,
+        /// The role ID.
+        role_id: kubeify_core::SecretString,
+        /// File with the secret ID, re-read on every login.
+        secret_id_file: PathBuf,
+    },
+}
+
+impl fmt::Debug for VaultAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token(_) => f.write_str("Token(***)"),
+            Self::TokenFile(p) => f.debug_tuple("TokenFile").field(p).finish(),
+            Self::AppRole {
+                mount,
+                secret_id_file,
+                ..
+            } => f
+                .debug_struct("AppRole")
+                .field("mount", mount)
+                .field("role_id", &"***")
+                .field("secret_id_file", secret_id_file)
+                .finish(),
+        }
+    }
+}
+
+/// Vault/OpenBao Transit settings (`secrets.vault_transit.*`).
+#[derive(Debug, Clone)]
+pub struct VaultTransitConfig {
+    /// Base address (`https://vault.internal:8200`, no trailing slash).
+    pub address: String,
+    /// Transit mount path.
+    pub mount: String,
+    /// Transit key name.
+    pub key: String,
+    /// Namespace header, if any.
+    pub namespace: Option<String>,
+    /// Authentication.
+    pub auth: VaultAuth,
+    /// Extra trusted CA certificates (PEM bundle).
+    pub ca_file: Option<PathBuf>,
+    /// Timeout of one request.
+    pub timeout: Duration,
+    /// Retries after transient failures.
+    pub retries: u32,
+}
+
+impl VaultTransitConfig {
+    /// `<mount>/<key>`: identifies the KMS key that wrapped the master key.
+    #[must_use]
+    pub fn kms_key(&self) -> String {
+        format!("{}/{}", self.mount, self.key)
     }
 }
 
@@ -1951,6 +2131,23 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
     let auth = build_auth(r);
     let agent = build_agent(r, &server, warnings);
     let deploy = build_deploy(r);
+    // The installer's Traefik publishes TLS on the join address's port; on
+    // 443 it is the HTTPS front door, so an edge on another port would split
+    // it (the edge publishing its own TLS, the panel probed there, apps
+    // without passthrough on 443). GLM 5 N1.
+    if deploy.edge_websecure_port != 443
+        && let Some(a) = &agent.join_address
+        && kubeify_core::join_token::split_host_port(a, kubeify_core::join_token::DEFAULT_JOIN_PORT)
+            .is_some_and(|(_, port)| port == 443)
+    {
+        r.err(
+            "deploy.edge_websecure_port",
+            format_args!(
+                "must be 443 while the installer's Traefik publishes 443 (agent.join_address \
+                 {a}); move the installer's join port off 443 first"
+            ),
+        );
+    }
     let certs = build_certs(r);
     let clusters = build_clusters(r);
     let updates = build_updates(r);
@@ -2600,16 +2797,227 @@ fn build_secrets(r: &mut Reader<'_>) -> SecretsConfig {
             ),
         }
     }
-    if master_key.is_none() && !previous_master_keys.is_empty() {
+    let vault_transit = build_vault_transit(r);
+    let provider = match r.string("secrets.master_key_provider").as_deref() {
+        None => match (inline, file) {
+            (true, false) => Some(MasterKeyProviderKind::Env),
+            (false, true) => Some(MasterKeyProviderKind::File),
+            _ => None,
+        },
+        Some("file") => {
+            if !file {
+                r.err(
+                    "secrets.master_key_provider",
+                    "`file` needs secrets.master_key_file",
+                );
+            }
+            Some(MasterKeyProviderKind::File)
+        }
+        Some("env") => {
+            if !inline {
+                r.err(
+                    "secrets.master_key_provider",
+                    "`env` needs secrets.master_key (KUBEIFY_SECRETS_MASTER_KEY)",
+                );
+            }
+            Some(MasterKeyProviderKind::Env)
+        }
+        Some("vault_transit") => {
+            if inline || file {
+                r.err(
+                    "secrets.master_key_provider",
+                    "`vault_transit` keeps the master key wrapped in the database: remove \
+                     secrets.master_key / secrets.master_key_file (migrate first with \
+                     `kubeify-server admin master-key migrate --to kms`)",
+                );
+            }
+            // With an address set, build_vault_transit reported what is wrong.
+            if vault_transit.is_none() && !r.is_set("secrets.vault_transit.address") {
+                r.err(
+                    "secrets.master_key_provider",
+                    "`vault_transit` needs secrets.vault_transit.address, .key and a token or AppRole",
+                );
+            }
+            Some(MasterKeyProviderKind::VaultTransit)
+        }
+        Some(other) => {
+            r.err(
+                "secrets.master_key_provider",
+                format_args!("expected file, env or vault_transit, got '{other}'"),
+            );
+            None
+        }
+    };
+    let has_current = master_key.is_some() || provider == Some(MasterKeyProviderKind::VaultTransit);
+    if !has_current && !previous_master_keys.is_empty() {
         r.err(
             "secrets.previous_master_key_files",
             "requires a current master key (secrets.master_key_file)",
         );
     }
     SecretsConfig {
+        provider,
         master_key,
         previous_master_keys,
+        vault_transit,
     }
+}
+
+/// `secrets.vault_transit.*`: `None` when no address is set (or on errors,
+/// which are reported).
+fn build_vault_transit(r: &mut Reader<'_>) -> Option<VaultTransitConfig> {
+    const K: &str = "secrets.vault_transit";
+    let address = r.string("secrets.vault_transit.address");
+    let mount = r
+        .string("secrets.vault_transit.mount")
+        .unwrap_or_else(|| "transit".to_owned());
+    let key = r.string("secrets.vault_transit.key");
+    let namespace = r.string("secrets.vault_transit.namespace");
+    let token = r.secret("secrets.vault_transit.token");
+    let token_file = r
+        .text("secrets.vault_transit.token_file", Kind::Path)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let approle_mount = r
+        .string("secrets.vault_transit.approle_mount")
+        .unwrap_or_else(|| "approle".to_owned());
+    let role_id_inline = r.string("secrets.vault_transit.role_id");
+    let role_id_file = r.is_set("secrets.vault_transit.role_id_file");
+    let role_id = if role_id_file {
+        if role_id_inline.is_some() {
+            r.err(
+                "secrets.vault_transit.role_id",
+                "set either secrets.vault_transit.role_id or role_id_file, not both",
+            );
+        }
+        r.read_file("secrets.vault_transit.role_id_file")
+            .map(|s| s.trim().to_owned())
+    } else {
+        role_id_inline
+    };
+    let secret_id_file = r
+        .text("secrets.vault_transit.secret_id_file", Kind::Path)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let ca_file = r
+        .text("secrets.vault_transit.ca_file", Kind::Path)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let timeout = r.duration(
+        "secrets.vault_transit.timeout",
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+    );
+    let retries = r.int("secrets.vault_transit.retries", 3_u32, 0, 10);
+
+    let Some(address) = address else {
+        let any = [
+            "secrets.vault_transit.key",
+            "secrets.vault_transit.token",
+            "secrets.vault_transit.token_file",
+            "secrets.vault_transit.role_id",
+            "secrets.vault_transit.role_id_file",
+            "secrets.vault_transit.secret_id_file",
+        ]
+        .into_iter()
+        .find(|k| r.is_set(k));
+        if let Some(k) = any {
+            r.err(k, "needs secrets.vault_transit.address");
+        }
+        return None;
+    };
+    let mut ok = true;
+    let address = match normalize_http_url(&address, false) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            r.err("secrets.vault_transit.address", e);
+            None
+        }
+    };
+    for (name, value) in [("mount", &mount), ("approle_mount", &approle_mount)] {
+        if !valid_vault_path(value) {
+            r.err(
+                &format!("{K}.{name}"),
+                "must be a Vault mount path (letters, digits, '-', '_', '/')",
+            );
+            ok = false;
+        }
+    }
+    let key = match key {
+        Some(k) if valid_vault_path(&k) && !k.contains('/') => Some(k),
+        Some(_) => {
+            r.err(
+                "secrets.vault_transit.key",
+                "must be a Transit key name (letters, digits, '-', '_')",
+            );
+            None
+        }
+        None => {
+            r.err("secrets.vault_transit.key", "is required with an address");
+            None
+        }
+    };
+    let auth = match (token, token_file, role_id, secret_id_file) {
+        (Some(t), None, None, None) => Some(VaultAuth::Token(kubeify_core::SecretString::new(
+            t.expose().trim().to_owned(),
+        ))),
+        (None, Some(f), None, None) => Some(VaultAuth::TokenFile(PathBuf::from(f))),
+        (None, None, Some(role_id), Some(secret_id_file)) => Some(VaultAuth::AppRole {
+            mount: approle_mount,
+            role_id: kubeify_core::SecretString::new(role_id),
+            secret_id_file: PathBuf::from(secret_id_file),
+        }),
+        (None, None, None, None) => {
+            r.err(
+                "secrets.vault_transit.address",
+                "needs a token (secrets.vault_transit.token_file) or AppRole \
+                 (secrets.vault_transit.role_id + secret_id_file)",
+            );
+            None
+        }
+        _ => {
+            r.err(
+                "secrets.vault_transit.address",
+                "set exactly one of: token, token_file, or AppRole (role_id + secret_id_file)",
+            );
+            None
+        }
+    };
+    if let Some(ns) = &namespace
+        && !valid_vault_path(ns)
+    {
+        r.err(
+            "secrets.vault_transit.namespace",
+            "must be a namespace path (letters, digits, '-', '_', '/')",
+        );
+        ok = false;
+    }
+    match (address, key, auth) {
+        (Some(address), Some(key), Some(auth)) if ok => Some(VaultTransitConfig {
+            address,
+            mount: mount.trim_matches('/').to_owned(),
+            key,
+            namespace,
+            auth,
+            ca_file,
+            timeout,
+            retries,
+        }),
+        _ => None,
+    }
+}
+
+/// A Vault path segment list: ASCII letters, digits, `-`, `_`, `.`, `/`
+/// (no `..`, not empty).
+fn valid_vault_path(s: &str) -> bool {
+    let t = s.trim_matches('/');
+    !t.is_empty()
+        && !t
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
 const fn secs(n: u64) -> Duration {
@@ -3093,6 +3501,185 @@ mod tests {
                 .master_key
                 .is_none()
         );
+    }
+
+    #[test]
+    fn master_key_providers_and_vault_transit() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(&dir, "master.key", key);
+        let secret_id = write(&dir, "secret-id", "sid");
+        let role_id = write(&dir, "role-id", "rid\n");
+        // Inferred providers.
+        let l = load_from(None, &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY", key)])).unwrap();
+        assert_eq!(l.config.secrets.provider, Some(MasterKeyProviderKind::Env));
+        let f = ("KUBEIFY_SECRETS_MASTER_KEY_FILE", file.to_str().unwrap());
+        let l = load_from(None, &env(&[DB, f])).unwrap();
+        assert_eq!(l.config.secrets.provider, Some(MasterKeyProviderKind::File));
+        assert!(l.config.secrets.vault_transit.is_none());
+        assert_eq!(
+            load_from(None, &env(&[DB]))
+                .unwrap()
+                .config
+                .secrets
+                .provider,
+            None
+        );
+
+        // vault_transit with a token (redacted) and defaults.
+        let vt = [
+            DB,
+            ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "vault_transit"),
+            (
+                "KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS",
+                "https://vault.internal:8200/",
+            ),
+            ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify"),
+            ("KUBEIFY_SECRETS_VAULT_TRANSIT_TOKEN", "s.supersecret"),
+        ];
+        let l = load_from(None, &env(&vt)).unwrap();
+        let s = &l.config.secrets;
+        assert_eq!(s.provider, Some(MasterKeyProviderKind::VaultTransit));
+        let v = s.vault_transit.as_ref().unwrap();
+        assert_eq!(v.address, "https://vault.internal:8200");
+        assert_eq!(v.kms_key(), "transit/kubeify");
+        assert_eq!(v.timeout, Duration::from_secs(10));
+        assert_eq!(v.retries, 3);
+        assert!(matches!(v.auth, VaultAuth::Token(_)));
+        assert!(!format!("{:?}", l.config).contains("supersecret"));
+
+        // AppRole with a role ID file, namespace, custom mounts.
+        let l = load_from(
+            None,
+            &env(&[
+                DB,
+                ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "vault_transit"),
+                (
+                    "KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS",
+                    "http://10.0.0.5:8200",
+                ),
+                ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify"),
+                ("KUBEIFY_SECRETS_VAULT_TRANSIT_MOUNT", "kms/transit"),
+                ("KUBEIFY_SECRETS_VAULT_TRANSIT_NAMESPACE", "team-a/prod"),
+                (
+                    "KUBEIFY_SECRETS_VAULT_TRANSIT_ROLE_ID_FILE",
+                    role_id.to_str().unwrap(),
+                ),
+                (
+                    "KUBEIFY_SECRETS_VAULT_TRANSIT_SECRET_ID_FILE",
+                    secret_id.to_str().unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let v = l.config.secrets.vault_transit.unwrap();
+        assert_eq!(v.kms_key(), "kms/transit/kubeify");
+        assert_eq!(v.namespace.as_deref(), Some("team-a/prod"));
+        match &v.auth {
+            VaultAuth::AppRole { mount, role_id, .. } => {
+                assert_eq!(mount, "approle");
+                assert_eq!(role_id.expose(), "rid");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Vault settings next to a key file (before `migrate --to kms`).
+        let mut both = vt.to_vec();
+        both[1] = ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "file");
+        both.push(f);
+        let l = load_from(None, &env(&both)).unwrap();
+        assert_eq!(l.config.secrets.provider, Some(MasterKeyProviderKind::File));
+        assert!(l.config.secrets.vault_transit.is_some());
+
+        // Errors.
+        let mut with_file = vt.to_vec();
+        with_file.push(f);
+        let errs = errors(load_from(None, &env(&with_file)));
+        assert!(errs.iter().any(|e| e.contains("remove")), "{errs:?}");
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "vault_transit")]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("needs secrets.vault_transit")),
+            "{errs:?}"
+        );
+        let mut two_auths = vt.to_vec();
+        two_auths.push(("KUBEIFY_SECRETS_VAULT_TRANSIT_ROLE_ID", "r"));
+        let errs = errors(load_from(None, &env(&two_auths)));
+        assert!(errs.iter().any(|e| e.contains("exactly one")), "{errs:?}");
+        assert!(!errs.iter().any(|e| e.contains("supersecret")));
+        let mut bad_key = vt.to_vec();
+        bad_key[3] = ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "../sys");
+        let errs = errors(load_from(None, &env(&bad_key)));
+        assert!(
+            errs.iter().any(|e| e.contains("Transit key name")),
+            "{errs:?}"
+        );
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify")]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("needs secrets.vault_transit.address")),
+            "{errs:?}"
+        );
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "aws")]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("expected file, env or vault_transit")),
+            "{errs:?}"
+        );
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "file")]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("needs secrets.master_key_file")),
+            "{errs:?}"
+        );
+    }
+
+    /// Council R2 (GLM 5 N1): the edge's HTTPS port moves off 443 only
+    /// when the installer's Traefik no longer publishes 443.
+    #[test]
+    fn edge_https_port_needs_the_join_port_off_443() {
+        let edge = ("KUBEIFY_DEPLOY_EDGE_WEBSECURE_PORT", "8443");
+        let errs = errors(load_from(
+            None,
+            &env(&[DB, edge, ("KUBEIFY_AGENT_JOIN_ADDRESS", "203.0.113.7:443")]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("deploy.edge_websecure_port")),
+            "{errs:?}"
+        );
+        let errs = errors(load_from(
+            None,
+            &env(&[
+                DB,
+                edge,
+                ("KUBEIFY_AGENT_JOIN_ADDRESS", "panel.example.com"),
+            ]),
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("deploy.edge_websecure_port")),
+            "{errs:?}"
+        );
+        let c = load_from(
+            None,
+            &env(&[DB, edge, ("KUBEIFY_AGENT_JOIN_ADDRESS", "203.0.113.7:8443")]),
+        )
+        .unwrap()
+        .config;
+        assert_eq!(c.deploy.edge_websecure_port, 8443);
     }
 
     #[test]

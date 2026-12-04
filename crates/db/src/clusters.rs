@@ -1196,6 +1196,22 @@ pub async fn environment_resource_count<'e>(
     .unwrap_or(0))
 }
 
+/// Deleted resources of an environment still in their recovery window
+/// (restorable; their workload row and the environment's namespace stay
+/// until they are purged).
+pub async fn environment_deleted_resource_count<'e>(
+    e: impl PgExecutor<'e>,
+    env: EnvironmentId,
+) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT count(*) FROM resources WHERE environment_id = $1 AND deleted_at IS NOT NULL",
+        env as EnvironmentId
+    )
+    .fetch_one(e)
+    .await?
+    .unwrap_or(0))
+}
+
 /// Live environments bound to a cluster.
 pub async fn environments_on_cluster<'e>(
     e: impl PgExecutor<'e>,

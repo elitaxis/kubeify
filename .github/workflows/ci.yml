@@ -8,6 +8,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Weekly: the reproducible-build check (and everything else on main).
+  schedule:
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
@@ -61,6 +64,43 @@ jobs:
       - name: No Docker objects left behind by the tests
         if: always()
         run: deploy/test/docker-leaks.sh --min-age 0
+
+  sqlx:
+    name: SQLx offline data matches the migrations
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # This job checks .sqlx/ against a live database, so it must not use it.
+      SQLX_OFFLINE: "false"
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/kubeify
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: sqlx
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: sqlx-cli@0.9.1
+      - name: Apply the migrations (docs/migrations.md)
+        run: |
+          sqlx database create
+          sqlx migrate run --source crates/db/migrations
+      - name: cargo sqlx prepare --check
+        run: |
+          cargo sqlx prepare --workspace --check -- --all-targets --all-features \
+            || { echo "::error file=.sqlx::.sqlx/ is stale; refresh it with cargo sqlx prepare (docs/migrations.md)"; exit 1; }
 
   openapi:
     name: OpenAPI drift
@@ -142,6 +182,54 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The core flows (setup, GitHub, deploy, rollback, backup/restore) in Chromium against a real
+  # runtime: kubeify-server, an agent on the runner's Docker Engine, the GitHub mock and MinIO
+  # (docs/testing/core-flows.md).
+  web-core-flows:
+    name: Playwright core flows (real agent and Docker)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: core-flows
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Playwright core flows (builds the dashboard and the runtime harness)
+        run: pnpm test:e2e:core
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+      - name: No Docker objects left behind
+        if: always()
+        working-directory: .
+        run: deploy/test/docker-leaks.sh --min-age 0
+      - name: Upload traces and the runtime log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-core-flows-${{ github.run_attempt }}
+          path: |
+            web/test-results/core-flows/
+            /tmp/kubeify-core-flows/runtime.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   shell-and-workflows:
     name: shellcheck and actionlint
     runs-on: ubuntu-24.04
@@ -158,6 +246,8 @@ jobs:
           [ "$lines" -le 200 ] || { echo "::error file=deploy/install/install.sh::install.sh must stay under ~200 lines; move logic into the kubeify CLI"; exit 1; }
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+      - name: Documentation links (files and anchors)
+        run: python3 deploy/ci/check-doc-links.py
 
   containers:
     name: Images and installer end-to-end
@@ -233,6 +323,52 @@ jobs:
       - name: Install log
         if: always()
         run: sudo cat /var/log/kubeify/install.log || true
+
+  reproducible:
+    # Release binaries are built with fixed paths, SOURCE_DATE_EPOCH and the
+    # pinned toolchain/zig (docs/release.md). This builds each target twice,
+    # from two checkouts at different paths, and requires identical bytes.
+    # Release-profile builds are slow, so only on a schedule and on demand.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Reproducible release builds (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      ZIG_VERSION: 0.15.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: a
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: elsewhere/b
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        working-directory: a
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: Build twice and compare
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git -C a log -1 --format=%ct)"
+          KUBEIFY_RELEASE_PUBKEY="$(cat a/deploy/release/minisign.pub)"
+          export SOURCE_DATE_EPOCH KUBEIFY_RELEASE_PUBKEY
+          (cd a && cargo xtask dist --target "$TARGET" --out "$RUNNER_TEMP/a")
+          (cd elsewhere/b && cargo xtask dist --target "$TARGET" --out "$RUNNER_TEMP/b")
+          (cd "$RUNNER_TEMP/a" && sha256sum kubeify*) | tee "$RUNNER_TEMP/a.sums"
+          (cd "$RUNNER_TEMP/b" && sha256sum kubeify*) | tee "$RUNNER_TEMP/b.sums"
+          diff -u "$RUNNER_TEMP/a.sums" "$RUNNER_TEMP/b.sums" \
+            || { echo "::error::release binaries for $TARGET differ between two builds"; exit 1; }
 
   installer-distros:
     # Fresh Ubuntu, Debian, Rocky and AlmaLinux in systemd containers, on

@@ -177,6 +177,12 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
     for id in db::clear_stale_prunes(&state.pool).await? {
         tracing::warn!(backup = %id, "cleared the marker of an interrupted prune");
     }
+    // Archives no policy keeps whose every copy is gone: pruned.
+    for id in db::copyless_unmanaged(&state.pool).await? {
+        if let Err(e) = prune_backup(state, id, None).await {
+            tracing::warn!(backup = %id, error = %e, "cannot mark a backup without copies pruned");
+        }
+    }
     for id in db::stuck_restores(&state.pool).await? {
         db::finish_restore(
             &state.pool,
@@ -400,9 +406,11 @@ async fn prune_copies(
         let Some(d) = db::get_destination(&state.pool, c.destination_id).await? else {
             continue;
         };
+        // Progress, before and after each copy: keeps the prune marker
+        // fresh (a stale one means the prune died and is taken over), also
+        // across one slow deletion.
+        db::touch_prune(&state.pool, id).await?;
         let deleted = destinations::delete_dirs(state, &d, std::slice::from_ref(&b.dir)).await;
-        // Progress: keeps the prune marker fresh (a stale one means the
-        // prune died and is taken over).
         db::touch_prune(&state.pool, id).await?;
         match deleted {
             Ok((deleted, _)) if deleted.contains(&b.dir) => {

@@ -84,8 +84,14 @@ pub async fn spec(
     state: &AppState,
     d: &db::Destination,
 ) -> Result<pb::BackupDestinationSpec, CoreError> {
-    let cfg = open_config(state, d).await?;
+    let mut cfg = open_config(state, d).await?;
     let settings = db::get_settings(&state.pool).await?;
+    // The store listens on the current port (re-synced before each use);
+    // the endpoint recorded at creation may name an earlier one (8447
+    // before decision n41, or a since-changed setting).
+    if let DestinationConfig::Mesh(m) = &mut cfg {
+        m.endpoint = current_store_endpoint(&m.endpoint, settings.mesh_store_port);
+    }
     Ok(pb::BackupDestinationSpec {
         id: d.id.to_string(),
         config_json: serde_json::to_string(&cfg).map_err(CoreError::internal)?,
@@ -236,6 +242,21 @@ pub async fn test(state: &AppState, d: &db::Destination) -> Result<TestOutcome, 
     Ok(out)
 }
 
+/// `endpoint` (`address:port`) with the mesh store's current port;
+/// unchanged when it does not parse or the port is out of range.
+fn current_store_endpoint(endpoint: &str, store_port: i32) -> String {
+    match (
+        endpoint.parse::<std::net::SocketAddr>(),
+        u16::try_from(store_port),
+    ) {
+        (Ok(mut a), Ok(p)) => {
+            a.set_port(p);
+            a.to_string()
+        }
+        _ => endpoint.to_owned(),
+    }
+}
+
 /// A new mesh destination's configuration (stored on `server`).
 pub async fn new_mesh_config(
     state: &AppState,
@@ -259,6 +280,7 @@ pub async fn new_mesh_config(
             CoreError::Conflict(format!("the server's mesh address {address} is not an IP"))
         })?;
     let settings = db::get_settings(&state.pool).await?;
+    check_store_port(state, settings.mesh_store_port).await?;
     let port = u16::try_from(settings.mesh_store_port).unwrap_or(mesh_dest::DEFAULT_PORT);
     let trust_domain = super::hub(state)?.ca().trust_domain();
     Ok(MeshConfig {
@@ -267,6 +289,24 @@ pub async fn new_mesh_config(
         namespace: id.simple().to_string(),
         token: crate::ops::databases::random_secret(43),
     })
+}
+
+/// Refuses a mesh store port equal to the managed registry's: both listen
+/// on the mesh address, and the registry host is often a mesh destination
+/// too (the second listener would fail to bind).
+///
+/// # Errors
+///
+/// `Conflict` when they are equal; database errors.
+pub async fn check_store_port(state: &AppState, store_port: i32) -> Result<(), CoreError> {
+    let registry = kubeify_db::builds::managed_registry(&state.pool).await?;
+    if registry.port == store_port {
+        return Err(CoreError::Conflict(format!(
+            "the mesh backup store and the managed registry would both use port {store_port} \
+             on the mesh address; change one of them (Settings → Backups, or the registry)"
+        )));
+    }
+    Ok(())
 }
 
 /// Configures the mesh store of `server` with every mesh destination
@@ -281,13 +321,16 @@ pub async fn sync_store(state: &AppState, server: ServerId) -> Result<(), CoreEr
     }
     let address = db::mesh_address(&state.pool, server.as_uuid()).await?;
     let settings = db::get_settings(&state.pool).await?;
+    if !namespaces.is_empty() {
+        check_store_port(state, settings.mesh_store_port).await?;
+    }
     let bind = match (&address, namespaces.is_empty()) {
         (Some(a), false) => a.split('/').next().unwrap_or_default().to_owned(),
         _ => String::new(),
     };
     let cmd = AgentCommand::BackupStoreConfigure(Box::new(pb::BackupStoreConfigure {
         bind_address: bind,
-        port: u32::try_from(settings.mesh_store_port).unwrap_or(8447),
+        port: u32::try_from(settings.mesh_store_port).unwrap_or(u32::from(mesh_dest::DEFAULT_PORT)),
         namespaces,
     }));
     let o = super::hub(state)?
@@ -335,5 +378,31 @@ pub async fn delete_dirs(
                 super::run::prune_on_agent_spec(state, server, spec(state, d).await?, dirs).await?;
             Ok((r.deleted, r.errors.into_iter().collect()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_store_endpoint;
+
+    #[test]
+    fn store_endpoint_follows_the_current_port() {
+        assert_eq!(
+            current_store_endpoint("10.0.0.5:8447", 8449),
+            "10.0.0.5:8449"
+        );
+        assert_eq!(
+            current_store_endpoint("[fd00::5]:8447", 8449),
+            "[fd00::5]:8449"
+        );
+        assert_eq!(
+            current_store_endpoint("10.0.0.5:8449", 8449),
+            "10.0.0.5:8449"
+        );
+        assert_eq!(current_store_endpoint("garbage", 8449), "garbage");
+        assert_eq!(
+            current_store_endpoint("10.0.0.5:8447", 0x1_0000),
+            "10.0.0.5:8447"
+        );
     }
 }

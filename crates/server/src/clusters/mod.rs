@@ -28,6 +28,7 @@
 
 pub mod addons;
 pub mod health;
+pub mod import;
 pub mod nodes;
 pub mod provision;
 pub mod registry;

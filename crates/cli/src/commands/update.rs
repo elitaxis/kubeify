@@ -514,9 +514,9 @@ pub async fn run(cli: &Cli, args: &UpdateArgs) -> Result<ExitCode> {
 /// `kubeify-server update lease acquire` answer.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct LeaseReply {
-    acquired: bool,
-    reason: String,
+pub(crate) struct LeaseReply {
+    pub(crate) acquired: bool,
+    pub(crate) reason: String,
 }
 
 /// Takes the control-plane replacement lease (`Some(holder)`), or decides
@@ -557,22 +557,30 @@ async fn take_lease(
 }
 
 /// When the lease cannot be asked for (the server is down, or predates the
-/// lease): a single-host control plane goes ahead as before; a multi-host
-/// one only with --force.
+/// lease): only a single-host control plane with no update run in progress
+/// goes ahead. When the host count and the run state are unknown (the
+/// control plane cannot be asked at all), or a run is active, or there are
+/// more hosts, only --force --reason (DS 7–8 N3).
 fn lease_fallback(status: Option<&ServerStatus>, force: bool, why: &str) -> Result<()> {
+    if force {
+        ui::warn(&format!(
+            "cannot take the control-plane replacement lease ({why}); going ahead (--force)"
+        ));
+        return Ok(());
+    }
     match status {
-        _ if force => {
-            ui::warn(&format!(
-                "cannot take the control-plane replacement lease ({why}); going ahead (--force)"
-            ));
-            Ok(())
-        }
-        None => {
-            ui::warn(&format!(
-                "the control plane cannot be asked ({why}); updating this host on its own"
-            ));
-            Ok(())
-        }
+        None => Err(Error::Conflict(format!(
+            "the control plane cannot be asked ({why}): whether other control-plane hosts or an \
+             update run exist is unknown; nothing was changed (if this host's control plane is \
+             down and needs the update, pass --force --reason \"…\")"
+        ))),
+        Some(ServerStatus {
+            active_run: Some(run),
+            ..
+        }) => Err(Error::Conflict(format!(
+            "an update run is in progress ({run}); the control plane replaces the hosts itself. \
+             Nothing was changed (override with --force --reason \"…\")"
+        ))),
         Some(s) if s.hosts() <= 1 => Ok(()),
         Some(s) => Err(Error::Conflict(format!(
             "cannot take the control-plane replacement lease ({why}) on a control plane with {} \
@@ -1164,8 +1172,16 @@ mod tests {
         let e = lease_fallback(Some(&two), false, "unknown subcommand").unwrap_err();
         assert!(e.to_string().contains("--force"), "{e}");
         assert!(lease_fallback(Some(&two), true, "x").is_ok());
-        // The server is down: this host is repaired on its own.
-        assert!(lease_fallback(None, false, "down").is_ok());
+        // Council R2 (DS 7–8 N3): the server cannot be asked, so the host
+        // count and run state are unknown: only with --force.
+        let e = lease_fallback(None, false, "down").unwrap_err();
+        assert!(e.to_string().contains("--force"), "{e}");
+        assert!(lease_fallback(None, true, "down").is_ok());
+        // A known active run refuses even on a single host.
+        let mut running = one.clone();
+        running.active_run = Some("0.1.0 → 0.2.0".into());
+        let e = lease_fallback(Some(&running), false, "x").unwrap_err();
+        assert!(e.to_string().contains("in progress"), "{e}");
         // A newer server reports the host count itself.
         let mut counted = one.clone();
         counted.control_plane_hosts = Some(3);

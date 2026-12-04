@@ -101,6 +101,18 @@ pub async fn put_backup_settings(
             "between 1 and 65535",
         ));
     }
+    // Not the managed registry's port: both listen on the mesh address.
+    if kubeify_db::builds::managed_registry(&state.pool)
+        .await?
+        .port
+        == req.mesh_store_port
+    {
+        return Err(ApiError::invalid_field(
+            "mesh_store_port",
+            "port_in_use",
+            "the managed registry uses this port on the mesh address",
+        ));
+    }
     let before = db::get_settings(&state.pool).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     db::update_settings(

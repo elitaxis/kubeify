@@ -268,4 +268,4 @@ manifests signed with the new one: the self-updater reports the new
 release as untrusted. Users install the new release with `install.sh`, which
 still checks SHA-256 and cosign; from then on `kubeify update` and the
 dashboard trust the new key. A signed key-transition record (so installs
-follow a rotation on their own) is not built yet (`docs/decisions.md`).
+follow a rotation on their own) is not built ([`decisions.md` n32](decisions.md#n32)).

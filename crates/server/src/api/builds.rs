@@ -1209,9 +1209,12 @@ pub async fn set_managed_registry(
     ApiJson(req): ApiJson<ManagedRegistryRequest>,
 ) -> Result<Json<ManagedRegistryView>, ApiError> {
     caller.authorize_instance(InstancePermission::Servers)?;
-    let port = req.port.unwrap_or(8447);
+    let port = req
+        .port
+        .unwrap_or(kubeify_core::deploy::ports::REGISTRY_PORT);
     if port < 1024
-        || (kubeify_core::deploy::ports::RESERVED_HOST_PORTS.contains(&port) && port != 8447)
+        || (kubeify_core::deploy::ports::RESERVED_HOST_PORTS.contains(&port)
+            && port != kubeify_core::deploy::ports::REGISTRY_PORT)
     {
         return Err(ApiError::invalid_field(
             "port",
@@ -1229,6 +1232,17 @@ pub async fn set_managed_registry(
             "server_id",
             "server_unknown",
             "no such server",
+        ));
+    }
+    if i32::from(port)
+        == kubeify_db::backups::get_settings(&state.pool)
+            .await?
+            .mesh_store_port
+    {
+        return Err(ApiError::invalid_field(
+            "port",
+            "port_in_use",
+            "the mesh backup store uses this port on the mesh address",
         ));
     }
     let before = db::managed_registry(&state.pool).await?;

@@ -1304,6 +1304,11 @@ pub async fn set_preview_settings(
     )
     .await?;
     let view: PreviewSettingsView = (&s).into();
+    // Secret copying (or previews) turned off: the live previews' copies
+    // are blanked in this transaction, under the template lock, so no pull
+    // request event deploys them in between (DS P4 N2).
+    let withdrawn =
+        crate::github::preview::withdraw_template_secrets(&state, m.conn(), env.id).await?;
     let outside = gdb::previews_outside_settings(m.conn(), Some(env.id)).await?;
     let closed = crate::github::preview::close_previews(
         &state,
@@ -1326,8 +1331,8 @@ pub async fn set_preview_settings(
         before.as_ref().map(PreviewSettingsView::from).as_ref(),
         Some(&view),
     );
-    if closed > 0 {
-        entry = entry.metadata(json!({"previews_closed": closed}));
+    if closed > 0 || withdrawn > 0 {
+        entry = entry.metadata(json!({"previews_closed": closed, "secrets_withdrawn": withdrawn}));
     }
     m.commit(entry).await?;
     Ok(Json(view))

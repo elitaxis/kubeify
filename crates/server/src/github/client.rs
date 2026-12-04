@@ -163,10 +163,15 @@ fn build_client(allow_internal: bool) -> Result<reqwest::Client, String> {
 /// The guarded client for `url` (fails closed: never an unguarded one).
 fn http_for(url: &url::Url, g: &Guard) -> Result<reqwest::Client, GithubError> {
     static SHARED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    // Allowlisted hosts: a client whose resolver admits private addresses.
+    // Kept too (its resolver reads the current guard at every lookup), so
+    // their sends keep pooled connections instead of a TLS handshake each
+    // (GLM 9 N3, DS P4 N3).
+    static INTERNAL: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(443);
     let built = if net::host_allowed(host, port, &g.allowed) {
-        build_client(true)
+        INTERNAL.get_or_init(|| build_client(true)).clone()
     } else {
         SHARED.get_or_init(|| build_client(false)).clone()
     };

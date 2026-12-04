@@ -532,7 +532,9 @@ impl BackupAgent {
             // Cancellation takes effect until the target is touched. Once a
             // write started it finishes: dropping it half-way would leave
             // the target half-written, its helper behind and its containers
-            // stopped.
+            // stopped. The latch comes first so the command wrapper never
+            // drops a restore between this check and the write (DS 7–8 N2).
+            report.write_started();
             if cancel.is_cancelled() {
                 return Err(RuntimeError::new("cancelled", "the restore was cancelled"));
             }
@@ -1105,14 +1107,14 @@ mod store_bind_tests {
     fn store_never_binds_every_address() {
         let cfg = |bind: &str| StoreConfig {
             bind_address: bind.into(),
-            port: 8447,
+            port: 8449,
             ..Default::default()
         };
         assert!(store_listen_address(&cfg("0.0.0.0")).is_err());
         assert!(store_listen_address(&cfg("::")).is_err());
         assert_eq!(
             store_listen_address(&cfg("10.213.128.4")).unwrap(),
-            "10.213.128.4:8447"
+            "10.213.128.4:8449"
         );
         assert_eq!(store_listen_address(&cfg("")).unwrap(), "");
     }

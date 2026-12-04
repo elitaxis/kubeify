@@ -60,6 +60,41 @@ pub enum MasterKeyPlan {
     /// Create it (first install, or an install from before master keys
     /// existed — no data can be encrypted with a key that never existed).
     Create,
+    /// No key file: the server keeps the key wrapped by Vault Transit
+    /// (`crate::kms`).
+    External,
+    /// Move the key file's key to Vault Transit (then delete the file).
+    ToKms,
+    /// Write the key file from the Vault-wrapped key.
+    FromKms,
+}
+
+impl MasterKeyPlan {
+    /// Whether this run changes where the master key lives.
+    #[must_use]
+    pub fn changes(self) -> bool {
+        matches!(self, Self::Create | Self::ToKms | Self::FromKms)
+    }
+}
+
+/// Writes the master key file (0400, server uid), replacing an existing
+/// one: `kubeify install` moving the key back from Vault Transit.
+pub fn write_master_key(writer: &FileWriter, layout: &Layout, key: &[u8; 32]) -> Result<()> {
+    use base64::Engine as _;
+    let path = master_key_path(layout);
+    writer.ensure_dir(&layout.base.join("secrets"), Some((0, 0)))?;
+    let text = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(key));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(&path, e)),
+    }
+    writer.write(
+        &path,
+        text.as_bytes(),
+        0o400,
+        Some((NONROOT_UID, NONROOT_UID)),
+    )
 }
 
 /// Decides about the master key.

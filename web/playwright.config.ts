@@ -81,8 +81,8 @@ export default defineConfig({
       testMatch: /phase-8\/.*\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
     },
-    // Phase 8 (self-update): Settings → Updates. No release source and no agents: a release signed with the
-    // throwaway key in tests/e2e/fixtures/selfupdate is uploaded through the UI, a run history is seeded.
+    // Phase 8 (self-update): Settings → Updates. No release source and no agents: a release signed with a
+    // key generated per run (scripts/selfupdate-fixture.mjs) is uploaded through the UI, a run history is seeded.
     {
       name: "phase-8-selfupdate",
       // E2E_PHASE8S_ONLY=1 with --project=phase-8-selfupdate skips the earlier suites while iterating.

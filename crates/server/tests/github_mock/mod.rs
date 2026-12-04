@@ -2,6 +2,11 @@
 //! manifest conversion, app JWT verification (RS256 against the test key),
 //! installation tokens, repository listings, commit statuses and issue
 //! comments. Nothing here ever contacts github.com.
+//!
+//! [`start_mock_tls`] serves the same API like a GitHub Enterprise Server
+//! (`<web>/api/v3`) over HTTPS, plus the two browser pages of the app
+//! manifest flow (create the app, install it), for the browser suite's
+//! runtime (`examples/e2e_runtime.rs`).
 
 #![allow(dead_code)]
 
@@ -39,6 +44,8 @@ pub(crate) struct Mock {
     pub(crate) public_der: Arc<Vec<u8>>,
     pub(crate) repos: Arc<Mutex<Vec<Value>>>,
     pub(crate) token: String,
+    /// Manifests the browser posted (manifest flow, [`start_mock_tls`]).
+    pub(crate) manifests: Arc<Mutex<Vec<Value>>>,
 }
 
 pub(crate) fn verify_jwt(m: &Mock, headers: &HeaderMap) -> bool {
@@ -74,9 +81,9 @@ pub(crate) fn token_ok(m: &Mock, headers: &HeaderMap) -> bool {
         == Some(&format!("token {}", m.token))
 }
 
-pub(crate) async fn start_mock(web: &str, clone_base: &str) -> (String, Mock) {
+fn new_mock(web: &str, clone_base: &str) -> Mock {
     let key = AppKey::from_pem(TEST_PEM).unwrap();
-    let m = Mock {
+    Mock {
         seen: Arc::default(),
         public_der: Arc::new(key.public_der()),
         repos: Arc::new(Mutex::new(vec![json!({
@@ -85,8 +92,24 @@ pub(crate) async fn start_mock(web: &str, clone_base: &str) -> (String, Mock) {
             "html_url": format!("{web}/acme/api"), "archived": false
         })])),
         token: "ghs_mocktoken0123456789".to_owned(),
-    };
-    let app = Router::new()
+        manifests: Arc::default(),
+    }
+}
+
+pub(crate) async fn start_mock(web: &str, clone_base: &str) -> (String, Mock) {
+    let m = new_mock(web, clone_base);
+    let app = api_router(&m);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), m)
+}
+
+/// The REST API routes (at the root, like `api.github.com`).
+fn api_router(m: &Mock) -> Router {
+    Router::new()
         .route(
             "/app-manifests/{code}/conversions",
             post(|AxPath(code): AxPath<String>| async move {
@@ -223,13 +246,217 @@ pub(crate) async fn start_mock(web: &str, clone_base: &str) -> (String, Mock) {
                 },
             ),
         )
+        .with_state(m.clone())
+}
+
+// ------------------------------------------------- GitHub Enterprise (TLS)
+
+/// A TLS listener for `axum::serve` (handshakes in `accept`; enough for a
+/// test server).
+struct TlsListener {
+    tcp: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Ok((stream, addr)) = self.tcp.accept().await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            if let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(10), self.acceptor.accept(stream)).await
+            {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+fn html(title: &str, body: &str) -> axum::response::Html<String> {
+    axum::response::Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\
+         <body><main><h1>{title}</h1>{body}</main></body></html>"
+    ))
+}
+
+fn attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[derive(serde::Deserialize)]
+struct StateQuery {
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestForm {
+    manifest: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateForm {
+    state: String,
+    redirect_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct InstallForm {
+    setup_url: String,
+}
+
+/// "Create GitHub App": GitHub shows the manifest's name and asks to
+/// confirm; the mock does the same, then sends the browser to the
+/// manifest's `redirect_url` with a code the conversion endpoint accepts.
+async fn manifest_page(
+    State(m): State<Mock>,
+    owner: Option<AxPath<String>>,
+    axum::extract::Query(q): axum::extract::Query<StateQuery>,
+    axum::Form(f): axum::Form<ManifestForm>,
+) -> (StatusCode, axum::response::Html<String>) {
+    let Ok(manifest) = serde_json::from_str::<Value>(&f.manifest) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            html("Invalid manifest", ""),
+        );
+    };
+    let redirect = manifest["redirect_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let name = manifest["name"].as_str().unwrap_or("GitHub App").to_owned();
+    let mut recorded = manifest.clone();
+    if let Some(o) = recorded.as_object_mut() {
+        o.insert("kubeify_test_owner".into(), json!(owner.map(|o| o.0)));
+        o.insert("kubeify_test_state".into(), json!(q.state));
+    }
+    m.manifests.lock().unwrap().push(recorded);
+    (
+        StatusCode::OK,
+        html(
+            &format!("Create GitHub App {}", attr(&name)),
+            &format!(
+                "<form method=\"post\" action=\"/kubeify-test/apps/create\">\
+                 <input type=\"hidden\" name=\"state\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"redirect_url\" value=\"{}\">\
+                 <button type=\"submit\">Create GitHub App for {}</button></form>",
+                attr(&q.state),
+                attr(&redirect),
+                attr(&name)
+            ),
+        ),
+    )
+}
+
+/// "Install": GitHub sends the browser to the app's `setup_url` with the
+/// new installation's ID.
+async fn install_page(
+    State(m): State<Mock>,
+    AxPath(slug): AxPath<String>,
+) -> axum::response::Html<String> {
+    let setup = m
+        .manifests
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|v| v["setup_url"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    html(
+        &format!("Install {}", attr(&slug)),
+        &format!(
+            "<p>Repository access: acme/api</p>\
+             <form method=\"post\" action=\"/kubeify-test/apps/install\">\
+             <input type=\"hidden\" name=\"setup_url\" value=\"{}\">\
+             <button type=\"submit\">Install on acme</button></form>",
+            attr(&setup)
+        ),
+    )
+}
+
+fn redirect_to(url: &str) -> (StatusCode, HeaderMap) {
+    let mut h = HeaderMap::new();
+    if let Ok(v) = url.parse() {
+        h.insert("location", v);
+    }
+    (StatusCode::FOUND, h)
+}
+
+/// Starts the mock as a GitHub Enterprise Server on `127.0.0.1` over HTTPS
+/// (`cert_pem`/`key_pem`: a certificate for `127.0.0.1`): the REST API at
+/// `/api/v3`, the manifest and installation pages at the root, and
+/// repositories cloned from `<web>/acme/api.git`. Returns the web URL.
+pub(crate) async fn start_mock_tls(cert_pem: &[u8], key_pem: &[u8]) -> (String, Mock) {
+    use rustls_pki_types::pem::PemObject as _;
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = format!("https://{}", tcp.local_addr().unwrap());
+    let m = new_mock(&web, &web);
+    let pages = Router::new()
+        .route("/settings/apps/new", post(manifest_page))
+        .route(
+            "/organizations/{owner}/settings/apps/new",
+            post(manifest_page),
+        )
+        .route("/apps/{slug}/installations/new", get(install_page))
+        .route(
+            "/kubeify-test/apps/create",
+            post(|axum::Form(f): axum::Form<CreateForm>| async move {
+                let sep = if f.redirect_url.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                };
+                redirect_to(&format!(
+                    "{}{sep}code=good-code&state={}",
+                    f.redirect_url,
+                    url::form_urlencoded::byte_serialize(f.state.as_bytes()).collect::<String>()
+                ))
+            }),
+        )
+        .route(
+            "/kubeify-test/apps/install",
+            post(|axum::Form(f): axum::Form<InstallForm>| async move {
+                let sep = if f.setup_url.contains('?') { '&' } else { '?' };
+                redirect_to(&format!(
+                    "{}{sep}installation_id=77&setup_action=install",
+                    f.setup_url
+                ))
+            }),
+        )
         .with_state(m.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let app = Router::new().nest("/api/v3", api_router(&m)).merge(pages);
+    let listener = TlsListener {
+        tcp,
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    };
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}"), m)
+    (web, m)
 }
 
 // ---------------------------------------------------------------- helpers

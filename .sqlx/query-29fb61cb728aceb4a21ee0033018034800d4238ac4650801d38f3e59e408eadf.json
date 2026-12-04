@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backup_settings SET mesh_store_port = $2\n          WHERE mesh_store_port = $1\n            AND EXISTS (SELECT 1 FROM managed_registry WHERE id AND port = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29fb61cb728aceb4a21ee0033018034800d4238ac4650801d38f3e59e408eadf"
+}

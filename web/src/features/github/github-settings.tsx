@@ -32,7 +32,7 @@ import { useLocationParams } from "@/lib/location"
 import { usePermissions, useWorkspace } from "@/lib/workspace"
 import styles from "./github.module.css"
 
-export const INSTALL_GUIDE = "https://github.com/elitaxis/kubeify/blob/main/docs/install.md#connecting-github-phase-4"
+export const INSTALL_GUIDE = "https://github.com/elitaxis/kubeify/blob/main/docs/install.md#connecting-github"
 const githubHref = "/settings/integrations/github" as Route
 const trail = [{ label: "Settings", href: "/settings" as Route }]
 

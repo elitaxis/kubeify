@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE master_key_wraps SET ciphertext = $2, rewrapped_at = now()\n           WHERE id = 1 AND ciphertext = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "475a58feee220bfbab48267bf858bbf6efff1b5adab738564cb8a0245eae41fe"
+}

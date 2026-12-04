@@ -9,6 +9,7 @@
 //! `kubeify update`).
 
 use kubeify_core::{Error, ServerId};
+use kubeify_db::DbError;
 use kubeify_db::self_update as db;
 use kubeify_db::servers::{self as servers_db, ServerStatus};
 use semver::Version;
@@ -88,6 +89,7 @@ fn view(
     target: &Version,
     release_known: bool,
     run_active: bool,
+    lease: Option<&str>,
 ) -> AgentVersionView {
     let current: Option<Version> = s.agent_version.parse().ok();
     let behind = current.as_ref().is_none_or(|c| c < target);
@@ -101,6 +103,8 @@ fn view(
              finish)"
                 .to_owned(),
         )
+    } else if let Some(holder) = lease {
+        Some(lease_blocked(holder))
     } else if !online {
         Some("the agent is offline".to_owned())
     } else if updating {
@@ -128,6 +132,16 @@ fn view(
     }
 }
 
+/// Why an agent update waits while `kubeify update`/a plain upgrade holds
+/// the control-plane replacement lease (DS 7–8 N4): that update swaps the
+/// agents itself.
+fn lease_blocked(holder: &str) -> String {
+    format!(
+        "a control-plane host is being replaced ({holder}); it updates the agents itself (wait \
+         for it to finish)"
+    )
+}
+
 async fn release_known(state: &AppState, target: &Version) -> bool {
     discovery::verified_release(state, &target.to_string())
         .await
@@ -139,6 +153,7 @@ pub async fn list(state: &AppState) -> Result<Vec<AgentVersionView>, Error> {
     let target = current_version();
     let known = release_known(state, &target).await;
     let run_active = db::active_run(&state.pool).await?.is_some();
+    let lease = db::replacement_lease(&state.pool).await?.map(|l| l.holder);
     let updates = db::agent_updates(&state.pool).await?;
     let servers = servers_db::list_servers(&state.pool, false).await?;
     Ok(servers
@@ -148,7 +163,7 @@ pub async fn list(state: &AppState) -> Result<Vec<AgentVersionView>, Error> {
                 .iter()
                 .find(|u| u.server_id == s.id.as_uuid())
                 .cloned();
-            view(s, u, &target, known, run_active)
+            view(s, u, &target, known, run_active, lease.as_deref())
         })
         .collect())
 }
@@ -165,8 +180,9 @@ pub async fn get(state: &AppState, server: ServerId) -> Result<AgentVersionView,
     let target = current_version();
     let known = release_known(state, &target).await;
     let run_active = db::active_run(&state.pool).await?.is_some();
+    let lease = db::replacement_lease(&state.pool).await?.map(|l| l.holder);
     let u = db::agent_update(&state.pool, server.as_uuid()).await?;
-    Ok(view(&s, u, &target, known, run_active))
+    Ok(view(&s, u, &target, known, run_active, lease.as_deref()))
 }
 
 /// "Update this agent": starts the update in the background and returns
@@ -190,9 +206,15 @@ pub async fn start_update(
         })?;
     // Recorded before returning so the caller sees "updating" at once; a
     // conditional transition, so two updates never own this agent (the
-    // view above may be stale by now).
+    // view above may be stale by now). Under the replacement lock, so a
+    // host replacement's lease taken meanwhile is seen (DS 7–8 N4).
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    db::lock_replacement(&mut tx).await?;
+    if let Some(l) = db::replacement_lease(&mut *tx).await? {
+        return Err(Error::PreconditionFailed(lease_blocked(&l.holder)));
+    }
     if !db::start_agent_update(
-        &state.pool,
+        &mut *tx,
         server.as_uuid(),
         None,
         &v.current_version,
@@ -205,6 +227,7 @@ pub async fn start_update(
             "an update of this agent is running".into(),
         ));
     }
+    tx.commit().await.map_err(DbError::from)?;
     let st = state.clone();
     tokio::spawn(async move {
         if let Err(e) = run::update_claimed_agent(&st, &s, None, &release, &download_url).await {

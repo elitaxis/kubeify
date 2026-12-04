@@ -475,9 +475,15 @@ impl Host for RealHost<'_> {
             firewall: self.args.firewall,
             no_firewall: false,
             mesh_port: st.mesh_port,
+            // Empty: the restored state's lists are kept.
+            jobs_classes: Vec::new(),
+            jobs_class_kinds: Vec::new(),
             registry: st.registry.clone(),
             download_url: Some(st.download_url.clone()),
             dev_trust_key: self.args.dev_trust_key.clone(),
+            // A restore runs with the key file from the backup (sealed to
+            // the recovery key); move it to Vault Transit afterwards.
+            kms: Default::default(),
         };
         let hook = Hook {
             load,

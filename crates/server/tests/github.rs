@@ -1780,8 +1780,10 @@ async fn preview_and_reporting_council_fixes() {
     );
     gdb::release_preview_comment(&c.db.pool, pid).await.unwrap();
 
-    // F2: secret copying turned off: housekeeping blanks the copied values
-    // (names stay; plain values stay).
+    // F2: secret copying turned off: the copied values are blanked (names
+    // stay; plain values stay). Council R2 (DS P4 N2): by the settings
+    // change itself, before any housekeeping pass, so a pull request event
+    // right after it never deploys them.
     expect(
         &api.put(
             &settings,
@@ -1790,6 +1792,8 @@ async fn preview_and_reporting_council_fixes() {
         .await,
         200,
     );
+    assert_eq!(secret_value(api, &copy, "TOKEN").await, "");
+    assert_eq!(file(copy.clone(), "/etc/cache/key.pem").await, "");
     kubeify_server::github::report::housekeeping(c.s.state())
         .await
         .unwrap();

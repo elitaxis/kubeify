@@ -118,6 +118,10 @@ pub struct InstallState {
         with = "time::serde::rfc3339::option"
     )]
     pub master_key_created_at: Option<OffsetDateTime>,
+    /// The secrets master key is wrapped by Vault/OpenBao Transit
+    /// (`--master-key-provider vault-transit`); absent: the key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_transit: Option<crate::kms::VaultTransitState>,
     /// When the current setup token was issued.
     #[serde(
         default,
@@ -163,6 +167,13 @@ pub struct InstallState {
     /// re-offers) it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub firewall_pending: bool,
+    /// `--jobs-class` entries passed to the server as `jobs.classes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs_classes: Vec<String>,
+    /// `--jobs-class-kind` entries passed to the server as
+    /// `jobs.class_kinds`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs_class_kinds: Vec<String>,
     /// Prerequisites the installer installed (never removed by uninstall).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prerequisites_installed: Vec<String>,
@@ -239,6 +250,7 @@ mod tests {
             },
             kubeconfig: None,
             master_key_created_at: Some(now),
+            vault_transit: None,
             setup_token_issued_at: None,
             join_port: None,
             local_agent: None,
@@ -249,6 +261,8 @@ mod tests {
             mesh_port: None,
             firewall: None,
             firewall_pending: false,
+            jobs_classes: vec!["workload=8/3".into()],
+            jobs_class_kinds: vec![],
             prerequisites_installed: vec!["Install Docker Engine".into()],
             installed_at: now,
             updated_at: now,

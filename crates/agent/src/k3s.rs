@@ -471,12 +471,28 @@ impl K3sHost {
             )?;
         } else if config.role == NodeRole::Server
             && let Ok(current) = std::fs::read_to_string(self.host("/etc/rancher/k3s/config.yaml"))
-            && let Some(updated) = k3s::with_admission_plugins(&current)
         {
             // Servers installed before the admission plugins were
             // configured get them (DenyServiceExternalIPs) on their next
-            // reconfigure or upgrade.
-            changed |= self.write("/etc/rancher/k3s/config.yaml", updated.as_bytes(), 0o600)?;
+            // reconfigure or upgrade. A hand-edited file they cannot be
+            // added to fails the operation (GLM 6 N3).
+            match k3s::with_admission_plugins(&current) {
+                Ok(Some(updated)) => {
+                    changed |=
+                        self.write("/etc/rancher/k3s/config.yaml", updated.as_bytes(), 0o600)?;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    return Err(err(
+                        "invalid_config",
+                        format!(
+                            "/etc/rancher/k3s/config.yaml cannot get the admission plugins \
+                             ({ADMISSION}): {why}; fix the file and retry",
+                            ADMISSION = k3s::ADMISSION_PLUGINS
+                        ),
+                    ));
+                }
+            }
         }
         let mut registries = registries;
         for ca in &cmd.registry_cas {

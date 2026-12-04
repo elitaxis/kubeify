@@ -777,8 +777,13 @@ pub async fn finish(
                 },
                 format!("backup.{status}"),
                 json!({"plaintext_size": o.plaintext_size, "stored_size": o.stored_size,
-                       "destinations_ok": ok, "destinations": o.destinations.len(),
-                       "trigger": b.trigger}),
+                "destinations_ok": ok, "destinations": o.destinations.len(),
+                "trigger": b.trigger,
+                // The failed copies' category (DS 9 D): safe to
+                // notify, unlike their raw errors.
+                "error_code": (!failed.is_empty()).then(|| {
+                    crate::api::activity::error_category(&failed.join("; "))
+                })}),
             )
         }
         Err(e) => {

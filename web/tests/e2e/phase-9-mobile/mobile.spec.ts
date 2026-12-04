@@ -244,6 +244,19 @@ test("notification channel and rule dialogs, and personal notifications", async 
     await open(page, "/account/notifications")
     await expect(page.getByRole("checkbox").first()).toBeVisible()
     await phone(page, "account-notifications")
+    // A one-character label (a project named “x” under muted projects) is still a 44 px wide target.
+    const shortened = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[role="checkbox"]')
+      if (!box) return false
+      const labelledBy = box.getAttribute("aria-labelledby")
+      const named = labelledBy ? document.getElementById(labelledBy.split(" ")[0] ?? "") : null
+      const label = box.closest("label") ?? (named?.tagName === "LABEL" ? named : null) ?? (box.id ? document.querySelector<HTMLElement>(`label[for="${CSS.escape(box.id)}"]`) : null)
+      if (!label) return false
+      label.textContent = "x"
+      return true
+    })
+    expect(shortened).toBe(true)
+    expect.soft(await smallTargets(page), "a short checkbox label: touch targets under 44 px").toEqual([])
   } finally {
     await owner.send("DELETE", `/notification-channels/${channel.channel.id}`)
     await owner.dispose()

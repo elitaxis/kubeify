@@ -56,13 +56,18 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
 pub const ADMISSION_PLUGINS: &str = "NodeRestriction,DenyServiceExternalIPs";
 
 /// `config.yaml` of a server installed before the admission plugins were
-/// configured, with them added (`None`: the file already sets
+/// configured, with them added (`Ok(None)`: the file already sets
 /// `enable-admission-plugins`, which is left alone). API server arguments
 /// of the file's own are kept: the flag joins their list.
-#[must_use]
-pub fn with_admission_plugins(config_yaml: &str) -> Option<String> {
+///
+/// # Errors
+///
+/// A `kube-apiserver-arg` value that is neither a string nor a list of
+/// strings (a hand edit): the plugins cannot be added safely, so the
+/// caller fails instead of running without them (GLM 6 N3).
+pub fn with_admission_plugins(config_yaml: &str) -> Result<Option<String>, String> {
     if config_yaml.contains("enable-admission-plugins=") {
-        return None;
+        return Ok(None);
     }
     let arg = format!("enable-admission-plugins={ADMISSION_PLUGINS}");
     let lines: Vec<&str> = config_yaml.lines().collect();
@@ -73,7 +78,7 @@ pub fn with_admission_plugins(config_yaml: &str) -> Option<String> {
             o.push('\n');
         }
         yaml_list(&mut o, "kube-apiserver-arg", &[arg]);
-        return Some(o);
+        return Ok(Some(o));
     };
     let rest = lines[at][key.len()..].trim();
     let mut out: Vec<String> = lines[..at].iter().map(|l| (*l).to_owned()).collect();
@@ -95,7 +100,12 @@ pub fn with_admission_plugins(config_yaml: &str) -> Option<String> {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect(),
             Ok(serde_yaml_ng::Value::String(s)) => vec![s],
-            _ => return None,
+            _ => {
+                return Err(format!(
+                    "its kube-apiserver-arg value ({rest}) is neither a string nor a list of \
+                     strings"
+                ));
+            }
         };
         out.push(key.to_owned());
         for item in std::iter::once(&arg).chain(existing.iter()) {
@@ -105,7 +115,7 @@ pub fn with_admission_plugins(config_yaml: &str) -> Option<String> {
     out.extend(lines[at + 1..].iter().map(|l| (*l).to_owned()));
     let mut o = out.join("\n");
     o.push('\n');
-    Some(o)
+    Ok(Some(o))
 }
 
 /// Network interfaces k3s's flannel CNI creates (pods' bridge and the
@@ -799,15 +809,15 @@ mod tests {
     #[test]
     fn admission_plugins_added_to_old_configs() {
         let old = "# Managed by Kubeify.\nnode-name: \"n\"\ndisable:\n  - \"traefik\"";
-        let new = with_admission_plugins(old).unwrap();
+        let new = with_admission_plugins(old).unwrap().unwrap();
         let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&new).unwrap();
         assert_eq!(
             v["kube-apiserver-arg"][0].as_str(),
             Some("enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs")
         );
         assert_eq!(v["disable"][0].as_str(), Some("traefik"));
-        assert_eq!(with_admission_plugins(&new), None);
-        assert_eq!(with_admission_plugins(&server().render()), None);
+        assert_eq!(with_admission_plugins(&new), Ok(None));
+        assert_eq!(with_admission_plugins(&server().render()), Ok(None));
         // Arguments of the file's own: the flag joins them (block list,
         // flow list, scalar); a file that sets the plugins itself is kept.
         let plugins = "enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs";
@@ -823,7 +833,7 @@ mod tests {
             ),
             ("kube-apiserver-arg: \"x=y\"\n", vec!["x=y"]),
         ] {
-            let out = with_admission_plugins(input).unwrap();
+            let out = with_admission_plugins(input).unwrap().unwrap();
             let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
             let args: Vec<&str> = v["kube-apiserver-arg"]
                 .as_sequence()
@@ -836,12 +846,16 @@ mod tests {
                 assert!(args.contains(&o), "{input}: {out}");
             }
             assert_eq!(args.len(), others_len(input), "{input}");
-            assert_eq!(with_admission_plugins(&out), None);
+            assert_eq!(with_admission_plugins(&out), Ok(None));
         }
         assert_eq!(
             with_admission_plugins("kube-apiserver-arg:\n  - \"enable-admission-plugins=X\"\n"),
-            None
+            Ok(None)
         );
+        // Council R2 (GLM 6 N3): an unreadable value fails, it is not
+        // silently left without the plugins.
+        let e = with_admission_plugins("kube-apiserver-arg: {a: b}\n").unwrap_err();
+        assert!(e.contains("kube-apiserver-arg"), "{e}");
     }
 
     fn others_len(input: &str) -> usize {

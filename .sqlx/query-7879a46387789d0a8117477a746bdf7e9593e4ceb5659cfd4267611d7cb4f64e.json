@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO server_events (server_id, kind, message, instance)\n         SELECT $1, 'decommissioned', $2, $3\n          WHERE NOT EXISTS (SELECT 1 FROM server_events\n                             WHERE server_id = $1 AND kind = 'decommissioned')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7879a46387789d0a8117477a746bdf7e9593e4ceb5659cfd4267611d7cb4f64e"
+}

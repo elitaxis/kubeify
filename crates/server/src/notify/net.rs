@@ -159,6 +159,31 @@ fn current_guard() -> Guard {
         .clone()
 }
 
+/// How long a loaded guard serves sends before the private networks are
+/// read again (GLM 9 N3: not two queries per message in a burst).
+const GUARD_TTL: Duration = Duration::from_secs(10);
+
+fn loaded_at() -> &'static RwLock<Option<std::time::Instant>> {
+    static AT: OnceLock<RwLock<Option<std::time::Instant>>> = OnceLock::new();
+    AT.get_or_init(|| RwLock::new(None))
+}
+
+/// The guard for a send: the loaded one while it is younger than
+/// [`GUARD_TTL`], else [`refresh_guard`].
+async fn send_guard(state: &AppState) -> Result<Guard, SendError> {
+    let fresh = loaded_at()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < GUARD_TTL);
+    if fresh {
+        let g = current_guard();
+        if g.ready {
+            return Ok(g);
+        }
+    }
+    refresh_guard(state).await
+}
+
 /// Refreshes the guard from the configuration and the private networks.
 /// When the networks cannot be loaded the last good guard is kept; with
 /// none, sending is refused.
@@ -177,6 +202,10 @@ pub async fn refresh_guard(state: &AppState) -> Result<Guard, SendError> {
                 .clone_from(&state.config.deploy.allowed_internal_hosts);
             g.allow_loopback = cfg!(feature = "test-auth");
             g.ready = true;
+            *loaded_at()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
             Ok(g.clone())
         }
         Err(e) => {
@@ -249,10 +278,15 @@ fn build_client(allow_internal: bool) -> Result<reqwest::Client, String> {
 /// The guarded client for `url` (fails closed: never an unguarded one).
 fn client_for(url: &Url, g: &Guard) -> Result<reqwest::Client, SendError> {
     static SHARED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    // Allowlisted hosts: a client whose resolver admits private addresses.
+    // Kept too (its resolver reads the current guard at every lookup), so
+    // their sends keep pooled connections instead of a TLS handshake each
+    // (GLM 9 N3, DS P4 N3).
+    static INTERNAL: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(443);
     let built = if net::host_allowed(host, port, &g.allowed) {
-        build_client(true)
+        INTERNAL.get_or_init(|| build_client(true)).clone()
     } else {
         SHARED.get_or_init(|| build_client(false)).clone()
     };
@@ -339,7 +373,7 @@ pub async fn post_json(
     headers: &[(&str, String)],
     body: Vec<u8>,
 ) -> Result<(), SendError> {
-    let g = refresh_guard(state).await?;
+    let g = send_guard(state).await?;
     check_literal(url, &g)?;
     let mut req = client_for(url, &g)?
         .post(url.clone())

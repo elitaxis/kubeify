@@ -1254,6 +1254,46 @@ async fn end_to_end() {
         "another project's namespace must not reach web, got {body:?}"
     );
 
+    // ------------------------ a crash-looping first release (DS 6 N5)
+    // Nothing to roll back to: its objects are removed, and deleting the
+    // resource leaves nothing of it behind.
+    let crashy = create_app(
+        &api,
+        &prod,
+        "crashy",
+        json!({"source": {"type": "image", "image": BUSYBOX},
+               "command": ["sh", "-c", "echo crashing; exit 1"],
+               "replicas": 1, "stop_grace_seconds": 1}),
+    )
+    .await;
+    let bad = deploy(&api, &crashy).await;
+    assert_eq!(bad["state"], "failed", "{bad}");
+    let bad_logs = logs(&api, bad["id"].as_str().unwrap()).await;
+    assert!(
+        bad_logs.contains("the first release failed: removed its objects"),
+        "{bad_logs}"
+    );
+    assert!(deps.get_opt("crashy").await.unwrap().is_none());
+    let owned = ListParams::default().labels(&format!(
+        "{}={crashy}",
+        kubeify_server::k8s::labels::RESOURCE
+    ));
+    let del = api
+        .delete(
+            &format!("/api/v1/resources/{crashy}"),
+            Some(json!({"confirm": "crashy"})),
+        )
+        .await;
+    assert!(del.0.is_success(), "{del:?}");
+    wait_for("crashy's objects removed", Duration::from_secs(60), || {
+        let (deps, secrets, owned) = (deps.clone(), secrets.clone(), owned.clone());
+        async move {
+            deps.list(&owned).await.unwrap().items.is_empty()
+                && secrets.list(&owned).await.unwrap().items.is_empty()
+        }
+    })
+    .await;
+
     // ------------------------------------------------------------ teardown
     let del = api
         .delete(

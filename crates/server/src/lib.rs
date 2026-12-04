@@ -61,6 +61,7 @@ pub mod hostmaint;
 pub mod http;
 pub mod jobs;
 pub mod k8s;
+pub mod kms;
 pub mod kube_access;
 pub mod mail;
 pub mod maintenance;

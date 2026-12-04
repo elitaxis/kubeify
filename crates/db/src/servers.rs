@@ -827,28 +827,31 @@ pub async fn set_facts<'e>(
     Ok(())
 }
 
-/// The interface addresses the control-plane host reported with its facts
-/// (`facts.host_addresses`; empty until its agent reports them).
+/// The interface addresses every control-plane host reported with its
+/// facts (`facts.host_addresses`; a host whose agent has not reported them
+/// yet adds none). Every host, not only the first: in an HA control plane
+/// any of them may serve the request (DS 5 #4).
 pub async fn control_plane_host_addresses<'e>(
     e: impl PgExecutor<'e>,
 ) -> Result<Vec<String>, DbError> {
-    let v: Option<Value> = sqlx::query_scalar!(
+    let rows: Vec<Option<Value>> = sqlx::query_scalar!(
         r#"SELECT facts -> 'host_addresses' AS "a" FROM servers
            WHERE is_control_plane AND removed_at IS NULL
-           ORDER BY created_at LIMIT 1"#
+           ORDER BY created_at"#
     )
-    .fetch_optional(e)
-    .await?
-    .flatten();
-    Ok(v.as_ref()
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default())
+    .fetch_all(e)
+    .await?;
+    let mut out: Vec<String> = rows
+        .iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Servers in the pool whose current certificate expires before `before`.
@@ -1905,6 +1908,42 @@ pub async fn insert_event<'e>(
     .execute(e)
     .await?;
     Ok(())
+}
+
+/// Records the server's `decommissioned` event unless it has one: a
+/// removed server is decommissioned once, however many instances (or
+/// concurrent revocations) saw its stream. Serialized on the server's row
+/// (the check runs after the lock, in its own snapshot). Returns whether
+/// it was recorded.
+pub async fn insert_decommissioned_once(
+    conn: &mut PgConnection,
+    server_id: ServerId,
+    message: &str,
+    instance: Option<InstanceId>,
+) -> Result<bool, DbError> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    sqlx::query!(
+        "SELECT id FROM servers WHERE id = $1 FOR NO KEY UPDATE",
+        server_id as ServerId
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let inserted = sqlx::query!(
+        "INSERT INTO server_events (server_id, kind, message, instance)
+         SELECT $1, 'decommissioned', $2, $3
+          WHERE NOT EXISTS (SELECT 1 FROM server_events
+                             WHERE server_id = $1 AND kind = 'decommissioned')",
+        server_id as ServerId,
+        message,
+        instance as Option<InstanceId>,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+    Ok(inserted)
 }
 
 /// Recent events of a server, newest first.

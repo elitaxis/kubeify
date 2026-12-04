@@ -822,85 +822,116 @@ async fn copy_resource(
 /// how many previews changed.
 pub async fn withdraw_secrets(state: &AppState) -> Result<usize, CoreError> {
     let mut n = 0;
-    for p in gdb::previews_with_withdrawn_secrets(&state.pool).await? {
-        let Some(env) = p.environment_id else {
-            continue;
-        };
+    for p in gdb::previews_with_withdrawn_secrets(&state.pool, None).await? {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        if !gdb::mark_secrets_withdrawn(&mut tx, p.id).await? {
-            continue;
+        if withdraw_preview_secrets(state, &mut tx, &p).await? {
+            tx.commit().await.map_err(DbError::from)?;
+            n += 1;
         }
-        let mut owners = vec![VarOwner::Environment(env)];
-        let mut files = 0;
-        for r in ddb::list_resources(&mut *tx, env, false).await? {
-            ddb::set_resource_groups(&mut tx, r.id, &[]).await?;
-            owners.push(VarOwner::Resource(r.id));
-            // Secret files: the next deploy would decrypt and mount them.
-            for f in ddb::list_files(&mut *tx, r.id).await? {
-                if !f.secret {
-                    continue;
-                }
-                let empty = state
-                    .keyring
-                    .encrypt(&snapshot::file_context(p.org_id, r.id, &f.path), b"")
-                    .await
-                    .map_err(CoreError::from)?;
-                ddb::put_file(
-                    &mut tx,
-                    r.id,
-                    &ddb::StoredFile {
-                        path: f.path,
-                        secret: true,
-                        content: empty,
-                    },
-                )
-                .await?;
-                files += 1;
-            }
-        }
-        let mut blanked = 0;
-        for owner in owners {
-            for v in ddb::list_variables(&mut *tx, owner).await? {
-                if !v.secret {
-                    continue;
-                }
-                let empty = state
-                    .keyring
-                    .encrypt(&snapshot::variable_context(v.org_id, v.id), b"")
-                    .await
-                    .map_err(CoreError::from)?;
-                ddb::update_variable(
-                    &mut tx,
-                    v.id,
-                    &VariableWrite {
-                        name: &v.name,
-                        value: StoredValue::Sealed(&empty),
-                        build: v.build,
-                        runtime: v.runtime,
-                        by: None,
-                    },
-                )
-                .await?;
-                blanked += 1;
-            }
-        }
-        crate::audit::record_system(
-            &mut tx,
-            AuditEntry::new(
-                "github.preview.secrets_withdrawn",
-                AuditTarget::org(p.org_id, "github_preview", p.id, &p.repository)
-                    .in_project(p.project_id)
-                    .in_environment(env),
-            )
-            .metadata(serde_json::json!({
-                "pull_request": p.pull_request, "variables": blanked, "files": files,
-            })),
-        )
-        .await?;
-        tx.commit().await.map_err(DbError::from)?;
-        n += 1;
     }
     Ok(n)
+}
+
+/// [`withdraw_secrets`] for the live previews of one template, in the
+/// caller's transaction: the settings change that turns secret copying (or
+/// previews) off withdraws them at once, under the template lock, so no
+/// pull request event deploys the copies in between (DS P4 N2). Returns
+/// how many previews changed.
+pub async fn withdraw_template_secrets(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    template: EnvironmentId,
+) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for p in gdb::previews_with_withdrawn_secrets(&mut *conn, Some(template)).await? {
+        if withdraw_preview_secrets(state, conn, &p).await? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Blanks one preview's copied secrets in `conn`'s transaction (`false`:
+/// already withdrawn, or no longer active).
+async fn withdraw_preview_secrets(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    p: &Preview,
+) -> Result<bool, CoreError> {
+    let Some(env) = p.environment_id else {
+        return Ok(false);
+    };
+    if !gdb::mark_secrets_withdrawn(&mut *tx, p.id).await? {
+        return Ok(false);
+    }
+    let mut owners = vec![VarOwner::Environment(env)];
+    let mut files = 0;
+    for r in ddb::list_resources(&mut *tx, env, false).await? {
+        ddb::set_resource_groups(&mut *tx, r.id, &[]).await?;
+        owners.push(VarOwner::Resource(r.id));
+        // Secret files: the next deploy would decrypt and mount them.
+        for f in ddb::list_files(&mut *tx, r.id).await? {
+            if !f.secret {
+                continue;
+            }
+            let empty = state
+                .keyring
+                .encrypt(&snapshot::file_context(p.org_id, r.id, &f.path), b"")
+                .await
+                .map_err(CoreError::from)?;
+            ddb::put_file(
+                &mut *tx,
+                r.id,
+                &ddb::StoredFile {
+                    path: f.path,
+                    secret: true,
+                    content: empty,
+                },
+            )
+            .await?;
+            files += 1;
+        }
+    }
+    let mut blanked = 0;
+    for owner in owners {
+        for v in ddb::list_variables(&mut *tx, owner).await? {
+            if !v.secret {
+                continue;
+            }
+            let empty = state
+                .keyring
+                .encrypt(&snapshot::variable_context(v.org_id, v.id), b"")
+                .await
+                .map_err(CoreError::from)?;
+            ddb::update_variable(
+                &mut *tx,
+                v.id,
+                &VariableWrite {
+                    name: &v.name,
+                    value: StoredValue::Sealed(&empty),
+                    build: v.build,
+                    runtime: v.runtime,
+                    by: None,
+                },
+            )
+            .await?;
+            blanked += 1;
+        }
+    }
+    crate::audit::record_system(
+        &mut *tx,
+        AuditEntry::new(
+            "github.preview.secrets_withdrawn",
+            AuditTarget::org(p.org_id, "github_preview", p.id, &p.repository)
+                .in_project(p.project_id)
+                .in_environment(env),
+        )
+        .metadata(serde_json::json!({
+            "pull_request": p.pull_request, "variables": blanked, "files": files,
+        })),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Tears down previews idle past their TTL (leader housekeeping). Each

@@ -809,3 +809,151 @@ async fn http01_paths_fall_back_and_report_when_missing() {
     drop(conn);
     s.shutdown().await;
 }
+
+/// Council R2 (DS 5 #1): an org cannot order certificates for names
+/// another org routes or for the instance's names (the shared HTTP-01
+/// responder would validate them and the CA's duplicate limit is per name
+/// set); names nobody routes stay allowed. Checked again at order time.
+#[tokio::test]
+async fn certificates_only_for_names_no_one_else_routes() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let org_a = org_a.to_string();
+    let org_b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ra = app(&api, &org_a, "alpha", server).await;
+    assert_eq!(add_domain(&api, &ra, "shop.c5.net").await.0, 201);
+    expect(
+        &api.put(
+            "/api/v1/instance/routing",
+            json!({"panel_domain": "panel.c5.net"}),
+        )
+        .await,
+        200,
+    );
+    let order = |org: String, names: Value| {
+        let api = api.clone();
+        async move {
+            api.post(
+                &format!("/api/v1/orgs/{org}/certificates"),
+                json!({"domains": names, "challenge": "http-01"}),
+            )
+            .await
+        }
+    };
+    // Another org's routed name, and the panel: refused.
+    let (st, v) = order(org_b.clone(), json!(["shop.c5.net"])).await;
+    assert_eq!(st.as_u16(), 409, "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("another organization"),
+        "{v}"
+    );
+    let (st, v) = order(org_b.clone(), json!(["www.free.c5.net", "panel.c5.net"])).await;
+    assert_eq!(st.as_u16(), 409, "{v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("panel.c5.net"),
+        "{v}"
+    );
+    // The routing org may; a name nobody routes is allowed.
+    let (st, v) = order(org_a.clone(), json!(["shop.c5.net"])).await;
+    assert_eq!(st.as_u16(), 201, "{v}");
+    let (st, v) = order(org_b.clone(), json!(["late.c5.net"])).await;
+    assert_eq!(st.as_u16(), 201, "{v}");
+    let late: uuid::Uuid = v["certificate"]["id"].as_str().unwrap().parse().unwrap();
+    // Routed by org A afterwards: org B's next order is refused before the
+    // CA is contacted.
+    assert_eq!(add_domain(&api, &ra, "late.c5.net").await.0, 201);
+    let cert = kubeify_db::certs::get_certificate(&db.pool, late)
+        .await
+        .unwrap()
+        .unwrap();
+    let e = kubeify_server::certs::acme::order(s.state(), &cert, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("another organization"), "{e}");
+    s.shutdown().await;
+}
+
+/// Council R2 (DS 5 #4): user-supplied hosts (RFC 2136 servers, Git,
+/// webhooks) are kept off every control-plane host's own addresses, not
+/// only the first host's.
+#[tokio::test]
+async fn internal_networks_cover_every_control_plane_host() {
+    let db = TestDatabase::migrated().await.unwrap();
+    for (name, addrs) in [
+        ("cp-1", json!(["203.0.113.10", "192.168.1.10"])),
+        ("cp-2", json!(["203.0.113.20", "10.20.0.5"])),
+        ("worker", json!(["198.51.100.9"])),
+    ] {
+        sqlx::query(
+            "INSERT INTO servers (id, name, status, is_control_plane, facts)
+             VALUES ($1, $2, 'online', $3, jsonb_build_object('host_addresses', $4::jsonb))",
+        )
+        .bind(ServerId::generate().as_uuid())
+        .bind(name)
+        .bind(name != "worker")
+        .bind(addrs)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let got = kubeify_db::servers::control_plane_host_addresses(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        ["10.20.0.5", "192.168.1.10", "203.0.113.10", "203.0.113.20"]
+    );
+}
+
+/// Council R2 (DS 5 #5): an instance routing write (panel domain + base)
+/// and an org's base write over the same names take their hostname locks
+/// in one global order: concurrent writes end in a success or a conflict,
+/// never a deadlock (a 500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routing_settings_writes_never_deadlock() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    for i in 0..12 {
+        let instance = {
+            let api = api.clone();
+            async move {
+                api.put(
+                    "/api/v1/instance/routing",
+                    json!({"panel_domain": format!("panel.x{i}.d5.net"),
+                           "preview_base_domain": format!("gen{i}.d5.net")}),
+                )
+                .await
+            }
+        };
+        let org_base = {
+            let api = api.clone();
+            async move {
+                api.put(
+                    &format!("/api/v1/orgs/{org}/routing"),
+                    json!({"preview_base_domain": format!("x{i}.d5.net")}),
+                )
+                .await
+            }
+        };
+        let ((a, va), (b, vb)) = tokio::join!(instance, org_base);
+        for (st, v) in [(a, va), (b, vb)] {
+            assert!(matches!(st.as_u16(), 200 | 409 | 412), "{st} {v}");
+        }
+    }
+    s.shutdown().await;
+}

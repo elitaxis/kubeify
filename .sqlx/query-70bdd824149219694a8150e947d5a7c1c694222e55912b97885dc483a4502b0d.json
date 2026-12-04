@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT allow_private_endpoints, mesh_store_port, updated_at FROM backup_settings",
+  "query": "SELECT b.allow_private_endpoints,\n                  CASE WHEN b.mesh_store_port = $1 AND r.port = $1 THEN $2\n                       ELSE b.mesh_store_port END AS \"mesh_store_port!\",\n                  b.updated_at\n             FROM backup_settings b LEFT JOIN managed_registry r ON r.id",
   "describe": {
     "columns": [
       {
@@ -16,14 +16,9 @@
       },
       {
         "ordinal": 1,
-        "name": "mesh_store_port",
+        "name": "mesh_store_port!",
         "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "backup_settings",
-            "name": "mesh_store_port"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
@@ -38,13 +33,16 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
     },
     "nullable": [
       false,
-      false,
+      null,
       false
     ]
   },
-  "hash": "b9552c3ca5224c0394610a73e916905c4e2d43fd100d4633698e82a4d88dccdf"
+  "hash": "70bdd824149219694a8150e947d5a7c1c694222e55912b97885dc483a4502b0d"
 }
