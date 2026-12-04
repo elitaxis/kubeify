@@ -393,6 +393,17 @@ async fn host_maintenance_end_to_end() {
         .collect();
     assert_eq!(steps, ["succeeded", "succeeded"]);
     assert!(sim1.calls.iter().all(|c| !c.contains("dist-upgrade")));
+    // Council R4 (DS 7–8 N14): the apply reported that it started changing
+    // the host, so the control plane waits for it past its timeout.
+    let reported: Vec<bool> = sqlx::query_scalar(
+        "SELECT write_started_at IS NOT NULL FROM agent_commands
+         WHERE kind = 'host_update_apply' AND server_id = $1::uuid",
+    )
+    .bind(&server)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reported, [true]);
     assert_eq!(audit_actions(&api, "update.succeeded", &server).await, 1);
     assert_eq!(audit_actions(&api, "host_update.request", &server).await, 1);
 

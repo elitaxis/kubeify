@@ -183,14 +183,11 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
             tracing::warn!(backup = %id, error = %e, "cannot mark a backup without copies pruned");
         }
     }
+    // Restores whose job died: finished from their agent command once it
+    // answered; left running (the target locked) while it may still
+    // write (DS 7–8 N12).
     for id in db::stuck_restores(&state.pool).await? {
-        db::finish_restore(
-            &state.pool,
-            id,
-            "failed",
-            Some("the restore was interrupted"),
-        )
-        .await?;
+        super::restore::finish_stuck(state, id).await?;
     }
     Ok(queued)
 }

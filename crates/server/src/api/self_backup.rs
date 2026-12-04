@@ -155,7 +155,10 @@ pub struct SelfBackupView {
     /// before that check existed stay unverified).
     pub verified: bool,
     /// Complete copies on destinations that still exist (0 once pruned or
-    /// when every destination it was written to was deleted).
+    /// when every destination it was written to was deleted). Exception:
+    /// the run a `kubeify restore` rebuilt the control plane from, whose
+    /// copy list was recorded before that copy was written, counts the
+    /// configured self-backup destinations instead.
     pub stored_copies: i64,
     /// Whether it counts as a restorable point for the update preflight
     /// (`last_success_at`): succeeded, verified, not pruned and stored on

@@ -2857,7 +2857,12 @@ pub async fn cancel_restore(
         ),
         None => None,
     };
-    if !matches!(outcome, Some(kubeify_db::queue::CancelOutcome::Requested)) {
+    // No job to stop. A command an earlier attempt left running (the
+    // agent may be writing the target) is asked to stop instead and the
+    // scheduler's sweep finishes the row from its answer (DS 7–8 N12).
+    if !matches!(outcome, Some(kubeify_db::queue::CancelOutcome::Requested))
+        && !crate::backup::restore::cancel_orphaned(&state, &r).await?
+    {
         db::finish_restore(
             &state.pool,
             id,

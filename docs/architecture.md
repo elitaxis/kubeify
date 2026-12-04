@@ -399,10 +399,16 @@ deliver (`agent_unavailable`), whose holder died, or whose stream ended
 and that the agent did not re-attach within 150 s (`agent_disconnected`),
 and times out commands past their deadline. A command whose agent reported
 a write that must finish (`Progress.write_started`, a restore writing its
-target; `write_started_at`) is exempt from all three until
-`agent.write_hold` past its deadline: the agent never drops such a write,
-so the relay, the sweep and `hub.wait_write` wait for its answer
-(decision n45). Every command except
+target or a host package update changing the host; `write_started_at`)
+is exempt from all three until `agent.write_hold` past its deadline: the
+agent never drops such a write, so the relay, the sweep and
+`hub.wait_write` wait for its answer (decision n45). The agent repeats the
+report every minute, with every progress report and on every new stream;
+the relay reads queued frames before its deadline timer, looks once more
+10 s later before it times a command out, and retries recording the
+report until it is stored (n46). `agent.write_hold` must cover the
+agent's window (120 s + 6 h); only tests may set less
+(`agent.write_hold_unchecked`). Every command except
 explicitly long-running kinds needs a timeout (at most one hour). Removal is broadcast with
 `NOTIFY kubeify_servers` so every instance revokes immediately (and
 re-reads the removed set every minute).
@@ -2397,6 +2403,25 @@ the volume in a helper (Redis: the RDB becomes the base of a fresh
 append-only file and `dump.rdb`, because `--appendonly yes` ignores a
 plain RDB) and starting them again.
 
+**Restarts and crashes (n46).** Before it dispatches, the job records on
+the restore row what another instance needs (`run_state`: the server and,
+in Kubernetes mode, the cluster, namespace, helper pod, exec grant and the
+workloads it scaled to zero). A job released at a control-plane restart
+leaves the agent command running (a shutdown never cancels it) and runs
+again: when the row has a command — recorded, or found by the command's
+idempotency key `backup-restore:<restore>` — it never prepares again (no
+second safety backup, no new helper pod or grant), waits for that command,
+then runs the recorded cleanup and records the answer. A job that died
+with its instance is failed by the lease reaper; the scheduler's sweep
+then leaves the row `running` while its command is pending or running —
+so the target stays locked for backups, other restores and the Kubernetes
+reconciler — and, once the command answered, runs the recorded cleanup and
+finishes the row from the answer. Without a command nothing was written:
+the row fails. Cancelling such a restore asks the agent (which stops only
+before it writes) and the sweep records the outcome. Restore tests take an
+earlier attempt's live command over the same way (their namespace is
+deterministic) and are not failed as interrupted while it runs.
+
 ### Restore tests
 
 Per policy (`restore_test`) after every successful backup, or on demand
@@ -2563,8 +2588,11 @@ and a capped log. At most one unfinished run per server (unique index).
 - **Per item**:
   - *Package items* (OS packages, kernel, Docker, containerd, WireGuard,
     Tailscale): `HostUpdateApply` with the exact versions. The agent saves
-    the installed versions as package files first, installs only the named
-    packages, checks the Engine (Docker/containerd) and restarts drained
+    the installed versions as package files first, reports
+    `write_started` before its first change (drain, packages) — from then
+    on neither cancellation nor the 2 h timeout stops it, and the run
+    waits for its answer within `agent.write_hold` (n46) — installs only
+    the named packages, checks the Engine (Docker/containerd) and restarts drained
     workloads; on failure it reinstalls the saved versions itself (the
     control plane may be down while Docker restarts). The control plane
     then verifies (agent reconnected within 10 minutes, Docker, workloads,
@@ -2635,6 +2663,13 @@ subset of it and sends the protected references again. The agent re-reads
 its inventory and skips anything that became used or matches a protected
 reference, removes images tag by tag (never forced) and containers without
 their anonymous volumes.
+
+Both requests wait for their agent command synchronously. The inventory
+(`system df`, container sizes) can take tens of seconds on a daemon with
+many volumes or images, so these two routes are not cut at
+`server.request_timeout`; they answer within 220 s (the plan's command
+is bounded at 180 s plus 30 s for delivery; an execution that runs
+longer keeps going on the agent).
 
 ### Disk
 

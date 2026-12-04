@@ -1351,7 +1351,40 @@ pub async fn finish_restore<'e>(
     Ok(r.rows_affected() > 0)
 }
 
-/// Restores stuck in `queued`/`running` whose job ended.
+/// Records what another instance needs to take a restore over (the
+/// server its command goes to, the cluster objects to remove afterwards),
+/// before the command is dispatched (DS 7–8 N12).
+pub async fn set_restore_run_state<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    state: &serde_json::Value,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backup_restores SET run_state = $2 WHERE id = $1",
+        id,
+        state
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// See [`set_restore_run_state`].
+pub async fn restore_run_state<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<serde_json::Value>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT run_state FROM backup_restores WHERE id = $1", id)
+            .fetch_optional(e)
+            .await?
+            .flatten(),
+    )
+}
+
+/// Restores stuck in `queued`/`running` whose job ended. The caller
+/// leaves those alone whose agent command is still live (the agent may be
+/// writing the target) and finishes the others from their command.
 pub async fn stuck_restores<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar!(
         "SELECT r.id FROM backup_restores r
@@ -1380,6 +1413,10 @@ pub async fn fail_stuck_restore_tests<'e>(e: impl PgExecutor<'e>) -> Result<Vec<
                             WHERE j.kind = 'backup.restore_test'
                               AND j.idempotency_key = 'backup-restore-test:' || b.id::text
                               AND j.state IN ('queued', 'running'))
+            -- The agent may still be reading the backup (DS 7–8 N12).
+            AND NOT EXISTS (SELECT 1 FROM agent_commands c
+                            WHERE c.idempotency_key = 'backup-restore-test:' || b.id::text
+                              AND c.state IN ('pending', 'running'))
           RETURNING b.id"
     )
     .fetch_all(e)

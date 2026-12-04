@@ -430,8 +430,12 @@ impl Exec<'_> {
             .dispatch(self.server.id, cmd, &opts)
             .await
             .map_err(|e| e.to_string())?;
+        // A package apply that started changing the host is never
+        // interrupted by the agent (6 h past its timeout): it reports that
+        // and this waits for its answer within `agent.write_hold` instead
+        // of recording it failed while dpkg/rpm still runs (DS 7–8 N14).
         let out = hub
-            .wait(rec.id, timeout + Duration::from_secs(60))
+            .wait_write(rec.id, timeout + Duration::from_secs(60))
             .await
             .map_err(|e| e.to_string());
         // Copy the agent's output into the run log.

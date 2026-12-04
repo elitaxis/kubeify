@@ -35,15 +35,15 @@ use kubeify_core::ops::database::Engine;
 use kubeify_core::{AgentCommandId, Error as CoreError, ResourceId, ServerId};
 use kubeify_db::backups::{self as db, Backup, Restore};
 use kubeify_db::deploy::{self as ddb, Resource};
-use kubeify_db::queue::{EnqueueOptions, Job, JobContext, JobError, JobHandler};
-use kubeify_db::servers::CommandState;
+use kubeify_db::queue::{CancelReason, EnqueueOptions, Job, JobContext, JobError, JobHandler};
+use kubeify_db::servers::{self as sdb, CommandState};
 use kubeify_proto::agent::v1 as pb;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{destinations, engines, events, run};
-use crate::agents::commands::{AgentCommand, CommandOutput, DispatchOptions};
+use crate::agents::commands::{AgentCommand, CommandOutcome, CommandOutput, DispatchOptions};
 use crate::audit::{AuditEntry, record_system};
 use crate::state::AppState;
 
@@ -62,8 +62,71 @@ pub struct RestoreJob {
 
 impl Job for RestoreJob {
     const KIND: &'static str = "backup.restore";
-    // Never re-run a restore blindly: a failed attempt is reported.
+    // Never re-run a restore blindly: a failed attempt is reported. A job
+    // released at a control-plane restart runs again and takes over the
+    // command its first attempt dispatched (DS 7–8 N12).
     const MAX_ATTEMPTS: u32 = 1;
+}
+
+/// The idempotency key of a restore's agent command.
+fn restore_key(id: Uuid) -> String {
+    format!("backup-restore:{id}")
+}
+
+/// What another control-plane instance needs to take a restore over
+/// (`backup_restores.run_state`), recorded before the command is
+/// dispatched (DS 7–8 N12): the server the command goes to and, in
+/// Kubernetes mode, what to clean up once the agent answered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RunState {
+    server_id: Uuid,
+    #[serde(default)]
+    kubernetes: Option<super::kube_run::CleanupRecord>,
+}
+
+async fn run_state(state: &AppState, id: Uuid) -> Result<Option<RunState>, kubeify_db::DbError> {
+    Ok(db::restore_run_state(&state.pool, id)
+        .await?
+        .and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// The agent command an earlier attempt of the restore dispatched: the one
+/// recorded on the row, else one found by its idempotency key (that
+/// attempt died between dispatching and recording it).
+async fn dispatched(
+    state: &AppState,
+    r: &Restore,
+) -> Result<Option<AgentCommandId>, kubeify_db::DbError> {
+    if let Some(c) = r.agent_command_id {
+        return Ok(Some(AgentCommandId::from_uuid(c)));
+    }
+    let key = restore_key(r.id);
+    if let Some(c) = sdb::live_command_by_key(&state.pool, &key).await? {
+        return Ok(Some(c));
+    }
+    match run_state(state, r.id).await? {
+        Some(rs) => {
+            sdb::command_id_by_key(&state.pool, ServerId::from_uuid(rs.server_id), &key).await
+        }
+        None => Ok(None),
+    }
+}
+
+/// Runs the cleanup an attempt of the restore recorded (helper pod, exec
+/// grant, scaled-down workloads). Best effort and idempotent.
+async fn recorded_cleanup(state: &AppState, id: Uuid) {
+    let rs = match run_state(state, id).await {
+        Ok(rs) => rs,
+        Err(e) => {
+            tracing::warn!(restore = %id, error = %e, "cannot read the restore's cleanup state");
+            return;
+        }
+    };
+    if let Some(k) = rs.and_then(|rs| rs.kubernetes)
+        && let Some(c) = super::kube_run::Cleanup::from_record(state, &k).await
+    {
+        c.run().await;
+    }
 }
 
 /// Restore-tests one backup.
@@ -340,12 +403,19 @@ async fn dispatch_restore(
     Ok(rec.id)
 }
 
+/// Waits for a restore command's answer. `None`: this worker is stopping
+/// (or lost the job); the command keeps running and whoever runs the job
+/// next — or the scheduler's sweep — takes it over, so nothing it uses is
+/// torn down here (DS 7–8 N12).
 async fn await_restore(
     state: &AppState,
     command: AgentCommandId,
     ctx: &JobContext,
-) -> Result<pb::BackupRestoreResult, String> {
-    let hub = super::hub(state).map_err(|e| e.to_string())?;
+) -> Option<Result<pb::BackupRestoreResult, String>> {
+    let hub = match super::hub(state) {
+        Ok(h) => h,
+        Err(e) => return Some(Err(e.to_string())),
+    };
     // Once the agent reported that the write started, wait for its answer
     // past this bound (the agent never drops the write): the caller's
     // cleanup (helper pod, exec grant, scaled-down workloads), the restore
@@ -353,15 +423,28 @@ async fn await_restore(
     let wait = hub.wait_write(command, super::RUN_TIMEOUT + Duration::from_secs(600));
     tokio::pin!(wait);
     let o = tokio::select! {
-        o = &mut wait => o.map_err(|e| e.to_string())?,
+        o = &mut wait => o,
         () = ctx.cancelled() => {
+            if matches!(
+                ctx.cancel_reason(),
+                Some(CancelReason::Shutdown | CancelReason::LeaseLost)
+            ) {
+                tracing::info!(command = %command,
+                    "leaving the restore command running for the next attempt");
+                return None;
+            }
             // The agent stops only before it writes to the target (then
             // the command ends cancelled); a write that started finishes.
             // Wait for what really happened.
             let _ = hub.cancel(command, "the restore was cancelled").await;
-            wait.await.map_err(|e| e.to_string())?
+            wait.await
         }
     };
+    Some(o.map_err(|e| e.to_string()).and_then(restore_result))
+}
+
+/// The restore result of a finished command.
+fn restore_result(o: CommandOutcome) -> Result<pb::BackupRestoreResult, String> {
     match (o.state, o.output) {
         (CommandState::Succeeded, Some(CommandOutput::BackupRestore(r))) => Ok(*r),
         (CommandState::Cancelled, _) => Err("cancelled".into()),
@@ -417,6 +500,112 @@ async fn restore_event(
     }
 }
 
+/// Finishes a restore row from its outcome (once) and records the event.
+async fn finalize(
+    state: &AppState,
+    r: &Restore,
+    b: &Backup,
+    outcome: Result<pb::BackupRestoreResult, String>,
+) -> Result<(), kubeify_db::DbError> {
+    let fresh = db::get_restore(&state.pool, r.id)
+        .await?
+        .unwrap_or_else(|| r.clone());
+    match outcome {
+        Ok(res) => {
+            if db::finish_restore(&state.pool, fresh.id, "succeeded", None).await? {
+                let bytes: u64 = res.artifacts.iter().map(|a| a.bytes).sum();
+                restore_event(
+                    state,
+                    &fresh,
+                    b,
+                    "restore.succeeded",
+                    json!({"bytes": bytes}),
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            let st = if e == "cancelled" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            if db::finish_restore(&state.pool, fresh.id, st, Some(&e)).await? {
+                restore_event(
+                    state,
+                    &fresh,
+                    b,
+                    &format!("restore.{st}"),
+                    json!({"error": e}),
+                )
+                .await;
+            }
+        }
+    }
+    if let Some(t) = fresh.target_resource_id {
+        crate::deploy::status::refresh(state, ResourceId::from_uuid(t)).await;
+    }
+    Ok(())
+}
+
+/// A restore whose job ended without finishing it (its instance died, or
+/// the job was failed by the lease reaper): finished from its agent
+/// command once that command answered, after the cleanup its attempt
+/// recorded. While the command is live the row stays `running`: the agent
+/// may be writing the target, which stays locked (no backup, restore or
+/// reconciler scale-up) until it answers (DS 7–8 N12). Without a command
+/// nothing was written: it failed.
+pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::DbError> {
+    let Some(r) = db::get_restore(&state.pool, id).await? else {
+        return Ok(());
+    };
+    let outcome = match dispatched(state, &r).await? {
+        Some(c) => match sdb::get_command(&state.pool, c).await? {
+            Some(rec) if !rec.state.is_terminal() => {
+                tracing::debug!(restore = %id, command = %c,
+                    "the interrupted restore's command is still running; waiting for it");
+                return Ok(());
+            }
+            Some(rec) => restore_result(CommandOutcome::from_record(&rec)),
+            // Pruned long ago.
+            None => Err("the restore was interrupted".to_owned()),
+        },
+        None => Err("the restore was interrupted".to_owned()),
+    };
+    recorded_cleanup(state, id).await;
+    match db::get_backup(&state.pool, r.backup_id).await? {
+        Some(b) => finalize(state, &r, &b, outcome).await,
+        None => db::finish_restore(
+            &state.pool,
+            id,
+            "failed",
+            Some("the backup no longer exists"),
+        )
+        .await
+        .map(|_| ()),
+    }
+}
+
+/// Cancels a restore whose job is gone but whose agent command may still
+/// run (taken over after a crash): asks the agent to stop (it stops only
+/// before it writes the target) and leaves the row to [`finish_stuck`],
+/// which records what really happened. False when no command is live.
+pub async fn cancel_orphaned(state: &AppState, r: &Restore) -> Result<bool, kubeify_db::DbError> {
+    let Some(c) = dispatched(state, r).await? else {
+        return Ok(false);
+    };
+    let Ok(hub) = super::hub(state) else {
+        return Ok(false);
+    };
+    match hub.get(c).await {
+        Ok(o) if !o.state.is_terminal() => {
+            let _ = hub.cancel(c, "cancelled via API").await;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 impl JobHandler for RestoreHandler {
     type Job = RestoreJob;
 
@@ -438,6 +627,25 @@ impl JobHandler for RestoreHandler {
             .await?;
             return Ok(());
         };
+        // An earlier attempt (released at a control-plane restart) already
+        // dispatched the agent command: never prepare again — that would
+        // take a safety backup of a half-written target and delete the
+        // helper pod and exec grant the agent writes through. Wait for
+        // that command, then clean up what the attempt recorded (DS 7–8
+        // N12).
+        if let Some(cmd) = dispatched(state, &r).await? {
+            db::start_restore(&state.pool, r.id, Some(cmd.as_uuid()), None).await?;
+            let Some(outcome) = await_restore(state, cmd, &ctx).await else {
+                return Err(JobError::Cancelled);
+            };
+            recorded_cleanup(state, r.id).await;
+            finalize(state, &r, &b, outcome).await?;
+            return Ok(());
+        }
+        // An earlier attempt that prepared but never dispatched: undo what
+        // it set up (it wrote nothing) before preparing again.
+        recorded_cleanup(state, r.id).await;
+        let mut interrupted = false;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             let target_id = r
                 .target_resource_id
@@ -523,6 +731,16 @@ impl JobHandler for RestoreHandler {
                 ),
             };
             let res = async {
+                // Recorded before the dispatch, so any instance can take
+                // the restore over and clean up (DS 7–8 N12).
+                let rs = RunState {
+                    server_id: server.as_uuid(),
+                    kubernetes: cleanup.as_ref().and_then(super::kube_run::Cleanup::record),
+                };
+                let rs = serde_json::to_value(&rs).map_err(|e| e.to_string())?;
+                db::set_restore_run_state(&state.pool, r.id, &rs)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let cmd = dispatch_restore(
                     state,
                     server,
@@ -530,55 +748,33 @@ impl JobHandler for RestoreHandler {
                     &source,
                     vec![artifact],
                     false,
-                    &format!("backup-restore:{}", r.id),
+                    &restore_key(r.id),
                 )
                 .await?;
                 db::start_restore(&state.pool, r.id, Some(cmd.as_uuid()), safety)
                     .await
                     .map_err(|e| e.to_string())?;
-                await_restore(state, cmd, &ctx).await
+                match await_restore(state, cmd, &ctx).await {
+                    Some(o) => o,
+                    None => {
+                        interrupted = true;
+                        Err("interrupted".to_owned())
+                    }
+                }
             }
             .await;
-            if let Some(c) = cleanup {
+            // Interrupted: the command and what it uses stay for the next
+            // attempt.
+            if !interrupted && let Some(c) = cleanup {
                 c.run().await;
             }
             res
         }
         .await;
-        let fresh = db::get_restore(&state.pool, r.id).await?.unwrap_or(r);
-        match outcome {
-            Ok(res) => {
-                db::finish_restore(&state.pool, fresh.id, "succeeded", None).await?;
-                let bytes: u64 = res.artifacts.iter().map(|a| a.bytes).sum();
-                restore_event(
-                    state,
-                    &fresh,
-                    &b,
-                    "restore.succeeded",
-                    json!({"bytes": bytes}),
-                )
-                .await;
-            }
-            Err(e) => {
-                let st = if e == "cancelled" {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                db::finish_restore(&state.pool, fresh.id, st, Some(&e)).await?;
-                restore_event(
-                    state,
-                    &fresh,
-                    &b,
-                    &format!("restore.{st}"),
-                    json!({"error": e}),
-                )
-                .await;
-            }
+        if interrupted {
+            return Err(JobError::Cancelled);
         }
-        if let Some(t) = fresh.target_resource_id {
-            crate::deploy::status::refresh(state, ResourceId::from_uuid(t)).await;
-        }
+        finalize(state, &r, &b, outcome).await?;
         Ok(())
     }
 }
@@ -636,6 +832,8 @@ impl JobHandler for RestoreTestHandler {
             return Ok(());
         }
         db::set_restore_test(&state.pool, b.id, "running", None, None).await?;
+        let key = format!("backup-restore-test:{}", b.id);
+        let mut interrupted = false;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             if b.method == "snapshot" {
                 return Err("snapshots stay in the cluster and are not restore-tested".into());
@@ -646,6 +844,24 @@ impl JobHandler for RestoreTestHandler {
                 kubeify_core::EnvironmentId::from_uuid(b.environment_id),
             )
             .await?;
+            // An earlier attempt (released at a control-plane restart) left
+            // its command running: wait for it instead of recreating the
+            // namespace it restores into (DS 7–8 N12).
+            if let Some(cmd) = sdb::live_command_by_key(&state.pool, &key)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                let Some(res) = await_restore(state, cmd, &ctx).await else {
+                    interrupted = true;
+                    return Err("interrupted".to_owned());
+                };
+                if let Some(site) = &site {
+                    super::kube_run::restore_test_cleanup(site, b.id)
+                        .run()
+                        .await;
+                }
+                return res;
+            }
             // The test runs where the backup ran (its engine image is there).
             let server = match &site {
                 Some(s) => {
@@ -719,25 +935,26 @@ impl JobHandler for RestoreTestHandler {
                 ),
             };
             let res = async {
-                let cmd = dispatch_restore(
-                    state,
-                    server,
-                    &b,
-                    &source,
-                    vec![artifact],
-                    false,
-                    &format!("backup-restore-test:{}", b.id),
-                )
-                .await?;
-                await_restore(state, cmd, &ctx).await
+                let cmd = dispatch_restore(state, server, &b, &source, vec![artifact], false, &key)
+                    .await?;
+                match await_restore(state, cmd, &ctx).await {
+                    Some(o) => o,
+                    None => {
+                        interrupted = true;
+                        Err("interrupted".to_owned())
+                    }
+                }
             }
             .await;
-            if let Some(c) = cleanup {
+            if !interrupted && let Some(c) = cleanup {
                 c.run().await;
             }
             res
         }
         .await;
+        if interrupted {
+            return Err(JobError::Cancelled);
+        }
         match outcome {
             Ok(res) => {
                 let a = res.artifacts.first().cloned().unwrap_or_default();

@@ -5708,7 +5708,10 @@ export interface paths {
          * Plans a Docker prune (`instance:servers`): exactly what would be
          *     removed, what is pre-selected (Kubeify's own leftovers) and what never
          *     is (images of retained releases and rollback targets, Kubeify's system
-         *     images, data of live resources, anything in use).
+         *     images, data of live resources, anything in use). The agent lists the
+         *     whole daemon first, which a busy one takes tens of seconds for: this
+         *     request may take up to a few minutes (it is not cut at
+         *     `server.request_timeout`).
          */
         post: operations["planDockerPrune"];
         delete?: never;
@@ -14435,7 +14438,10 @@ export interface components {
             /**
              * Format: int64
              * @description Complete copies on destinations that still exist (0 once pruned or
-             *     when every destination it was written to was deleted).
+             *     when every destination it was written to was deleted). Exception:
+             *     the run a `kubeify restore` rebuilt the control plane from, whose
+             *     copy list was recorded before that copy was written, counts the
+             *     configured self-backup destinations instead.
              */
             stored_copies: number;
             /**

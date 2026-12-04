@@ -613,7 +613,13 @@ pub const KEYS: &[Key] = &[
         "agent.write_hold",
         Kind::Duration,
         "375m",
-        "How long past its deadline the control plane keeps waiting for a command that reported it started a write that must finish (a restore writing its target) before it gives up on it. It covers the agent's never-interrupt window (cleanup grace + 6h); change only for tests.",
+        "How long past its deadline the control plane keeps waiting for a command that reported it started a write that must finish (a restore writing its target, a host package update) before it gives up on it; writable restore helper pods live as long. At least the agent's never-interrupt window (120 s cleanup grace + 6h, i.e. 362m).",
+    ),
+    key(
+        "agent.write_hold_unchecked",
+        Kind::Bool,
+        "false",
+        "Tests only: accept an `agent.write_hold` shorter than the agent's never-interrupt window. The control plane then gives up on, and cleans up under, writes the agent still runs.",
     ),
     key(
         "agent.join_token_ttl",
@@ -2579,6 +2585,16 @@ fn build_agent(
     if write_hold > secs(2 * 86_400) {
         r.err("agent.write_hold", "must be at most 2d");
     }
+    // Shorter, the control plane would give up on a write the agent still
+    // runs and tear down what it uses (DS 7–8 N15).
+    if write_hold < crate::agents::AGENT_WRITE_WINDOW
+        && !r.bool("agent.write_hold_unchecked", false)
+    {
+        r.err(
+            "agent.write_hold",
+            "must be at least 362m (the agent's never-interrupt window: 120 s cleanup grace + 6h)",
+        );
+    }
     let heartbeat_interval = r.duration("agent.heartbeat_interval", d.heartbeat_interval, secs(1));
     if heartbeat_interval > secs(300) {
         r.err("agent.heartbeat_interval", "must be at most 5m");
@@ -3474,6 +3490,29 @@ mod tests {
     }
 
     const DB: (&str, &str) = ("KUBEIFY_DATABASE_URL", "postgres://u:hunter2@db/k");
+
+    /// Council R4 (DS 7–8 N15): `agent.write_hold` covers the agent's
+    /// never-interrupt window unless a test overrides the check.
+    #[test]
+    fn write_hold_covers_the_agent_window() {
+        let l = load_from(None, &env(&[DB])).unwrap();
+        assert!(l.config.agent.write_hold >= crate::agents::AGENT_WRITE_WINDOW);
+        let short = ("KUBEIFY_AGENT_WRITE_HOLD", "60s");
+        let e = errors(load_from(None, &env(&[DB, short])));
+        assert!(
+            e.iter()
+                .any(|e| e.contains("agent.write_hold") && e.contains("362m")),
+            "{e:?}"
+        );
+        let l = load_from(None, &env(&[DB, ("KUBEIFY_AGENT_WRITE_HOLD", "362m")])).unwrap();
+        assert_eq!(l.config.agent.write_hold, crate::agents::AGENT_WRITE_WINDOW);
+        let l = load_from(
+            None,
+            &env(&[DB, short, ("KUBEIFY_AGENT_WRITE_HOLD_UNCHECKED", "true")]),
+        )
+        .unwrap();
+        assert_eq!(l.config.agent.write_hold, Duration::from_secs(60));
+    }
 
     #[test]
     fn master_key_from_env_or_file_never_echoed() {

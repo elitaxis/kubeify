@@ -375,3 +375,71 @@ async fn reboot_required_from_the_marker_file() {
         "{reasons:?}"
     );
 }
+
+/// Records when the apply reported that it started changing the host.
+struct Latch {
+    host: FakeHost,
+    calls_at_latch: Mutex<Option<usize>>,
+}
+
+impl crate::docker::Report for Latch {
+    fn progress(&self, _: Option<u32>, _: String) {}
+    fn log(&self, _: pb::log_chunk::Stream, _: &str) {}
+    fn write_started(&self) {
+        *self.calls_at_latch.lock().unwrap() = Some(self.host.calls().len());
+    }
+}
+
+/// Council R4 (DS 7–8 N14): the apply reports `write_started` before its
+/// first change (drain, package operation), so the agent never drops it
+/// and the control plane waits for its answer; a cancellation that came
+/// before still stops it without a change.
+#[tokio::test]
+async fn apply_reports_the_write_before_changing_the_host() {
+    let host = FakeHost::apt().with(
+        "curl",
+        "8.14.1-2",
+        Some(("8.14.1-2+deb13u1", "trixie-security")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let cmd = pb::HostUpdateApply {
+        packages: vec![target("curl", "")],
+        rollback_on_failure: true,
+        run_id: "run-latch".into(),
+        ..Default::default()
+    };
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let out = hm
+        .apply(None, &cmd, &latch, &CancellationToken::new())
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let at = latch.calls_at_latch.lock().unwrap().expect("reported");
+    let calls = host.calls();
+    let install = calls
+        .iter()
+        .position(|c| c.contains(" install "))
+        .expect("installed");
+    assert!(at <= install, "reported after the install: {calls:?}");
+
+    // Cancelled before any change: nothing is reported or installed.
+    let host = FakeHost::apt().with(
+        "curl",
+        "8.14.1-2",
+        Some(("8.14.1-2+deb13u1", "trixie-security")),
+    );
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let latch = Latch {
+        host: host.clone(),
+        calls_at_latch: Mutex::new(None),
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = hm.apply(None, &cmd, &latch, &cancel).await;
+    assert_eq!(out.error.map(|e| e.code), Some("cancelled"));
+    assert!(latch.calls_at_latch.lock().unwrap().is_none());
+    assert_eq!(host.version("curl"), "8.14.1-2");
+}

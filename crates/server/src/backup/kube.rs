@@ -565,17 +565,19 @@ pub fn helper_name(run: Uuid) -> String {
 }
 
 /// The helper pod spec: busybox mounting `claim` at `/v` (read-only for
-/// archives), root with only the file capabilities it needs, no token, no
-/// network use, deleted after the run (and by its own deadline).
+/// archives; writable for restores, given `agent.write_hold`), root with
+/// only the file capabilities it needs, no token, no network use, deleted
+/// after the run (and by its own deadline).
 #[must_use]
 pub fn helper_pod_spec(
     name: &str,
     ns: &str,
     claim: &str,
-    writable: bool,
+    write_hold: Option<Duration>,
     node: Option<String>,
     run: Uuid,
 ) -> Pod {
+    let writable = write_hold.is_some();
     let caps: Vec<String> = if writable {
         // tar -x restores owners, modes and timestamps.
         ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID"]
@@ -586,13 +588,10 @@ pub fn helper_pod_spec(
         vec!["DAC_OVERRIDE".into()]
     };
     // A restore's write finishes even past the run's timeout (the agent
-    // never drops it, the control plane waits for it): a writable helper
-    // outlives that window too (DS 7–8 N6).
-    let lifetime = if writable {
-        super::RUN_TIMEOUT + crate::agents::WRITE_HOLD + Duration::from_secs(1800)
-    } else {
-        super::RUN_TIMEOUT + Duration::from_secs(1800)
-    };
+    // never drops it, the control plane waits for it up to the configured
+    // `agent.write_hold`): a writable helper outlives that window too (DS
+    // 7–8 N6, N15).
+    let lifetime = super::RUN_TIMEOUT + write_hold.unwrap_or_default() + Duration::from_secs(1800);
     let deadline = i64::try_from(lifetime.as_secs()).unwrap_or(16_200);
     let q = |s: &str| Quantity(s.to_owned());
     Pod {
@@ -732,12 +731,13 @@ async fn wait_running(
 }
 
 /// Starts a helper pod mounting `claim` (on the node of a pod that mounts
-/// it already, for ReadWriteOnce claims) and waits for it.
+/// it already, for ReadWriteOnce claims) and waits for it. Writable when
+/// `write_hold` is given (see [`helper_pod_spec`]).
 pub async fn helper_pod(
     client: &kube::Client,
     ns: &str,
     claim: &str,
-    writable: bool,
+    write_hold: Option<Duration>,
     run: Uuid,
 ) -> Result<String, String> {
     let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
@@ -777,7 +777,7 @@ pub async fn helper_pod(
     }
     api.create(
         &PostParams::default(),
-        &helper_pod_spec(&name, ns, claim, writable, node, run),
+        &helper_pod_spec(&name, ns, claim, write_hold, node, run),
     )
     .await
     .map_err(|e| kerr("creating the helper pod", &e))?;
@@ -1472,7 +1472,7 @@ mod tests {
 
     #[test]
     fn helper_is_read_only_for_archives() {
-        let p = helper_pod_spec("h", "ns", "c", false, None, Uuid::nil());
+        let p = helper_pod_spec("h", "ns", "c", None, None, Uuid::nil());
         let spec = p.spec.unwrap();
         let c = &spec.containers[0];
         assert_eq!(c.volume_mounts.as_ref().unwrap()[0].read_only, Some(true));
@@ -1493,17 +1493,23 @@ mod tests {
         assert_eq!(spec.automount_service_account_token, Some(false));
         // Not selected by the resource's Services.
         assert!(!p.metadata.labels.unwrap().contains_key(l::RESOURCE));
-        let w = helper_pod_spec("h", "ns", "c", true, Some("n1".into()), Uuid::nil());
+        let hold = Duration::from_secs(9 * 3600);
+        let w = helper_pod_spec("h", "ns", "c", Some(hold), Some("n1".into()), Uuid::nil());
         let ws = w.spec.unwrap();
         assert_eq!(ws.node_name.as_deref(), Some("n1"));
-        // A restore's helper outlives the write hold (DS 7–8 N6).
-        let read_only = helper_pod_spec("h", "ns", "c", false, None, Uuid::nil())
+        // A restore's helper outlives the configured write hold, not the
+        // default one (DS 7–8 N6, N15).
+        let read_only = helper_pod_spec("h", "ns", "c", None, None, Uuid::nil())
             .spec
             .unwrap()
             .active_deadline_seconds
             .unwrap();
-        let hold = i64::try_from(crate::agents::WRITE_HOLD.as_secs()).unwrap();
+        let hold = i64::try_from(hold.as_secs()).unwrap();
         assert_eq!(ws.active_deadline_seconds.unwrap() - read_only, hold);
+        assert_eq!(
+            ws.containers[0].command.as_ref().unwrap()[1],
+            ws.active_deadline_seconds.unwrap().to_string()
+        );
         assert_eq!(
             ws.containers[0].volume_mounts.as_ref().unwrap()[0].read_only,
             Some(false)

@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n45`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n46`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement and lists the gaps no decision covers yet.
@@ -1449,3 +1449,32 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   refused with where to get it. One-shot `kubeify-server` commands
   (`admin`, `update`, `backup`, …) no longer print the public-bind
   `SECURITY:` warnings; `serve` and `check-config` still do.
+- <a id="n46"></a>**2026-12-04, spec §6 / §8 / D11 (council round 4
+  follow-ups for Phases 7–8).** Extends [n45](#n45) (1) — "once a
+  restore's write started it finishes; cleanup, result and target release
+  only after the agent answers" — to control-plane restarts and crashes:
+  (1) a restore records what any instance needs to finish it
+  (`backup_restores.run_state`: the command's server and the Kubernetes
+  objects to remove and workloads to scale back) before it dispatches; a
+  job stopped by a shutdown leaves its command running; a re-run that finds
+  the command (on the row or by its idempotency key) waits for it instead
+  of preparing again, and the scheduler's sweep keeps a row whose job died
+  `running` (target locked) while its command is live, then cleans up and
+  records the command's answer. Cancelling such a restore asks the agent.
+  (2) The agent repeats `write_started` (every minute, with progress, on a
+  new stream); the relay looks again 10 s past the deadline and retries
+  storing it. (3) Host package updates use the same mechanism: the agent
+  reports the write before its first change (cancellation before that
+  still ends it, with the 120 s grace instead of 6 h), and the run waits
+  within `agent.write_hold` instead of 2 h + 1 min. (4) The writable
+  restore helper pod lives for the configured `agent.write_hold`, which
+  must be at least the agent's window (362 min) unless
+  `agent.write_hold_unchecked` (tests). Not done: recording a live
+  `kubeify restore --force --reason` in the audit log — the log lives in
+  the database the restore replaces (and `restore-fixup` records none); the
+  override is printed and in the CLI log. (5) The Docker prune plan and
+  execution requests answer within 220 s instead of being cut at
+  `server.request_timeout` (30 s): the agent's daemon inventory (`system
+  df`, container sizes) takes tens of seconds on a busy daemon. The API
+  stays synchronous (no proxy in front of the API imposes a shorter
+  response timeout).

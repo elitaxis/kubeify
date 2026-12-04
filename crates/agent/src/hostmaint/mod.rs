@@ -12,7 +12,9 @@
 //!
 //! A package operation that started always runs to completion: killing
 //! dpkg or rpm half-way leaves a broken host, so cancellation and the
-//! command timeout only take effect between steps.
+//! command timeout only take effect before the first change (the drain);
+//! from then on the command reports `write_started` and gets
+//! [`NEVER_INTERRUPT`].
 
 pub mod docker;
 pub mod host;
@@ -43,8 +45,9 @@ const TRACKED: [&str; 6] = [
     "containerd",
 ];
 
-/// Grace after cancellation/timeout for a started package operation:
-/// effectively "let it finish".
+/// Grace after cancellation/timeout (and the cleanup grace) for a
+/// started package operation or restore write: effectively "let it
+/// finish".
 pub const NEVER_INTERRUPT: Duration = Duration::from_secs(6 * 3600);
 
 /// How long saved rollback packages are kept.
@@ -349,6 +352,15 @@ impl HostMaint {
                 })
                 .collect()
         };
+
+        // From here the host changes (drain, packages): the operation runs
+        // to completion even past cancellation or the command's timeout,
+        // and the control plane is told so it waits for the answer too (DS
+        // 7–8 N14). A cancellation that came first still stops it.
+        report.write_started();
+        if cancel.is_cancelled() {
+            return fail("cancelled", "cancelled before any change".into(), result);
+        }
 
         // 2. Drain.
         let drain = !cmd.drain_resource_ids.is_empty();
