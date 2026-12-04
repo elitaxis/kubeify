@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM self_backups\n           WHERE id IN (\n             SELECT id FROM self_backups ORDER BY created_at DESC, id DESC OFFSET $1)\n             AND (pruned_at IS NOT NULL OR status IN ('failed', 'cancelled', 'missed'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d7fb99d1410ad45916e3032e2a27be5a5cd4e0bf78c54c72bb7efba2ada79be6"
+}

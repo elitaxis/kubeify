@@ -338,6 +338,7 @@ pub async fn container_action(
                 containers: 1,
                 volumes: 0,
                 images: 0,
+                ..Default::default()
             });
         }
         _ => {
@@ -363,5 +364,6 @@ pub async fn container_action(
         containers: 1,
         volumes: 0,
         images: 0,
+        ..Default::default()
     })
 }

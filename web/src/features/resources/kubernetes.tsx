@@ -1,0 +1,879 @@
+"use client"
+
+// Kubernetes-mode parts of the resource screens (Phase 6): pods instead of containers on the
+// overview, the cluster settings (rollout strategy and canary steps, autoscaling, scheduling,
+// storage) and the advanced panel (generated YAML, override patches).
+
+import { useMemo, useState, type CSSProperties, type ReactNode } from "react"
+import { ActionMenu } from "@/components/ui/action-menu"
+import { Button } from "@/components/ui/button"
+import { Copyable } from "@/components/ui/copyable"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { TaskDialog } from "@/components/ui/dialog"
+import { DetailList, type DetailItem } from "@/components/ui/detail-list"
+import { FormField, LabelsInput, NumberField, Segmented, SelectInput, SwitchField } from "@/components/ui/forms"
+import { LogViewer, type LogLine } from "@/components/ui/log-viewer"
+import { Notice } from "@/components/ui/notice"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { Status, type Tone } from "@/components/ui/status"
+import { notify } from "@/components/ui/toast"
+import { api, ApiError, apiUrl } from "@/lib/api"
+import { errorMessage } from "@/lib/api/messages"
+import type { Resource, ResourceSpec } from "@/lib/api/types"
+import { invalidate, useApi, usePolling } from "@/lib/data"
+import { formatRelative } from "@/lib/format"
+import { useResource } from "./resource-screen"
+import styles from "./resources.module.css"
+
+// ---- API shapes (GET /resources/{id}/kubernetes…; see docs/api.md, "Kubernetes resource screens").
+
+export interface KubernetesStatus {
+  mode: "kubernetes" | "docker"
+  cluster_id: string | null
+  namespace: string | null
+  strategy: string | null
+  active_color: string | null
+  release_id: string | null
+  replicas: number | null
+  stopped: boolean
+  drift_corrections: number
+  last_drift_at: string | null
+  applied_at: string | null
+  last_error: string | null
+  status: {
+    summary?: string
+    level?: string
+    ready?: number
+    pods?: number
+    restarts?: number
+    node_pressure?: Record<string, string[]>
+    warnings?: KubernetesEvent[]
+  }
+  status_at: string | null
+}
+
+export interface PodSummary {
+  name: string
+  workload: string
+  role: string
+  release_id: string | null
+  phase: string
+  ready: boolean
+  restarts: number
+  node: string | null
+  started_at: string | null
+  state: string
+  level: string
+}
+
+export interface KubernetesEvent {
+  type: string
+  reason: string | null
+  message: string | null
+  object: string
+  count: number
+  at: string | null
+}
+
+interface PodList {
+  summary: string
+  level: string
+  items: PodSummary[]
+}
+
+interface Manifest {
+  scope: "environment" | "resource"
+  kind: string
+  name: string
+  target: string
+  yaml: string
+}
+
+interface OverridePatch {
+  target: string
+  type: "json" | "merge"
+  patch: unknown
+}
+
+interface StorageClass {
+  name: string
+  provisioner: string
+  default: boolean
+  allow_expansion: boolean
+}
+
+interface CanaryStep {
+  weight_percent: number
+  pause_seconds: number
+}
+
+type Rollout =
+  | { type: "rolling"; max_surge_percent?: number; max_unavailable_percent?: number }
+  | { type: "blue_green" }
+  | { type: "canary"; steps?: CanaryStep[]; max_error_rate_percent?: number | null; min_requests?: number }
+
+interface Autoscaling {
+  min_replicas: number
+  max_replicas: number
+  cpu_percent?: number | null
+  memory_percent?: number | null
+  custom_metrics?: { name: string; target_average_value: string }[]
+}
+
+export interface KubernetesSettings {
+  rollout?: Rollout
+  autoscaling?: Autoscaling | null
+  disruption_budget?: boolean
+  scheduling?: {
+    node_selector?: Record<string, string>
+    preferred_node_labels?: Record<string, string>
+    tolerations?: unknown[]
+    spread?: "preferred" | "required" | "none"
+    zone_spread?: boolean
+  }
+  storage_class?: string | null
+  volume_access_mode?: "read_write_once" | "read_write_many"
+  session_affinity?: boolean
+  read_only_root_filesystem?: boolean
+  service_account_token?: boolean
+}
+
+type SpecWithKubernetes = ResourceSpec & { kubernetes?: KubernetesSettings }
+
+export function kubernetesOf(resource: Resource): KubernetesSettings {
+  return (resource.spec as SpecWithKubernetes).kubernetes ?? {}
+}
+
+const DEFAULT_STEPS: CanaryStep[] = [
+  { weight_percent: 10, pause_seconds: 60 },
+  { weight_percent: 50, pause_seconds: 60 },
+]
+
+export const strategyLabel: Record<string, string> = {
+  rolling: "Rolling",
+  blue_green: "Blue-green",
+  canary: "Canary",
+}
+
+export function levelTone(level: string | undefined): Tone {
+  switch (level) {
+    case "ok":
+      return "success"
+    case "error":
+      return "danger"
+    case "warning":
+      return "warning"
+    case "progress":
+      return "progress"
+    default:
+      return "idle"
+  }
+}
+
+// Whether the resource runs in a cluster (the environment is bound to one).
+export function useKubernetes(resourceId: string) {
+  const key = `/resources/${resourceId}/kubernetes`
+  const status = useApi<KubernetesStatus>(key)
+  return { status: status.data, error: status.error, loading: status.loading, key, kubernetes: status.data?.mode === "kubernetes" }
+}
+
+// ---------------------------------------------------------------- overview
+
+export function KubernetesPods() {
+  const { resource, perms } = useResource()
+  const key = resource.current_deployment_id ? `/resources/${resource.id}/kubernetes/pods` : null
+  const pods = useApi<PodList>(key)
+  usePolling(key, 10_000)
+  return <PodsView pods={pods.data} error={pods.error} loading={pods.loading && !pods.data} canOperate={perms.can("resource:operate")} canReadLogs={perms.can("log:read")} />
+}
+
+// The pods table from data already loaded (the gallery renders it with sample data).
+export function PodsView({ pods, error, loading, canOperate, canReadLogs }: { pods?: PodList; error?: unknown; loading: boolean; canOperate: boolean; canReadLogs: boolean }) {
+  const { resource } = useResource()
+  const [logsOf, setLogsOf] = useState<PodSummary | null>(null)
+  const restart = async (pod: PodSummary) => {
+    try {
+      await api.post(`/resources/${resource.id}/kubernetes/pods/${encodeURIComponent(pod.name)}/actions`, { action: "restart" })
+      notify.success(`Restarting ${pod.name}`, { description: "Its workload starts a fresh pod." })
+      await invalidate(`/resources/${resource.id}/kubernetes/pods`)
+    } catch (caught) {
+      notify.error(`Couldn’t restart ${pod.name}`, { description: errorMessage(caught) })
+    }
+  }
+  const columns: Column<PodSummary>[] = [
+    {
+      key: "name",
+      header: "Pod",
+      cell: (row) => <StackedCell primary={row.name} secondary={row.role === "app" ? row.workload : row.role === "hook" ? "deploy hook" : row.role === "cron" ? "cron job" : row.role} mono />,
+      sortValue: (row) => row.name,
+    },
+    { key: "state", header: "State", cell: (row) => <Status tone={levelTone(row.level)} label={row.state} /> },
+    { key: "restarts", header: "Restarts", cell: (row) => row.restarts, align: "end", hideOnNarrow: true },
+    { key: "node", header: "Node", cell: (row) => row.node ?? "—", mono: true, muted: true, hideOnNarrow: true },
+    { key: "started", header: "Started", cell: (row) => (row.started_at ? formatRelative(row.started_at) : "—"), muted: true, align: "end", hideOnNarrow: true },
+    ...(canOperate || canReadLogs
+      ? [
+          {
+            key: "actions",
+            header: "",
+            align: "end" as const,
+            width: "3rem",
+            cell: (row: PodSummary) => (
+              <ActionMenu
+                label={`Actions for ${row.name}`}
+                items={[
+                  ...(canReadLogs ? [{ id: "logs", label: "Recent log", onSelect: () => setLogsOf(row) }] : []),
+                  ...(canOperate && row.role === "app" ? [{ id: "restart", label: "Restart pod", onSelect: () => void restart(row) }] : []),
+                ]}
+              />
+            ),
+          },
+        ]
+      : []),
+  ]
+  return (
+    <Section id="pods" title="Pods" description={pods ? <Status tone={levelTone(pods.level)} label={pods.summary} /> : undefined}>
+      {error && !pods ? (
+        <Notice tone="warning" title="Couldn’t read the pods from the cluster">
+          {errorMessage(error)}
+        </Notice>
+      ) : (
+        <DataTable
+          label="Pods"
+          dense
+          columns={columns}
+          rows={pods?.items ?? []}
+          rowKey={(row) => row.name}
+          loading={loading}
+          empty={resource.current_deployment_id ? "No pods right now." : "No pods until the first deploy."}
+        />
+      )}
+      {logsOf ? <PodLogDialog pod={logsOf} onClose={() => setLogsOf(null)} /> : null}
+    </Section>
+  )
+}
+
+function PodLogDialog({ pod, onClose }: { pod: PodSummary; onClose: () => void }) {
+  const { resource } = useResource()
+  const [previous, setPrevious] = useState(false)
+  const log = useApi<{ lines: string[] }>(`/resources/${resource.id}/kubernetes/pods/${encodeURIComponent(pod.name)}/logs?tail=500${previous ? "&previous=true" : ""}`)
+  const lines: LogLine[] = useMemo(
+    () =>
+      (log.data?.lines ?? []).map((raw, index) => {
+        const space = raw.indexOf(" ")
+        const time = Date.parse(raw.slice(0, space))
+        return { id: String(index), time: Number.isNaN(time) ? 0 : time, level: "info", text: Number.isNaN(time) ? raw : raw.slice(space + 1) }
+      }),
+    [log.data],
+  )
+  return (
+    <TaskDialog open onOpenChange={(open) => (open ? undefined : onClose())} title={`Log of ${pod.name}`} description="The last 500 lines, straight from the cluster. Search and history: the Logs tab." submitLabel="Close" onSubmit={() => true} size="lg">
+      <div className={styles.form}>
+        <SwitchField label="Previous container" description="The run before the last restart (why it crashed)." checked={previous} onCheckedChange={setPrevious} disabled={pod.restarts === 0} />
+        {log.error ? (
+          <Notice tone="warning" title="Couldn’t read the log">
+            {errorMessage(log.error)}
+          </Notice>
+        ) : !log.data ? (
+          <SkeletonLines lines={6} label="Loading the log…" />
+        ) : (
+          <LogViewer label={`Log of ${pod.name}`} lines={lines} height="22rem" status={`${lines.length} lines`} fileName={pod.name} />
+        )}
+      </div>
+    </TaskDialog>
+  )
+}
+
+export function KubernetesCluster({ status }: { status: KubernetesStatus }) {
+  const pressure = Object.entries(status.status.node_pressure ?? {})
+  const items: DetailItem[] = [
+    { term: "Namespace", value: status.namespace ? <Copyable value={status.namespace} label="namespace" /> : "—" },
+    {
+      term: "Strategy",
+      value: status.strategy ? `${strategyLabel[status.strategy] ?? status.strategy}${status.active_color ? ` · serving ${status.active_color}` : ""}` : "Not deployed yet",
+    },
+    { term: "Applied", value: status.applied_at ? formatRelative(status.applied_at) : "—" },
+    {
+      term: "Drift",
+      value: status.drift_corrections > 0 ? `Corrected ${status.drift_corrections} ${status.drift_corrections === 1 ? "time" : "times"}${status.last_drift_at ? `, last ${formatRelative(status.last_drift_at).toLowerCase()}` : ""}` : "None found",
+    },
+  ]
+  return (
+    <Section id="cluster" title="Cluster">
+      <DetailList items={items} />
+      {status.last_error ? (
+        <div className={styles.after}>
+          <Notice tone="warning" title="The last reconcile failed">
+            {status.last_error}
+          </Notice>
+        </div>
+      ) : null}
+      {pressure.length ? (
+        <div className={styles.after}>
+          <Notice tone="warning" title="Nodes under pressure">
+            {pressure.map(([node, kinds]) => `${node}: ${kinds.join(", ")}`).join("; ")}
+          </Notice>
+        </div>
+      ) : null}
+    </Section>
+  )
+}
+
+export function KubernetesEvents() {
+  const { resource } = useResource()
+  const key = resource.current_deployment_id ? `/resources/${resource.id}/kubernetes/events` : null
+  const events = useApi<{ items: KubernetesEvent[] }>(key)
+  usePolling(key, 30_000)
+  return <EventsView events={events.data?.items} error={events.error} />
+}
+
+export function EventsView({ events, error }: { events?: KubernetesEvent[]; error?: unknown }) {
+  const columns: Column<KubernetesEvent>[] = [
+    { key: "message", header: "Event", cell: (row) => <StackedCell primary={row.message ?? row.reason ?? ""} secondary={`${row.object}${row.count > 1 ? ` · ${row.count} times` : ""}`} /> },
+    { key: "type", header: "Type", cell: (row) => <Status tone={row.type === "Warning" ? "warning" : "idle"} label={row.type === "Warning" ? "Warning" : "Normal"} />, hideOnNarrow: true },
+    { key: "at", header: "When", cell: (row) => (row.at ? formatRelative(row.at) : "—"), muted: true, align: "end" },
+  ]
+  return (
+    <Section id="events" title="Events" description="last hour, newest first">
+      {error && !events ? (
+        <Notice tone="warning" title="Couldn’t read the events">
+          {errorMessage(error)}
+        </Notice>
+      ) : (
+        <DataTable label="Cluster events" dense columns={columns} rows={(events ?? []).slice(0, 12)} rowKey={(row) => `${row.object}-${row.at}-${row.reason}`} loading={!events && !error} empty="Nothing happened recently." />
+      )}
+    </Section>
+  )
+}
+
+// ---------------------------------------------------------------- settings
+
+function useKubernetesSave() {
+  const { resource, reload } = useResource()
+  const [pending, setPending] = useState(false)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const save = async (patch: Partial<KubernetesSettings>) => {
+    setPending(true)
+    setErrors({})
+    try {
+      const spec = { ...(resource.spec as SpecWithKubernetes), kubernetes: { ...kubernetesOf(resource), ...patch } }
+      await api.patch<Resource>(`/resources/${resource.id}`, { spec })
+      notify.success("Saved", { description: resource.current_deployment_id ? "It applies with the next deploy." : undefined })
+      await reload()
+      return true
+    } catch (caught) {
+      const out: Record<string, string> = {}
+      if (caught instanceof ApiError) for (const item of caught.fieldErrors) out[item.field.replace(/^\/?spec\/kubernetes\//, "")] ??= item.message
+      setErrors(out)
+      if (Object.keys(out).length === 0) notify.error("Couldn’t save", { description: errorMessage(caught) })
+      return false
+    } finally {
+      setPending(false)
+    }
+  }
+  return { save, pending, errors }
+}
+
+function SaveButton({ dirty, pending, canEdit }: { dirty: boolean; pending: boolean; canEdit: boolean }) {
+  if (!canEdit) return null
+  return (
+    <div className={styles.formActions}>
+      <Button type="submit" disabled={!dirty || pending} aria-busy={pending || undefined}>
+        Save
+      </Button>
+    </div>
+  )
+}
+
+function firstError(errors: Record<string, string>, prefix: string): string | undefined {
+  return Object.entries(errors).find(([key]) => key.startsWith(prefix))?.[1]
+}
+
+export function RolloutSection({ canEdit }: { canEdit: boolean }) {
+  const { resource } = useResource()
+  const initial: Rollout = kubernetesOf(resource).rollout ?? { type: "rolling" }
+  const [rollout, setRollout] = useState<Rollout>(initial)
+  const { save, pending, errors } = useKubernetesSave()
+  const steps = rollout.type === "canary" ? (rollout.steps ?? DEFAULT_STEPS) : []
+  const setSteps = (next: CanaryStep[]) => rollout.type === "canary" && setRollout({ ...rollout, steps: next })
+  const app = resource.kind === "app" || resource.kind === "service"
+  return (
+    <Section id="rollout" title="Rollout" description="How a new release replaces the running one." layout="aside">
+      <form
+        className={styles.form}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void save({ rollout: rollout.type === "canary" ? { ...rollout, steps } : rollout })
+        }}
+      >
+        <FormField label="Strategy" disabled={!canEdit || !app} error={firstError(errors, "rollout")}>
+          <Segmented
+            aria-label="Strategy"
+            options={[
+              { value: "rolling", label: "Rolling" },
+              { value: "blue_green", label: "Blue-green", disabled: !app },
+              { value: "canary", label: "Canary", disabled: !app || (resource.spec.ports ?? []).length === 0 },
+            ]}
+            value={rollout.type}
+            disabled={!canEdit}
+            onValueChange={(value) => {
+              if (value === "canary") setRollout({ type: "canary", steps: DEFAULT_STEPS, min_requests: 20 })
+              else if (value === "blue_green") setRollout({ type: "blue_green" })
+              else setRollout({ type: "rolling" })
+            }}
+          />
+        </FormField>
+        <p className={styles.muted}>
+          {rollout.type === "rolling"
+            ? "Pods are replaced a few at a time; new ones get traffic once their health check passes."
+            : rollout.type === "blue_green"
+              ? "The new release starts next to the old one at full size; traffic switches once every pod is ready. The old one stays at zero for an instant switch back."
+              : "A share of requests goes to the new release, step by step. Failing health checks or a high error rate send everything back."}
+        </p>
+        {rollout.type === "canary" ? (
+          <>
+            <div className={styles.listEditor} role="group" aria-label="Canary steps">
+              {steps.map((step, index) => (
+                <div key={index} className={styles.listRow} style={{ "--cols": 2 } as CSSProperties}>
+                  <FormField label={`Step ${index + 1}: traffic %`} error={errors[`rollout/steps/${index}/weight_percent`]}>
+                    <NumberField min={1} max={99} value={step.weight_percent} onValueChange={(value) => setSteps(steps.map((s, i) => (i === index ? { ...s, weight_percent: value ?? 1 } : s)))} disabled={!canEdit} />
+                  </FormField>
+                  <FormField label="Hold for (s)" error={errors[`rollout/steps/${index}/pause_seconds`]}>
+                    <NumberField min={0} max={3600} value={step.pause_seconds} onValueChange={(value) => setSteps(steps.map((s, i) => (i === index ? { ...s, pause_seconds: value ?? 0 } : s)))} disabled={!canEdit} />
+                  </FormField>
+                  {canEdit && steps.length > 1 ? (
+                    <Button variant="ghost" size="sm" onClick={() => setSteps(steps.filter((_, i) => i !== index))} aria-label={`Remove step ${index + 1}`}>
+                      Remove
+                    </Button>
+                  ) : null}
+                </div>
+              ))}
+              {canEdit && steps.length < 10 ? (
+                <div>
+                  <Button variant="secondary" size="sm" onClick={() => setSteps([...steps, { weight_percent: Math.min(99, (steps.at(-1)?.weight_percent ?? 0) + 20), pause_seconds: 60 }])}>
+                    Add step
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+            <FormField label="Roll back above this error rate (%)" description="5xx answers of the new release, read from the cluster’s Traefik. Empty: judge on health checks only." error={errors["rollout/max_error_rate_percent"]}>
+              <NumberField
+                min={1}
+                max={100}
+                value={rollout.max_error_rate_percent ?? null}
+                onValueChange={(value) => setRollout({ ...rollout, max_error_rate_percent: value })}
+                disabled={!canEdit}
+              />
+            </FormField>
+          </>
+        ) : null}
+        <SaveButton dirty={JSON.stringify(initial) !== JSON.stringify(rollout.type === "canary" ? { ...rollout, steps } : rollout)} pending={pending} canEdit={canEdit} />
+      </form>
+    </Section>
+  )
+}
+
+export function AutoscalingSection({ canEdit }: { canEdit: boolean }) {
+  const { resource } = useResource()
+  const initial = kubernetesOf(resource).autoscaling ?? null
+  const [enabled, setEnabled] = useState(initial !== null)
+  const [value, setValue] = useState<Autoscaling>(initial ?? { min_replicas: Math.max(1, resource.spec.replicas ?? 1), max_replicas: Math.max(2, (resource.spec.replicas ?? 1) * 2), cpu_percent: 80, memory_percent: null })
+  const { save, pending, errors } = useKubernetesSave()
+  const next = enabled ? value : null
+  return (
+    <Section id="autoscaling" title="Autoscaling" description="Replicas follow load between a floor and a ceiling. Quotas count the ceiling." layout="aside">
+      <form
+        className={styles.form}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void save({ autoscaling: next })
+        }}
+      >
+        <SwitchField label="Scale on load" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit} description={enabled ? undefined : `Runs ${resource.spec.replicas ?? 1} ${(resource.spec.replicas ?? 1) === 1 ? "replica" : "replicas"}.`} />
+        {enabled ? (
+          <div className={styles.formRow}>
+            <FormField label="At least" error={errors["autoscaling/min_replicas"]}>
+              <NumberField min={1} max={50} value={value.min_replicas} onValueChange={(v) => setValue({ ...value, min_replicas: v ?? 1 })} disabled={!canEdit} />
+            </FormField>
+            <FormField label="At most" error={errors["autoscaling/max_replicas"]}>
+              <NumberField min={1} max={50} value={value.max_replicas} onValueChange={(v) => setValue({ ...value, max_replicas: v ?? 1 })} disabled={!canEdit} />
+            </FormField>
+            <FormField label="Target CPU %" error={errors["autoscaling/cpu_percent"] ?? errors["autoscaling"]}>
+              <NumberField min={1} max={100} value={value.cpu_percent ?? null} onValueChange={(v) => setValue({ ...value, cpu_percent: v })} disabled={!canEdit} />
+            </FormField>
+            <FormField label="Target memory %" error={errors["autoscaling/memory_percent"]}>
+              <NumberField min={1} max={100} value={value.memory_percent ?? null} onValueChange={(v) => setValue({ ...value, memory_percent: v })} disabled={!canEdit} />
+            </FormField>
+          </div>
+        ) : null}
+        <SaveButton dirty={JSON.stringify(next) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
+      </form>
+    </Section>
+  )
+}
+
+function labelsToMap(labels: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const label of labels) {
+    const at = label.indexOf("=")
+    if (at > 0) out[label.slice(0, at)] = label.slice(at + 1)
+  }
+  return out
+}
+
+export function SchedulingSection({ canEdit }: { canEdit: boolean }) {
+  const { resource } = useResource()
+  const k = kubernetesOf(resource)
+  const initial = {
+    node_selector: k.scheduling?.node_selector ?? {},
+    spread: k.scheduling?.spread ?? "preferred",
+    zone_spread: k.scheduling?.zone_spread ?? false,
+    disruption_budget: k.disruption_budget ?? true,
+    session_affinity: k.session_affinity ?? false,
+  }
+  const [value, setValue] = useState(initial)
+  const { save, pending, errors } = useKubernetesSave()
+  return (
+    <Section id="scheduling" title="Scheduling" description="Where pods may run and how they spread." layout="aside">
+      <form
+        className={styles.form}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void save({
+            scheduling: { ...k.scheduling, node_selector: value.node_selector, spread: value.spread, zone_spread: value.zone_spread },
+            disruption_budget: value.disruption_budget,
+            session_affinity: value.session_affinity,
+          })
+        }}
+      >
+        <FormField label="Node labels" description="Pods run only on nodes with every label (key=value)." error={firstError(errors, "scheduling/node_selector")} disabled={!canEdit}>
+          <LabelsInput defaultValue={Object.entries(initial.node_selector).map(([key, v]) => `${key}=${v}`)} onValueChange={(labels) => setValue({ ...value, node_selector: labelsToMap(labels) })} placeholder="disktype=ssd" disabled={!canEdit} />
+        </FormField>
+        <FormField label="Spread replicas over nodes" disabled={!canEdit}>
+          <Segmented
+            aria-label="Spread replicas over nodes"
+            options={[
+              { value: "preferred", label: "When possible" },
+              { value: "required", label: "Always" },
+              { value: "none", label: "Off" },
+            ]}
+            value={value.spread}
+            disabled={!canEdit}
+            onValueChange={(spread) => setValue({ ...value, spread: (spread as "preferred" | "required" | "none") ?? "preferred" })}
+          />
+        </FormField>
+        <SwitchField label="Also spread over zones" checked={value.zone_spread} onCheckedChange={(zone_spread) => setValue({ ...value, zone_spread })} disabled={!canEdit} />
+        <SwitchField label="Keep replicas up during node maintenance" description="A disruption budget for 2 or more replicas: drains move one pod at a time." checked={value.disruption_budget} onCheckedChange={(disruption_budget) => setValue({ ...value, disruption_budget })} disabled={!canEdit} />
+        <SwitchField label="Session affinity" description="A client keeps reaching the same pod." checked={value.session_affinity} onCheckedChange={(session_affinity) => setValue({ ...value, session_affinity })} disabled={!canEdit} />
+        <SaveButton dirty={JSON.stringify(value) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
+      </form>
+    </Section>
+  )
+}
+
+export function StorageSection({ canEdit }: { canEdit: boolean }) {
+  const { resource } = useResource()
+  const k = kubernetesOf(resource)
+  const classes = useApi<{ items: StorageClass[] }>(`/resources/${resource.id}/kubernetes/storage-classes`)
+  const initial = { storage_class: k.storage_class ?? "", access: k.volume_access_mode ?? "read_write_once", read_only: k.read_only_root_filesystem ?? false }
+  const [value, setValue] = useState(initial)
+  const { save, pending, errors } = useKubernetesSave()
+  const hasVolumes = (resource.spec.volumes ?? []).length > 0 || resource.kind === "volume" || resource.kind === "database"
+  return (
+    <Section id="storage" title="Storage" description="Volumes become claims in the cluster. A claim keeps its class once created." layout="aside">
+      <form
+        className={styles.form}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void save({ storage_class: value.storage_class || null, volume_access_mode: value.access, read_only_root_filesystem: value.read_only })
+        }}
+      >
+        <FormField label="Storage class" error={errors["storage_class"]} disabled={!canEdit || !hasVolumes} description={hasVolumes ? undefined : "No volumes to place."}>
+          <SelectInput
+            options={[
+              { value: "", label: "Cluster default" },
+              ...(classes.data?.items ?? []).map((c) => ({ value: c.name, label: `${c.name}${c.default ? " (default)" : ""} · ${c.provisioner}` })),
+            ]}
+            value={value.storage_class}
+            onValueChange={(storage_class) => setValue({ ...value, storage_class: storage_class ?? "" })}
+            disabled={!canEdit || !hasVolumes}
+          />
+        </FormField>
+        <FormField label="Access" disabled={!canEdit || !hasVolumes}>
+          <Segmented
+            aria-label="Volume access"
+            options={[
+              { value: "read_write_once", label: "One node" },
+              { value: "read_write_many", label: "Many nodes" },
+            ]}
+            value={value.access}
+            disabled={!canEdit || !hasVolumes}
+            onValueChange={(access) => setValue({ ...value, access: (access as "read_write_once" | "read_write_many") ?? "read_write_once" })}
+          />
+        </FormField>
+        <SwitchField label="Read-only root filesystem" description="Only volumes and /tmp are writable." checked={value.read_only} onCheckedChange={(read_only) => setValue({ ...value, read_only })} disabled={!canEdit} />
+        <SaveButton dirty={JSON.stringify(value) !== JSON.stringify(initial)} pending={pending} canEdit={canEdit} />
+      </form>
+    </Section>
+  )
+}
+
+export function ClusterPlacement({ status }: { status: KubernetesStatus }) {
+  return (
+    <Section id="placement" title="Placement" description="This environment deploys to a Kubernetes cluster." layout="aside">
+      <DetailList
+        items={[
+          { term: "Namespace", value: status.namespace ? <Copyable value={status.namespace} label="namespace" /> : "—" },
+          { term: "Cluster", value: status.cluster_id ? <span className="mono">{status.cluster_id}</span> : "—" },
+        ]}
+      />
+    </Section>
+  )
+}
+
+// ---------------------------------------------------------------- advanced
+
+export function AdvancedSections({ canEdit }: { canEdit: boolean }) {
+  return (
+    <>
+      <GeneratedYaml />
+      <OverridePatches canEdit={canEdit} />
+    </>
+  )
+}
+
+function YamlFrame({ label, yaml, footer }: { label: string; yaml: string; footer?: ReactNode }) {
+  return (
+    <figure className={styles.yamlFrame} aria-label={label}>
+      <pre className="mono" tabIndex={0}>
+        {yaml}
+      </pre>
+      {footer ? <figcaption>{footer}</figcaption> : null}
+    </figure>
+  )
+}
+
+export function GeneratedYaml() {
+  const { resource } = useResource()
+  const manifests = useApi<{ namespace: string; objects: Manifest[] }>(`/resources/${resource.id}/kubernetes/manifests`)
+  const [target, setTarget] = useState<string | null>(null)
+  const objects = manifests.data?.objects ?? []
+  const shown = objects.find((o) => o.target === target) ?? objects.find((o) => o.scope === "resource" && (o.kind === "Deployment" || o.kind === "StatefulSet")) ?? objects[0]
+  return (
+    <Section id="yaml" title="Generated YAML" description="What Kubeify applies, with override patches. Secret values are hidden." layout="aside">
+      {manifests.error ? (
+        <Notice tone="warning" title="Couldn’t render the objects">
+          {errorMessage(manifests.error)}
+        </Notice>
+      ) : !manifests.data ? (
+        <SkeletonLines lines={5} label="Rendering…" />
+      ) : (
+        <div className={styles.form}>
+          <FormField label="Object">
+            <SelectInput
+              aria-label="Object"
+              options={objects.map((o) => ({ value: o.target, label: `${o.target}${o.scope === "environment" ? " (environment)" : ""}` }))}
+              value={shown?.target ?? null}
+              onValueChange={(value) => setTarget(value)}
+            />
+          </FormField>
+          {shown ? <YamlFrame label={`YAML of ${shown.target}`} yaml={shown.yaml} footer={<Copyable value={shown.yaml} label={`YAML of ${shown.target}`} display={`${shown.yaml.split("\n").length} lines`} />} /> : null}
+        </div>
+      )}
+    </Section>
+  )
+}
+
+const EXAMPLE = `[
+  {
+    "target": "Deployment/${"<slug>"}",
+    "type": "merge",
+    "patch": { "spec": { "minReadySeconds": 10, "template": { "spec": { "terminationGracePeriodSeconds": 60 } } } }
+  }
+]`
+
+// What the server's allow-list accepts (crates/server/src/k8s/overrides.rs).
+const PATCHABLE =
+  "Only these fields can change: annotations and labels (not Kubeify, Kubernetes, Traefik, k3s or MetalLB keys); per container resources and probe timing; termination grace period, affinity, topology spread and tolerations; rollout and history settings; autoscaler metrics and behavior; larger claim sizes. Images, commands, environment, volumes, security settings, Services, routes, middlewares and network policies can’t be patched. A merge patch replaces lists, so use a JSON Patch for container fields."
+
+export function OverridePatches({ canEdit }: { canEdit: boolean }) {
+  const { resource } = useResource()
+  const key = `/resources/${resource.id}/kubernetes/overrides`
+  const stored = useApi<{ patches: OverridePatch[]; revision: number }>(key)
+  const [text, setText] = useState<string | null>(null)
+  const [problems, setProblems] = useState<string[]>([])
+  const [checked, setChecked] = useState<Manifest[] | null>(null)
+  const [pending, setPending] = useState<"validate" | "save" | null>(null)
+  const current = text ?? (stored.data ? JSON.stringify(stored.data.patches, null, 2) : "")
+  const parse = (): OverridePatch[] | null => {
+    try {
+      const value: unknown = JSON.parse(current.trim() || "[]")
+      if (!Array.isArray(value)) throw new Error("A list of patches: [ { target, type, patch } ]")
+      return value as OverridePatch[]
+    } catch (caught) {
+      setProblems([caught instanceof Error ? `Not valid JSON: ${caught.message}` : "Not valid JSON"])
+      return null
+    }
+  }
+  const run = async (mode: "validate" | "save") => {
+    const patches = parse()
+    if (!patches) return
+    setPending(mode)
+    setProblems([])
+    setChecked(null)
+    try {
+      if (mode === "validate") {
+        const result = await api.post<{ objects: Manifest[]; server_validated: boolean }>(`${key}/validate`, { patches })
+        setChecked(result.objects)
+        notify.success(result.server_validated ? "The cluster accepts these patches" : "Valid", { description: result.server_validated ? undefined : "Checked by Kubeify; the cluster checks them once the namespace exists." })
+      } else {
+        await api.put(key, { patches })
+        notify.success("Patches saved", { description: "They apply with the next deploy." })
+        setText(null)
+        await Promise.all([stored.reload(), invalidate(`/resources/${resource.id}/kubernetes/manifests`)])
+      }
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.fieldErrors.length) setProblems(caught.fieldErrors.map((f) => `${f.field.replace(/^patches\//, "Patch ")}: ${f.message}`))
+      else setProblems([errorMessage(caught)])
+    } finally {
+      setPending(null)
+    }
+  }
+  return (
+    <Section id="overrides" title="Override patches" description="Advanced: JSON Patch or merge patches on a short list of safe fields of the rendered objects. Anything else is refused, naming the field." layout="aside">
+      <div className={styles.form}>
+        <FormField label="Patches (JSON)" description={`Target an object by Kind/name from the YAML above. ${PATCHABLE} Example: ${EXAMPLE.replace(/\s+/g, " ").replace("<slug>", resource.slug)}`} disabled={!canEdit}>
+          <textarea
+            className={`${styles.code} mono`}
+            rows={10}
+            spellCheck={false}
+            value={current}
+            onChange={(event) => setText(event.target.value)}
+            disabled={!canEdit}
+          />
+        </FormField>
+        {problems.length ? (
+          <Notice tone="danger" title="These patches can’t be used" live>
+            <ul className={styles.errors}>
+              {problems.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </Notice>
+        ) : null}
+        {checked?.map((o) => <YamlFrame key={o.target} label={`Patched ${o.target}`} yaml={o.yaml} footer={`Patched ${o.target}`} />)}
+        {canEdit ? (
+          <div className={styles.formActions}>
+            <Button type="button" variant="secondary" onClick={() => void run("validate")} disabled={pending !== null} aria-busy={pending === "validate" || undefined}>
+              Validate
+            </Button>
+            <Button type="button" onClick={() => void run("save")} disabled={pending !== null || text === null} aria-busy={pending === "save" || undefined}>
+              Save patches
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    </Section>
+  )
+}
+
+// ---------------------------------------------------------------- claim files
+
+interface ClaimView {
+  name: string
+  storage_class: string | null
+  size: string | null
+  phase: string | null
+  access_modes: string[]
+}
+
+interface ClaimEntry {
+  name: string
+  type: "file" | "directory" | "symlink" | "other"
+  size: number
+  modified: number
+}
+
+// Read-only browser over the resource's claims (a helper pod mounts the claim read-only).
+export function ClaimFiles() {
+  const { resource } = useResource()
+  const claims = useApi<{ items: ClaimView[] }>(`/resources/${resource.id}/kubernetes/volumes`)
+  const [claim, setClaim] = useState<string | null>(null)
+  const [path, setPath] = useState("")
+  const [preview, setPreview] = useState<{ name: string; text: string; truncated: boolean } | null>(null)
+  const listing = useApi<{ path: string; entries: ClaimEntry[] }>(claim ? `/resources/${resource.id}/kubernetes/volumes/${encodeURIComponent(claim)}/files?path=${encodeURIComponent(path)}` : null)
+  const open = async (entry: ClaimEntry) => {
+    if (!claim) return
+    const next = path ? `${path}/${entry.name}` : entry.name
+    if (entry.type === "directory") {
+      setPath(next)
+      setPreview(null)
+      return
+    }
+    try {
+      const response = await fetch(apiUrl(`/resources/${resource.id}/kubernetes/volumes/${encodeURIComponent(claim)}/files/content`, { path: next }), { credentials: "same-origin" })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const text = await response.text()
+      setPreview({ name: next, text, truncated: response.headers.get("x-kubeify-truncated") === "true" })
+    } catch (caught) {
+      notify.error(`Couldn’t read ${entry.name}`, { description: errorMessage(caught) })
+    }
+  }
+  const claimColumns: Column<ClaimView>[] = [
+    { key: "name", header: "Claim", cell: (row) => row.name, mono: true },
+    { key: "class", header: "Class", cell: (row) => row.storage_class ?? "default", muted: true, hideOnNarrow: true },
+    { key: "size", header: "Size", cell: (row) => row.size ?? "—", align: "end" },
+    { key: "phase", header: "State", cell: (row) => <Status tone={row.phase === "Bound" ? "success" : row.phase === "Lost" ? "danger" : "progress"} label={row.phase ?? "Unknown"} /> },
+  ]
+  const entryColumns: Column<ClaimEntry>[] = [
+    { key: "name", header: "Name", cell: (row) => `${row.name}${row.type === "directory" ? "/" : ""}`, mono: true, sortValue: (row) => `${row.type === "directory" ? 0 : 1}${row.name}` },
+    { key: "size", header: "Size", cell: (row) => (row.type === "file" ? `${row.size} B` : "—"), align: "end", hideOnNarrow: true },
+    { key: "modified", header: "Modified", cell: (row) => formatRelative(new Date(row.modified * 1000).toISOString()), muted: true, align: "end", hideOnNarrow: true },
+  ]
+  return (
+    <Section id="claims" title="Volume claims" description="Claims in the cluster. Files are read-only here." layout="aside">
+      {claims.error ? (
+        <Notice tone="warning" title="Couldn’t list the claims">
+          {errorMessage(claims.error)}
+        </Notice>
+      ) : (
+        <div className={styles.form}>
+          <DataTable label="Claims" dense columns={claimColumns} rows={claims.data?.items ?? []} rowKey={(row) => row.name} loading={!claims.data} empty="No claims yet: they’re created on the first deploy." onRowSelect={(row) => {
+                setClaim(row.name)
+                setPath("")
+                setPreview(null)
+              }} />
+          {claim ? (
+            <>
+              <p className={styles.muted}>
+                <span className="mono">
+                  {claim}:/{path}
+                </span>
+                {path ? (
+                  <>
+                    {" · "}
+                    <button type="button" className="link" onClick={() => {
+                        setPath(path.split("/").slice(0, -1).join("/"))
+                        setPreview(null)
+                      }}>
+                      Up one level
+                    </button>
+                  </>
+                ) : null}
+              </p>
+              {listing.error ? (
+                <Notice tone="warning" title="Couldn’t list the folder">
+                  {errorMessage(listing.error)}
+                </Notice>
+              ) : (
+                <DataTable label={`Files in ${claim}`} dense columns={entryColumns} rows={listing.data?.entries ?? []} rowKey={(row) => row.name} loading={!listing.data} empty="Empty folder." onRowSelect={(row) => void open(row)} />
+              )}
+              {preview ? <YamlFrame label={`Content of ${preview.name}`} yaml={preview.text} footer={preview.truncated ? `${preview.name} · first 1 MiB` : preview.name} /> : null}
+            </>
+          ) : null}
+        </div>
+      )}
+    </Section>
+  )
+}

@@ -17,6 +17,7 @@ testing = ["dep:testcontainers", "dep:testcontainers-modules"]
 
 [dependencies]
 kubeify-core = { workspace = true, features = ["sqlx"] }
+kubeify-release.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -32,6 +33,7 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 kubeify-db = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

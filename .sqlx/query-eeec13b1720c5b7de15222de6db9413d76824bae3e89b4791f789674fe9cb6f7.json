@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cluster_registry_credentials WHERE cluster_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eeec13b1720c5b7de15222de6db9413d76824bae3e89b4791f789674fe9cb6f7"
+}

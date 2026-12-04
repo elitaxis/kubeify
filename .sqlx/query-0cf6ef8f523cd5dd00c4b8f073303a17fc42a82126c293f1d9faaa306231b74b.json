@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kubeconfig, credentials_revision, server_token, agent_token\n         FROM clusters WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kubeconfig",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "kubeconfig"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "credentials_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "credentials_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "server_token",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "server_token"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "agent_token",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "agent_token"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "0cf6ef8f523cd5dd00c4b8f073303a17fc42a82126c293f1d9faaa306231b74b"
+}

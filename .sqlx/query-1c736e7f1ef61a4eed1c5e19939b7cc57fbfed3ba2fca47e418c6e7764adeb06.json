@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO backup_policies (id, org_id, resource_id, name, schedule, timezone, enabled,\n             keep_last, keep_daily, keep_weekly, keep_monthly, restore_test, missed_after_seconds,\n             next_run_at, created_by, created_at, updated_at, source_kind, volume, method)\n         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now(), $17, $18,\n                 $19)\n         ON CONFLICT (id) DO UPDATE SET name = $4, schedule = $5, timezone = $6, enabled = $7,\n             keep_last = $8, keep_daily = $9, keep_weekly = $10, keep_monthly = $11,\n             restore_test = $12, missed_after_seconds = $13, next_run_at = $14, updated_at = now(),\n             source_kind = $17, volume = $18, method = $19",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Int4",
+        "Timestamptz",
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c736e7f1ef61a4eed1c5e19939b7cc57fbfed3ba2fca47e418c6e7764adeb06"
+}

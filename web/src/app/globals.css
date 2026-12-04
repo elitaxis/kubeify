@@ -188,3 +188,13 @@ svg.lucide {
   opacity: 1;
   color: var(--color-text-2) !important;
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  /* Standalone links (section actions, settings rows) grow their hit area without moving anything; inline
+     links inside sentences keep their line box (vertical padding on inline boxes doesn’t change layout). */
+  .link {
+    padding-block: 14px;
+    margin-block: -14px;
+  }
+}

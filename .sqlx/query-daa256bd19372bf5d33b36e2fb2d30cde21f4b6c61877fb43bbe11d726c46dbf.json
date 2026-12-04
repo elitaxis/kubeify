@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO cluster_registry_credentials\n             (id, cluster_id, username, secret_hash, secret_ciphertext)\n         VALUES ($1, $2, $3, $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "daa256bd19372bf5d33b36e2fb2d30cde21f4b6c61877fb43bbe11d726c46dbf"
+}

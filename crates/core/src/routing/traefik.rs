@@ -26,6 +26,15 @@
 //! IP allowlist → rate limit → basic auth → strip prefix → headers. Denied
 //! clients are refused before they can spend rate-limit budget or guess
 //! passwords; headers apply to what reaches the app.
+//!
+//! # Go templates
+//!
+//! Traefik's file provider renders every dynamic file as a Go template
+//! before parsing it. Validation keeps `{`, `}` and backticks out of every
+//! user string ([`super::model::template_safe`]); on top of that every file
+//! Kubeify writes goes through [`to_file`], which escapes any `{{` so the
+//! template engine prints it literally, and the agent refuses documents
+//! containing `{{` at all ([`has_template_action`]).
 
 use serde_json::{Map, Value, json};
 
@@ -43,8 +52,35 @@ pub const PRIORITY_WILDCARD: u64 = 100_000;
 pub const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
 /// Router name of the challenge route (shared contract with certificates).
 pub const ACME_ROUTER: &str = "kubeify-acme-http01";
+/// Path of the managed registry's token endpoint (k3s nodes exchange their
+/// cluster's node credential for short-lived pull tokens). Routed only on
+/// the control-plane Traefik's `mesh` entrypoint.
+pub const REGISTRY_TOKEN_PATH: &str = "/registry/token";
 /// Shared HTTP→HTTPS redirect middleware.
 pub const HTTPS_REDIRECT: &str = "kubeify-https-redirect";
+
+/// Escapes Go template actions in `s`: every `{{` becomes `{{"{{"}}`,
+/// which the template engine renders back to `{{`. Applied to whole
+/// serialized files (`{{` never occurs in Kubeify's own JSON structure,
+/// only inside strings, where the inserted quotes stay inside the action).
+#[must_use]
+pub fn escape_template(s: &str) -> String {
+    s.replace("{{", "{{\"{{\"}}")
+}
+
+/// Whether `bytes` contain a Go template action opener (`{{`).
+#[must_use]
+pub fn has_template_action(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|w| w == b"{{")
+}
+
+/// A Traefik dynamic file from `v` (JSON, which Traefik reads as YAML) with
+/// template actions escaped. Every file Kubeify writes for Traefik's file
+/// provider goes through this.
+#[must_use]
+pub fn to_file(v: &Value) -> String {
+    escape_template(&v.to_string())
+}
 
 /// Letters and digits of `s` (router/service names).
 #[must_use]
@@ -226,16 +262,20 @@ pub fn edge_routing(spec: &ServerRouting, local_acme: Option<&str>) -> Value {
             json!({"loadBalancer": {"passHostHeader": true, "servers": servers}}),
         );
     }
-    if let Some(panel) = spec
-        .control_plane
-        .as_ref()
-        .and_then(|c| c.panel_domain.as_deref())
-    {
-        routers.insert(
-            "kubeify-panel-web".into(),
-            json!({"entryPoints": ["web"], "rule": host_rule(panel), "priority": PRIORITY_PANEL,
-                   "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
-        );
+    if let Some(cp) = spec.control_plane.as_ref() {
+        for (name, panel) in [
+            ("kubeify-panel-web", cp.panel_domain.as_deref()),
+            ("kubeify-panel-next-web", cp.panel_pending.as_deref()),
+        ] {
+            if let Some(panel) = panel {
+                routers.insert(
+                    name.into(),
+                    json!({"entryPoints": ["web"], "rule": host_rule(panel),
+                           "priority": PRIORITY_PANEL,
+                           "middlewares": [HTTPS_REDIRECT], "service": "noop@internal"}),
+                );
+            }
+        }
     }
     let mut http = Map::new();
     http.insert("routers".into(), Value::Object(routers));
@@ -277,16 +317,23 @@ pub const CP_APPS_ROUTER: &str = "kubeify-apps";
 pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
     let mut routers = Map::new();
     let mut mw = Map::new();
-    if let Some(panel) = &cp.panel_domain {
+    // The panel domain and, while one is being prepared, the next one
+    // (served the same way so its certificate and HTTPS can be checked
+    // before it replaces the current name).
+    for (prefix, panel) in [
+        ("kubeify-panel", &cp.panel_domain),
+        ("kubeify-panel-next", &cp.panel_pending),
+    ] {
+        let Some(panel) = panel else { continue };
         routers.insert(
-            "kubeify-panel-api".into(),
+            format!("{prefix}-api"),
             json!({"entryPoints": ["websecure"],
                    "rule": format!("{} && PathPrefix(`/api`)", host_rule(panel)),
                    "priority": 200, "middlewares": ["kubeify-headers"],
                    "service": "kubeify-server", "tls": {}}),
         );
         routers.insert(
-            "kubeify-panel-web".into(),
+            format!("{prefix}-web"),
             json!({"entryPoints": ["websecure"], "rule": host_rule(panel), "priority": 150,
                    "middlewares": ["kubeify-headers"], "service": "kubeify-web", "tls": {}}),
         );
@@ -318,9 +365,27 @@ pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
                "priority": PRIORITY_ACME, "middlewares": ["kubeify-acme-rl"],
                "service": "kubeify-server"}),
     );
+    // The registry token endpoint for k3s nodes: mesh only (no public
+    // entrypoint routes the path to the server), rate limited here and
+    // per credential in the server.
+    mw.insert(
+        "kubeify-registry-token-rl".into(),
+        json!({"rateLimit": {"average": 20, "burst": 40, "period": "1s"}}),
+    );
+    routers.insert(
+        "kubeify-registry-token-mesh".into(),
+        json!({"entryPoints": ["mesh"], "rule": format!("Path(`{REGISTRY_TOKEN_PATH}`)"),
+               "priority": PRIORITY_ACME, "middlewares": ["kubeify-registry-token-rl"],
+               "service": "kubeify-server"}),
+    );
     let mut out = json!({"http": {"routers": routers, "middlewares": mw}});
     if let Some(edge) = edge {
-        let mut keep: Vec<String> = cp.panel_domain.iter().cloned().collect();
+        let mut keep: Vec<String> = cp
+            .panel_domain
+            .iter()
+            .chain(cp.panel_pending.iter())
+            .cloned()
+            .collect();
         keep.extend(cp.keep_sni.iter().cloned());
         keep.sort();
         keep.dedup();
@@ -524,6 +589,7 @@ mod tests {
     fn control_plane_keeps_agent_names_and_the_panel() {
         let cp = ControlPlaneRouting {
             panel_domain: Some("panel.example.com".into()),
+            panel_pending: None,
             bootstrap_disabled: true,
             keep_sni: vec!["cp.example.com".into()],
         };
@@ -550,6 +616,17 @@ mod tests {
             c["http"]["routers"]["kubeify-acme-mesh"]["entryPoints"],
             json!(["mesh"])
         );
+        // The registry token endpoint: only on the mesh entrypoint, exact
+        // path, rate limited; no router on a public entrypoint matches it.
+        let tok = &c["http"]["routers"]["kubeify-registry-token-mesh"];
+        assert_eq!(tok["entryPoints"], json!(["mesh"]));
+        assert_eq!(tok["rule"], "Path(`/registry/token`)");
+        assert_eq!(tok["middlewares"], json!(["kubeify-registry-token-rl"]));
+        for (name, r) in c["http"]["routers"].as_object().unwrap() {
+            if r["rule"].as_str().unwrap_or_default().contains("/registry") {
+                assert_eq!(r["entryPoints"], json!(["mesh"]), "{name}");
+            }
+        }
         // Without an edge to forward to, no TCP router.
         let none = control_plane(&ControlPlaneRouting::default(), None);
         assert!(none.get("tcp").is_none());
@@ -558,6 +635,89 @@ mod tests {
             none["http"]["routers"]
                 .get("kubeify-bootstrap-closed")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn template_actions_are_escaped_in_files() {
+        assert_eq!(escape_template("a{{b}}c"), "a{{\"{{\"}}b}}c");
+        assert_eq!(escape_template("{{{"), "{{\"{{\"}}{");
+        assert_eq!(escape_template("{}"), "{}");
+        assert!(has_template_action(b"x{{y"));
+        assert!(!has_template_action(b"{\"a\":{}}"));
+        // Kubeify's own structure never contains `{{`, so escaping a
+        // document without user braces is the identity.
+        let spec = ServerRouting {
+            routes: vec![route("a", "app.example.com", "/")],
+            acme: AcmeTarget::Mesh {
+                urls: vec!["http://10.0.0.1:8445".into()],
+            },
+            control_plane: Some(ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                panel_pending: Some("next.example.com".into()),
+                bootstrap_disabled: true,
+                keep_sni: vec!["cp.example.com".into()],
+            }),
+            ..ServerRouting::default()
+        };
+        for v in [
+            edge_routing(&spec, None),
+            control_plane(
+                spec.control_plane.as_ref().unwrap(),
+                Some("kubeify-edge:443"),
+            ),
+        ] {
+            assert_eq!(to_file(&v), v.to_string());
+            assert!(!has_template_action(to_file(&v).as_bytes()));
+        }
+        // A string that slipped through validation is printed literally.
+        let mut r = route("b", "app.example.com", "/");
+        r.response_headers = BTreeMap::from([("X-A".into(), "{{env `HOME`}}".into())]);
+        let file = to_file(&edge_routing(
+            &ServerRouting {
+                routes: vec![r],
+                ..ServerRouting::default()
+            },
+            None,
+        ));
+        assert!(file.contains("{{\"{{\"}}env `HOME`}}"), "{file}");
+    }
+
+    #[test]
+    fn pending_panel_domain_is_served_next_to_the_current_one() {
+        let cp = ControlPlaneRouting {
+            panel_domain: Some("old.example.com".into()),
+            panel_pending: Some("new.example.com".into()),
+            bootstrap_disabled: true,
+            keep_sni: Vec::new(),
+        };
+        let c = control_plane(&cp, Some("kubeify-edge:443"));
+        let r = &c["http"]["routers"];
+        assert_eq!(r["kubeify-panel-web"]["rule"], "Host(`old.example.com`)");
+        assert_eq!(
+            r["kubeify-panel-next-web"]["rule"],
+            "Host(`new.example.com`)"
+        );
+        assert_eq!(
+            r["kubeify-panel-next-api"]["rule"],
+            "Host(`new.example.com`) && PathPrefix(`/api`)"
+        );
+        assert!(
+            c["tcp"]["routers"][CP_APPS_ROUTER]["rule"]
+                .as_str()
+                .unwrap()
+                .contains("!HostSNI(`new.example.com`)")
+        );
+        let edge = edge_routing(
+            &ServerRouting {
+                control_plane: Some(cp),
+                ..ServerRouting::default()
+            },
+            None,
+        );
+        assert_eq!(
+            edge["http"]["routers"]["kubeify-panel-next-web"]["middlewares"],
+            json!([HTTPS_REDIRECT])
         );
     }
 }

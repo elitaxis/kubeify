@@ -245,14 +245,21 @@ pub struct ContainerActionResult {
 /// resource are accepted (the agent checks the labels). Removing needs the
 /// container's name in `confirm`; a removed replica is replaced at the
 /// next deploy, restart or scale.
+///
+/// `start` and `restart` run a workload, so they pass the checks a start
+/// of the resource makes: the runtime policy (against the current
+/// release) and the quotas; on a stopped resource they are refused
+/// (`resource_stopped`: use Start on the resource). `stop` and `remove`
+/// are raw operations.
 #[utoipa::path(
     post, path = "/api/v1/resources/{resource_id}/containers/{container}/actions", tag = "operations", operation_id = "containerAction",
     params(("resource_id" = Uuid, Path, description = "Resource ID"), ("container" = String, Path, description = "Container name")),
     request_body = ContainerActionRequest,
     responses(
         (status = 200, description = "Done.", body = ContainerActionResult),
-        (status = 403, description = "Missing resource:operate, or not a container of this resource.", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Missing resource:operate, not a container of this resource, or refused by a runtime policy or quota (`policy_violation`, `quota_exceeded`).", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such resource or container.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Start or restart of a stopped resource's container (`resource_stopped`) or of a resource without a release (`not_deployed`).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Unknown action or missing confirmation.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -278,6 +285,9 @@ pub async fn container_action(
     }
     if req.action == "remove" {
         super::common::check_confirm(req.confirm.as_deref().unwrap_or(""), &container)?;
+    }
+    if matches!(req.action.as_str(), "start" | "restart") {
+        guard_container_start(&state, &r).await?;
     }
     let server = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
@@ -316,6 +326,59 @@ pub async fn container_action(
         container,
         action: req.action,
     }))
+}
+
+/// What a start of the resource checks, for starting or restarting one of
+/// its containers: not stopped (the desired state wins: use Start on the
+/// resource), a current release, its runtime policy, and the quotas (under
+/// the project's quota lock, against the current release's replicas).
+async fn guard_container_start(state: &AppState, r: &Resource) -> Result<(), ApiError> {
+    let conflict = |msg: &str, reason: &str| {
+        ApiError::from(CoreError::Conflict(msg.into())).with_extension("reason", json!(reason))
+    };
+    let release = match r.current_deployment_id {
+        Some(id) => ddb::get_deployment(&state.pool, id).await?,
+        None => None,
+    };
+    let Some(release) = release else {
+        return Err(conflict(
+            "the resource has no release to run; deploy it first",
+            "not_deployed",
+        ));
+    };
+    let spec = crate::deploy::snapshot::spec_of(&release.config)
+        .or_else(|_| serde_json::from_value::<ResourceSpec>(r.spec.clone()))
+        .map_err(|e| ApiError::from(CoreError::internal(e)))?;
+    crate::deploy::policy::enforce_resource(&state.pool, r, &spec)
+        .await
+        .map_err(crate::deploy::controls::policy_refusal)?;
+    let mut quota_spec = spec;
+    quota_spec.replicas = u32::try_from(release.replicas.max(0)).unwrap_or(0);
+    // Checked (and the desired state read again) under the resource lock;
+    // nothing is written.
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let locked = ddb::lock_resource(&mut tx, r.id)
+        .await?
+        .filter(|x| x.deleted_at.is_none())
+        .ok_or_else(|| {
+            ApiError::from(CoreError::NotFound {
+                kind: "resource",
+                id: r.id.to_string(),
+            })
+        })?;
+    if locked.desired_state == "stopped" {
+        return Err(conflict(
+            "the resource is stopped; use Start on the resource (starting one container would run it without the checks a start makes)",
+            "resource_stopped",
+        ));
+    }
+    crate::deploy::controls::quota::enforce(&mut tx, &locked, &quota_spec, true).await?;
+    tx.rollback().await.map_err(kubeify_db::DbError::from)?;
+    Ok(())
 }
 
 // ------------------------------------------------------------ volumes

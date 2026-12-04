@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cluster_registry_credentials SET expires_at = LEAST(expires_at, $2)\n         WHERE cluster_id = $1 AND expires_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "53f05daed092156c314eb73eeb257445020dba2e3af5ec263ed693dbe38dbcec"
+}

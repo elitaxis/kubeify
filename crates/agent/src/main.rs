@@ -5,6 +5,7 @@
 //! kubeify-agent enroll --token kbj1_... [--server host:port] [--force]
 //! kubeify-agent status [--json]     # what the running agent reports
 //! kubeify-agent self-check [--json] # verify files, certificate, Docker, control plane
+//! kubeify-agent repoint --server host[:port]   # the control plane moved (disaster recovery)
 //! kubeify-agent network up|down     # restore (boot) / remove the mesh and firewall
 //! kubeify-agent mesh status [--json]
 //! kubeify-agent firewall plan|apply|confirm|revert|status
@@ -88,8 +89,27 @@ enum Command {
         #[command(subcommand)]
         command: FirewallCommand,
     },
+    /// The control plane moved to a new address (it was restored on a new
+    /// machine with `kubeify restore`): connect there from now on. Keeps
+    /// this server's identity; restart the agent afterwards
+    /// (`systemctl restart kubeify-agent`).
+    Repoint {
+        /// The new control plane's join address (`host[:port]`, default
+        /// port 443).
+        #[arg(long)]
+        server: String,
+    },
     /// Print the version.
     Version,
+    /// Restore the previous agent binary if an agent update is still
+    /// unconfirmed after its deadline (run by the transient timer the old
+    /// binary arms before it swaps; see `selfupdate`).
+    #[command(hide = true)]
+    UpdateGuard {
+        /// The agent binary to restore.
+        #[arg(long)]
+        binary: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -203,6 +223,23 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     init_logging();
+    // Synchronous and runtime-free: it must work when nothing else does.
+    if let Command::UpdateGuard { binary } = &cli.command {
+        return match kubeify_agent::selfupdate::guard(
+            &paths,
+            binary,
+            &kubeify_agent::selfupdate::restart_service,
+        ) {
+            Ok(o) => {
+                tracing::info!(outcome = ?o, "agent update guard");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("kubeify-agent update-guard: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -251,6 +288,24 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
+            Command::Repoint { server } => {
+                match kubeify_agent::config::AgentConfig::load(&paths).and_then(|mut c| {
+                    let addr = c.repoint(&server)?;
+                    c.save(&paths)?;
+                    Ok(addr)
+                }) {
+                    Ok(addr) => {
+                        println!(
+                            "this agent now connects to {addr}; restart it: systemctl restart kubeify-agent"
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("kubeify-agent repoint: {e}");
+                        ExitCode::from(2)
+                    }
+                }
+            }
             Command::Status { json } => match status::Status::load(&paths) {
                 Ok(s) if json => {
                     println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
@@ -312,7 +367,7 @@ fn main() -> ExitCode {
                 }
             }
             Command::Firewall { command } => firewall_cmd(&paths, command).await,
-            Command::Version => ExitCode::SUCCESS,
+            Command::Version | Command::UpdateGuard { .. } => ExitCode::SUCCESS,
         }
     })
 }
@@ -691,6 +746,10 @@ const FIREWALL_REFRESH: std::time::Duration = std::time::Duration::from_secs(30)
 
 async fn run(paths: Paths) -> ExitCode {
     let stop = CancellationToken::new();
+    // First thing: a new binary on probation arms its watchdog before
+    // anything that could fail or hang (the transient guard the old binary
+    // armed covers a crash before this line).
+    kubeify_agent::selfupdate::arm_early(&paths, stop.clone());
     let s = stop.clone();
     tokio::spawn(async move {
         wait_for_signal().await;

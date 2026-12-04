@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backups SET status = 'running', server_id = $2, agent_command_id = $3,\n                started_at = COALESCE(started_at, now())\n         WHERE id = $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c319a51622125d4ad008a597917002bf30b379b557b59859732775e73291691a"
+}

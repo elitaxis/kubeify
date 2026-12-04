@@ -9,7 +9,7 @@ import { phaseTwoShots, review, settledPage } from "./support/ui"
 // reviewed through the gallery's sample-data pages at the end.
 test.describe.configure({ mode: "serial" })
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 let viewerState = ""
 
 interface JoinToken {
@@ -233,7 +233,7 @@ test("sample servers list and server overview", async ({ page }) => {
 
   for (const [tab, text] of [
     ["Workloads", "shown on a real server"],
-    ["Updates", "Phase 8"],
+    ["Updates", "shown on a real server"],
     ["Terminal", "shown on a real server"],
   ] as const) {
     await page.getByRole("tab", { name: tab }).click()

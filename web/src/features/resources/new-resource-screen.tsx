@@ -68,10 +68,32 @@ export function NewResourceScreen({ projectId }: { projectId: string }) {
       </>
     )
   }
-  return <NewResourceForm key={`${environment.id}-${initialKind}`} projectId={projectId} detail={detail.data!} environmentId={environment.id} initialKind={initialKind} />
+  return (
+    <NewResourceForm
+      key={`${environment.id}-${initialKind}`}
+      projectId={projectId}
+      detail={detail.data!}
+      environmentId={environment.id}
+      initialKind={initialKind}
+      canDeploy={perms.can("deploy:create")}
+    />
+  )
 }
 
-function NewResourceForm({ projectId, detail, environmentId, initialKind }: { projectId: string; detail: ProjectDetail; environmentId: string; initialKind: Kind }) {
+function NewResourceForm({
+  projectId,
+  detail,
+  environmentId,
+  initialKind,
+  canDeploy,
+}: {
+  projectId: string
+  detail: ProjectDetail
+  environmentId: string
+  initialKind: Kind
+  // Databases are created with their first deploy only for people who can deploy.
+  canDeploy: boolean
+}) {
   const router = useRouter()
   const environment = detail.environments.find((env) => env.id === environmentId)!
   const servers = useApi<Server[]>("/servers")
@@ -118,6 +140,8 @@ function NewResourceForm({ projectId, detail, environmentId, initialKind }: { pr
     setPending(true)
     try {
       let created: { id: string }
+      // Created, but a deploy control refused its first deploy (the database still exists).
+      let deployRefused: string | null = null
       if (kind === "database") {
         const database = await api.post<DatabaseView>(`/environments/${environmentId}/databases`, {
           engine: chosenEngine?.engine,
@@ -126,9 +150,11 @@ function NewResourceForm({ projectId, detail, environmentId, initialKind }: { pr
           slug: slug.trim() || null,
           placement,
           limits: { cpu_millicores: limits.cpu_millicores, memory_mb: limits.memory_mb },
-          deploy: true,
+          // Creating with a deploy needs deploy:create as well.
+          deploy: canDeploy,
         })
         created = database
+        deployRefused = database.deploy_refused?.message ?? null
       } else {
         const spec: ResourceSpec =
           kind === "volume"
@@ -160,7 +186,14 @@ function NewResourceForm({ projectId, detail, environmentId, initialKind }: { pr
         }
         created = await api.post<Resource>(`/environments/${environmentId}/resources`, body)
       }
-      notify.success(`Created ${name.trim()}`, kind === "database" ? { description: "Its first deploy has started." } : undefined)
+      if (deployRefused) {
+        notify.warning(`Created ${name.trim()}, not deployed`, { description: deployRefused })
+      } else {
+        notify.success(
+          `Created ${name.trim()}`,
+          kind === "database" ? { description: canDeploy ? "Its first deploy has started." : "Someone who can deploy starts its first deploy." } : undefined,
+        )
+      }
       await invalidate(`/environments/${environmentId}/resources`)
       const needsAccess = kind !== "database" && kind !== "volume" && (source.type === "dockerfile" || (source.type === "compose" && source.composeFrom === "repository"))
       router.push(needsAccess ? (`${resourceHref(created.id, "settings")}#repository` as Route) : resourceHref(created.id))

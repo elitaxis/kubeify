@@ -495,6 +495,18 @@ async fn notify_factor_added(
     user: &User,
     factor: &str,
 ) -> Result<(), ApiError> {
+    crate::notify::emit(
+        &mut *conn,
+        crate::notify::sources::security(
+            "security.factor_added",
+            user.id.as_uuid(),
+            &user.email,
+            "Sign-in factor added",
+            &format!("Added: {factor}."),
+            json!({"factor": factor}),
+        ),
+    )
+    .await?;
     auth::notify(
         state,
         conn,
@@ -515,6 +527,18 @@ async fn notify_two_factor_disabled(
     conn: &mut sqlx::PgConnection,
     user: &User,
 ) -> Result<(), ApiError> {
+    crate::notify::emit(
+        &mut *conn,
+        crate::notify::sources::security(
+            "security.two_factor_disabled",
+            user.id.as_uuid(),
+            &user.email,
+            "Two-factor turned off",
+            "The account no longer has a second sign-in factor.",
+            json!({}),
+        ),
+    )
+    .await?;
     auth::notify(
         state,
         conn,
@@ -1501,6 +1525,18 @@ pub async fn create_token(
             instance_permissions: &instance,
             expires_at,
         },
+    )
+    .await?;
+    crate::notify::emit(
+        m.conn(),
+        crate::notify::sources::security(
+            "security.token_created",
+            user.id.as_uuid(),
+            &user.email,
+            "API token created",
+            &format!("Token “{name}”, expires {}.", expires_at.date()),
+            json!({"token_id": row.id, "token_name": name}),
+        ),
     )
     .await?;
     auth::notify(

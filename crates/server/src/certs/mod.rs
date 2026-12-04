@@ -4,6 +4,9 @@
 //!
 //! ```text
 //!  routing ── set_routed_hosts(server, target, names) ──▶ tls_routed_hosts ─┐ NOTIFY kubeify_certs
+//!  k8s reconciler ── set_cluster_routed_hosts(cluster, names) ──▶ tls_cluster_routed_hosts ─┤
+//!    (provisioned clusters: HTTP-01 through the cluster's Traefik; delivered
+//!     as TLS Secrets by the renderer, not by the distribution below)
 //!                                                                            ▼
 //!  `certs` leader (reconcile, every certs.reconcile_interval and on NOTIFY)
 //!    ├─ names without a usable certificate ─▶ ACME certificate row (auto) ─▶ cert.issue job
@@ -46,7 +49,7 @@ use kubeify_db::{DbError, LeaderConfig, LeaderElection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub use hosts::{EdgeTarget, RoutedHost, set_routed_hosts};
+pub use hosts::{EdgeTarget, RoutedHost, set_cluster_routed_hosts, set_routed_hosts};
 
 use crate::jobs::Instrumented;
 use crate::metrics::Metrics;

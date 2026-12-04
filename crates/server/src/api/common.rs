@@ -121,6 +121,9 @@ pub struct EnvironmentView {
     /// When a deleted environment is permanently removed.
     #[serde(with = "time::serde::rfc3339::option")]
     pub purge_after: Option<OffsetDateTime>,
+    /// A pull request preview Kubeify created (GitHub): an ephemeral copy
+    /// of its template environment, removed with the pull request.
+    pub preview: bool,
 }
 
 impl From<Environment> for EnvironmentView {
@@ -136,7 +139,38 @@ impl From<Environment> for EnvironmentView {
             updated_at: e.updated_at,
             deleted_at: e.deleted_at,
             purge_after: e.purge_after,
+            preview: false,
         }
+    }
+}
+
+/// Sets [`EnvironmentView::preview`] on views of pull request preview
+/// environments (from the preview marker, never from the slug).
+pub async fn mark_previews(
+    state: &AppState,
+    views: &mut [EnvironmentView],
+) -> Result<(), ApiError> {
+    let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
+    let previews = kubeify_db::github::preview_environments_among(&state.pool, &ids).await?;
+    for v in views.iter_mut() {
+        v.preview = previews.contains(&v.id);
+    }
+    Ok(())
+}
+
+/// Environment slugs starting with this are reserved for pull request
+/// previews (`pr-<number>-...`): a user environment named like one could
+/// take a preview's slug.
+pub const PREVIEW_SLUG_PREFIX: &str = "pr-";
+
+/// Refuses a user environment slug in the preview namespace.
+pub fn check_environment_slug(fields: &mut Fields, field: &str, slug: Option<&Slug>) {
+    if slug.is_some_and(|s| s.as_str().starts_with(PREVIEW_SLUG_PREFIX)) {
+        fields.push(
+            field,
+            "name_reserved",
+            format!("environment slugs starting with '{PREVIEW_SLUG_PREFIX}' are reserved for pull request previews"),
+        );
     }
 }
 

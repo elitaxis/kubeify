@@ -168,6 +168,15 @@ pub struct Policy {
     /// The managed registry's TCP port(s) on the mesh.
     #[serde(default)]
     pub registry_ports: BTreeSet<u16>,
+    /// Pod interfaces of a k3s node (`cni0`, `flannel.1`; Phase 6). Trusted
+    /// like container bridges, but they reach the mesh only on
+    /// [`Policy::cluster_mesh_ports`].
+    #[serde(default)]
+    pub cluster_bridges: BTreeSet<String>,
+    /// Mesh ports pods may reach directly: the API server and the kubelet
+    /// (node addresses are mesh addresses).
+    #[serde(default)]
+    pub cluster_mesh_ports: BTreeSet<u16>,
 }
 
 /// Default port of the managed registry on the mesh.
@@ -255,6 +264,12 @@ impl Policy {
         if self.registry_ports.is_empty() {
             self.registry_ports.insert(DEFAULT_REGISTRY_PORT);
         }
+        self.cluster_bridges.retain(|b| safe_ifname(b));
+        self.cluster_mesh_ports.remove(&0);
+        // Pods are containers: trusted towards the host like Docker's
+        // bridges (after the mesh guard).
+        let cluster = self.cluster_bridges.clone();
+        self.bridges.extend(cluster);
         self
     }
 
@@ -289,6 +304,24 @@ impl Policy {
                 let _ = writeln!(
                     out,
                     "\t\tiifname {set} ct original {} daddr {c} drop comment \"kubeify: builds never reach the mesh\"",
+                    fam(*v4)
+                );
+            }
+        }
+        if !self.cluster_bridges.is_empty() {
+            let set = Self::set_of(&self.cluster_bridges);
+            for (v4, c) in &overlay {
+                if !self.cluster_mesh_ports.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "\t\tiifname {set} ct original {} daddr {c} meta l4proto tcp ct original proto-dst {{ {} }} accept comment \"kubeify: pods reach the API server and kubelets\"",
+                        fam(*v4),
+                        ports(&self.cluster_mesh_ports)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "\t\tiifname {set} ct original {} daddr {c} drop comment \"kubeify: pods never reach the rest of the mesh\"",
                     fam(*v4)
                 );
             }
@@ -879,6 +912,45 @@ mod tests {
         }
         .normalized();
         assert_eq!(p.bridges, ["docker0".to_owned()].into());
+    }
+
+    /// Phase 6: pods (k3s's CNI interfaces) are trusted like containers,
+    /// reach the mesh only on the API server and kubelet ports, and their
+    /// DNATed service traffic is not taken for a Docker-published port.
+    #[test]
+    fn k3s_pod_interfaces_reach_the_mesh_only_on_cluster_ports() {
+        let mut p = policy();
+        p.mesh.overlay = vec!["10.213.128.0/17".into()];
+        p.cluster_bridges = [
+            "cni0".to_owned(),
+            "flannel.1".to_owned(),
+            "bad\"".to_owned(),
+        ]
+        .into();
+        p.cluster_mesh_ports = [6443, 10250].into();
+        let p = p.normalized();
+        assert!(p.bridges.contains("cni0") && p.bridges.contains("flannel.1"));
+        assert!(!p.cluster_bridges.contains("bad\""));
+        let t = p.nft_table();
+        let allow = "iifname { \"cni0\", \"flannel.1\" } ct original ip daddr 10.213.128.0/17 meta l4proto tcp ct original proto-dst { 6443, 10250 } accept";
+        let deny = "iifname { \"cni0\", \"flannel.1\" } ct original ip daddr 10.213.128.0/17 drop";
+        let trust = "accept comment \"kubeify: from containers\"";
+        for chain in ["chain input", "chain forward"] {
+            let body = &t[t.find(chain).unwrap()..];
+            let a = body.find(allow).unwrap_or_else(|| panic!("{chain}: {t}"));
+            let d = body.find(deny).unwrap_or_else(|| panic!("{chain}: {t}"));
+            assert!(a < d, "allow before drop in {chain}");
+            if chain == "chain forward" {
+                let tr = body.find(trust).unwrap();
+                let dnat = body.find("ct status dnat counter drop").unwrap();
+                assert!(
+                    d < tr && tr < dnat,
+                    "guard, then trust, then the DNAT drop: {body}"
+                );
+            }
+        }
+        // ufw/firewalld: the forward table carries the same guard.
+        assert!(p.nft_forward_table().contains(deny));
     }
 
     #[test]

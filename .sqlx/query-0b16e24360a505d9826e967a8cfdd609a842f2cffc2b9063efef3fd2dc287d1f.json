@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE notification_channels\n         SET consecutive_failures = 0, last_success_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b16e24360a505d9826e967a8cfdd609a842f2cffc2b9063efef3fd2dc287d1f"
+}

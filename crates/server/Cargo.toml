@@ -22,6 +22,11 @@ path = "src/main.rs"
 kubeify-core = { workspace = true, features = ["openapi"] }
 kubeify-db.workspace = true
 kubeify-proto.workspace = true
+kubeify-backup.workspace = true
+# Self-update (Phase 8): signed release manifests, trust, update rules.
+kubeify-release.workspace = true
+minisign-verify.workspace = true
+semver.workspace = true
 
 tokio.workspace = true
 tokio-util.workspace = true
@@ -95,6 +100,10 @@ instant-acme.workspace = true
 hickory-proto.workspace = true
 rsa.workspace = true
 http-body-util.workspace = true
+kube.workspace = true
+k8s-openapi.workspace = true
+serde_yaml_ng.workspace = true
+json-patch.workspace = true
 
 [features]
 default = []
@@ -102,14 +111,19 @@ default = []
 # identity. Enabled only through the dev-dependency below (integration
 # tests). `src/lib.rs` refuses to compile it into an optimized build.
 test-auth = []
+# Test-only: `kube_access::testing` (a throwaway k3s cluster in Docker).
+test-cluster = []
 
 [dev-dependencies]
-kubeify-server = { path = ".", features = ["test-auth"] }
-kubeify-agent = { path = "../agent" }
+kubeify-backup = { workspace = true, features = ["test-local-roots"] }
+kubeify-server = { path = ".", features = ["test-auth", "test-cluster"] }
+kubeify-agent = { path = "../agent", features = ["hostmaint-sim"] }
 kubeify-db = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tempfile.workspace = true
+# Self-update tests sign release manifests with a throwaway key.
+minisign.workspace = true
 p256.workspace = true
 serde_cbor_2.workspace = true
 

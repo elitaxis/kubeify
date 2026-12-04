@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM notification_deliveries d\n           WHERE d.coalesce_key = $3 AND d.status = 'suppressed'\n             AND d.channel_id IS NOT DISTINCT FROM $1 AND d.user_id IS NOT DISTINCT FROM $2\n             AND d.created_at > COALESCE((\n                 SELECT max(created_at) FROM notification_deliveries\n                 WHERE coalesce_key = $3 AND status IN ('pending', 'sent', 'failed')\n                   AND channel_id IS NOT DISTINCT FROM $1 AND user_id IS NOT DISTINCT FROM $2\n             ), '-infinity'::timestamptz)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cea88a4b28956a663691bbacfe3876997d88f0c954b6a1f8456f1b6c223353d4"
+}

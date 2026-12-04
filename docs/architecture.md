@@ -53,6 +53,7 @@ Phase 1 and Phase 2 parts are called out where they appear.
 | `crates/server` | the `kubeify-server` binary and library (below) | everything |
 | `crates/agent` | `kubeify-agent` (library + binary): enrollment, identity storage, control loop, command executor, facts, mesh slot; **Phase 3** `docker` (rollouts, edge router, probes, status/stop/remove) | host |
 | `crates/cli` | `kubeify` | host, API |
+| `crates/backup` | **Phase 7**: backup destinations (S3-compatible SigV4, SFTP with pinned host keys, local disk, the mesh store), the encrypted artifact format (zstd, XChaCha20-Poly1305 frames, MAC'd manifests, checksums), the offline recovery key; used by the agent, the server and the CLI | destinations |
 | `xtask` | release and dev automation | — |
 
 Dependency direction: `server → db → core`, `server/agent → proto`,
@@ -80,6 +81,7 @@ Dependency direction: `server → db → core`, `server/agent → proto`,
 | `metrics` | per-instance Prometheus registry, served at `/metrics` |
 | `ca` | **Phase 2**: the internal CA: root and intermediate (keys encrypted by the keyring, in Postgres), node certificates from CSRs, per-instance listener certificates |
 | `deploy` | **Phase 3**: deployment snapshots, the `deploy.run` / `resource.teardown` jobs, placement and host ports, runtime policy entry point, container status loop, housekeeping; **Phase 4**: `ops::start` (the deploy entry point of every trigger) and `controls` (freeze windows, allowed sources, quotas, deployment requests and approvals) |
+| `clusters`, `kube_access` | **Phase 6**: Kubernetes clusters (provisioned k3s, imports, nodes, upgrades, Kubeify's cluster installs, the `clusters` health leader) and the one way to a `kube::Client` (see [Kubernetes clusters](#kubernetes-clusters-phase-6-clusters-half)) |
 | `certs` | **Phase 5**: public TLS certificates (D12): ACME client and orders (HTTP-01 responder, DNS-01 providers Cloudflare/Route 53/RFC 2136 with propagation checks), uploads and PEM validation, the `certs` leader (automatic orders, renewals, expiry alerts, desired sets per Traefik) and the `cert.issue` / `cert.distribute` jobs, status per host name; the routing contract (`set_routed_hosts`) |
 | `ops` | **Phase 3 operations**: container log ingest/scrubbing/store/retention and live-tail fan-out, terminal channels (local or relayed across instances) and sessions/recordings, one-click database helpers, the cron scheduler and `cron.run` job (`scheduler` leader role) |
 | `agents` | **Phase 2**: the `AgentHub`: enrollment, control and relay gRPC listeners (TLS/mTLS, PROXY v2), agent sessions, command routing across instances, the `agents` leader (stale sessions, command expiry, certificate expiry events, intermediate renewal, retention, mesh key rotation), the mesh (`agents::mesh`: WireGuard/Tailscale allocators, pushes, relay) |
@@ -673,7 +675,12 @@ with a dedicated key whose self-signed certificate is the registry's only
 token root; tokens are minted per push (the build's repositories, the build
 timeout + 30 min) and per pull (the image's repository, one hour), and the
 CA bundle travels with them so the Engine trusts the registry
-(`/etc/docker/certs.d/<address>/ca.crt`, written by the agent). Images are
+(`/etc/docker/certs.d/<address>/ca.crt`, written by the agent). Clients
+without a token of their own — k3s nodes (Phase 6) — follow the registry's
+realm to the token endpoint `/registry/token` on the first control-plane
+host's mesh entrypoint (`http://<mesh address>:8445`, routed there only)
+and exchange their cluster's node credential for a pull token (see
+"Kubernetes clusters"). Images are
 pushed to `<registry>/<org>/<resource>[-<service>]:<deployment>` and
 deployed by digest. An org can use an external registry instead
 (`PUT /orgs/{id}/registry`: `host[:port][/namespace]` + credentials,
@@ -1273,8 +1280,13 @@ interface between them; both sides implement exactly this.
 
    `EdgeTarget::Edge` is the per-server `kubeify-edge`;
    `EdgeTarget::ControlPlane` is the installer's Traefik on a control-plane
-   host (panel domain, and app domains if routing serves them there). The
-   call NOTIFYs `kubeify_certs`; the `certs` leader then issues what is
+   host (panel domain, and app domains if routing serves them there).
+   Kubernetes clusters (Phase 6) have their own entry point,
+   `set_cluster_routed_hosts(conn, cluster_id, hosts)`
+   (`tls_cluster_routed_hosts`), called by the Kubernetes reconciler every
+   pass for provisioned clusters; those names are issued and renewed like
+   the others but delivered by the renderer as TLS Secrets, not by
+   `ApplyCertificates`. The call NOTIFYs `kubeify_certs`; the `certs` leader then issues what is
    missing (HTTP-01 for exact names, DNS-01 for `*.` names) and
    redistributes. Names not routed anywhere any more lose their
    distribution (files removed from that Traefik); their certificates are
@@ -1510,6 +1522,1150 @@ Pebble's root, renewal with redistribution, removal on unroute; and RFC
 2136 against a real BIND (TSIG-signed add and remove of one value among
 several, the propagation check, a wrong key refused, the provider's Test
 action).
+
+## Kubernetes access contract (Phase 6, shared)
+
+Two halves build Phase 6: **clusters** (k3s provisioning, import, nodes,
+upgrades, cluster installs such as Traefik, MetalLB/ServiceLB and
+Longhorn, and the environment ↔ cluster binding) and **workloads** (the
+renderer, the reconciler, rollout strategies, overrides and Kubernetes-mode
+operations, `crates/server/src/k8s/`). They meet at one trait, defined by
+the workloads half in `crates/server/src/k8s/access.rs`:
+
+```rust
+#[async_trait]
+pub trait ClusterAccess: Send + Sync + std::fmt::Debug + 'static {
+    /// Where an environment deploys to; `None` = Docker mode.
+    async fn environment_target(&self, env: EnvironmentId)
+        -> Result<Option<EnvironmentTarget>, CoreError>;
+    /// A client for a cluster (admin credentials Kubeify holds for it).
+    async fn client(&self, cluster: Uuid) -> Result<kube::Client, CoreError>;
+    /// Every cluster that may run workloads (the reconciler visits them).
+    async fn clusters(&self) -> Result<Vec<ClusterTarget>, CoreError>;
+    /// Where an agent reaches the API server (URL, CA, TLS name; never
+    /// credentials) — Kubernetes-mode backups (Phase 7). Default: refused.
+    async fn api_endpoint(&self, cluster: Uuid) -> Result<ApiEndpoint, CoreError>;
+}
+
+pub struct ClusterTarget {
+    pub cluster_id: Uuid,
+    /// Namespace of the cluster's Traefik (NetworkPolicies admit it).
+    pub ingress_namespace: String,          // k3s default: "kube-system"
+    /// Traefik entry points for HTTP and HTTPS routes.
+    pub web_entrypoint: String,             // "web"
+    pub websecure_entrypoint: String,       // "websecure"
+    /// StorageClass used when a resource names none (None = cluster default).
+    pub default_storage_class: Option<String>,
+    /// Whether `LoadBalancer` Services get an address (MetalLB/ServiceLB).
+    pub load_balancer: bool,
+}
+
+pub struct EnvironmentTarget {
+    pub cluster: ClusterTarget,
+    /// `environments.cluster_namespace` (fixed when the environment was
+    /// bound; `kubeify_core::cluster::environment_namespace`).
+    pub namespace: String,
+}
+```
+
+The clusters half implements it (on top of its `kube_access::client`) and
+installs it at start-up with `state.k8s.install_access(Arc::new(..))`;
+until one is installed every environment is in Docker mode. Tests install
+their own implementation pointing at a throwaway k3s container.
+
+## Kubernetes workloads (Phase 6)
+
+```text
+ deploy::ops::start ── controls, approvals, quotas, runtime policy (unchanged) ── snapshot
+   │                   (+ config.kubernetes.overrides: the resource's override patches)
+   ▼
+ deploy.run job ── build/push (Phase 3) ── digest pinned on a server with Docker
+   │               (the resource has no server; `deployments.server_id` = that server)
+   ▼  environment bound to a cluster (ClusterAccess::environment_target)?
+ k8s::deploy::run (holds the resource's advisory lock, k8s::lock)
+   ├─ environment objects: Namespace (PSA labels), NetworkPolicies, ResourceQuota,
+   │  `kubeify-priority` quota, LimitRange, ServiceAccount ── server-side apply, prune
+   ├─ published ports: reserved/node-port range/one resource per port and cluster
+   ├─ render (k8s::render, pure) → override patches (k8s::overrides, allow-list)
+   │  → policy check → check_rendered (release images, own Secrets, Service addresses)
+   │  → allowed sources of the pulled images
+   ├─ strategy: rolling │ blue-green │ canary, hooks as Jobs, automatic rollback
+   └─ record k8s_workloads (release, color, replicas, applied hash), observe status
+ `k8s` leader: every 60 s re-render + re-apply every deployed resource (drift),
+               prune, observe pods/events; every 5 s collect pod logs into the log store
+```
+
+**Renderer** (`crates/server/src/k8s/render.rs`, pure, snapshot-tested in
+`render_tests.rs` + `testdata/app.yaml`). Input: the resource's spec, its
+release's decrypted bundle (environment, files), domains (`HttpRoute`s),
+certificates, mounted volume resources, pull credentials, cron jobs, the
+runtime policy and the cluster's installs (`ClusterTarget`). A *track* is
+one release running as one workload; a layout has one track normally, two
+during blue-green and canary rollouts. Output: typed `k8s-openapi` objects
+(Traefik CRDs as JSON) carrying `app.kubernetes.io/managed-by=kubeify`,
+`kubeify.dev/{org,project,environment,resource}-id` and `kubeify.dev/scope`.
+
+| Spec | Kubernetes |
+|---|---|
+| app / service | Deployment `<slug>` (blue-green: `<slug>-blue`/`-green`; canary: `+ <slug>-canary`), RollingUpdate with `max_surge_percent`/`max_unavailable_percent` |
+| database | StatefulSet `<slug>` (one replica) |
+| variables | plain → ConfigMap `<workload>-env`, secret → Secret `<workload>-secret-env` (`envFrom`; `secret_env: file` mounts them at `/run/secrets` plus `<NAME>_FILE`) |
+| file mounts | ConfigMap / Secret `<workload>-files` / `-secret-files`, one key per file, `subPath` mounts with the file's mode |
+| restarts on change | `kubeify.dev/config-hash` (SHA-256 of release, environment and files) on the pod template; "restart" sets `kubeify.dev/restarted-at` |
+| health check | readiness + liveness (`retries` failures), startup probe when `start_period_seconds` > 0; none → `minReadySeconds: 2` |
+| limits | requests = limits (`cpu` m, `memory` Mi) |
+| volumes | PVC `<slug>-<volume>` (size: `storage_mb` split over the private volumes, default 1 GiB), `vol-<slug>` for volume resources (labelled as theirs); StorageClass from `kubernetes.storage_class` or the cluster default; created once, never patched or pruned |
+| ports | Service `<slug>` (ClusterIP, `sessionAffinity: ClientIP` with `session_affinity`); published ports → Service `<slug>-public` (LoadBalancer when the cluster has MetalLB/ServiceLB, else NodePort; in the node port range 30000–32767 the `nodePort` is the published number, so it answers on every node — required without a load balancer) + a NetworkPolicy admitting them; the nodes' firewalls open them (`K3sInstall.public_ports`) and a port is published by one resource per cluster |
+| domains | IngressRoute `<slug>-d-<id>` (websecure, TLS Secret `<slug>-tls-<cert>` from the cert module), `-web` (HTTP: redirect or route), `-alias`/`-alias-web` (www↔apex); Middlewares in the Phase 5 order: allowlist → rate limit → basic auth (Secret) → strip prefix → headers |
+| replicas ≥ 2 | PodDisruptionBudget `maxUnavailable: 1` selecting the serving workload's pods only (not hook or cron job pods, not a standby color; default on, `disruption_budget`) |
+| `kubernetes.autoscaling` | HorizontalPodAutoscaler v2 (CPU/memory utilization, `Pods` custom metrics); `replicas` is then left out so the HPA owns it |
+| scheduling | `nodeSelector`, preferred node affinity, tolerations, pod anti-affinity on `kubernetes.io/hostname` (preferred by default, required, or off), zone topology spread |
+| cron jobs | CronJob `<slug>-c-<id>` (time zone, concurrency, `startingDeadlineSeconds`, suspend when disabled; the scheduler leader skips these jobs) |
+| pre/post deploy | Job `<slug>-<pre|post>-<deployment>` (`backoffLimit: 0`, `activeDeadlineSeconds`, TTL 1 h) |
+
+**Apply and prune** (`k8s/apply.rs`). Server-side apply with field manager
+`kubeify` and `force: true`: forcing takes over only the fields Kubeify
+sends (rendered and patched); fields it leaves out — the HPA's replica count,
+other controllers' annotations — stay with their managers. After a
+successful rollout, objects of the resource of the pruned kinds selected by
+`managed-by=kubeify,kubeify.dev/resource-id=<id>` that were not rendered
+are deleted. Claims, hook Jobs and namespaces are never pruned.
+
+**Reconciler** (`k8s/reconcile.rs`, leader role `k8s`). Every 60 s, for each
+cluster and each resource with a `k8s_workloads` row and no deployment in
+flight: re-render the recorded layout (serving release, color, replicas,
+restart nonce, the release's override patches), apply, prune, observe.
+A Postgres advisory lock per resource (`k8s/lock.rs`) serializes the pass
+with deploy runs: a run holds it from before it reads the recorded state
+until it recorded the outcome, and the reconciler only tries it (a held
+lock skips the resource) and re-checks for an active deployment under it,
+so a pass can never apply an older release over a rollout. When
+the desired set's hash equals the last applied one but objects changed, it
+counts as drift (`drift_corrections`, audit `resource.kubernetes_drift`).
+A periodic full apply instead of watches repairs deleted objects too.
+
+**Rollout strategies** (`k8s/deploy.rs`).
+
+- *Rolling*: pre-deploy hook → apply → wait (`updated = available = ready =
+  desired`, no crash loop or image pull error, no `ProgressDeadlineExceeded`,
+  `deploy.rollout_timeout`) → post-deploy hook → prune. Pull errors that
+  usually pass (registry 429/5xx, timeouts) do not fail the rollout: the
+  kubelet retries with backoff until the deadline (`apply::transient_pull_error`).
+- *Blue-green*: the new release starts on the idle color at full size next to
+  the serving workload; once ready the Service selector (and so every
+  IngressRoute, which targets the Service) switches. The old color keeps
+  its pods until the post-deploy hook passed, so a failing hook switches
+  back at once (the rollback first makes sure the old color's pods are
+  ready and only then moves the Service); then the old color scales to zero
+  and is kept as standby (`k8s_workloads.standby_release_id`). Leaving blue-green for rolling or canary is
+  the same switch onto `<slug>` (no steps on that deploy).
+- *Canary*: `<slug>-canary` with its own Service; IngressRoutes list both
+  Services with Traefik weights (`100−w`/`w`); per step the canary gets
+  `ceil(replicas × w / 100)` (≥ 1) pods, must become ready, then holds for
+  the pause while its pods stay ready without restarts; with
+  `max_error_rate_percent` the 5xx share of the canary's Traefik service
+  over the step must stay below it (`k8s/metrics.rs`: Traefik's Prometheus
+  counters through the API server pod proxy, port 9100; unreadable → pods
+  only, logged). Promotion: the stable workload takes the new release while
+  the canary keeps its share, then the canary is pruned. Rollbacks of
+  canary resources roll.
+- *Automatic rollback*: any failure (hook, readiness, crash loop, deadline,
+  error rate, cancellation) re-applies the previous release's render and the
+  deployment fails with `kept_previous`. A rollback to an older release
+  re-applies its snapshot (spec, bundle, overrides) through the strategy.
+
+**Override patches** (`k8s/overrides.rs`): see `docs/security.md`. Saved
+patches enter the next deploy's snapshot; the YAML view and the reconciler
+use the serving release's patches. A patch on `Deployment/<slug>` applies
+to every track (blue, green, canary).
+
+**Operations in Kubernetes mode.** Pods (`/resources/{id}/kubernetes/pods`,
+restart = delete the pod), events and node pressure; pod logs from the
+cluster (including the previous container) and in the log store (the `k8s`
+leader polls each pod every 5 s from its newest stored line, scrubs the
+release's secrets and notifies live tails; `log_lines.server_id` holds the
+cluster ID); terminals into pods (`pods/exec` with a TTY bridged into
+`ops::terminal::run`: same limits, audit and recording; the session's
+`server_id` is the deployment's build server); a read-only claim browser (a
+helper pod, `k8s/files.rs`); CronJob history from the cluster's Jobs.
+
+**Data** (`20261226120000_k8s_workloads.sql`): `k8s_workloads` (cluster,
+namespace, serving release, deployment, strategy, color, standby release,
+replicas, stopped, restart nonce, applied hash, drift count, last error,
+observed status) and `k8s_overrides` (patches, revision).
+
+**Not in Kubernetes mode** (refused with a plain reason): compose stacks
+(deploy each service as a resource), Docker restart policies (Deployments
+always restart; cron and hook pods never), per-file owners of file mounts.
+
+## Kubernetes clusters (Phase 6, clusters half)
+
+Clusters belong to the server pool (like servers): reads need
+`instance:servers` or an org-level `server:read`, changes need
+`instance:servers`. Any org's environment may be bound to any cluster
+(as any org may place resources on any server in Docker mode).
+
+```text
+ API ──▶ clusters / cluster_nodes / cluster_operations (one queued or running per cluster)
+          └─ `cluster.operation` job (any instance, not retried: re-run resumes)
+               provision · add_nodes · remove_node · drain · upgrade · addons · reconfigure · uninstall
+                 └─ sealed agent commands K3sInstall / K3sUninstall / K3sStatus (tags 90-99)
+ `clusters` leader, every clusters.health_interval (30 s):
+     API version, nodes (conditions, versions, taints) → cluster_nodes,
+     RBAC self-check (every 10th round), Traefik's address, Longhorn ready,
+     status ready / degraded / unreachable + events on change;
+     node registry credentials (rotation) → `reconfigure` when nodes are stale
+ any module ──▶ kube_access::client(&state, cluster) ──▶ kube::Client
+```
+
+**Model** (`20261223090000_clusters.sql`). `clusters`: `kind` `k3s`
+(provisioned, full node lifecycle) or `imported` (nodes read-only),
+`status` (`provisioning`, `ready`, `degraded`, `unreachable`, `upgrading`,
+`failed`, `deleting`), the k3s target version and the observed API
+version, the API URL (a mesh address for k3s), the load balancer choice,
+Longhorn, the default StorageClass, pod/service networks, registry
+mirrors, and three ciphertexts under the instance data key: the kubeconfig
+(`cluster.kubeconfig`), the k3s server token (`cluster.server_token`) and
+agent token (`cluster.agent_token`), each bound to the cluster ID;
+`credentials_revision` grows with every credential change (client cache
+key); `ca_hash` is the k3s server CA's SHA-256 (pinned by join tokens);
+`capabilities` records the RBAC self-check and Traefik's address.
+`cluster_nodes`: the Kubernetes node name, role (`server`/`agent`), the
+Kubeify server (provisioned nodes; a server is in at most one cluster),
+Kubeify's lifecycle state and the last observation (conditions, kubelet
+version, internal IP, labels, taints, capacity). `cluster_operations`: the
+request (and an upgrade's planned steps) and an ordered step log;
+`cluster_events`: plain-language events (30 days). `environments` gains
+`cluster_id` + `cluster_namespace` (both or neither).
+
+**Access** (`crate::kube_access`). `client(&state, cluster)` decrypts the
+kubeconfig, validates it again (`kubeify_core::cluster::kubeconfig`),
+resolves the API host and refuses loopback, link-local/metadata addresses
+and the control plane's internal Docker network unless allowlisted
+(`deploy.allowed_internal_hosts`; the mesh is allowed), connects to the
+checked address while TLS still verifies the original name
+(`tls_server_name`, so DNS cannot be rebound in between), and caches the
+client per credentials revision. Clients never retry on their own: kube's
+default policy retries 429/503/504 up to 15 times with up to 1000 s
+between attempts, and a PodDisruptionBudget's refusal *is* a 429 a drain
+must see; callers retry at their level. `ensure_crypto_provider` installs
+`ring` as rustls' process default once (both `ring` and `aws-lc-rs` are in
+the graph). `ClusterAccessImpl` implements the workloads half's
+`ClusterAccess` and is installed by `clusters::start`:
+
+| Contract item | What the workloads half can rely on |
+|---|---|
+| `environment_target(env)` | `Some({cluster, namespace})` when bound; the namespace is fixed at bind time (`<project>-<env>-<6 hex of the env ID>`, a DNS label) and survives slug renames |
+| `client(cluster)` | admin credentials (k3s: Kubeify's own service account `kubeify-system/kubeify-control-plane`, cluster-admin; imports: the uploaded kubeconfig); no automatic retries |
+| `clusters()` | live clusters with credentials in `ready`, `degraded`, `unreachable` or `upgrading` |
+| `ClusterTarget.ingress_namespace` | `kubeify-system` (Kubeify's Traefik; Pod Security `restricted`) |
+| Ingress | Kubeify's Traefik serves only `traefik.io` objects of its ingress class (`kubernetes.io/ingress.class: kubeify`; references stay within a namespace), so another Traefik in an imported cluster never serves Kubeify's routes and vice versa; entry points `web` (80) and `websecure` (443, TLS); Prometheus metrics on :9100 of pods labelled `app.kubernetes.io/name=traefik` (the canary gate reads them through the API server's pod proxy); no ACME in Traefik (D12: TLS Secrets) |
+| `ClusterTarget.ingress_class` | `Some("kubeify")` when Kubeify's Traefik serves the cluster (k3s; imports with Kubeify's Traefik installed): the renderer annotates every IngressRoute with it; `None` for an import that kept its own controller |
+| `ClusterTarget.provisioned` | `true` for k3s clusters Kubeify provisioned: nodes pull managed-registry images with the cluster's node credential, and the reconciler keeps the HTTP-01 route and registers the cluster's TLS names; imported clusters cannot pull from the managed registry (refused with a plain reason: use the org's external registry) |
+| `load_balancer` | `true` for ServiceLB/MetalLB clusters, and for imported clusters once Traefik's Service got an address |
+| Test helper | `kube_access::testing::TestCluster` (feature `test-cluster`): one privileged k3s container (`mirror.gcr.io/rancher/k3s:v1.36.6-k3s1`, pinned), API on a random loopback port, `.policy()` allowlists it, `.client()`, `.kubectl(..)`, removed on drop |
+
+**Provisioning** (`clusters::provision`). The first server-role node
+initialises the cluster (`cluster-init`: embedded etcd always, so the
+control plane can grow to three; one or three-plus control-plane nodes,
+two are refused — no quorum). Per node the control plane asks the agent
+for its mesh interface and address, renders a `NodeConfig` (node IP,
+advertise/bind address and kubelet `address` = the mesh address,
+`flannel-iface` = the mesh interface, VXLAN, kube-proxy health/metrics on
+loopback, `secrets-encryption`, `egress-selector-mode: disabled` because
+the kubelet is mesh-only, Kubeify's Traefik instead of k3s's, ServiceLB
+unless MetalLB, labels `kubeify.dev/server-id` and an explicit
+`svccontroller.k3s.cattle.io/enablelb=true|false`) and sends a **sealed**
+`K3sInstall`: version and the catalogue's SHA-256 for the node's
+architecture, the download URL (`clusters.k3s_download_url`), registry
+mirrors and the managed registry's CA, and the tokens. The agent checks the
+version and checksum against its **own** compiled-in catalogue, downloads
+next to `/usr/local/bin/k3s`, verifies, renames, writes `config.yaml`,
+`registries.yaml`, the token files (0600; `token-file`, never argv) and a
+`k3s`/`k3s-agent` unit, tells the firewall about the pod interfaces
+(`<state>/k3s.json`), starts the unit and waits for `/readyz` (servers) or
+the kubelet's health check (agents). The first server returns k3s's admin
+kubeconfig sealed to a one-time X25519 key of the job (ephemeral key ‖
+XChaCha20 nonce ‖ ciphertext; the command result row never holds it in
+plaintext); the job uses it once to create Kubeify's service account,
+waits for its token, stores a kubeconfig for that token and drops the
+admin one. Joining nodes get the secure token forms
+(`K10<CA hash>::server:<secret>` / `::node:<secret>`), agents only the agent
+token. Then Kubeify's installs (`clusters::addons`): Traefik (embedded,
+pinned CRDs v3.5.6, the edge image, non-root, read-only root, no
+dashboard), MetalLB 0.16.2 (k3s Helm controller, `IPAddressPool` +
+`L2Advertisement`) or ServiceLB, optional Longhorn 1.12.2 (Helm
+controller; nodes need open-iscsi).
+
+**Node operations** (`clusters::nodes`): cordon/uncordon patch
+`spec.unschedulable`; drains cordon, plan (DaemonSet, static and finished
+pods are skipped; bare pods block unless forced; emptyDir is a warning),
+evict through the Eviction API (429 = a PodDisruptionBudget: retried
+every 5 s until the timeout) and wait until the pods left. Removal: drain
+→ delete the Node (k3s drops its etcd member) → `K3sUninstall` (unit off,
+k3s's shims killed by path, mounts, CNI links, `KUBE-`/`CNI-`/`FLANNEL`
+iptables lines, files) → the agent reports nothing is left.
+
+**Upgrades** (`clusters::upgrade`, Phase 8's primitive: `plan()` for the
+preview, `start()` to queue). `kubeify_core::cluster::plan::upgrade`:
+every node Ready (unless forced), target in the catalogue, at most one
+minor ahead of the oldest node, nodes already on the target skipped
+(resumable), control plane first then workers, by name. Per node: drain
+(Eviction API; when no other Ready, schedulable node can take a pod — a
+single-node cluster — a PodDisruptionBudget refusal deletes the pod with a
+warning instead of stalling the upgrade) →
+`K3sInstall{upgrade}` (the agent keeps the replaced binary as
+`k3s.kubeify-previous`) → Ready **on the target version** → uncordon. On a
+failure: reinstall the previous version (the kept binary, no download),
+wait Ready on it, uncordon, stop; the cluster turns `degraded` with an
+error event (Phase 9 notifies on it).
+
+**Environment binding** (`PUT /environments/{id}/runtime`): Docker mode
+(`null`) or a cluster that can run workloads. Changing it is refused while
+the environment has live resources (`environment_has_resources`): there
+is no in-place migration; resources are recreated in another environment.
+A cluster with bound environments cannot be deleted (`cluster_in_use`).
+The namespace (`<project>-<environment>-<6 hex of the environment ID>`) is
+unique per cluster (`environments_cluster_namespace_key`, soft-deleted
+environments included); when the short form is taken the binding uses 12,
+then all 32 hex digits.
+
+**Built images on nodes** (`clusters::registry`). Each provisioned
+cluster has a node credential for the managed registry
+(`cluster_registry_credentials`: user `kc-<cluster>-<8 hex>`, a random
+256-bit password stored as SHA-256 and as a ciphertext under the instance
+data key bound to the cluster). `K3sInstall` writes it into
+`registries.yaml` (0600) next to the registry's CA, so containerd answers
+the registry's `401 Bearer realm=…/registry/token` with it: the endpoint
+(`GET` with basic credentials, or the OAuth 2 password grant containerd
+tries first) checks it, rate limits per client address and per credential
+(120/min), audits the issuance (`registry.token.issue` with granted and
+refused scopes; `registry.token.denied`) and returns an ES256 token
+(`sub` = `cluster:<id>`, five minutes) whose access is the requested
+scopes intersected with **pull** on repositories `<org>/<resource>[-<svc>]`
+of live resources in environments bound to that cluster. Kubernetes pods
+then need no pull Secret for built images. The clusters leader rotates the
+credential every `clusters.registry_credential_rotation` (30 days) and,
+whenever what the nodes should hold changes (rotation, the registry moved,
+its CA, the HTTP-01 upstreams — a digest in `clusters.node_config_hash`),
+queues a `reconfigure` operation: `K3sInstall{reconfigure}` node by node,
+workers first (only `registries.yaml`, the CA file and the relay state are
+rewritten; k3s restarts on a node whose files changed and the operation
+waits for it to be Ready), then the previous credential expires within 10
+minutes (at the latest 7 days after the rotation). A failed run is retried
+after 10 minutes; deleting the cluster revokes every credential.
+
+**Certificates for names routed in a cluster** (`k8s::edge`). For
+provisioned clusters the reconciler keeps, in the ingress namespace, an
+IngressRoute `kubeify-acme-http01` (`PathPrefix(/.well-known/acme-challenge/)`
+on `web`, priority 1 000 000 — above every route the renderer produces;
+override patches cannot raise a route to it), a rate limit and a Service
+without selector whose EndpointSlices list every Ready node's mesh address
+on port 8448: the agent's HTTP-01 relay (`kubeify_agent::acme_relay`),
+which forwards only challenge `GET`s to the control plane's mesh
+entrypoints (`K3sInstall.acme_upstreams`, every control-plane host's
+`<mesh>:8445`) and returns only key authorizations. Every pass it also
+registers the names its resources route (`set_cluster_routed_hosts`); the
+certificates leader orders them (HTTP-01 through that route) and renews
+them, and the renderer delivers the org's own certificates as TLS Secrets
+in each resource's namespace — re-rendered every pass, so a renewal is
+re-delivered within a minute and a name that is no longer routed loses its
+Secret (pruned). Instance-owned certificates covering routed names (where
+no certificate of the name's org does) go into the ingress namespace
+instead, as `kubeify-instance-tls-<id>` Secrets listed by Traefik's
+`default` TLSStore (`edge::apply_instance_tls`); routes on those names
+carry `tls: {}` and Traefik selects by SNI. Imported clusters get neither:
+their names use certificates Kubeify holds (uploads, DNS-01 wildcards).
+
+**Ingress class**: Kubeify's Traefik runs with
+`--providers.kubernetescrd.ingressClass=kubeify` and the renderer
+annotates every IngressRoute (and the HTTP-01 route) with
+`kubernetes.io/ingress.class: kubeify`; a Traefik without that class
+(an imported cluster's own) skips them, and Kubeify's skips that
+controller's routes. Override patches cannot change the annotation.
+
+**Imported clusters**: the kubeconfig is validated, the address checked,
+the API reached (version) and permissions self-checked before anything is
+stored (`nodes:list` is required). Kubeify installs only its Traefik
+(optional, needs CRD and ClusterRoleBinding rights); nodes are observed,
+never changed; deleting forgets the credentials and leaves the cluster
+alone.
+
+## Backup destination and artifact contract (Phase 7, shared)
+
+Two halves build Phase 7: **workload backups** (databases, volumes/PVCs,
+schedules, retention, restore, restore tests) and **Kubeify self-backup**
+(control-plane Postgres, keyring material, config, CA) with `kubeify
+restore --from <destination>`. Both write through one layer, the crate
+`crates/backup` (`kubeify-backup`), owned by the workload half. It depends
+on `kubeify-core` only (no sqlx, no server), so the CLI can restore on a
+fresh machine with nothing but a destination and the recovery key.
+
+```text
+ source bytes ─▶ zstd ─▶ XChaCha20-Poly1305 frames (per-artifact key from the CEK)
+                                     │ tee (bounded), one upload task per destination
+                     ┌───────────────┼────────────────┬─────────────────┐
+                     ▼               ▼                ▼                 ▼
+               S3 (multipart)   SFTP (pinned key)  local dir (0700/0600)  mesh (other agent)
+ after every artifact: manifest.json (written last = commit marker), MAC'd with the CEK
+```
+
+### `kubeify_backup::destination`
+
+```rust
+pub type ObjectReader = Pin<Box<dyn AsyncRead + Send>>;
+
+#[async_trait]
+pub trait Destination: Send + Sync + std::fmt::Debug {
+    /// Human description without secrets ("s3 https://… bucket/prefix").
+    fn describe(&self) -> String;
+    /// Streams `body` to `key` (overwrites). Returns the bytes written.
+    async fn put(&self, key: &str, body: ObjectReader) -> Result<u64, DestinationError>;
+    /// Reads `key` (`DestinationError::NotFound` when missing).
+    async fn get(&self, key: &str) -> Result<ObjectReader, DestinationError>;
+    /// Objects whose key starts with `prefix` (recursive, any order).
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, DestinationError>;
+    /// Removes `key` (missing = Ok).
+    async fn delete(&self, key: &str) -> Result<(), DestinationError>;
+}
+
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DestinationConfig { S3(S3Config), Sftp(SftpConfig), Local(LocalConfig), Mesh(MeshConfig) }
+pub async fn open(cfg: &DestinationConfig, ctx: &OpenContext) -> Result<Box<dyn Destination>, DestinationError>;
+pub async fn test_connection(cfg: &DestinationConfig, ctx: &OpenContext) -> Result<TestReport, DestinationError>;
+```
+
+- Keys are relative, `/`-separated, `[A-Za-z0-9._-]` segments, no `..`
+  (`destination::valid_key`); every backend maps them under its own
+  configured prefix/path.
+- `S3Config { endpoint, region, bucket, prefix, path_style, access_key_id,
+  secret_access_key }`: SigV4, path- or virtual-host style, custom
+  endpoints (R2, B2, MinIO); objects over 16 MiB use multipart uploads.
+- `SftpConfig { host, port, username, password | private_key, path,
+  host_key }`: `host_key` is the pinned OpenSSH public key line. `None`
+  refuses every operation except `test_connection`, whose `TestReport`
+  returns `observed_host_key` for the caller to pin (trust on first use is
+  an explicit API step, never implicit).
+- `LocalConfig { path }`: a directory on the machine running the pipeline
+  (the agent of the chosen server; the CLI's own disk for DR). Directories
+  0700, files 0600, written to a temporary name and renamed.
+- `MeshConfig { endpoint, server_uri, token }`: another server's agent
+  stores the objects under `/var/lib/kubeify-agent/backups/<destination>`;
+  the client connects over the mesh with mTLS (node certificates from the
+  Kubeify CA, the store's certificate must carry `server_uri`) and a
+  per-destination token. Only agents can be mesh clients; the CLI cannot
+  use mesh destinations for disaster recovery.
+- `OpenContext { allow_private_endpoints, mesh_tls }`: the SSRF guard. S3
+  endpoints and SFTP hosts are resolved and refused when an address is
+  loopback, link-local, metadata or (unless `allow_private_endpoints`,
+  instance setting `backup.allow_private_endpoints`) private/ULA.
+
+### `kubeify_backup::artifact`
+
+One backup = a directory of objects: `<scope path>/<backup id>/manifest.json`
+plus one object per artifact, `<artifact name>.kbk`. Scope paths:
+`self/` (Kubeify self-backups; what `kubeify restore --from` lists) and
+`workloads/<resource id>/` (workload backups).
+
+```rust
+pub struct Cek(/* 32 random bytes, zeroized */);   // per backup run
+pub struct KeyWrap { pub kind: String, pub key_id: String, pub wrapped: String /* base64 */ }
+pub struct ManifestMeta {
+    pub format: u32,                     // 1
+    pub backup_id: Uuid,
+    pub scope: String,                   // "workload" | "self"
+    pub created_at: OffsetDateTime,
+    pub labels: BTreeMap<String, String>,// readable without a key (self: kubeify_version,
+                                         // schema_version, instance_id; workload: org, resource,
+                                         // engine, source kind)
+}
+pub struct Manifest {
+    pub meta: ManifestMeta,
+    pub key_wraps: Vec<KeyWrap>,
+    pub artifacts: Vec<ArtifactEntry>,
+    pub recovery_sealed: BTreeMap<String, String>, // name → base64, sealed to the recovery key only
+    pub mac: String,                     // HMAC-SHA256, key HKDF(CEK, "kubeify/backup/v1/manifest")
+}
+pub struct ArtifactEntry {
+    pub name: String, pub object: String, pub content_type: String,
+    pub compression: String,   // "zstd"
+    pub cipher: String,        // "xchacha20poly1305-stream-v1"
+    pub plaintext_size: u64, pub plaintext_sha256: String,
+    pub stored_size: u64, pub stored_sha256: String,
+}
+
+impl BackupWriter {
+    pub fn new(dir: String, meta: ManifestMeta, cek: Cek, key_wraps: Vec<KeyWrap>,
+               destinations: Vec<NamedDestination>) -> Self;
+    pub async fn write_artifact(&mut self, name: &str, content_type: &str,
+                                source: impl AsyncRead + Send + Unpin) -> Result<ArtifactEntry, ArtifactError>;
+    pub fn seal_for_recovery(&mut self, name: &str, data: &[u8], key: &RecoveryPublicKey) -> Result<(), ArtifactError>;
+    pub async fn finish(self) -> Result<WriteReport, ArtifactError>; // per-destination outcome
+}
+pub async fn read_manifest(dest: &dyn Destination, dir: &str) -> Result<Manifest, ArtifactError>; // unverified
+pub fn verify_manifest(m: &Manifest, cek: &Cek) -> Result<(), ArtifactError>;
+pub async fn verify_stored(dest: &dyn Destination, dir: &str, a: &ArtifactEntry) -> Result<(), ArtifactError>; // no key
+pub async fn open_artifact(dest: &dyn Destination, dir: &str, a: &ArtifactEntry, backup_id: Uuid,
+                           cek: &Cek) -> Result<ObjectReader, ArtifactError>; // errors on tamper/truncation, at EOF on SHA mismatch
+pub async fn list_backups(dest: &dyn Destination, scope_path: &str) -> Result<Vec<(String, Manifest)>, ArtifactError>;
+pub async fn delete_backup(dest: &dyn Destination, dir: &str) -> Result<(), ArtifactError>;
+```
+
+- **Object format** (`.kbk`): `KBK1` ‖ 16-byte random nonce prefix ‖
+  frames `u32 BE length ‖ ciphertext`. Plaintext = the zstd stream, cut
+  into 1 MiB frames. Frame key = HKDF-SHA256(CEK, salt = backup id,
+  info = `kubeify/backup/v1/artifact/<name>`); nonce = prefix ‖ u64 BE
+  frame index; AAD = backup id ‖ name ‖ frame index ‖ final flag. The last
+  frame carries the final flag, so truncation, reordering, splicing from
+  another artifact or backup, and trailing data all fail.
+- **Checksums**: `stored_sha256` (the object as stored: verifiable without
+  any key, used by retention checks and before restores) and
+  `plaintext_sha256` (the original stream, checked after decryption).
+- **Key wraps** (all of the CEK): `org` (workload backups: the org data
+  key, `SecretContext::org(org, "backup.cek").for_object(backup_id)`,
+  `key_id` = DEK id), `instance` (self-backups: the instance data key,
+  same purpose), `recovery` (X25519, below). The keyring wraps live in the
+  server; the crate treats `wrapped` as opaque.
+- **Recovery key** (`kubeify_backup::recovery`, owned here):
+  `RecoveryPrivateKey`/`RecoveryPublicKey` (X25519), text forms
+  `KUBEIFY-RECOVERY-1-<base64url>` / `kubeify-rk1-<base64url>`, `key_id`
+  `rk-` + 16 hex of SHA-256(public). `seal(pub, label, data)`: ephemeral
+  X25519 → HKDF-SHA256(salt = eph_pub ‖ recipient_pub, info =
+  `kubeify/backup-recovery/v1/<label>`) → XChaCha20-Poly1305;
+  `wrap_cek`/`unwrap_cek` are `seal`/`open` of the CEK with label
+  `cek/<backup id>`. The instance setting `backup.recovery_public_key`
+  (self-backup half) adds a `recovery` wrap to **every** backup when set;
+  self-backups refuse to run without it.
+
+## Workload backups (Phase 7)
+
+Backups of one-click databases and volumes, the destinations they go to,
+schedules with retention, restores and restore tests. Code:
+`crates/backup` (destinations, artifact format, recovery key — the shared
+contract above), `crates/agent/src/backup/` (pipelines next to the data;
+`kube_io.rs` for Kubernetes mode), `crates/server/src/backup/` (jobs,
+scheduler, destinations; `kube.rs` and `kube_run.rs` for Kubernetes mode)
+and `crates/server/src/api/backups.rs`; tables in
+`20261230090000_backups.sql` and `20270130090000_kubernetes_backups.sql`
+(`method`, `kubernetes`).
+
+```text
+ API (manual) ─┐                           ┌─ backup.restore_test ─▶ agent: throwaway container, verify
+ scheduler ────┼─▶ backups (queued) ─▶ backup.run ─▶ agent BackupRun ─▶ destinations
+  (leader)     │    + copies (pending)       │        dump │ tar → zstd → encrypt → fan-out
+               │                             └─ backup.prune (policy retention, GFS)
+ API restore ──┴─▶ backup_restores ─▶ backup.restore ─▶ (safety backup) ─▶ agent BackupRestore
+                                                         spool ciphertext → verify all → restore
+```
+
+### Where things run
+
+| Step | Where | Why |
+|---|---|---|
+| dump / archive, compress, encrypt, upload | the resource's server (agent `BackupRun`) | data never leaves the server in clear; no bulk data over the control channel |
+| connection tests, retention of S3/SFTP copies | control plane (in process) | no agent round trip; same SSRF guard |
+| local-disk copies (test, prune, read) | the destination's server | the directory is on that disk |
+| mesh copies | agents (mTLS client certificates) | the store is reached over the mesh only |
+| restore | the target's server (agent `BackupRestore`) | the restore tool runs in the target container |
+| restore test | the server the backup ran on | its engine image is already there |
+| Kubernetes mode: everything above | the cluster's **runner** agent, with `pods/exec` and a per-run token (below) | same pipeline, same guarantees; the cluster gets no Kubeify secret |
+| Kubernetes mode: helper pods, scaling, restore-test namespaces, CSI snapshots | control plane (cluster admin client) | object management only, no data |
+
+The control plane holds the history, the destination credentials (org
+key) and the wrapped content keys; it never sees backup data. A
+`BackupRun`/`BackupRestore` command carries the content key and the
+destination credentials, so it is stored **sealed** in `agent_commands`
+(instance data key) like every secret-carrying command.
+
+### Sources and consistency
+
+| Source | Command (in the database container, credentials from its own environment) | Consistency |
+|---|---|---|
+| PostgreSQL | `pg_dump -Fc` | one snapshot (repeatable read) |
+| MySQL / MariaDB | `mysqldump`/`mariadb-dump --single-transaction --no-tablespaces` | one InnoDB snapshot (MyISAM tables are not) |
+| MongoDB | `mongodump --archive --gzip --db <database>` | per collection (standalone: no `--oplog`) |
+| Redis / Valkey | `redis-cli --rdb -` (replication snapshot; the 40-byte end mark redis-cli cannot truncate off a pipe is dropped) | fork snapshot |
+| volume (apps, services, `volume` resources, a database's `data`) | `tar` in a busybox helper that mounts the volume **read-only**, no network, file capabilities only | **crash-consistent**: the workload keeps running; files written during the archive may be torn. Databases should use dumps; stop the app (or use an app-level dump) for strict consistency |
+
+### Kubernetes mode
+
+Resources in an environment bound to a cluster (StatefulSet databases,
+PersistentVolumeClaims) use the same pipeline, run by an agent, the
+**runner** (`backup::kube::runner`: a Kubeify server that is a node of the
+cluster, k3s servers first; else the server that pinned the resource's
+release; else any online server — it must reach the API server at the
+address Kubeify uses, `ClusterAccess::api_endpoint`).
+
+```text
+ control plane (cluster admin)                      runner agent
+ ─ ServiceAccount kubeify-backup-<run>, Role         ─ kube client: API URL + CA +
+   (pods/exec create/get on the named pods only),       the per-run token only
+   RoleBinding; TokenRequest token (≤ 5 h)            ─ BackupRun: exec dump │ tar → zstd →
+   — authorized (SubjectAccessReview) before use        encrypt → destinations → manifest
+ ─ database: its StatefulSet pod (container app)     ─ BackupRestore: spool + verify, then
+   claim: helper pod kubeify-backup-<run> (busybox,     exec restore tool │ tar -x (stdin
+   claim at /v, read-only, node of the claim's pod)     closed with the v5 exec protocol)
+ ─ after the run: delete the ServiceAccount (token revoked; Role and
+   binding are owned by it), the helper; leftovers of dead runs are swept by
+   kubeify.dev/expires-at on the next run in the namespace
+```
+
+- **Sources**: databases dump in their pod with the Docker-mode commands
+  (`engines::dump`); claims (`<slug>-<volume>`, `vol-<slug>` for volume
+  resources) are archived with `tar` from the read-only helper
+  (**crash-consistent**, like Docker volumes). The backup records
+  `kubernetes: {cluster_id, namespace, claim, claim_size, grant, helper}`.
+- **Restores**: SQL engines and MongoDB through their tool in the target's
+  running pod (`env KUBEIFY_SOURCE_DB=…` for MongoDB, exec has no
+  environment). Redis/Valkey and volumes: every StatefulSet/Deployment of
+  the namespace mounting the claim is scaled to zero
+  (`backup::kube::quiesce`), a read-write helper (CHOWN, DAC_OVERRIDE,
+  FOWNER, FSETID only) rewrites the claim, the workloads are scaled back;
+  the reconciler skips an environment while a restore into it is queued
+  or running. The workloads stop before the agent downloads and verifies
+  (it cannot scale them); nothing is written before verification passed.
+  `same`/`other`/`new` as in Docker mode, across modes and clusters
+  (identical dump formats); `new` for **volume** backups creates a
+  `volume` resource and its claim (cluster default class, at least the
+  source's size) in a Kubernetes environment.
+- **Restore tests**: namespace `kubeify-restoretest-<backup>` (PSA
+  baseline, deny-all NetworkPolicy), the engine pod built from the same
+  `engines::scratch` target (generated credentials in a Secret, data on an
+  emptyDir, no token); Redis RDBs are written by the agent into an init
+  container (`seed`) that waits for them, so the server starts on the
+  data. The agent waits for `ready`, restores, verifies; the namespace is
+  deleted afterwards.
+- **CSI snapshots** (`method: snapshot`, volumes only): a VolumeSnapshot
+  (`snapshot.storage.k8s.io/v1`) of the claim with the
+  VolumeSnapshotClass of its CSI driver (the default one first); refused
+  with the reason when the CRDs or a class are missing. No agent, no
+  destinations, no Kubeify encryption, no restore tests: snapshots stay in
+  the cluster (often on the same storage system) and are **not off-site
+  backups**. Restores stay in the namespace: over a claim (safety
+  snapshot, scale down, replace the claim by one with the snapshot as data
+  source, scale back) or into a new volume resource's claim. Retention and
+  deletion delete the VolumeSnapshot.
+
+### Destinations
+
+`s3`, `sftp` and `local`/`mesh` as in the contract above. Per org,
+`provider:manage` (instance scope for self-backups: instance admins).
+
+- **Local** destinations name a server; a pipeline can use them only for
+  resources on that server (a backup of a resource elsewhere records that
+  copy as failed with the reason). Directories 0700, files 0600, owned by
+  root; system directories (`/etc`, `/usr`, `/var/lib/docker`, the agent's
+  state, ...) are refused as roots.
+- **Mesh** destinations name the storing server. Creating one generates
+  a namespace (the destination ID) and a random token; the control plane
+  sends the storing agent `BackupStoreConfigure` with every namespace's
+  token **hash** (`/var/lib/kubeify-agent/backup-store.json`, 0600), and
+  the agent serves `/var/lib/kubeify-agent/backups/<namespace>/` on its
+  mesh address, port `backup_settings.mesh_store_port` (8447), TLS 1.3 with
+  both sides' node certificates; the client pins the store's identity URI.
+  The store is re-configured on destination changes and resumes from its
+  file after an agent restart.
+
+### Backups, copies and status
+
+One `backups` row per run (`trigger`: `schedule`, `manual`,
+`pre_restore`), one `backup_copies` row per destination. The agent writes
+every artifact to all destinations at once (bounded channels; a
+destination that fails is dropped and the others continue) and the
+manifest last. Status: `succeeded` (every destination), `partial` (some),
+`failed` (none, or the source failed: then nothing is committed and the
+objects written so far are removed). The manifest (artifacts with both
+checksums, the wrapped keys, the MAC) is recorded with the row, so
+restores can insist on exactly that manifest. One backup per resource at a
+time (a second is refused, a due slot is reported missed).
+
+### Schedules and retention
+
+`backup_policies`: source (`database` or a `volume`), cron expression in
+an IANA time zone (or none: on demand), destinations, retention, restore
+test flag and `missed_after_seconds`. The `backups` leader
+(`crate::backup::schedule`) wakes every 10 s, locks due policies and
+applies the cron missed-run policy with `missed_after_seconds` as the
+deadline: the latest slot runs if it is late by at most that much; every
+other slot is reported as `backup.missed` (with the count and reason),
+also when the previous backup of the resource is still running.
+Rows whose job died without finishing them are failed by the same pass.
+
+Retention runs after every successful backup of a policy (`backup.prune`):
+`kubeify_core::ops::backup::select` keeps the union of the newest
+`keep_last`, the newest per day for `keep_daily` days, per ISO week for
+`keep_weekly`, per month for `keep_monthly` (days, weeks and months in the
+policy's time zone; only successful backups count); everything else is
+deleted from every destination that holds it (manifest first) and marked
+`pruned_at`. Manual backups without a policy are never pruned
+automatically.
+
+### Restores
+
+`POST /backups/{id}/restore` with `mode`:
+
+- `same`: over the backed-up resource; `other`: into another existing
+  resource (another server or environment, same org, same engine). Both
+  require typing the target's slug and `backup:restore` on the target, and
+  take a **safety backup** of the target first (to the destination being
+  read from) unless `safety_backup: false`; a failed safety backup stops
+  the restore.
+- `new`: creates a one-click database with the same engine and version in
+  the chosen environment (through the normal create-and-deploy path, so
+  its permissions, quotas and audit apply), waits for its first release and
+  restores into it.
+
+The job picks a stored copy the target's server can read (local disk on
+that server, then the mesh, then S3/SFTP) unless one is chosen, unwraps
+the content key with the org key and sends `BackupRestore`. The agent
+spools the **ciphertext** (0600, under its state directory), checks the
+manifest MAC and that it is the recorded manifest, the stored SHA-256,
+every frame's tag and the plaintext SHA-256, and only then restores:
+SQL engines and MongoDB through their restore tool inside the running
+target (`pg_restore --clean --if-exists --no-owner --no-acl`, `mysql`,
+`mongorestore --drop` with the dumped database mapped onto the target's);
+Redis/Valkey and volumes by stopping the target's containers, rewriting
+the volume in a helper (Redis: the RDB becomes the base of a fresh
+append-only file and `dump.rdb`, because `--appendonly yes` ignores a
+plain RDB) and starting them again.
+
+### Restore tests
+
+Per policy (`restore_test`) after every successful backup, or on demand
+(`POST /backups/{id}/restore-test`): the same verification, then a
+throwaway container of the database's pinned image (generated
+credentials, `network_mode: none`, its own volume, labels
+`kubeify.role=restore-test`, `kubeify.backup=<id>`) waits until PID 1 is
+the engine and it answers, restores, runs an engine-specific check
+(`select_1=1` and a table/collection count, `ping=PONG` and `keys=N`, or
+for volumes the entry count) and is removed with its volume whatever
+happens. The outcome and output are recorded on the backup.
+
+### Events
+
+System audit entries on the resource, shown in the project's Activity
+feed and the input of Phase 9 notifications: `backup.succeeded`,
+`backup.partial`, `backup.failed`, `backup.missed`, `backup.pruned`,
+`backup.restore_test_passed`, `backup.restore_test_failed`,
+`restore.succeeded`, `restore.failed`, `restore.cancelled`; user actions
+`backup.create`, `backup.delete`, `backup.restore_test`, `restore.create`,
+`backup_policy.*`, `backup_destination.*` (`create`, `update`, `delete`,
+`test`), `backup_settings.update`.
+
+## Kubeify self-backups and disaster recovery (Phase 7, control-plane half)
+
+```text
+ scheduler leader "self-backup" (30 s tick) ── due slot ──▶ self_backups row + job self_backup.run
+ API POST /instance/self-backups, kubeify backup create ──────────────────────┘
+                                                                              │ (any instance's worker)
+ server: preflight (recovery key, destinations, local master key, online CP agent)
+         CEK ← random; wraps: instance DEK + recovery key (X25519)
+         recovery_sealed: master key, install settings (sealed in-process)
+         labels: version, schema, installation ID, mk-/rk- IDs, Postgres major
+         └── run_on_agent(BackupRun{source: control_plane_database}) ─▶ CP host agent
+                 pg_dump -Fc in <prefix>-postgres (or throwaway pg container, external DB)
+                 └─▶ artifact layer: zstd → encrypt → every destination; manifest last
+         record outcome (succeeded/partial/failed), audit, retention (prune via agent)
+```
+
+- **Modules**: `kubeify_core::selfbackup` (names, labels, `InstallSettings`
+  — shared by server and CLI), `kubeify_db::self_backup` (settings,
+  destinations, runs, host takeover), `kubeify_server::selfbackup`
+  (scheduler, job, retention, the `Pipeline` seam with `AgentPipeline`,
+  `restore::{restore_fixup, adopt_host}`, `admin` for `kubeify-server
+  backup …`), `api::self_backup`, `kubeify_agent::backup::source_cp` (the
+  dump), `kubeify_cli::dr` (restore logic behind the `Host`/`DumpSink`
+  traits), `commands::{backup, restore}`.
+- **Tables** (`20261231120000_self_backups.sql`): `self_backup_settings`
+  (singleton: installation ID, schedule, retention, recovery public key,
+  next slot, the installer's recorded host settings),
+  `self_backup_destinations` (→ `backup_destinations` with `org_id IS
+  NULL`), `self_backups` (one row per run or missed slot; unique per
+  scheduled slot).
+- **Scheduling**: leader role `self-backup`; a slot runs at most once
+  (`self_backups.scheduled_for` unique + job idempotency key); slots found
+  more than an hour late are recorded once as `missed` (with the count) and
+  audited; one backup runs at a time.
+- **Installer ↔ server**: `kubeify install` records its settings at the end
+  of every run (`kubeify-server backup record-install`), so each backup
+  knows how the host was installed.
+- **Restore** (`kubeify restore`, `docs/install.md`): the CLI writes the
+  master key and an install state rebuilt from the backup, then runs the
+  installer with a `BeforeStart` hook — after the images are pulled the
+  bundled Postgres starts alone, the dump is loaded into an emptied schema,
+  then step 8 starts the server on it (migrating when the release is newer).
+  After the new host's agent enrolled, `kubeify-server backup
+  restore-fixup` marks the backup restored, recomputes the next slot and
+  runs the **host takeover**: placements of the lost control-plane host
+  move to the new one, the old record is removed (certificate revoked, mesh
+  address released) and its name passes to the new host. Progress lives in
+  `/etc/kubeify/restore.json`; re-running resumes; `kubeify install`
+  refuses while it is unfinished.
+- **Agents after a restore**: same CA, same server records → they
+  reconnect through the addresses they know (`LocateControl` on the join
+  address). A moved control plane: `kubeify-agent repoint --server
+  host[:port]` rewrites the join address and forgets the old endpoints.
+
+## Host maintenance (Phase 8)
+
+Per-server dependency updates, maintenance windows, reboots and the Docker
+prune. Kubeify's own releases (control plane and agent binaries) are the
+self-update half of Phase 8; the Updates list only *shows* the agent item
+(newest verified release on the configured channel) and leaves its
+mechanics to that process.
+
+```text
+ agent (root, D5)                         control plane
+ ───────────────                          ─────────────
+ HostUpdatesScan  ◀── leader: every detect_interval, or POST …/detect
+   apt list --upgradable / dnf check-update + updateinfo --security
+   installed tracked packages, kernels, reboot state, k3s, edge image
+                  ──▶ host_update_scans → Updates list (+ k3s catalogue,
+                      pinned edge image, newest Kubeify release)
+                      changed → update.available
+ HostUpdateApply  ◀── job host_update.run (one item at a time)
+   save installed versions (apt-get download / dnf download)
+   drain: stop replicas, apps first, databases last
+   install named packages only (--only-upgrade, --force-confold)
+   Docker answers? → start, databases first → healthy?
+   failure → install the saved versions → Docker → start again
+ HostHealthCheck  ◀── verification against the run's baseline
+ HostWorkloads / HostReboot ◀── reboot runs (explicit confirmation only)
+ DockerInventory / DockerPruneExecute ◀── prune plan / execution
+```
+
+### Detection
+
+The agent drives the host's package manager through a `Host` trait
+(`crates/agent/src/hostmaint/host.rs`; tests use a simulated apt/dnf).
+Parsers and version ordering are pure code in
+`kubeify_core::hostmaint`:
+
+- **apt**: `apt list --upgradable` gives name, candidate, suites and the
+  installed version. A candidate is a **security update** when one of its
+  suites ends in `-security` (Debian and Ubuntu publish security fixes only
+  there). Installed versions come from `dpkg-query`.
+- **dnf**: `dnf check-update` (exit 100 = updates) and `dnf updateinfo
+  list --security` (dnf4 and dnf5 layouts); a package named by a security
+  advisory is flagged and carries the advisory IDs (linked to the
+  distribution's errata pages). Installed versions from `rpm -q`.
+- **Reboot required**: `/run/reboot-required(.pkgs)` (Debian/Ubuntu) or
+  `dnf needs-restarting -r`, plus the newest kernel in `/boot` compared to
+  the running one (dpkg/rpm version order).
+- **Items**: packages are classified into OS packages, Kernel
+  (`linux-image-*`, `kernel*`), Docker Engine (`docker-ce*`, plugins),
+  containerd (`containerd.io`), WireGuard tools, Tailscale. Docker and
+  containerd "latest" is the candidate from the pinned Docker repository the
+  installer configured. k3s: the node's version against the pinned
+  catalogue (`kubeify_core::cluster::k3s`; the next target is at most one
+  minor version up). Traefik: the edge container's image digest against
+  the pinned `deploy.edge_image`. Agent: the server's agent version against
+  the newest verified release (`self_update_releases`).
+- Changelog links: Docker release notes per major, containerd/k3s/Traefik
+  GitHub releases, the distribution's security tracker or advisory page.
+- `update.available` is recorded when the fingerprint of what is available
+  changes (`host_update_scans.announced`), not on every detection.
+
+### Runs
+
+`host_update_runs` holds one update or reboot of one server: the items with
+the exact versions confirmed, the drain plan that was shown, per-step state
+and a capped log. At most one unfinished run per server (unique index).
+
+- **Scheduling** (leader role `host_maintenance`, every 10 s): `scheduled`
+  runs (timing `window`) become `queued` while one of the server's windows
+  is open (its own windows, else its cluster's) and go back to `scheduled`
+  for the next occurrence when it closes before they start; `queued` runs
+  start when their **group** (`cluster:<id>`, or `pool` for Docker-mode
+  servers) has fewer running runs than the policy's `concurrency` (default
+  1: one server at a time). A started run is never interrupted when its
+  window closes.
+- **Windows**: weekly (ISO weekdays, local `HH:MM`, length, IANA zone),
+  computed with `jiff`: a start in a skipped DST hour moves to the next
+  valid instant, a start in a repeated hour uses the first one, lengths are
+  elapsed time (`crates/server/src/hostmaint/window.rs`).
+- **Execution** (job `host_update.run`, retried up to 8 times): steps are
+  persisted and agent commands carry idempotency keys derived from the run
+  and step, so a job interrupted by a control-plane restart — a Docker
+  update or reboot of the control-plane host restarts Kubeify itself —
+  re-attaches to the command it had started and skips finished steps.
+  A **baseline** (Docker answers, edge serves, which workloads are healthy)
+  is recorded first; verification after each item compares against it, so
+  problems that existed before do not fail an update.
+- **Per item**:
+  - *Package items* (OS packages, kernel, Docker, containerd, WireGuard,
+    Tailscale): `HostUpdateApply` with the exact versions. The agent saves
+    the installed versions as package files first, installs only the named
+    packages, checks the Engine (Docker/containerd) and restarts drained
+    workloads; on failure it reinstalls the saved versions itself (the
+    control plane may be down while Docker restarts). The control plane
+    then verifies (agent reconnected within 10 minutes, Docker, workloads,
+    edge) and on a regression sends the rollback (`allow_downgrade` to the
+    previous versions; the saved files are used when present, else the
+    repository). The kernel item only stages the package; `reboot_required`
+    is reported.
+  - *Docker / containerd in Docker mode*: drained (below).
+  - *k3s*: the cluster's node-by-node upgrade (`clusters::upgrade::start`:
+    control plane first, drain, new binary, Ready, uncordon; a failing node
+    gets its previous binary back). The run waits for the cluster
+    operation.
+  - *Traefik*: the server's routing is pushed again (`routing::repush`), so
+    the edge converges to the pinned image; verification checks it serves.
+    Nothing to roll back to (the image is pinned by the release).
+  - *Agent*: not run here (self-update).
+- **Failure**: the run ends `rolled_back` (previous versions restored) or
+  `failed`; later items are skipped; `update.failed` is recorded.
+
+### Docker mode: drain means a planned outage
+
+D11 puts each app on exactly one server, so in Docker mode there is no
+other server to migrate a workload to. "Drain" for Docker/containerd updates
+and reboots is an ordered, verified outage: the server's running resources
+stop apps first and databases last (`kubeify_core::hostmaint::plan`), the
+change is applied, and they start again databases first, each waiting until
+its replicas run (and are healthy when they have a health check). The plan
+lists every affected resource and the server's name must be typed. Only
+Kubeify replica containers are stopped; the edge, the control plane's own
+containers and other containers come back through their restart policies.
+In a k3s cluster, nodes drain through the Eviction API instead — pods move
+to other nodes and PodDisruptionBudgets hold — which is the "migrate" of
+spec §9.
+
+### Reboots
+
+Nothing on the agent reboots except `HostReboot`, which the control plane
+sends only for a reboot run created with the server's name typed
+(`POST /servers/{id}/reboot`). Steps: baseline, cordon/drain the cluster
+node (if any), stop workloads in order, reboot (10 s delay so the answer
+reaches the control plane), wait up to 25 minutes for the agent to answer
+with a **new boot ID**, start workloads (databases first), uncordon, verify.
+A failure before the reboot brings everything back and stops; nothing rolls
+back after it (an alert, `update.failed`).
+
+### Docker prune
+
+`POST …/docker/prune/plan` asks the agent for its inventory (images,
+containers with their image and mounts, volumes with sizes, build cache)
+and plans with `kubeify_core::hostmaint::prune`:
+
+- **never**: anything in use (any container, running or stopped, uses the
+  image; a container mounts the volume); images of retained releases and
+  rollback targets (every deployment on the server whose images were not
+  retired, by digest, tag or ID; in-flight deployments included);
+  Kubeify's pinned system images; volumes of live resources; the managed
+  registry's volumes; stopped replicas of resources.
+- **pre-selected**: Kubeify's leftovers (unused images of earlier Kubeify
+  releases on this server — matched by deployment history, `kubeify.*`
+  labels or the managed registry —, finished helper containers) and build
+  cache entries the Engine reports as unused.
+- **listed, never pre-selected**: images and stopped containers Kubeify
+  did not create, and unused volumes (each must be named and confirmed
+  with its own phrase).
+
+The plan is stored (30 minutes, executed once); the execution must be a
+subset of it and sends the protected references again. The agent re-reads
+its inventory and skips anything that became used or matches a protected
+reference, removes images tag by tag (never forced) and containers without
+their anonymous volumes.
+
+### Disk
+
+`GET /servers/{id}/disk` reads the root filesystem and Docker's usage
+by kind from the agent. The leader raises `disk.low` (at most daily per
+server) when the latest metrics sample has less than `disk_low_percent`
+free.
+
+## Kubeify self-update (Phase 8)
+
+Shared pieces live in `crates/release` (`kubeify-release`): the signed
+manifest (moved from the CLI; the CLI re-exports it), the trust rules
+(the minisign key embedded at build time by its `build.rs`; development
+builds trust only a configured development key and never the official
+location), the release source (GitHub layout, `https`/`http`/`file`,
+channel pointers, SHA-256-checked binaries) and the pure update rules
+(offers per channel, upgrade refusals, agent batches, health verdicts,
+steps). The CLI, `kubeify-server` and `kubeify-agent` all link it, so they
+verify releases the same way.
+
+```text
+ leader (self-update role)            durable job self_update.run (any instance, resumable)
+ ─────────────────────────            ──────────────────────────────────────────────────────
+ every updates.check_interval:        preflight ─ signature again, compatibility, self-backup
+   channel pointer(s) ──▶ manifest       │        age (or an audited reason / a backup first),
+   + .minisig ──▶ verify ──▶ store       │        control-plane agents online
+   ──▶ audit self_update.available       ▼
+ auto window open + offered + never   control_plane:<host>  (one host at a time)
+   tried ──▶ start a run                 │  agent: verify manifest ─▶ systemd-run kubeify update
+                                         │    kubeify update (release A's CLI on the host):
+ API: plan · start · cancel ·           │      download kubeify-X (SHA-256) ─▶ X: pull + expand
+   rollback · upload · agents            │      migrations (one-off container, A serves) ─▶
+                                         │      X: install (readiness-gated swap) ─▶ verify
+                                         │      ─ failure ─▶ A: install (rollback) ─▶ status file
+                                         │  job: poll status · instances on X · host agent on X
+                                         │       ─ timeout/failure ─▶ kubeify rollback on hosts
+                                         ▼
+                                      contract ─ only in an instance of X, every live instance
+                                         │       on X: run_migrations(All)  (point of no return)
+                                         ▼
+                                      agents ─ canary, then batches: SelfUpdateAgent ─▶ agent
+                                                verifies, downloads, swaps, restarts; job waits
+                                                for agent_version = X; stop past the threshold
+```
+
+- **Data** (`20270120120000_self_update.sql`): `self_update_settings`
+  (channel, auto-update window, self-backup policy, agent batch policy,
+  last check), `self_update_releases` (verified manifests and signatures,
+  discovered or uploaded; verified again before every use),
+  `self_update_runs` + `self_update_steps` (state, plan, per-step detail and
+  log, point of no return, contract time; one active run at a time by a
+  partial unique index), `agent_updates` (the last agent update per server).
+- **Where things run.** The server container has no Docker socket and no
+  host access, so the host side is the CLI of the release being installed,
+  started by the control-plane host's agent as a transient systemd unit
+  (it survives the agent and the server being replaced underneath it) and
+  reporting through a status file the agent reads. The job itself is
+  interrupted when its own instance is replaced; the worker releases it and
+  the next instance (normally the new release) resumes from the steps
+  table. Release files on a `file://` mirror are read through the same
+  agent (`ReleaseFetch`, limited to pointers, manifests and signatures).
+- **Migrations**: startup applies expand migrations only (all on a fresh
+  database); readiness needs the expand set; contract migrations run in
+  the contract step (see `docs/migrations.md`).
+- **Instances**: `control_plane_instances` (heartbeat with version) is what
+  the health check and the contract gate look at; with several hosts a
+  host is replaced only while another instance is live ("never zero
+  healthy instances"); a single host's swap is the installer's
+  readiness-gated recreate with its automatic rollback.
+- **Agents**: `SelfUpdateAgent` (verify with the agent's own key, download
+  `kubeify-agent-<target>` from the release source, SHA-256, keep the
+  running binary in `/var/lib/kubeify-agent/self-update/`, rename over
+  `/usr/local/bin/kubeify-agent`, `systemctl --no-block restart`). A
+  `pending.json` marker arms a watchdog in the new binary: no `Welcome`
+  within five minutes → restore the previous binary and exit; the restarted
+  old agent reports the rollback in its next `Hello`. Control-plane hosts'
+  agents are updated by their host's `kubeify install` with the stack.
+- **API**: `/api/v1/instance/updates…` and
+  `/api/v1/servers/{id}/agent-update` (`docs/api.md`); `kubeify-server
+  update status|agents` and `migrate --phase` for the CLI.
+
+## Notifications (Phase 9)
+
+Spec §11: email, Slack, Discord, Telegram and generic signed webhooks;
+deploy started/succeeded/failed, approval requested, backup results,
+certificate expiring, server offline, disk low, updates available and
+security events; per-project and per-user subscriptions. Code:
+`crates/server/src/notify/`, storage `crates/db/src/notify.rs`, API
+`crates/server/src/api/notifications.rs`.
+
+```text
+ source transaction (deploy, backup, cert alert, auth, …)
+   ├─ its own rows + audit entry
+   └─ notify::emit(tx, Event) ─▶ notification_events (outbox) + pg_notify
+                                   │ commits or rolls back with the change
+ dispatcher (leader "notifications")
+   LISTEN kubeify_notify_events, sweep every notifications.dispatch_interval
+   per event, one transaction: rules + personal settings + authorization
+     → notification_deliveries (unique per event and target)
+     → job notify.deliver per pending delivery; event marked dispatched
+ workers: notify.deliver
+   rate limit per channel → format per channel → send (SSRF-guarded)
+   → delivery log (sent / retry with backoff / failed) → channel counters
+```
+
+### Event model
+
+`notify::event::Event` (schema version 1): `kind` from the catalogue
+(`CATALOGUE`, served at `GET /notifications/catalog`), `severity`
+(info < warning < error < critical), scope (`org_id`, `project_id`,
+`environment_id`, `resource_id`, `server_id`, or `subject_user_id` for
+security events), `actor`, a one-line `title`, `detail`, a dashboard
+`link` (a path; channels turn it into `server.public_base_url` + path),
+`metadata` (passed through the audit redaction, so secret-looking keys
+never leave) and an optional `coalesce_key`. Sources build events with
+the typed constructors in `notify::sources` and call `notify::emit` inside
+the transaction that records the change and its audit entry:
+
+| Kind | Source |
+|---|---|
+| `deploy.started` | `deploy::ops::insert_and_enqueue` (deploy, redeploy, rollback) |
+| `deploy.succeeded`, `deploy.failed` | `deploy::job::finish` (failures of any operation) |
+| `approval.requested` | `deploy::controls::requests::create` |
+| `backup.succeeded`, `.partial`, `.failed`, `.missed`, `.restore_test_failed`; `restore.succeeded`, `.failed` | `backup::events::record`, `backup::restore` |
+| `certificate.expiring` | `certs::alerts` (each threshold once) |
+| `server.offline` | agents leader sweep: a server offline for longer than the heartbeat grace, once per outage (`host_alerts` row `server.offline`, cleared when it is back) |
+| `disk.low`, `update.available`, `update.succeeded`, `update.failed` | `hostmaint::events::record` |
+| `kubeify.update_available` | `selfupdate::discovery::announce` |
+| `security.new_sign_in`, `.factor_added`, `.two_factor_disabled`, `.token_created`, `.brute_force` | the sign-in and account flows, next to their direct security mail |
+| `notification.channel_disabled` | the delivery job, when it turns a channel off |
+
+Because the outbox row commits with the change, an event is never lost
+(a crash before commit loses the change too) and never invented (a
+rollback removes it). The dispatcher locks the event row, plans and
+marks it in one transaction, and deliveries are unique per (event,
+target), so a crash mid-dispatch can't duplicate a message; a send that
+succeeded just before a crash can repeat (at-least-once), which is why
+webhooks carry a stable `X-Kubeify-Delivery`.
+
+### Routing and authorization
+
+- **Org channels** are routed by rules: one per channel at the org level
+  (the default, also used for events outside projects) and optionally one
+  per channel and project, which **replaces** the default for that
+  project's events (`events: []` mutes). A rule selects kinds, groups
+  (`deploy.*`) or `*` and a minimum severity; disabled channels get
+  nothing. Instance-wide events (servers, host updates, Kubeify releases,
+  instance certificates) use every org's defaults; security events the
+  defaults of the orgs the account belongs to.
+- **Personal email** goes to people who chose the kind (default:
+  `approval.requested` and `notification.channel_disabled`), did not mute
+  the project, and are **allowed to read** the event's scope, decided with
+  the same `authorize` the API uses: `resource:read` on the resource
+  (`project:read` without one), approvers by `approvals::eligible` (not
+  the requester), `org:read` for certificates, pool readers for servers,
+  `instance:update` for Kubeify releases, `notification:manage` for
+  channels turned off. Security alerts about one's own account are mailed
+  by the sign-in flows themselves (always on), never as personal
+  deliveries.
+
+### Delivery
+
+- `notify.deliver` (10 attempts): transient failures (network, timeouts,
+  408/429/5xx) retry after `notifications.retry_base × 2^(attempt−1)`
+  (capped at an hour) or the receiver's `Retry-After`; anything else fails
+  at once. Each attempt is recorded on the delivery (status, attempts,
+  last error — never credentials).
+- **Rate limit**: a channel sends at most `rate_limit_per_minute`
+  messages per minute (counted from the delivery log, so across
+  instances); the rest wait (a delivery on its last attempt is sent
+  anyway rather than lost). A delivery whose job died on an unexpected
+  error is marked failed after a day, so the log never shows "sending"
+  forever.
+- **Coalescing**: events with a `coalesce_key` (`server.offline:<id>`,
+  `disk.low:<id>`, `certificate.expiring:<id>`) that reach a target again
+  within `notifications.coalesce_window` (15 min) are recorded as
+  `suppressed`; the next message to that target says how many were held
+  back.
+- **Failing channels**: 5 failed deliveries in a row turn the channel off
+  (`disabled_reason`), audited as `notification_channel.disabled`, and
+  emit `notification.channel_disabled` (other channels, and the org's
+  notification managers by email). Turning it back on resets the count.
+- Retention: events and their deliveries are pruned after
+  `notifications.retention` (30 days).
+
+### Channels
+
+| Kind | Sends | Credentials (encrypted, write-only) | Shown |
+|---|---|---|---|
+| `email` | through the instance mail provider | — | address |
+| `slack` | incoming webhook, `mrkdwn` text (`&<>` escaped, link `<url\|Open in Kubeify>`) | webhook URL | host |
+| `discord` | webhook, Markdown escaped, `allowed_mentions: {parse: []}` | webhook URL | host |
+| `telegram` | Bot API `sendMessage`, MarkdownV2 escaped | bot token | chat ID |
+| `webhook` | JSON payload signed with HMAC-SHA256 (`docs/api.md`) | URL, signing secret | host |
+
+Credentials are one JSON blob encrypted with the org's data key and
+bound to the channel ID (`notify.channel`). Formatting is in
+`notify::format`; the HTTP client, URL checks and SSRF guard in
+`notify::net` (`docs/security.md`).
 
 ## High availability and leader election
 

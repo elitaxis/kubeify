@@ -867,6 +867,70 @@ pub async fn routed_hosts_named<'e>(
     .await?)
 }
 
+/// A name the Kubernetes reconciler routes over TLS in a cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRoutedHostRow {
+    /// Cluster.
+    pub cluster_id: Uuid,
+    /// Host name.
+    pub hostname: String,
+    /// Org (None: instance).
+    pub org_id: Option<OrgId>,
+    /// Routing's domain row.
+    pub domain_id: Option<Uuid>,
+}
+
+/// Replaces the names a cluster routes over TLS. Returns whether anything
+/// changed.
+pub async fn replace_cluster_routed_hosts(
+    conn: &mut PgConnection,
+    cluster_id: Uuid,
+    hosts: &[(String, Option<OrgId>, Option<Uuid>)],
+) -> Result<bool, DbError> {
+    let names: Vec<String> = hosts.iter().map(|h| h.0.clone()).collect();
+    let removed = sqlx::query!(
+        r#"DELETE FROM tls_cluster_routed_hosts
+           WHERE cluster_id = $1 AND NOT (hostname = ANY($2))"#,
+        cluster_id,
+        &names
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let mut changed = removed > 0;
+    for (hostname, org, domain) in hosts {
+        let r = sqlx::query!(
+            r#"INSERT INTO tls_cluster_routed_hosts (cluster_id, hostname, org_id, domain_id)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (cluster_id, hostname) DO UPDATE
+                   SET org_id = EXCLUDED.org_id, domain_id = EXCLUDED.domain_id, updated_at = now()
+                   WHERE tls_cluster_routed_hosts.org_id IS DISTINCT FROM EXCLUDED.org_id
+                      OR tls_cluster_routed_hosts.domain_id IS DISTINCT FROM EXCLUDED.domain_id"#,
+            cluster_id,
+            hostname,
+            *org as Option<OrgId>,
+            *domain,
+        )
+        .execute(&mut *conn)
+        .await?;
+        changed |= r.rows_affected() > 0;
+    }
+    Ok(changed)
+}
+
+/// Every name routed in a cluster.
+pub async fn list_cluster_routed_hosts<'e>(
+    exec: impl PgExecutor<'e>,
+) -> Result<Vec<ClusterRoutedHostRow>, DbError> {
+    Ok(sqlx::query_as!(
+        ClusterRoutedHostRow,
+        r#"SELECT cluster_id, hostname, org_id AS "org_id: OrgId", domain_id
+           FROM tls_cluster_routed_hosts ORDER BY cluster_id, hostname"#
+    )
+    .fetch_all(exec)
+    .await?)
+}
+
 // ---------------------------------------------------------- distribution
 
 /// Distribution state of one Traefik.

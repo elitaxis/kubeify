@@ -176,6 +176,19 @@ pub async fn tick(state: &AppState) -> Result<usize, kubeify_db::DbError> {
         let Some(next_at) = job.next_run_at else {
             continue;
         };
+        // Kubernetes mode: the cluster runs the job (a CronJob rendered
+        // with the app); the scheduler only keeps the next slot current.
+        if kubeify_db::k8s::get(
+            &mut *tx,
+            kubeify_core::ResourceId::from_uuid(job.resource_id),
+        )
+        .await?
+        .is_some()
+        {
+            let next = next_of(&job, now);
+            db::set_next_run(&mut *tx, job.id, next).await?;
+            continue;
+        }
         let plan = core_cron::plan_due(
             next_at.unix_timestamp(),
             now.unix_timestamp(),
@@ -260,20 +273,24 @@ pub async fn run_scheduler(state: AppState, leadership: kubeify_db::Leadership) 
     }
 }
 
-async fn registry_auth(state: &AppState, r: &ddb::Resource) -> Option<pb::RegistryAuth> {
-    let ct = r.registry_auth.as_ref()?;
-    let plain = state
-        .keyring
-        .decrypt(&snapshot::registry_context(r.org_id, r.id), ct)
-        .await
-        .ok()?;
-    let auth: snapshot::RegistryAuth = serde_json::from_slice(plain.expose()).ok()?;
-    Some(pb::RegistryAuth {
-        server: auth.server.clone(),
-        username: auth.username.clone(),
-        password: auth.password.clone(),
-        ..Default::default()
-    })
+/// Pull credentials for a run's image, scoped exactly like a deploy's: the
+/// managed registry (a token for the resource's own repositories), the
+/// org's external registry, or the resource's own credentials — each only
+/// for the registry the image is in. `Err(message)`: the image is in a
+/// repository the resource may not pull.
+pub async fn run_pull_auth(
+    state: &AppState,
+    r: &ddb::Resource,
+    image: &str,
+) -> Result<Result<Option<pb::RegistryAuth>, String>, kubeify_core::Error> {
+    let own = crate::deploy::build::own_auth_for(state, r, image).await?;
+    match crate::deploy::build::pull_auth(state, r, image, own).await {
+        Ok(a) => Ok(Ok(a)),
+        Err(e @ kubeify_core::Error::InvalidInput(_)) => {
+            Ok(Err(crate::deploy::registry_refusal(&e)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Container name of a run: `<app>-cron-<job>-<8 hex>`.
@@ -396,6 +413,13 @@ impl JobHandler for CronRunHandler {
                 let Some(image) = d.image_digest.clone().or_else(|| d.image.clone()) else {
                     return fail("the app's release has no image".into()).await;
                 };
+                let registry_auth = match run_pull_auth(state, &resource, &image)
+                    .await
+                    .map_err(|e| JobError::retryable(e.to_string()))?
+                {
+                    Ok(a) => a,
+                    Err(msg) => return fail(msg).await,
+                };
                 let mut workload = crate::deploy::workload(&resource, &d, &spec, &bundle, &image);
                 workload.replicas = 1;
                 workload.pre_deploy = None;
@@ -406,7 +430,7 @@ impl JobHandler for CronRunHandler {
                     command: cron.command.clone(),
                     timeout_seconds: u32::try_from(cron.timeout_seconds).unwrap_or(600),
                     name,
-                    registry_auth: registry_auth(state, &resource).await,
+                    registry_auth,
                     labels: [
                         (naming::LABEL_CRON_JOB.to_owned(), cron.id.to_string()),
                         (naming::LABEL_CRON_RUN.to_owned(), run.id.to_string()),

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_settings SET last_checked_at = $1, last_check_error = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "747c1d58dbe1e26e739fb98e1e035fd95b21c36bcf326c7c4227d2f4faabdee8"
+}

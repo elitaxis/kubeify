@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_runs SET cancel_requested_at = COALESCE(cancel_requested_at, now())\n         WHERE id = $1 AND state IN ('queued', 'running') AND point_of_no_return_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4022b79430a41ba69ca7f7faaa41d644415967e5026f150a480d1905a256b847"
+}

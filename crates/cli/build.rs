@@ -57,6 +57,24 @@ fn main() -> ExitCode {
     println!("cargo:rustc-env=KUBEIFY_BUILD_COMMIT={commit}");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".into());
     println!("cargo:rustc-env=KUBEIFY_BUILD_TARGET={target}");
+    // Newest database migration of this release (`kubeify restore` refuses
+    // backups whose schema is newer). 0 when the sources are not there.
+    let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../db/migrations");
+    println!("cargo:rerun-if-changed={}", migrations.display());
+    let schema = std::fs::read_dir(&migrations)
+        .map(|dir| {
+            dir.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let (version, rest) = name.split_once('_')?;
+                    rest.ends_with(".sql")
+                        .then(|| version.parse::<i64>().ok())?
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    println!("cargo:rustc-env=KUBEIFY_SCHEMA_VERSION={schema}");
     ExitCode::SUCCESS
 }
 

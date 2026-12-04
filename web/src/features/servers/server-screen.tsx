@@ -25,15 +25,10 @@ import { dockerVersion, labelList, osName, POLL_MS, sameLabels, serverStatus } f
 import { UpdatedAgo } from "./parts"
 import { HostShellTab, WorkloadsTab } from "./server-operations"
 import { ServerOverview } from "./server-overview"
-import styles from "./servers.module.css"
 import { ServerRoutingSection } from "./server-routing"
+import { UpdatesTab } from "./server-updates"
 
 export type ServerTab = "overview" | "workloads" | "updates" | "terminal" | "settings"
-
-// One line each: what the tab will hold and when, with no controls that don't work yet.
-const later: Record<"updates", string> = {
-  updates: "OS packages, Docker, containerd and agent updates, with maintenance windows, arrive in Phase 8.",
-}
 
 export function ServerHeader({
   server,
@@ -70,10 +65,6 @@ export function ServerHeader({
       }
     />
   )
-}
-
-export function LaterTab({ tab }: { tab: "updates" }) {
-  return <p className={styles.later}>{later[tab]}</p>
 }
 
 function ServerSettings({ server, canManage }: { server: Server; canManage: boolean }) {
@@ -244,7 +235,7 @@ export function ServerScreen({ serverId, tab }: { serverId: string; tab: ServerT
           ) : value === "terminal" ? (
             <HostShellTab server={server} />
           ) : (
-            <LaterTab tab="updates" />
+            <UpdatesTab server={server} canManage={canManage} />
           )
         }
       </ResourceTabs>

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE k8s_workloads SET status = $2, status_at = now() WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b671692a579da0e5c7dfb9e194dd495d6cc858cc4c30ec75f38d6309fa9440b8"
+}

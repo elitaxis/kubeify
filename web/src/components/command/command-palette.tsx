@@ -137,8 +137,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       }}
     >
       {children}
-      <DialogBackdrop className={styles.backdrop} />
-      <DialogContent className={styles.content}>
+      <DialogBackdrop className={styles.backdrop} data-layer="" />
+      <DialogContent className={styles.content} data-layer="">
         <DialogTitle className="visually-hidden">Command palette</DialogTitle>
         <Command className={styles.command} pages={pages} onPagesChange={setPages} onAction={runCommand}>
           <div className={styles.searchRow}>

@@ -106,7 +106,10 @@ impl From<&db::Domain> for DomainView {
         } else {
             d.path_prefix.clone()
         };
-        let scheme = if d.https_redirect || !d.hostname.ends_with(".sslip.io") {
+        // Generated names without the HTTPS redirect are sslip.io-style
+        // names (whatever suffix the instance configured): plain HTTP is
+        // what is guaranteed there.
+        let scheme = if d.https_redirect || d.kind == "custom" {
             "https"
         } else {
             "http"
@@ -297,6 +300,94 @@ fn taken(what: &str) -> CoreError {
     CoreError::Conflict(format!("{what} is already in use"))
 }
 
+/// The wildcard that would cover `name` (`a.b.c` → `*.b.c`), if any.
+#[must_use]
+pub fn covering_wildcard(name: &str) -> Option<String> {
+    if name.starts_with("*.") {
+        return None;
+    }
+    let (_, parent) = name.split_once('.')?;
+    parent.contains('.').then(|| format!("*.{parent}"))
+}
+
+/// Whether `pattern` (`*.base` or a name) covers `name` (one label under a
+/// wildcard's base).
+#[must_use]
+pub fn wildcard_covers(pattern: &str, name: &str) -> bool {
+    pattern == name || covering_wildcard(name).as_deref() == Some(pattern)
+}
+
+/// Name ownership across orgs and the instance: an org's wildcard must not
+/// cover another org's names or the instance's (panel domain, wildcard
+/// bases), and an org's name must not sit under another org's wildcard or
+/// a base where Kubeify generates names for others. Ownership of a name
+/// is not verified (see `docs/decisions.md`).
+async fn check_ownership(
+    conn: &mut PgConnection,
+    org: OrgId,
+    name: &str,
+    settings: &db::RoutingSettings,
+) -> Result<(), CoreError> {
+    let conflict = |msg: String| Err(CoreError::Conflict(msg));
+    let instance_names = settings
+        .panel_domain
+        .iter()
+        .chain(settings.panel_domain_pending.iter());
+    if let Some(base) = name.strip_prefix("*.") {
+        for p in instance_names {
+            if wildcard_covers(name, p) {
+                return conflict(format!(
+                    "'{name}' would cover '{p}', the panel domain of this Kubeify instance"
+                ));
+            }
+        }
+        if settings.preview_base_domain.as_deref() == Some(base) {
+            return conflict(format!(
+                "'{name}' is where this Kubeify instance generates names for every organization"
+            ));
+        }
+        if db::other_org_with_base(&mut *conn, base, org)
+            .await?
+            .is_some()
+        {
+            return conflict(format!("'{name}' is another organization's wildcard base"));
+        }
+        if let Some(other) = db::other_org_name_under(&mut *conn, base, org).await? {
+            return conflict(format!(
+                "'{name}' would cover '{other}', which another organization uses"
+            ));
+        }
+        return Ok(());
+    }
+    let Some(wildcard) = covering_wildcard(name) else {
+        return Ok(());
+    };
+    if db::by_hostname(&mut *conn, &wildcard)
+        .await?
+        .iter()
+        .any(|d| d.org_id != org)
+    {
+        return conflict(format!(
+            "'{name}' is covered by another organization's wildcard domain"
+        ));
+    }
+    let parent = &wildcard[2..];
+    if settings.preview_base_domain.as_deref() == Some(parent) {
+        return conflict(format!(
+            "'{name}' is under '{parent}', where this Kubeify instance generates names; pick a name outside it"
+        ));
+    }
+    if db::other_org_with_base(&mut *conn, parent, org)
+        .await?
+        .is_some()
+    {
+        return conflict(format!(
+            "'{name}' is under another organization's wildcard base"
+        ));
+    }
+    Ok(())
+}
+
 /// Instance-wide conflicts of `w` for domain `id` of `org` (locks the names
 /// for the rest of the transaction).
 pub async fn check_conflicts(
@@ -312,14 +403,40 @@ pub async fn check_conflicts(
         names.push(a);
     }
     names.sort_unstable();
-    for n in &names {
+    // Lock each name and the wildcard that would cover it, in one global
+    // order (a wildcard write locks `*.base`, an exact write `name` and
+    // `*.<parent>`: the two serialize).
+    let mut locks: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    locks.extend(names.iter().filter_map(|n| covering_wildcard(n)));
+    locks.sort_unstable();
+    locks.dedup();
+    for n in &locks {
         db::lock_hostname(conn, n).await?;
     }
     let settings = db::settings(&mut *conn).await?;
-    if names
+    // Names this domain already had passed these checks when they were
+    // set (generated names live under the wildcard base by design).
+    let existing = db::get(&mut *conn, id).await?;
+    let new_names: Vec<&str> = names
         .iter()
-        .any(|n| settings.panel_domain.as_deref() == Some(*n))
-    {
+        .copied()
+        .filter(|n| {
+            existing.as_ref().is_none_or(|d| {
+                let old_alias = www_alias(
+                    &d.hostname,
+                    kubeify_core::routing::WwwRedirect::parse(&d.www_redirect),
+                );
+                d.hostname != *n && old_alias.as_deref() != Some(*n)
+            })
+        })
+        .collect();
+    for n in &new_names {
+        check_ownership(conn, org, n, &settings).await?;
+    }
+    if names.iter().any(|n| {
+        settings.panel_domain.as_deref() == Some(*n)
+            || settings.panel_domain_pending.as_deref() == Some(*n)
+    }) {
         return Err(CoreError::Conflict(
             "this name is the panel domain of this Kubeify instance".into(),
         ));

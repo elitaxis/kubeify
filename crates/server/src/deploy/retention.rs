@@ -116,6 +116,39 @@ pub fn to_retire(releases: &[Deployment], keep: usize) -> (Vec<DeploymentId>, Ve
     (ids, old.into_iter().collect())
 }
 
+/// Per release outside the window, the images only it uses (the same
+/// choice as [`to_retire`], kept per release so the outcome can be mapped
+/// back).
+#[must_use]
+pub fn retire_plan(releases: &[Deployment], keep: usize) -> Vec<(DeploymentId, Vec<String>)> {
+    let kept: BTreeSet<String> = releases.iter().take(keep).flat_map(images).collect();
+    releases
+        .iter()
+        .skip(keep)
+        .filter_map(|d| {
+            let gone: Vec<String> = images(d)
+                .into_iter()
+                .filter(|i| !kept.contains(i))
+                .collect();
+            (!gone.is_empty()).then_some((d.id, gone))
+        })
+        .collect()
+}
+
+/// Releases of `plan` whose images are all in `removed` (what the agent
+/// reported as no longer on the host): only those leave the rollback
+/// window for good.
+#[must_use]
+pub fn fully_removed(
+    plan: &[(DeploymentId, Vec<String>)],
+    removed: &BTreeSet<String>,
+) -> Vec<DeploymentId> {
+    plan.iter()
+        .filter(|(_, imgs)| imgs.iter().all(|i| removed.contains(i)))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +219,32 @@ mod tests {
             .collect();
         let all: BTreeSet<DeploymentId> = ext.iter().map(|d| d.id).collect();
         assert_eq!(available(&ext, 1, &all, Some(m)), all);
+    }
+
+    #[test]
+    fn only_releases_whose_images_were_removed_are_retired() {
+        let releases: Vec<Deployment> = (1..=4)
+            .rev()
+            .map(|n| release(n, &format!("ghcr.io/a/b:{n}")))
+            .collect();
+        let plan = retire_plan(&releases, 1);
+        let (ids, old) = to_retire(&releases, 1);
+        assert_eq!(plan.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            plan.iter()
+                .flat_map(|(_, i)| i.clone())
+                .collect::<BTreeSet<_>>(),
+            old.into_iter().collect::<BTreeSet<_>>()
+        );
+        // #2's image is still in use on the host (not removed): it stays in
+        // the rollback window; #3 and #1 leave it.
+        let removed: BTreeSet<String> = ["ghcr.io/a/b:3".to_owned(), "ghcr.io/a/b:1".to_owned()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            fully_removed(&plan, &removed),
+            vec![releases[1].id, releases[3].id]
+        );
+        assert!(fully_removed(&plan, &BTreeSet::new()).is_empty());
     }
 }

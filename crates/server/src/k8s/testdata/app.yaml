@@ -1,0 +1,782 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-public
+  namespace: shop-prod-abcdef
+spec:
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+    - ipBlock:
+        cidr: ::/0
+    ports:
+    - port: 9000
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+  policyTypes:
+  - Ingress
+---
+apiVersion: v1
+data:
+  users: <redacted>
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-auth
+  namespace: shop-prod-abcdef
+type: Opaque
+---
+apiVersion: v1
+data:
+  .dockerconfigjson: <redacted>
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-pull
+  namespace: shop-prod-abcdef
+type: kubernetes.io/dockerconfigjson
+---
+apiVersion: v1
+data:
+  DATABASE_PASSWORD: <redacted>
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+    kubeify.dev/workload: web
+  name: web-secret-env
+  namespace: shop-prod-abcdef
+type: Opaque
+---
+apiVersion: v1
+data:
+  f1: <redacted>
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+    kubeify.dev/workload: web
+  name: web-secret-files
+  namespace: shop-prod-abcdef
+type: Opaque
+---
+apiVersion: v1
+data:
+  tls.crt: <redacted>
+  tls.key: <redacted>
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-tls-00000000
+  namespace: shop-prod-abcdef
+type: kubernetes.io/tls
+---
+apiVersion: v1
+data:
+  LOG_LEVEL: info
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+    kubeify.dev/workload: web
+  name: web-env
+  namespace: shop-prod-abcdef
+---
+apiVersion: v1
+binaryData:
+  f0: cG9ydCA9IDgwODAK
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+    kubeify.dev/workload: web
+  name: web-files
+  namespace: shop-prod-abcdef
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: assets
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 00000000-0000-0000-0000-000000000077
+    kubeify.dev/scope: resource
+  name: vol-assets
+  namespace: shop-prod-abcdef
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 512Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-data
+  namespace: shop-prod-abcdef
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2048Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web
+  namespace: shop-prod-abcdef
+spec:
+  ports:
+  - name: p8080
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  - name: p9000
+    port: 9000
+    protocol: TCP
+    targetPort: 9000
+  selector:
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/workload: web
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-public
+  namespace: shop-prod-abcdef
+spec:
+  externalTrafficPolicy: Local
+  ports:
+  - name: p9000
+    nodePort: 30900
+    port: 30900
+    protocol: TCP
+    targetPort: 9000
+  selector:
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/workload: web
+  type: LoadBalancer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kubeify.dev/release-id: 01900000-0000-7000-8000-000000000005
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+    kubeify.dev/workload: web
+  name: web
+  namespace: shop-prod-abcdef
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+      kubeify.dev/workload: web
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0%
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        kubeify.dev/config-hash: 2a612b5f5307bb12
+        kubeify.dev/release-id: 01900000-0000-7000-8000-000000000005
+      labels:
+        app.kubernetes.io/managed-by: kubeify
+        app.kubernetes.io/name: web
+        kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+        kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+        kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+        kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+        kubeify.dev/scope: resource
+        kubeify.dev/workload: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+                  kubeify.dev/workload: web
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - serve
+        envFrom:
+        - configMapRef:
+            name: web-env
+            optional: false
+        - secretRef:
+            name: web-secret-env
+            optional: false
+        image: ghcr.io/acme/web@sha256:abc
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 2
+        name: app
+        ports:
+        - containerPort: 8080
+          name: p8080
+          protocol: TCP
+        - containerPort: 9000
+          name: p9000
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 2
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 500m
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+        startupProbe:
+          failureThreshold: 7
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 2
+        volumeMounts:
+        - mountPath: /etc/app/config.toml
+          name: files
+          readOnly: true
+          subPath: f0
+        - mountPath: /etc/app/key.pem
+          name: secret-files
+          readOnly: true
+          subPath: f1
+        - mountPath: /data
+          name: v-data
+          readOnly: false
+        - mountPath: /assets
+          name: v-assets
+          readOnly: true
+      enableServiceLinks: false
+      imagePullSecrets:
+      - name: web-pull
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: kubeify-workload
+      terminationGracePeriodSeconds: 10
+      volumes:
+      - configMap:
+          items:
+          - key: f0
+            mode: 292
+            path: f0
+          name: web-files
+        name: files
+      - name: secret-files
+        secret:
+          items:
+          - key: f1
+            mode: 256
+            path: f1
+          secretName: web-secret-files
+      - name: v-data
+        persistentVolumeClaim:
+          claimName: web-data
+      - name: v-assets
+        persistentVolumeClaim:
+          claimName: vol-assets
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/cron-id: 00000000-0000-0000-0000-0000000000c1
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/role: cron
+    kubeify.dev/scope: resource
+  name: web-c-00000000
+  namespace: shop-prod-abcdef
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 10
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: kubeify
+        app.kubernetes.io/name: web
+        kubeify.dev/cron-id: 00000000-0000-0000-0000-0000000000c1
+        kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+        kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+        kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+        kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+        kubeify.dev/role: cron
+        kubeify.dev/scope: resource
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 0
+      template:
+        metadata:
+          annotations:
+            kubeify.dev/config-hash: 2a612b5f5307bb12
+            kubeify.dev/release-id: 01900000-0000-7000-8000-000000000005
+          labels:
+            app.kubernetes.io/managed-by: kubeify
+            app.kubernetes.io/name: web
+            kubeify.dev/cron-id: 00000000-0000-0000-0000-0000000000c1
+            kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+            kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+            kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+            kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+            kubeify.dev/role: cron
+            kubeify.dev/scope: resource
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - command:
+            - ./cleanup
+            envFrom:
+            - configMapRef:
+                name: web-env
+                optional: false
+            - secretRef:
+                name: web-secret-env
+                optional: false
+            image: ghcr.io/acme/web@sha256:abc
+            imagePullPolicy: IfNotPresent
+            name: cron
+            resources:
+              limits:
+                cpu: 500m
+                memory: 256Mi
+              requests:
+                cpu: 500m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+            volumeMounts:
+            - mountPath: /etc/app/config.toml
+              name: files
+              readOnly: true
+              subPath: f0
+            - mountPath: /etc/app/key.pem
+              name: secret-files
+              readOnly: true
+              subPath: f1
+            - mountPath: /data
+              name: v-data
+              readOnly: false
+            - mountPath: /assets
+              name: v-assets
+              readOnly: true
+          enableServiceLinks: false
+          imagePullSecrets:
+          - name: web-pull
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: kubeify-workload
+          terminationGracePeriodSeconds: 10
+          volumes:
+          - configMap:
+              items:
+              - key: f0
+                mode: 292
+                path: f0
+              name: web-files
+            name: files
+          - name: secret-files
+            secret:
+              items:
+              - key: f1
+                mode: 256
+                path: f1
+              secretName: web-secret-files
+          - name: v-data
+            persistentVolumeClaim:
+              claimName: web-data
+          - name: v-assets
+            persistentVolumeClaim:
+              claimName: vol-assets
+  schedule: 0 3 * * *
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 10
+  suspend: false
+  timeZone: Europe/Berlin
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web
+  namespace: shop-prod-abcdef
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+      kubeify.dev/workload: web
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-allow
+  namespace: shop-prod-abcdef
+spec:
+  ipAllowList:
+    sourceRange:
+    - 10.0.0.0/8
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-auth
+  namespace: shop-prod-abcdef
+spec:
+  basicAuth:
+    realm: shop.example.com
+    removeHeader: true
+    secret: web-d-00000000-auth
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-hdr
+  namespace: shop-prod-abcdef
+spec:
+  headers:
+    customRequestHeaders:
+      X-Env: prod
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-https
+  namespace: shop-prod-abcdef
+spec:
+  redirectScheme:
+    permanent: true
+    scheme: https
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-rl
+  namespace: shop-prod-abcdef
+spec:
+  rateLimit:
+    average: 50
+    burst: 100
+    period: 1s
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-www
+  namespace: shop-prod-abcdef
+spec:
+  redirectRegex:
+    permanent: true
+    regex: ^https?://[^/]+(.*)$
+    replacement: https://shop.example.com${1}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-www-web
+  namespace: shop-prod-abcdef
+spec:
+  redirectRegex:
+    permanent: true
+    regex: ^https?://[^/]+(.*)$
+    replacement: https://shop.example.com${1}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000
+  namespace: shop-prod-abcdef
+spec:
+  entryPoints:
+  - websecure
+  routes:
+  - kind: Rule
+    match: Host(`shop.example.com`)
+    middlewares:
+    - name: web-d-00000000-allow
+    - name: web-d-00000000-rl
+    - name: web-d-00000000-auth
+    - name: web-d-00000000-hdr
+    priority: 200001
+    services:
+    - name: web
+      port: 8080
+  tls:
+    secretName: web-tls-00000000
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-alias
+  namespace: shop-prod-abcdef
+spec:
+  entryPoints:
+  - websecure
+  routes:
+  - kind: Rule
+    match: Host(`www.shop.example.com`)
+    middlewares:
+    - name: web-d-00000000-www
+    priority: 200001
+    services:
+    - kind: TraefikService
+      name: noop@internal
+  tls: {}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-alias-web
+  namespace: shop-prod-abcdef
+spec:
+  entryPoints:
+  - web
+  routes:
+  - kind: Rule
+    match: Host(`www.shop.example.com`)
+    middlewares:
+    - name: web-d-00000000-www-web
+    priority: 200001
+    services:
+    - kind: TraefikService
+      name: noop@internal
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubeify
+    app.kubernetes.io/name: web
+    kubeify.dev/environment-id: 00000000-0000-0000-0000-000000000003
+    kubeify.dev/org-id: 00000000-0000-0000-0000-000000000001
+    kubeify.dev/project-id: 00000000-0000-0000-0000-000000000002
+    kubeify.dev/resource-id: 01900000-0000-7000-8000-000000000004
+    kubeify.dev/scope: resource
+  name: web-d-00000000-web
+  namespace: shop-prod-abcdef
+spec:
+  entryPoints:
+  - web
+  routes:
+  - kind: Rule
+    match: Host(`shop.example.com`)
+    middlewares:
+    - name: web-d-00000000-https
+    priority: 200001
+    services:
+    - name: web
+      port: 8080

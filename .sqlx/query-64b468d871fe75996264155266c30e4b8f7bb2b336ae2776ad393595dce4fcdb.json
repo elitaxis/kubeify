@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM self_backup_destinations WHERE NOT (destination_id = ANY($1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "64b468d871fe75996264155266c30e4b8f7bb2b336ae2776ad393595dce4fcdb"
+}

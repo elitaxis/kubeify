@@ -301,6 +301,78 @@ message Command {
     // Installs the full set of certificates one Traefik serves (sealed:
     // carries private keys).
     ApplyCertificates apply_certificates = 80;
+
+    // Kubernetes clusters (Phase 6). Tags 90-99 are reserved for clusters.
+    // Installs or upgrades k3s on the node (sealed: carries join tokens).
+    // Answered with `k3s_installed`.
+    K3sInstall k3s_install = 90;
+    // Removes k3s from the node (service, binary, data, CNI interfaces and
+    // rules). Answered with `k3s_status`.
+    K3sUninstall k3s_uninstall = 91;
+    // Reports k3s on the node. Answered with `k3s_status`.
+    K3sStatus k3s_status = 92;
+
+    // Backups (Phase 7). Tags 100-109 are reserved for backups.
+    // Streams sources (dumps, volume archives) through compression and
+    // client-side encryption to the destinations (sealed: carries the
+    // content key and destination credentials). Answered with
+    // `backup_run`.
+    BackupRun backup_run = 100;
+    // Downloads, verifies and decrypts a backup, then restores it into a
+    // target (sealed). Answered with `backup_restore`.
+    BackupRestore backup_restore = 101;
+    // Configures the mesh backup store this server serves to other agents
+    // (sealed: token hashes). Answered with `backup_store`.
+    BackupStoreConfigure backup_store_configure = 102;
+    // Deletes backups from destinations (retention; sealed: credentials).
+    // Answered with `backup_prune`.
+    BackupPrune backup_prune = 103;
+    // Checks a destination (sealed: credentials). Answered with
+    // `backup_destination_test`.
+    BackupDestinationTest backup_destination_test = 104;
+
+    // Kubeify self-update (Phase 8). Tags 120-129 are reserved for
+    // self-update.
+    // Reads a channel pointer, release manifest or signature from the
+    // release source as this host sees it (a `file://` mirror on the
+    // control-plane host). Answered with `release_file`.
+    ReleaseFetch release_fetch = 120;
+    // Starts `kubeify update` (or `kubeify rollback`) on a control-plane
+    // host, detached from the agent (systemd-run), after verifying the
+    // signed manifest. Answered with `self_update_host`.
+    SelfUpdateHost self_update_host = 121;
+    // Reports the host update a `self_update_host` started. Answered with
+    // `self_update_host`.
+    SelfUpdateHostStatus self_update_host_status = 122;
+    // Replaces the agent's own binary with the one the signed manifest pins
+    // (SHA-256), keeps the previous one, and restarts. Answered with
+    // `self_update_agent`.
+    SelfUpdateAgent self_update_agent = 123;
+    // Restores the agent's previous binary and restarts. Answered with
+    // `self_update_agent`.
+    SelfUpdateAgentRollback self_update_agent_rollback = 124;
+
+    // Host maintenance (Phase 8). Tags 130-139 are reserved for host
+    // maintenance.
+    // Detects available OS, Docker, containerd, WireGuard, Tailscale and
+    // kernel updates. Answered with `host_updates`.
+    HostUpdatesScan host_updates_scan = 130;
+    // Upgrades (or rolls back) named packages, with an optional Docker-mode
+    // drain. Answered with `host_update_applied`.
+    HostUpdateApply host_update_apply = 131;
+    // Health verification. Answered with `host_health`.
+    HostHealthCheck host_health_check = 132;
+    // Ordered stop/start of workloads (reboot drain). Answered with
+    // `host_health`.
+    HostWorkloads host_workloads = 133;
+    // Reboots the host (explicitly confirmed only). Answered with
+    // `host_reboot`.
+    HostReboot host_reboot = 134;
+    // Docker objects for a prune plan. Answered with `docker_inventory`.
+    DockerInventoryRequest docker_inventory = 135;
+    // Removes exactly the listed Docker objects. Answered with
+    // `docker_prune`.
+    DockerPruneExecute docker_prune_execute = 136;
   }
 }
 
@@ -370,6 +442,10 @@ message FirewallStatus {
   bool drift = 5;
   string drift_detail = 6;
   string error = 7;
+  // An apply is not confirmed yet: it reverts at `pending_deadline` unless
+  // `kubeify-agent firewall confirm` runs on the host.
+  bool pending = 8;
+  google.protobuf.Timestamp pending_deadline = 9;
 }
 
 message GetMetrics {
@@ -441,6 +517,32 @@ message CommandResult {
 
     // TLS certificates (Phase 5). Tags 80-89 are reserved for certificates.
     CertificatesApplied certificates_applied = 80;
+
+    // Kubernetes clusters (Phase 6). Tags 90-99 are reserved for clusters.
+    K3sInstalled k3s_installed = 90;
+    K3sNodeStatus k3s_status = 91;
+
+    // Backups (Phase 7). Tags 100-109 are reserved for backups.
+    BackupRunResult backup_run = 100;
+    BackupRestoreResult backup_restore = 101;
+    BackupStoreStatus backup_store = 102;
+    BackupPruneResult backup_prune = 103;
+    BackupDestinationTestResult backup_destination_test = 104;
+
+    // Kubeify self-update (Phase 8). Tags 120-129 are reserved for
+    // self-update.
+    ReleaseFile release_file = 120;
+    SelfUpdateHostReport self_update_host = 121;
+    SelfUpdateAgentResult self_update_agent = 122;
+
+    // Host maintenance (Phase 8). Tags 130-139 are reserved for host
+    // maintenance.
+    HostUpdatesReport host_updates = 130;
+    HostUpdateApplied host_update_applied = 131;
+    HostHealth host_health = 132;
+    HostRebootScheduled host_reboot = 133;
+    DockerInventory docker_inventory = 134;
+    DockerPruneResult docker_prune = 135;
   }
 }
 
@@ -782,6 +884,9 @@ message DockerRemoved {
   uint32 containers = 1;
   uint32 volumes = 2;
   uint32 images = 3;
+  // Images of the command no longer on the host afterwards (removed, or
+  // already gone); images still in use are not listed.
+  repeated string removed_images = 4;
 }
 
 // Reports the containers of resources (all managed ones when empty).
@@ -1131,6 +1236,8 @@ message RegistryGcResult {
   uint32 deleted_tags = 1;
   // Tail of the garbage collector's output.
   string output = 2;
+  // The tags whose manifests were deleted.
+  repeated RegistryTag deleted = 3;
 }
 
 // Progress of a running command.
@@ -1269,3 +1376,734 @@ message EdgeRoutingStatus {
   // Host ports the edge publishes now ("80/tcp", ...).
   repeated string published = 4;
 }
+
+// ---------------------------------------------------------------------
+// Kubernetes clusters (Phase 6): k3s on Kubeify servers.
+
+// Installs k3s (or replaces its binary: `upgrade`). The binary is
+// downloaded from `download_url` and must match `sha256`; the control plane
+// takes both from its pinned catalogue (`kubeify_core::cluster::k3s`).
+// Tokens are written to files (0600) the configuration references, never
+// passed on a command line.
+message K3sInstall {
+  // Version tag (`v1.36.6+k3s1`).
+  string version = 1;
+  // SHA-256 (hex) of the binary for this node's architecture.
+  string sha256 = 2;
+  string download_url = 3;
+  // JSON of `kubeify_core::cluster::k3s::NodeConfig` (control plane and
+  // agent ship together).
+  bytes node_config = 4;
+  // Secret. Servers: the token servers join with (the first server: its
+  // bare secret). Agents: unused.
+  string server_token = 5;
+  // Secret. Servers: the token agents must present. Agents: the token they
+  // join with.
+  string agent_token = 6;
+  // JSON of `kubeify_core::cluster::k3s::RegistryConfig` (mirrors).
+  bytes registries = 7;
+  // CA certificates of registries the node pulls from (Kubeify's managed
+  // registry), written next to the configuration.
+  repeated K3sRegistryCa registry_cas = 8;
+  // X25519 public key (32 bytes): when `want_kubeconfig` is set, the admin
+  // kubeconfig of a server node comes back sealed to it.
+  bytes result_public_key = 9;
+  bool want_kubeconfig = 10;
+  // Replace the binary of an installed node and restart it; configuration
+  // and data are kept. The previous binary is kept for a rollback.
+  bool upgrade = 11;
+  // How long to wait for the node to become ready locally.
+  google.protobuf.Duration ready_timeout = 12;
+  // Secret. Registry logins written into `registries.yaml` (0600): the
+  // cluster's node credential for Kubeify's managed registry, which
+  // containerd exchanges at the registry's token endpoint for short-lived
+  // pull tokens.
+  repeated K3sRegistryAuth registry_auths = 13;
+  // `host:port` of the control plane's HTTP-01 responder on the mesh (each
+  // control-plane host's mesh entrypoint). The agent's ACME relay on
+  // `<node mesh address>:8448` forwards challenge requests there. Empty:
+  // no relay.
+  repeated string acme_upstreams = 14;
+  // Only rewrite `registries.yaml`, the registry CA files and the relay
+  // settings of an installed node (credential rotation, a moved registry);
+  // binary, tokens and `config.yaml` are kept (server nodes get the
+  // `DenyServiceExternalIPs` admission plugin added when their
+  // `config.yaml` lacks it). k3s restarts only when a file changed.
+  bool reconfigure = 15;
+  // Ports the cluster's resources publish (`5432/tcp`, `31053/udp`): the
+  // node's firewall lets DNATed connections to them through (ServiceLB,
+  // MetalLB and node ports).
+  repeated string public_ports = 16;
+}
+
+message K3sRegistryCa {
+  // `host[:port]`.
+  string host = 1;
+  bytes ca_pem = 2;
+}
+
+message K3sRegistryAuth {
+  // `host[:port]`.
+  string host = 1;
+  string username = 2;
+  // Secret.
+  string password = 3;
+}
+
+message K3sInstalled {
+  // Version the node runs now (`k3s --version`).
+  string version = 1;
+  string node_name = 2;
+  // Server nodes: SHA-256 (hex) of the cluster's server CA (pinned by
+  // secure join tokens).
+  string ca_sha256 = 3;
+  // Ephemeral X25519 public key (32) || XChaCha20 nonce (24) ||
+  // XChaCha20-Poly1305 ciphertext of the admin kubeconfig (its server
+  // address rewritten to the node's mesh address). Empty unless requested.
+  bytes sealed_kubeconfig = 4;
+  // Something was installed, changed or restarted.
+  bool changed = 5;
+  // Server nodes: the API server URL (`https://<mesh address>:6443`).
+  string api_url = 6;
+}
+
+message K3sUninstall {
+  // Also remove the k3s binary (default: yes; kept only for diagnostics).
+  bool keep_binary = 1;
+}
+
+message K3sStatus {}
+
+message K3sNodeStatus {
+  // A Kubeify-managed k3s is installed.
+  bool installed = 1;
+  // `k3s --version` (empty when not installed).
+  string version = 2;
+  // "server", "agent" or empty.
+  string role = 3;
+  // The systemd unit is active.
+  bool active = 4;
+  // TCP listeners of k3s's processes ("10.213.128.1:6443"), for the
+  // exposure check (D7).
+  repeated string listening = 5;
+  string ca_sha256 = 6;
+  // Non-fatal problems (no secrets).
+  repeated string warnings = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Backups (Phase 7): workload backups (databases, volumes) and Kubeify
+// self-backups share these commands. Objects follow the artifact format of
+// the `kubeify-backup` crate (docs/architecture.md, "Backup destination and
+// artifact contract").
+// ---------------------------------------------------------------------------
+
+// One destination as the pipeline needs it.
+message BackupDestinationSpec {
+  // The control plane's destination ID (echoed in outcomes).
+  string id = 1;
+  // `kubeify_backup::destination::DestinationConfig` as JSON, credentials
+  // included (the command is sealed).
+  string config_json = 2;
+  // Instance setting `backup.allow_private_endpoints`.
+  bool allow_private_endpoints = 3;
+}
+
+// A dump run inside a managed container (`docker exec`); its stdout is
+// the artifact. The agent refuses containers that are not labelled
+// `kubeify.managed=true` and `kubeify.resource=<resource_id>`.
+message BackupExecSource {
+  // Empty = the resource's first running replica.
+  string container = 1;
+  string resource_id = 2;
+  repeated string command = 3;
+}
+
+// A tar archive of a managed named volume, made by a helper container
+// that mounts it read-only (crash-consistent: the workload keeps running).
+message BackupVolumeSource {
+  string volume = 1;
+  string resource_id = 2;
+  // Pinned helper image (busybox).
+  string helper_image = 3;
+}
+
+// Kubeify self-backup: pg_dump of the control-plane database (owned by
+// the self-backup half; see `crates/agent/src/backup/`).
+message BackupControlPlaneDatabase {
+  // Bundled database: the stack's Postgres container and credentials.
+  string container = 1;
+  string user = 2;
+  string database = 3;
+  // External database: its URL (secret) and a pinned postgres image.
+  string url = 4;
+  string image = 5;
+}
+
+// Kubernetes mode: how the agent reaches a cluster's API server. The
+// token is a short-lived ServiceAccount token (TokenRequest) bound to a
+// per-run Role that only allows `pods/exec` on the named pods; the
+// control plane deletes the ServiceAccount (revoking the token) when the
+// run ends. Never the cluster's admin credentials.
+message KubeEndpoint {
+  // `https://host:port` of the API server.
+  string api_url = 1;
+  // CA certificates (DER) the API server's certificate must chain to.
+  repeated bytes ca_der = 2;
+  // TLS server name when `api_url` uses an address.
+  string tls_server_name = 3;
+  // Bearer token (secret; the command is sealed).
+  string token = 4;
+}
+
+// Kubernetes mode: a dump run with `pods/exec` in a pod of the
+// resource (database: its StatefulSet pod; volume: a read-only helper pod
+// mounting the claim); its stdout is the artifact.
+message BackupKubeExecSource {
+  KubeEndpoint cluster = 1;
+  string namespace = 2;
+  string pod = 3;
+  string container = 4;
+  repeated string command = 5;
+}
+
+message BackupArtifactSource {
+  // Artifact name (`postgres.dump`, `volume.tar`, ...).
+  string name = 1;
+  string content_type = 2;
+  oneof source {
+    BackupExecSource exec = 10;
+    BackupVolumeSource volume = 11;
+    BackupKubeExecSource kube_exec = 12;
+    // 20-29: self-backup sources.
+    BackupControlPlaneDatabase control_plane_database = 20;
+  }
+}
+
+message BackupRun {
+  string backup_id = 1;
+  // `workload` or `self`.
+  string scope = 2;
+  // Backup directory on the destinations.
+  string dir = 3;
+  // The content key (32 bytes).
+  bytes cek = 4;
+  // JSON `Vec<KeyWrap>` for the manifest (opaque to the agent).
+  string key_wraps_json = 5;
+  // Plaintext manifest labels.
+  map<string, string> labels = 6;
+  // Data already sealed to the recovery key, placed in the manifest.
+  map<string, bytes> recovery_sealed = 7;
+  repeated BackupDestinationSpec destinations = 8;
+  // Written in order.
+  repeated BackupArtifactSource artifacts = 9;
+  google.protobuf.Timestamp created_at = 10;
+  // Self-backups: the control plane's Ed25519 manifest signing key (32-byte
+  // seed); the manifest is signed with it. Empty for workload backups.
+  bytes manifest_signing_key = 11;
+}
+
+message BackupDestinationOutcome {
+  string id = 1;
+  // The complete backup is there.
+  bool ok = 2;
+  string error = 3;
+  uint64 stored_bytes = 4;
+}
+
+message BackupRunResult {
+  // The manifest written (JSON).
+  string manifest_json = 1;
+  repeated BackupDestinationOutcome destinations = 2;
+  uint64 plaintext_size = 3;
+  uint64 stored_size = 4;
+}
+
+// Pipe the artifact into a command in a managed container (stdin).
+message BackupExecTarget {
+  // Empty = the resource's first running replica.
+  string container = 1;
+  string resource_id = 2;
+  repeated string command = 3;
+  // Extra environment of the exec (`NAME=value`; not secret).
+  repeated string env = 4;
+}
+
+// Restore into a managed volume through a helper container (the resource
+// is stopped by the control plane first).
+message BackupVolumeTarget {
+  string volume = 1;
+  string resource_id = 2;
+  string helper_image = 3;
+  // `tar`: empty the volume, extract the archive. `file`: write the
+  // artifact as `path` (relative), removing `remove` first. `script`: run
+  // `script` (sh, in /v) with the artifact on stdin.
+  string mode = 4;
+  string path = 5;
+  repeated string remove = 6;
+  // Stop the resource's running containers first and start them again
+  // afterwards (restoring over a live resource).
+  bool stop_containers = 7;
+  string script = 8;
+}
+
+// Automatic restore test: a throwaway container (no network, own
+// volume), removed afterwards.
+message BackupScratchTarget {
+  string name = 1;
+  string image = 2;
+  map<string, string> env = 3;
+  // Container command (empty = image default).
+  repeated string command = 4;
+  // Where the data volume is mounted.
+  string data_path = 5;
+  // Written into the data volume before the container starts (Redis
+  // RDB); empty = restore through `restore` instead.
+  string data_file = 6;
+  // Exits 0 once the engine accepts connections.
+  repeated string ready = 7;
+  // Restore command reading the artifact from stdin (after `ready`).
+  repeated string restore = 8;
+  // Verification; its stdout is reported.
+  repeated string verify = 9;
+  string helper_image = 10;
+  uint32 timeout_seconds = 11;
+  // Labels for the container and volume (cleanup).
+  map<string, string> labels = 12;
+}
+
+// Kubernetes mode: pipe the artifact into a command run with `pods/exec`
+// (database restore tool in the target's pod, or a helper pod mounting
+// the claim read-write after the control plane scaled its workloads to
+// zero).
+message BackupKubeExecTarget {
+  KubeEndpoint cluster = 1;
+  string namespace = 2;
+  string pod = 3;
+  string container = 4;
+  repeated string command = 5;
+}
+
+// Kubernetes mode restore test: the control plane created a throwaway
+// namespace with one pod (generated credentials, no network); the agent
+// seeds it (optional, through `seed_container` before the engine
+// starts), waits for `ready`, restores and verifies. The control plane
+// deletes the namespace afterwards.
+message BackupKubeScratchTarget {
+  KubeEndpoint cluster = 1;
+  string namespace = 2;
+  string pod = 3;
+  // The engine's container.
+  string container = 4;
+  // Init container that waits for the seed (empty: no seed).
+  string seed_container = 5;
+  // Run in `seed_container` with the artifact on stdin.
+  repeated string seed = 6;
+  repeated string ready = 7;
+  // Run in `container` with the artifact on stdin (after `ready`).
+  repeated string restore = 8;
+  repeated string verify = 9;
+  uint32 timeout_seconds = 10;
+}
+
+message BackupRestoreArtifact {
+  string name = 1;
+  oneof target {
+    BackupExecTarget exec = 10;
+    BackupVolumeTarget volume = 11;
+    BackupScratchTarget scratch = 12;
+    BackupKubeExecTarget kube_exec = 13;
+    BackupKubeScratchTarget kube_scratch = 14;
+  }
+}
+
+message BackupRestore {
+  string backup_id = 1;
+  string dir = 2;
+  bytes cek = 3;
+  // Where to read the backup from.
+  BackupDestinationSpec source = 4;
+  repeated BackupRestoreArtifact artifacts = 5;
+  // The manifest MAC the control plane recorded at backup time; the
+  // agent refuses a manifest with another MAC (empty = MAC check only).
+  string expected_manifest_mac = 6;
+  // Verify only (checksums, decryption); restore nothing.
+  bool verify_only = 7;
+}
+
+message BackupRestoreOutcome {
+  string name = 1;
+  uint64 bytes = 2;
+  // Restore-test verification output (stdout, at most 16 KiB).
+  string verify_output = 3;
+  int64 exit_code = 4;
+}
+
+message BackupRestoreResult {
+  repeated BackupRestoreOutcome artifacts = 1;
+}
+
+message BackupStoreConfigure {
+  // Mesh address to listen on (empty = stop serving).
+  string bind_address = 1;
+  uint32 port = 2;
+  // Namespace (destination) → SHA-256 hex of its token.
+  map<string, string> namespaces = 3;
+}
+
+message BackupStoreStatus {
+  // Address served (empty = not serving).
+  string listening = 1;
+  repeated string namespaces = 2;
+}
+
+message BackupPrune {
+  BackupDestinationSpec destination = 1;
+  // Backup directories to delete.
+  repeated string dirs = 2;
+}
+
+message BackupPruneResult {
+  repeated string deleted = 1;
+  // dir → error.
+  map<string, string> errors = 2;
+}
+
+message BackupDestinationTest {
+  BackupDestinationSpec destination = 1;
+  // Also list the backups found under this prefix (e.g. `workloads/`).
+  string list_prefix = 2;
+}
+
+message BackupDestinationTestResult {
+  bool ok = 1;
+  string message = 2;
+  string observed_host_key = 3;
+  string observed_host_key_fingerprint = 4;
+  uint64 latency_ms = 5;
+  // Manifests found under `list_prefix` (JSON).
+  repeated string manifests_json = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Host maintenance (Phase 8). Tags 130-139 are reserved for host
+// maintenance. The agent drives the host's package manager (apt/dnf) as
+// root. It changes only the packages a command names, never runs a full
+// distribution upgrade, and never reboots except on `HostReboot` — which
+// the control plane only sends after an explicit, separate confirmation.
+// ---------------------------------------------------------------------------
+
+// Detects available updates. Answered with `host_updates`.
+message HostUpdatesScan {
+  // Refresh the package lists first (`apt-get update` / `dnf makecache`).
+  bool refresh = 1;
+}
+
+message PackageUpdate {
+  string name = 1;
+  string current = 2;
+  string candidate = 3;
+  string arch = 4;
+  // Suites (apt) or repository (dnf) of the candidate.
+  string origin = 5;
+  // From a security suite, or named by a security advisory.
+  bool security = 6;
+  // Advisory IDs (dnf).
+  repeated string advisories = 7;
+}
+
+message HostUpdatesReport {
+  // `apt` or `dnf` (empty: no supported package manager).
+  string package_manager = 1;
+  repeated PackageUpdate packages = 2;
+  // Installed versions of the packages Kubeify tracks even when they are
+  // up to date (`docker-ce`, `containerd.io`, `wireguard-tools`, ...).
+  map<string, string> installed = 3;
+  // Running kernel (`uname -r`) and the newest installed one.
+  string running_kernel = 4;
+  string newest_kernel = 5;
+  // A reboot is needed for installed updates to take effect.
+  bool reboot_required = 6;
+  // Why (`kernel 6.12.48+deb13-amd64 is installed`, packages listed in
+  // `/run/reboot-required.pkgs`, `dnf needs-restarting`).
+  repeated string reboot_reasons = 7;
+  // k3s on the node (empty: not installed).
+  string k3s_version = 8;
+  // The edge Traefik container's image reference, image ID and repository
+  // digests (empty: no edge on this server).
+  string edge_image = 9;
+  string edge_image_id = 10;
+  repeated string edge_repo_digests = 11;
+  // Non-fatal problems (a failed list refresh, a missing tool).
+  repeated string warnings = 12;
+  google.protobuf.Timestamp scanned_at = 13;
+  // `ID` from os-release (changelog links).
+  string os_id = 14;
+}
+
+// Upgrades (or pins) the named packages. Never reboots.
+message HostUpdateApply {
+  message Target {
+    string name = 1;
+    // Exact version (empty: the newest candidate). A version older than
+    // the installed one needs `allow_downgrade`.
+    string version = 2;
+  }
+  repeated Target packages = 1;
+  bool allow_downgrade = 2;
+  // Docker-mode drain: stop these resources' replicas in this order before
+  // the change, start them in reverse order after it and wait until they
+  // are healthy.
+  repeated string drain_resource_ids = 3;
+  // Restore the previous versions (packages saved before the change) when
+  // the change or the local verification fails.
+  bool rollback_on_failure = 4;
+  // Run ID: names the directory of saved packages.
+  string run_id = 5;
+  // Verify the Docker Engine answers afterwards (Docker/containerd items).
+  bool verify_docker = 6;
+}
+
+message PackageChange {
+  string name = 1;
+  string from_version = 2;
+  string to_version = 3;
+  // A package file of `from_version` was saved for a rollback.
+  bool rollback_available = 4;
+}
+
+message WorkloadState {
+  string resource_id = 1;
+  string container = 2;
+  // `running`, `healthy`, `starting`, `unhealthy`, `exited`, `missing`.
+  string state = 3;
+  string detail = 4;
+}
+
+message HostUpdateApplied {
+  repeated PackageChange changes = 1;
+  bool reboot_required = 2;
+  // Drained workloads, with their state after the restart.
+  repeated WorkloadState workloads = 3;
+  // The previous versions were restored after a failure.
+  bool rolled_back = 4;
+  string rollback_error = 5;
+  HostHealth health = 6;
+}
+
+// Reports the state a health verification needs. Answered with
+// `host_health`.
+message HostHealthCheck {
+  // Resources whose replicas must run (and be healthy when they have a
+  // health check).
+  repeated string resource_ids = 1;
+  // Wait up to this long for them (unset: report the current state).
+  google.protobuf.Duration wait = 2;
+}
+
+message HostHealth {
+  bool docker_running = 1;
+  string docker_version = 2;
+  repeated WorkloadState workloads = 3;
+  // An edge container exists / runs / accepts TCP on its published HTTP port.
+  bool edge_present = 4;
+  bool edge_running = 5;
+  bool edge_serving = 6;
+  bool reboot_required = 7;
+  // `/proc/sys/kernel/random/boot_id` (changes on every boot).
+  string boot_id = 8;
+  google.protobuf.Duration uptime = 9;
+  string running_kernel = 10;
+  // Plain-language problems found.
+  repeated string problems = 11;
+}
+
+// Stops or starts Kubeify workloads in order (the drain around a reboot).
+// Answered with `host_health`.
+message HostWorkloads {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_STOP = 1;
+    ACTION_START = 2;
+  }
+  Action action = 1;
+  // In the order to act on.
+  repeated string resource_ids = 2;
+  // START: wait up to this long for health.
+  google.protobuf.Duration wait = 3;
+}
+
+// Reboots the host after `delay` (so the result reaches the control plane
+// first). Only sent after an explicit confirmation. Answered with
+// `host_reboot`.
+message HostReboot {
+  string run_id = 1;
+  google.protobuf.Duration delay = 2;
+}
+
+message HostRebootScheduled {
+  // Boot ID before the reboot (the control plane waits for a new one).
+  string boot_id = 1;
+  google.protobuf.Timestamp at = 2;
+}
+
+// Lists the Docker objects a prune plan is computed from. Answered with
+// `docker_inventory`.
+message DockerInventoryRequest {}
+
+message DockerInventory {
+  message Image {
+    string id = 1;
+    repeated string repo_tags = 2;
+    repeated string repo_digests = 3;
+    uint64 size = 4;
+    int64 created = 5;
+    map<string, string> labels = 6;
+    // Containers (any state) using it.
+    uint32 containers = 7;
+  }
+  message Container {
+    string id = 1;
+    string name = 2;
+    string image = 3;
+    string image_id = 4;
+    string state = 5;
+    map<string, string> labels = 6;
+    uint64 size = 7;
+    int64 created = 8;
+  }
+  message Volume {
+    string name = 1;
+    map<string, string> labels = 2;
+    // Containers (any state) mounting it.
+    uint32 containers = 3;
+    optional uint64 size = 4;
+  }
+  repeated Image images = 1;
+  repeated Container containers = 2;
+  repeated Volume volumes = 3;
+  uint32 build_cache_unused_entries = 4;
+  uint64 build_cache_unused_bytes = 5;
+  DockerDiskUsage usage = 6;
+}
+
+// Removes exactly the listed objects, re-checking each right before
+// (still unused, not protected). Answered with `docker_prune`.
+message DockerPruneExecute {
+  repeated string image_ids = 1;
+  repeated string container_ids = 2;
+  repeated string volume_names = 3;
+  // Remove the Engine's build cache entries that are not in use.
+  bool build_cache = 4;
+  // References that must never be removed (retained releases, rollback
+  // targets, Kubeify's system images), recomputed when the prune runs.
+  repeated string protected_images = 5;
+  // IDs of the resources that exist when the prune runs: a volume labelled
+  // with one of them is kept (re-checked against the live labels).
+  repeated string live_resources = 6;
+}
+
+message DockerPruneResult {
+  message Item {
+    // `image`, `container`, `volume`, `build_cache`.
+    string kind = 1;
+    string id = 2;
+    uint64 size = 3;
+    // Why it was skipped (empty when removed).
+    string reason = 4;
+  }
+  repeated Item removed = 1;
+  repeated Item skipped = 2;
+  uint64 reclaimed_bytes = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Kubeify self-update (Phase 8). Tags 120-129 are reserved for self-update.
+// ---------------------------------------------------------------------------
+
+message ReleaseFetch {
+  // Release source base (`file:///srv/kubeify-mirror`, `https://…`).
+  string base_url = 1;
+  // Relative path under `<base>/download/`: `channel/stable.json`,
+  // `channel/beta.json`, `v<semver>/manifest.json` or
+  // `v<semver>/manifest.json.minisig`. Nothing else is served.
+  string path = 2;
+}
+
+message ReleaseFile {
+  bytes data = 1;
+}
+
+message SelfUpdateHost {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    // `kubeify update --version <version>`.
+    ACTION_UPDATE = 1;
+    // `kubeify rollback` (to the host's recorded previous release).
+    ACTION_ROLLBACK = 2;
+    // The control plane ran `version`'s contract migrations: record it in
+    // the host's update state (`kubeify update-stage contract-applied`), so
+    // `kubeify rollback` on the host refuses. Runs synchronously.
+    ACTION_CONTRACT_APPLIED = 3;
+  }
+  // The update run (names the detached unit and the status file).
+  string run_id = 1;
+  Action action = 2;
+  // Target version (update).
+  string version = 3;
+  // The signed manifest and its minisign signature (update): the agent
+  // verifies them with its own trusted key before starting anything, and
+  // the CLI verifies them again.
+  bytes manifest = 4;
+  string signature = 5;
+  // Release source for the CLI binary of the new release.
+  string download_url = 6;
+  // Also run contract migrations at the end. False when the control plane
+  // runs them itself after checking every instance.
+  bool contract = 7;
+}
+
+message SelfUpdateHostStatus {
+  string run_id = 1;
+}
+
+message SelfUpdateHostReport {
+  string run_id = 1;
+  // `starting`, `running`, `succeeded`, `failed` (nothing changed or
+  // already restored), `rolled_back` (the new release failed its checks
+  // and the previous one runs again), `unknown` (no such run).
+  string state = 2;
+  // Current stage of the CLI (`download`, `pull`, `expand`, `swap`,
+  // `verify`, `contract`, `rollback`).
+  string stage = 3;
+  // One line for humans.
+  string detail = 4;
+  // The newest lines of the CLI's output.
+  string log_tail = 5;
+  // The detached unit is still running.
+  bool unit_active = 6;
+  // Version the host runs now (after success or rollback).
+  string version = 7;
+}
+
+message SelfUpdateAgent {
+  // Target version.
+  string version = 1;
+  // The signed manifest and signature (verified by the agent).
+  bytes manifest = 2;
+  string signature = 3;
+  // Release source the binary is downloaded from.
+  string download_url = 4;
+}
+
+message SelfUpdateAgentRollback {}
+
+message SelfUpdateAgentResult {
+  // Version before.
+  string previous_version = 1;
+  // Version after the restart.
+  string version = 2;
+  // The agent restarts right after answering.
+  bool restarting = 3;
+}
+

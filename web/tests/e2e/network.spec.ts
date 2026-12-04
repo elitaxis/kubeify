@@ -7,7 +7,7 @@ import { phaseTwoShots, review, settledPage } from "./support/ui"
 // The suite's control plane runs the built-in WireGuard mesh (scripts/e2e-backend.mjs) with no servers yet.
 test.describe.configure({ mode: "serial" })
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 const DAY = 86_400
 
 interface MeshSettings {

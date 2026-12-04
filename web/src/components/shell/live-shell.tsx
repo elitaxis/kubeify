@@ -4,6 +4,7 @@ import { FolderOpen, GitBranch, LogOut, Plus, Server as ServerIcon, Settings2, S
 import type { Route } from "next"
 import { useMemo, type ReactNode } from "react"
 import { useRegisterCommands, type PaletteGroup } from "@/components/command/registry"
+import { useBackupCommands } from "@/features/backups/commands"
 import { approvalsHref } from "@/features/deploy-controls/model"
 import { useActionableCount } from "@/features/deploy-controls/requests"
 import { requestAddServer } from "@/features/servers/add-intent"
@@ -140,6 +141,7 @@ function ShellCommands({ servers }: { servers: readonly Server[] }) {
   useRegisterCommands(serverGroup)
   useRegisterCommands(settingsGroup)
   useRegisterCommands(accountGroup)
+  useBackupCommands({ canAddDestination: permissions.can("provider:manage"), instanceAdmin })
   return null
 }
 

@@ -1,0 +1,650 @@
+//! Server-side apply, prune and readiness waits.
+//!
+//! **Apply**: every object is applied with field manager `kubeify` and
+//! `force: true`. Forcing only takes over the fields Kubeify sends — the
+//! rendered (and override-patched) fields, which Kubeify owns by
+//! definition; fields it leaves out stay with whoever set them (the
+//! HorizontalPodAutoscaler's replica count, annotations other controllers
+//! add, a cluster admin's extra labels).
+//!
+//! **Claims** are created once and never patched: Kubernetes refuses to
+//! shrink a claim or change its class, and data must never be at stake
+//! in an apply.
+//!
+//! **Prune**: after a successful apply, objects of the resource (selected
+//! by `kubeify.dev/resource-id` and `app.kubernetes.io/managed-by=kubeify`)
+//! of the pruned kinds that were not rendered are deleted. Nothing without
+//! both labels is ever touched; claims, hook Jobs and the namespace are
+//! never pruned.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::labels::FIELD_MANAGER;
+use super::render::{Kind, Object};
+
+/// The dynamic API of an object's kind.
+#[must_use]
+pub fn api_for(client: &kube::Client, kind: Kind, ns: Option<&str>) -> Api<DynamicObject> {
+    let ar = kind.api_resource();
+    match (kind.namespaced(), ns) {
+        (true, Some(ns)) => Api::namespaced_with(client.clone(), ns, &ar),
+        _ => Api::all_with(client.clone(), &ar),
+    }
+}
+
+fn params(dry_run: bool) -> PatchParams {
+    let mut p = PatchParams::apply(FIELD_MANAGER).force();
+    p.dry_run = dry_run;
+    p
+}
+
+/// What an apply did to one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// Created or updated (`changed`: its resourceVersion moved).
+    Applied {
+        /// The object changed.
+        changed: bool,
+    },
+    /// A claim that already existed (left alone).
+    Kept,
+}
+
+async fn current_version(api: &Api<DynamicObject>, name: &str) -> Option<String> {
+    api.get_opt(name)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|o| o.metadata.resource_version)
+}
+
+/// Applies one object (claims: create once).
+pub async fn apply_one(
+    client: &kube::Client,
+    obj: &Object,
+    dry_run: bool,
+) -> Result<Applied, kube::Error> {
+    let api = api_for(client, obj.kind, obj.namespace.as_deref());
+    if obj.kind == Kind::PersistentVolumeClaim {
+        if let Some(existing) = api.get_opt(&obj.name).await? {
+            // Only a larger request (an override patch growing the claim)
+            // is ever sent; Kubernetes refuses to shrink.
+            const PTR: &str = "/spec/resources/requests/storage";
+            let size = |v: Option<&Value>| {
+                v.and_then(Value::as_str)
+                    .and_then(super::overrides::quantity)
+            };
+            let want = obj.body.pointer(PTR);
+            if let (Some(w), Some(h)) = (size(want), size(existing.data.pointer(PTR)))
+                && w > h
+            {
+                let pp = PatchParams {
+                    field_manager: Some(FIELD_MANAGER.into()),
+                    dry_run,
+                    ..PatchParams::default()
+                };
+                let body =
+                    serde_json::json!({"spec": {"resources": {"requests": {"storage": want}}}});
+                return match api.patch(&obj.name, &pp, &Patch::Merge(&body)).await {
+                    Ok(_) => Ok(Applied::Applied { changed: true }),
+                    // A validation (dry run) shows why; a deploy keeps the
+                    // claim as it is (e.g. a class without expansion).
+                    Err(e) if dry_run => Err(e),
+                    Err(e) => {
+                        tracing::warn!(claim = %obj.name, error = %e, "claim not expanded");
+                        Ok(Applied::Kept)
+                    }
+                };
+            }
+            return Ok(Applied::Kept);
+        }
+        let o: DynamicObject =
+            serde_json::from_value(obj.body.clone()).map_err(kube::Error::SerdeError)?;
+        let pp = PostParams {
+            field_manager: Some(FIELD_MANAGER.into()),
+            dry_run,
+        };
+        return match api.create(&pp, &o).await {
+            Ok(_) => Ok(Applied::Applied { changed: true }),
+            // Raced with another apply.
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(Applied::Kept),
+            Err(e) => Err(e),
+        };
+    }
+    let before = if dry_run {
+        None
+    } else {
+        current_version(&api, &obj.name).await
+    };
+    let after = api
+        .patch(&obj.name, &params(dry_run), &Patch::Apply(&obj.body))
+        .await?;
+    Ok(Applied::Applied {
+        changed: before != after.metadata.resource_version,
+    })
+}
+
+/// The PriorityClasses above the cluster's default priority (the
+/// `globalDefault` class's value, else 0), the system ones always
+/// included: tenant pods may not use them (the namespace's
+/// `kubeify-priority` quota). Listing errors give the system ones only.
+pub async fn high_priority_classes(client: &kube::Client) -> Vec<String> {
+    let mut out: Vec<String> = super::render::SYSTEM_PRIORITY_CLASSES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let api: Api<k8s_openapi::api::scheduling::v1::PriorityClass> = Api::all(client.clone());
+    let Ok(list) = api.list(&ListParams::default()).await else {
+        return out;
+    };
+    let default = list
+        .items
+        .iter()
+        .find(|p| p.global_default == Some(true))
+        .map_or(0, |p| p.value);
+    for p in &list.items {
+        if let Some(name) = &p.metadata.name
+            && p.value > default
+            && !out.contains(name)
+        {
+            out.push(name.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Applies objects in order; returns how many changed.
+pub async fn apply_all(
+    client: &kube::Client,
+    objects: &[Object],
+    dry_run: bool,
+) -> Result<usize, (String, kube::Error)> {
+    let mut sorted: Vec<&Object> = objects.iter().collect();
+    sorted.sort_by_key(|o| {
+        Kind::ALL
+            .iter()
+            .position(|k| *k == o.kind)
+            .unwrap_or(usize::MAX)
+    });
+    let mut changed = 0;
+    for o in sorted {
+        match apply_one(client, o, dry_run).await {
+            Ok(Applied::Applied { changed: true }) => changed += 1,
+            Ok(_) => {}
+            Err(e) => return Err((o.key(), e)),
+        }
+    }
+    Ok(changed)
+}
+
+/// Deletes the resource's (or environment's) objects of the pruned kinds
+/// that `keep` does not contain. Returns the deleted `Kind/name` keys.
+pub async fn prune(
+    client: &kube::Client,
+    namespace: &str,
+    selector: &str,
+    kinds: &[Kind],
+    keep: &[Object],
+) -> Result<Vec<String>, kube::Error> {
+    let keep: BTreeSet<String> = keep.iter().map(Object::key).collect();
+    let mut deleted = Vec::new();
+    for kind in kinds {
+        let api = api_for(client, *kind, Some(namespace));
+        let list = match api.list(&ListParams::default().labels(selector)).await {
+            Ok(l) => l,
+            // A CRD that is not installed (Traefik's): nothing to prune.
+            Err(kube::Error::Api(e)) if e.code == 404 => continue,
+            Err(e) => return Err(e),
+        };
+        for o in list.items {
+            let Some(name) = o.metadata.name.clone() else {
+                continue;
+            };
+            let key = format!("{}/{name}", kind.as_str());
+            if keep.contains(&key) {
+                continue;
+            }
+            let dp = DeleteParams::background();
+            match api.delete(&name, &dp).await {
+                Ok(_) => deleted.push(key),
+                Err(kube::Error::Api(e)) if e.code == 404 => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Deletes every object of a resource (teardown); claims only with
+/// `volumes`.
+pub async fn remove_all(
+    client: &kube::Client,
+    namespace: &str,
+    resource: uuid::Uuid,
+    volumes: bool,
+) -> Result<Vec<String>, kube::Error> {
+    let selector = super::labels::resource_selector(resource);
+    let mut kinds: Vec<Kind> = Kind::PRUNED.to_vec();
+    kinds.push(Kind::Job);
+    if volumes {
+        kinds.push(Kind::PersistentVolumeClaim);
+    }
+    prune(client, namespace, &selector, &kinds, &[]).await
+}
+
+/// Hash of an object set (sorted keys and bodies; drift detection).
+#[must_use]
+pub fn set_hash(objects: &[Object]) -> String {
+    let mut keyed: Vec<(String, &Value)> = objects.iter().map(|o| (o.key(), &o.body)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    for (k, v) in keyed {
+        h.update(k.as_bytes());
+        h.update(v.to_string().as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+/// How a workload is doing during a rollout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// Every replica of the new template is available.
+    Ready,
+    /// Still rolling (plain-language detail).
+    Waiting(String),
+    /// Cannot succeed (plain-language reason).
+    Failed(String),
+}
+
+/// Whether an image pull failed for a reason that usually passes: the
+/// registry rate-limited the node (HTTP 429, Docker Hub's and Artifact
+/// Registry's quotas), answered 5xx, or the network timed out. Missing
+/// images, bad names and refused credentials are not transient.
+#[must_use]
+pub fn transient_pull_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("not found")
+        || m.contains("manifest unknown")
+        || m.contains("unauthorized")
+        || m.contains("denied")
+        || m.contains("invalid reference")
+    {
+        return false;
+    }
+    [
+        "429",
+        "too many requests",
+        "toomanyrequests",
+        "rate limit",
+        "quota exceeded",
+        " 500 ",
+        " 502 ",
+        " 503 ",
+        " 504 ",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "i/o timeout",
+        "tls handshake timeout",
+        "context deadline exceeded",
+        "connection reset",
+        "connection refused",
+        "temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
+/// Why a pod of the workload is not becoming ready, if it clearly will
+/// not (crash loops, image pull errors, unschedulable, OOM).
+fn pod_problem(pods: &[Pod]) -> Option<String> {
+    for p in pods {
+        let Some(st) = &p.status else { continue };
+        for c in st.container_statuses.iter().flatten() {
+            if let Some(w) = c.state.as_ref().and_then(|s| s.waiting.as_ref()) {
+                let reason = w.reason.as_deref().unwrap_or_default();
+                let msg = w.message.clone().unwrap_or_default();
+                match reason {
+                    // A rate-limited or briefly unavailable registry: the
+                    // kubelet retries with backoff, so the rollout waits
+                    // (until its deadline) instead of failing at once.
+                    "ImagePullBackOff" | "ErrImagePull" if transient_pull_error(&msg) => {}
+                    "ImagePullBackOff" | "ErrImagePull" | "InvalidImageName" => {
+                        return Some(format!("cannot pull the image: {msg}"));
+                    }
+                    "CrashLoopBackOff" if c.restart_count >= 3 => {
+                        let last = c
+                            .last_state
+                            .as_ref()
+                            .and_then(|s| s.terminated.as_ref())
+                            .map(|t| {
+                                format!(
+                                    " (last exit code {}{})",
+                                    t.exit_code,
+                                    t.reason
+                                        .as_deref()
+                                        .map(|r| format!(", {r}"))
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .unwrap_or_default();
+                        return Some(format!(
+                            "the container keeps crashing: restarted {} times{last}",
+                            c.restart_count
+                        ));
+                    }
+                    "CreateContainerConfigError" | "CreateContainerError" => {
+                        return Some(format!("cannot start the container: {msg}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn pods_of(client: &kube::Client, ns: &str, selector: &str) -> Vec<Pod> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    api.list(&ListParams::default().labels(selector))
+        .await
+        .map(|l| l.items)
+        .unwrap_or_default()
+}
+
+/// The progress of a Deployment or StatefulSet rollout.
+pub async fn workload_progress(
+    client: &kube::Client,
+    ns: &str,
+    kind: Kind,
+    name: &str,
+    resource: uuid::Uuid,
+) -> Result<Progress, kube::Error> {
+    let selector = format!(
+        "{}={resource},{}={name}",
+        super::labels::RESOURCE,
+        super::labels::WORKLOAD
+    );
+    let (generation, observed, desired, updated, available, ready, deadline) = match kind {
+        Kind::StatefulSet => {
+            let api: Api<StatefulSet> = Api::namespaced(client.clone(), ns);
+            let s = api.get(name).await?;
+            let st = s.status.clone().unwrap_or_default();
+            let desired = s.spec.as_ref().and_then(|x| x.replicas).unwrap_or(1);
+            let same_rev = st.current_revision == st.update_revision;
+            (
+                s.metadata.generation.unwrap_or(0),
+                st.observed_generation.unwrap_or(0),
+                desired,
+                if same_rev {
+                    st.updated_replicas.unwrap_or(0)
+                } else {
+                    0
+                },
+                st.available_replicas.unwrap_or(0),
+                st.ready_replicas.unwrap_or(0),
+                false,
+            )
+        }
+        _ => {
+            let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+            let d = api.get(name).await?;
+            let st = d.status.clone().unwrap_or_default();
+            let desired = d.spec.as_ref().and_then(|x| x.replicas).unwrap_or(1);
+            let deadline = st.conditions.iter().flatten().any(|c| {
+                c.type_ == "Progressing" && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+            });
+            (
+                d.metadata.generation.unwrap_or(0),
+                st.observed_generation.unwrap_or(0),
+                desired,
+                st.updated_replicas.unwrap_or(0),
+                st.available_replicas.unwrap_or(0),
+                st.ready_replicas.unwrap_or(0),
+                deadline,
+            )
+        }
+    };
+    let pods = pods_of(client, ns, &selector).await;
+    if let Some(p) = pod_problem(&pods) {
+        return Ok(Progress::Failed(p));
+    }
+    if deadline {
+        return Ok(Progress::Failed(
+            "the rollout made no progress within its deadline".into(),
+        ));
+    }
+    if observed < generation {
+        return Ok(Progress::Waiting("waiting for the controller".into()));
+    }
+    let total = i32::try_from(pods.len()).unwrap_or(i32::MAX);
+    if updated >= desired && available >= desired && ready >= desired && total <= desired.max(total)
+    {
+        // Old pods of a rolling update may still terminate; they no longer
+        // serve once the new ones are ready.
+        return Ok(Progress::Ready);
+    }
+    Ok(Progress::Waiting(format!(
+        "{ready} of {desired} ready ({updated} updated)"
+    )))
+}
+
+/// Waits until a workload is ready, fails, or `timeout` passes. `tick`
+/// is called with plain-language progress.
+#[allow(clippy::too_many_arguments, reason = "plain parameters of one wait")]
+pub async fn wait_workload(
+    client: &kube::Client,
+    ns: &str,
+    kind: Kind,
+    name: &str,
+    resource: uuid::Uuid,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut tick: impl FnMut(&str),
+) -> Progress {
+    let started = tokio::time::Instant::now();
+    let mut last = String::new();
+    loop {
+        let p = match workload_progress(client, ns, kind, name, resource).await {
+            Ok(p) => p,
+            Err(e) => Progress::Waiting(format!("cannot read the workload: {e}")),
+        };
+        match &p {
+            Progress::Ready | Progress::Failed(_) => return p,
+            Progress::Waiting(msg) => {
+                if *msg != last {
+                    tick(msg);
+                    last.clone_from(msg);
+                }
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Progress::Failed(format!("not ready after {} s ({last})", timeout.as_secs()));
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Progress::Failed("cancelled".into()),
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+/// How a Job ended.
+pub async fn wait_job(
+    client: &kube::Client,
+    ns: &str,
+    name: &str,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Progress {
+    let api: Api<Job> = Api::namespaced(client.clone(), ns);
+    let started = tokio::time::Instant::now();
+    loop {
+        match api.get(name).await {
+            Ok(j) => {
+                let st = j.status.unwrap_or_default();
+                for c in st.conditions.iter().flatten() {
+                    if c.status == "True"
+                        && (c.type_ == "Complete" || c.type_ == "SuccessCriteriaMet")
+                    {
+                        return Progress::Ready;
+                    }
+                    if c.status == "True" && (c.type_ == "Failed" || c.type_ == "FailureTarget") {
+                        return Progress::Failed(format!(
+                            "the hook failed: {}",
+                            c.message.clone().or(c.reason.clone()).unwrap_or_default()
+                        ));
+                    }
+                }
+                if st.succeeded.unwrap_or(0) > 0 {
+                    return Progress::Ready;
+                }
+                if st.failed.unwrap_or(0) > 0 {
+                    return Progress::Failed("the hook failed".into());
+                }
+            }
+            Err(e) => {
+                if started.elapsed() >= timeout {
+                    return Progress::Failed(format!("cannot read the hook job: {e}"));
+                }
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Progress::Failed(format!(
+                "the hook did not finish within {} s",
+                timeout.as_secs()
+            ));
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Progress::Failed("cancelled".into()),
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+/// The last log lines of a Job's pod (hook output for the deployment
+/// log).
+pub async fn job_logs(client: &kube::Client, ns: &str, job: &str) -> Vec<String> {
+    let pods = pods_of(client, ns, &format!("job-name={job}")).await;
+    let api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let mut out = Vec::new();
+    for p in pods {
+        let Some(name) = p.metadata.name else {
+            continue;
+        };
+        let lp = kube::api::LogParams {
+            tail_lines: Some(200),
+            ..kube::api::LogParams::default()
+        };
+        if let Ok(text) = api.logs(&name, &lp).await {
+            out.extend(text.lines().map(str::to_owned));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::api::core::v1::{
+        ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, PodStatus,
+    };
+
+    fn pod(reason: &str, restarts: i32) -> Pod {
+        Pod {
+            status: Some(PodStatus {
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "app".into(),
+                    restart_count: restarts,
+                    state: Some(ContainerState {
+                        waiting: Some(ContainerStateWaiting {
+                            reason: Some(reason.into()),
+                            message: Some("details".into()),
+                        }),
+                        ..ContainerState::default()
+                    }),
+                    last_state: Some(ContainerState {
+                        terminated: Some(ContainerStateTerminated {
+                            exit_code: 137,
+                            reason: Some("OOMKilled".into()),
+                            ..ContainerStateTerminated::default()
+                        }),
+                        ..ContainerState::default()
+                    }),
+                    ..ContainerStatus::default()
+                }]),
+                ..PodStatus::default()
+            }),
+            ..Pod::default()
+        }
+    }
+
+    #[test]
+    fn pod_problems_in_plain_language() {
+        assert_eq!(
+            pod_problem(&[pod("ErrImagePull", 0)]).as_deref(),
+            Some("cannot pull the image: details")
+        );
+        assert_eq!(
+            pod_problem(&[pod("CrashLoopBackOff", 1)]),
+            None,
+            "give it a few tries"
+        );
+        assert_eq!(
+            pod_problem(&[pod("CrashLoopBackOff", 4)]).as_deref(),
+            Some("the container keeps crashing: restarted 4 times (last exit code 137, OOMKilled)")
+        );
+        assert_eq!(pod_problem(&[pod("ContainerCreating", 0)]), None);
+    }
+
+    #[test]
+    fn transient_pull_errors_keep_the_rollout_waiting() {
+        let quota = "failed to pull and unpack image \"mirror.gcr.io/library/redis@sha256:5af8\": failed to copy: httpReadSeeker: failed open: unexpected status from GET request to https://mirror.gcr.io/v2/library/redis/blobs/sha256:d64e: 429 Too Many Requests\ntoomanyrequests: Quota exceeded";
+        assert!(transient_pull_error(quota));
+        assert!(transient_pull_error("dial tcp 1.2.3.4:443: i/o timeout"));
+        assert!(!transient_pull_error(
+            "failed to resolve reference \"x/y:z\": x/y:z: not found"
+        ));
+        assert!(!transient_pull_error(
+            "pull access denied, repository does not exist or may require authorization"
+        ));
+        let mut p = pod("ErrImagePull", 0);
+        if let Some(st) = p.status.as_mut()
+            && let Some(cs) = st.container_statuses.as_mut()
+            && let Some(w) = cs[0].state.as_mut().and_then(|s| s.waiting.as_mut())
+        {
+            w.message = Some(quota.into());
+        }
+        assert_eq!(pod_problem(&[p]), None, "retried by the kubelet");
+    }
+
+    #[test]
+    fn set_hash_ignores_order() {
+        let a = Object {
+            kind: Kind::ConfigMap,
+            name: "a".into(),
+            namespace: Some("n".into()),
+            body: serde_json::json!({"data": {"x": "1"}}),
+            sensitive: false,
+        };
+        let b = Object {
+            name: "b".into(),
+            ..a.clone()
+        };
+        assert_eq!(
+            set_hash(&[a.clone(), b.clone()]),
+            set_hash(&[b.clone(), a.clone()])
+        );
+        let mut c = b;
+        c.body["data"]["x"] = "2".into();
+        assert_ne!(set_hash(&[a.clone(), c]), set_hash(&[a.clone(), a]));
+    }
+}

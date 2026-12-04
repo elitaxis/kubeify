@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM host_alerts a USING servers s\n         WHERE a.server_id = s.id AND a.kind = 'server.offline' AND s.status = 'online'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b650035875d2fca89b2aee1707ad0cbce0838678506cde01fcbf6e1d76e3ce90"
+}

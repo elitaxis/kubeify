@@ -203,7 +203,7 @@ pub async fn queue_teardown(
     remove_volumes: bool,
 ) -> Result<(), DbError> {
     let Some(server) = resource.server_id else {
-        return Ok(());
+        return crate::k8s::queue_teardown(state, conn, resource, remove_volumes).await;
     };
     let job = TeardownJob {
         resource_id: resource.id,

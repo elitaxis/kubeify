@@ -42,12 +42,14 @@ export function ActivityItem({ entry }: { entry: ActivityEntry }) {
 }
 
 // One feed per project: deploys, approvals and config changes, newest first, grouped by day.
-export function ActivityFeed({ days }: { days: readonly ActivityDay[] }) {
+// `headingLevel` 2 when the feed is the page's content, 3 (default) inside a titled section.
+export function ActivityFeed({ days, headingLevel = 3 }: { days: readonly ActivityDay[]; headingLevel?: 2 | 3 }) {
+  const Heading = headingLevel === 2 ? "h2" : "h3"
   return (
-    <div className={styles.feed}>
+    <div className={styles.feed} data-activity="">
       {days.map((day) => (
         <div key={day.label} className={styles.day}>
-          <h3 className={styles.dayLabel}>{day.label}</h3>
+          <Heading className={styles.dayLabel}>{day.label}</Heading>
           <ol className={styles.items}>
             {day.entries.map((entry) => (
               <ActivityItem key={entry.id} entry={entry} />

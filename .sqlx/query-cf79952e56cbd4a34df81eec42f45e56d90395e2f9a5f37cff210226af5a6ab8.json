@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_previews SET secrets_included = FALSE, updated_at = now(),\n                  note = 'secret values withdrawn: the template no longer copies secrets'\n           WHERE id = $1 AND state = 'active' AND secrets_included",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf79952e56cbd4a34df81eec42f45e56d90395e2f9a5f37cff210226af5a6ab8"
+}

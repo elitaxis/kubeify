@@ -1013,14 +1013,29 @@ fn kubernetes_check(f: &Facts, mode: Mode) -> Check {
         };
     }
     match &f.k3s {
-        Some(v) => check("kubernetes", title, Status::Ok, v.clone(), required, ""),
-        None => check(
+        Some(v) if f.k3s_managed => check(
+            "kubernetes",
+            title,
+            Status::Ok,
+            format!("{v} (installed by Kubeify)"),
+            required,
+            "",
+        ),
+        Some(v) => check(
             "kubernetes",
             title,
             Status::Warn,
-            "no k3s, no --kubeconfig".into(),
+            format!("{v} (not installed by Kubeify)"),
             required,
-            "Kubernetes features arrive in a later release; Kubeify will provision k3s then (or pass --kubeconfig)",
+            "Kubeify does not adopt a k3s it did not install: import that cluster from Servers → Clusters with its kubeconfig, or uninstall it before Kubeify creates a cluster on this server",
+        ),
+        None => check(
+            "kubernetes",
+            title,
+            Status::Ok,
+            "no k3s yet".into(),
+            required,
+            "after install, create a cluster from Servers → Clusters (Kubeify installs a pinned, checksum-verified k3s on the servers you choose), or pass --kubeconfig and import that cluster there",
         ),
     }
 }
@@ -1236,8 +1251,15 @@ mod tests {
         let r = report(&fresh_debian(), &o).await;
         assert_eq!(r.get("mesh").unwrap().title, "Tailscale");
         assert_eq!(status(&r, "mesh"), Status::Warn);
-        assert_eq!(status(&r, "kubernetes"), Status::Warn);
+        assert_eq!(status(&r, "kubernetes"), Status::Ok);
+        assert_eq!(r.get("kubernetes").unwrap().found, "no k3s yet");
+        // A k3s Kubeify did not install is not adopted.
         let p = fresh_debian().cmd("k3s --version", 0, "k3s version v1.33.4+k3s1 (abc)\n");
+        let r = report(&p, &o).await;
+        assert_eq!(status(&r, "kubernetes"), Status::Warn);
+        let p = fresh_debian()
+            .cmd("k3s --version", 0, "k3s version v1.36.6+k3s1 (abc)\n")
+            .file("/var/lib/kubeify-agent/k3s.json", "{}");
         let r = report(&p, &o).await;
         assert_eq!(status(&r, "kubernetes"), Status::Ok);
 

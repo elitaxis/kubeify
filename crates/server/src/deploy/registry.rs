@@ -339,7 +339,9 @@ pub async fn ensure(state: &AppState) -> Result<String, CoreError> {
     ) else {
         return Err(internal("registry key material missing"));
     };
-    let realm = format!("https://{REGISTRY_NAME}/token-not-served");
+    // Where clients without a token of their own (k3s nodes) fetch one:
+    // the token endpoint on the control plane's mesh entrypoint.
+    let realm = crate::clusters::registry::realm(state).await?;
     let mut h = Sha256::new();
     for part in [
         state.config.deploy.registry_image.as_str(),
@@ -493,6 +495,17 @@ pub async fn token(
     access: &[Access],
     ttl: Duration,
 ) -> Result<Zeroizing<String>, CoreError> {
+    token_for(state, "kubeify", access, ttl).await
+}
+
+/// Mints a registry token for `subject` (`kubeify` for the control plane's
+/// own pushes and pulls, `cluster:<id>` for a cluster's nodes).
+pub async fn token_for(
+    state: &AppState,
+    subject: &str,
+    access: &[Access],
+    ttl: Duration,
+) -> Result<Zeroizing<String>, CoreError> {
     let reg = db::managed_registry(&state.pool).await?;
     let (Some(cert_pem), Some(key_ct)) = (reg.signer_cert_pem, reg.signer_key_ciphertext) else {
         return Err(CoreError::Conflict(
@@ -513,18 +526,7 @@ pub async fn token(
     let mut jti = [0_u8; 16];
     getrandom::fill(&mut jti).map_err(internal)?;
     let header = json!({"alg": "ES256", "typ": "JWT", "x5c": [cert_b64]});
-    let claims = json!({
-        "iss": ISSUER,
-        "sub": "kubeify",
-        "aud": SERVICE,
-        "iat": now,
-        "nbf": now - 60,
-        "exp": now + i64::try_from(ttl.as_secs()).unwrap_or(3600),
-        "jti": hex::encode(jti),
-        "access": access.iter().map(|a| json!({
-            "type": "repository", "name": a.repository, "actions": a.actions,
-        })).collect::<Vec<_>>(),
-    });
+    let claims = claims(subject, access, now, ttl, &hex::encode(jti));
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let signing_input = format!(
         "{}.{}",
@@ -537,6 +539,23 @@ pub async fn token(
         "{signing_input}.{}",
         b64.encode(sig)
     )))
+}
+
+/// The claims of a registry token (distribution's token format).
+#[must_use]
+pub fn claims(subject: &str, access: &[Access], now: i64, ttl: Duration, jti: &str) -> Value {
+    json!({
+        "iss": ISSUER,
+        "sub": subject,
+        "aud": SERVICE,
+        "iat": now,
+        "nbf": now - 60,
+        "exp": now + i64::try_from(ttl.as_secs()).unwrap_or(3600),
+        "jti": jti,
+        "access": access.iter().map(|a| json!({
+            "type": "repository", "name": a.repository, "actions": a.actions,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The error for an image in another resource's managed-registry
@@ -807,8 +826,25 @@ impl JobHandler for RegistryGcHandler {
                 .map_err(|e| JobError::retryable(e.to_string()))?;
             match (&out.state, &out.output) {
                 (CommandState::Succeeded, Some(CommandOutput::RegistryGc(r))) => {
-                    // Their releases leave the rollback window for good.
-                    match gc_retired(state, &plan).await {
+                    // Releases whose tags were actually deleted leave the
+                    // rollback window for good. Agents from before the
+                    // `deleted` list report a count only: all of the plan
+                    // when it matches.
+                    let deleted: Vec<(String, String)> = if r.deleted.is_empty()
+                        && usize::try_from(r.deleted_tags).ok() == Some(plan.len())
+                    {
+                        plan.clone()
+                    } else {
+                        r.deleted
+                            .iter()
+                            .filter(|t| {
+                                plan.iter()
+                                    .any(|(pr, pt)| *pr == t.repository && *pt == t.tag)
+                            })
+                            .map(|t| (t.repository.clone(), t.tag.clone()))
+                            .collect()
+                    };
+                    match gc_retired(state, &deleted).await {
                         Ok(ids) => {
                             if let Err(e) =
                                 kubeify_db::deploy::mark_images_retired(&state.pool, &ids).await
@@ -888,6 +924,35 @@ mod tests {
         assert_eq!(jose[63], 1);
         assert!(jose[32..63].iter().all(|b| *b == 0));
         assert!(der_to_jose(&[0x31]).is_none());
+    }
+
+    /// A cluster's pull token: its subject, the registry as audience,
+    /// short-lived, only the granted repositories, only `pull`.
+    #[test]
+    fn node_token_claims() {
+        let c = claims(
+            "cluster:abc",
+            &[Access {
+                repository: "o/r".into(),
+                actions: vec!["pull"],
+            }],
+            1_000,
+            Duration::from_secs(300),
+            "j",
+        );
+        assert_eq!(c["sub"], "cluster:abc");
+        assert_eq!(c["aud"], SERVICE);
+        assert_eq!(c["iss"], ISSUER);
+        assert_eq!(c["exp"], 1_300);
+        assert_eq!(c["nbf"], 940);
+        assert_eq!(
+            c["access"],
+            json!([{"type": "repository", "name": "o/r", "actions": ["pull"]}])
+        );
+        assert_eq!(
+            claims("s", &[], 0, Duration::from_secs(1), "j")["access"],
+            json!([])
+        );
     }
 
     #[test]

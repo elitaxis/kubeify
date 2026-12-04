@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_settings\n           SET channel = $1, auto_update = $2, window_weekdays = $3, window_start = $4,\n               window_minutes = $5, timezone = $6, require_backup = $7,\n               backup_max_age_hours = $8, agent_batch_size = $9,\n               agent_batch_pause_seconds = $10, agent_failure_threshold = $11,\n               updated_at = now(), updated_by = $12",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Int2Array",
+        "Text",
+        "Int4",
+        "Text",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc2baa94bbc76954c4d104c941a9e03815f7bf59261e6104227ba2492a2008e5"
+}

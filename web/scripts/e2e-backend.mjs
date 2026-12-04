@@ -124,6 +124,16 @@ export async function start() {
     KUBEIFY_AGENT_MESH_PROVIDER: "wireguard",
     // Never a real CA from tests: orders fail fast against a closed local port.
     KUBEIFY_CERTS_ACME_DIRECTORY_URL: "https://127.0.0.1:9/directory",
+    // The suite's servers have no agent, so deploy and certificate delivery jobs hold a worker for
+    // minutes waiting for one; with the default 4 workers they starved later specs' jobs (a
+    // certificate order stayed "Waiting to be issued" behind the phase-4 deploys).
+    // (16 stays below the default database pool of 20.)
+    KUBEIFY_JOBS_CONCURRENCY: "16",
+    // Self-update (Phase 8): no release checks against GitHub from tests; the suite uploads a
+    // release signed with the throwaway key in tests/e2e/fixtures/selfupdate.
+    KUBEIFY_UPDATES_ENABLED: process.env.KUBEIFY_UPDATES_ENABLED ?? "false",
+    KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE:
+      process.env.KUBEIFY_UPDATES_DEV_TRUST_KEY_FILE ?? fileURLToPath(new URL("../tests/e2e/fixtures/selfupdate/dev-trust.pub", import.meta.url)),
   }
   const child = spawn(binary, ["serve"], { env, detached: true, stdio: ["ignore", out, out] })
   child.unref()

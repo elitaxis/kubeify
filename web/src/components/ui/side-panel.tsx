@@ -18,8 +18,8 @@ export interface SidePanelProps {
 export function SidePanel({ open, onOpenChange, title, description, children }: SidePanelProps) {
   return (
     <Drawer side="end" open={open} onOpenChange={onOpenChange}>
-      <DrawerBackdrop className={styles.backdrop} />
-      <DrawerContent className={styles.panel}>
+      <DrawerBackdrop className={styles.backdrop} data-layer="" />
+      <DrawerContent className={styles.panel} data-layer="">
         <div className={styles.header}>
           <div className={styles.heading}>
             <DrawerTitle className={styles.title}>{title}</DrawerTitle>

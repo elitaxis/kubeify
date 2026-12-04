@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO self_backup_destinations (destination_id, added_by)\n           SELECT unnest($1::uuid[]), $2\n           ON CONFLICT (destination_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "059b7de3a61cfaf7e4ab3445412e5e88ae79d97c5732a83c4f5af1cb75dd850a"
+}

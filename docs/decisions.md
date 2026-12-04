@@ -322,3 +322,664 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   private (ULA) range like `10.0.0.0/8` — allowed unless it is one of
   Kubeify's own networks; Google Cloud's `fd20:ce::/48` metadata range is
   always refused.
+- **2026-12-03, spec §4 / §10 / §12 (Phase 4 council R1, Phase 2 council
+  R5): where the council left a choice.**
+  (1) *Database create with a deploy*: `deploy` (default true) needs
+  `deploy:create` as well as `resource:create`, checked before anything is
+  created. When a deploy control refuses that deploy (freeze, sources,
+  policy, quota) the database is **still created**: `201` with the
+  database and `deploy_refused {code, message}` — not created-and-deployed
+  atomically, because the deploy controls run in the shared deploy entry
+  point after the resource exists, and a refused deploy (a freeze, an
+  approval rule) is often temporary.
+  (2) *`pr-` environment slugs are reserved* for pull request previews:
+  user environments (create, project create, rename) cannot take them;
+  existing ones keep their slug. Environment views carry `preview`
+  (from the `github_preview_environments` marker), so the dashboard stops
+  guessing from the slug.
+  (3) *Ports name GitHub Enterprise Servers*: allowed-source matching uses
+  `host:port` for `http(s)` URLs with a non-default port (two servers on
+  `ghe:8443` and `ghe:9443` differ); default ports and SSH ports are
+  dropped. A rule for such a server must name its port
+  (`ghe.example.com:8443/acme/*`).
+  (4) *Commit status contexts* are at most 100 characters: longer ones are
+  cut and get `~` and a 10-hex hash of the full context (unique, stable).
+  (5) *Container start/restart* (one container) run the runtime policy
+  against the current release, the quotas, and the desired state (a
+  stopped resource is refused: `resource_stopped`); stop/remove stay raw.
+  (6) *Quotas count deployments in flight* with their own snapshot's
+  replicas and limits; while a rollout runs a resource counts the larger
+  of its current release and the deployment in flight. Approved requests
+  waiting to dispatch do not count (dispatch re-checks under the lock).
+  (7) *Revocation*: a preview-settings change closes the live previews the
+  new settings no longer allow, in the same transaction (housekeeping
+  catches a racing event); a suspended installation closes its previews,
+  drops its waiting deploys and forgets cached app credentials; a
+  `pull_request closed` event is processed while suspended (teardown
+  only). Finished deployment requests keep their metadata, not their
+  sealed secret bundle.
+  (8) *Host firewall answers*: accepted but reverted before it was
+  confirmed is **unsettled** (`firewall: null`, `firewall_pending: true`
+  in `install.json`; the next run asks again), never "declined";
+  "confirmed" is printed only when `kubeify-agent firewall confirm` says
+  so. A firewall with a failed apply or no backend is not healthy.
+  `--firewall=skip` clears the recorded state (keeping a Kubeify firewall
+  that is still in force, reported as such) and the firewall never makes a
+  skip re-run repair anything; nothing is applied or reverted. Revert
+  timers are per apply (`kubeify-firewall-revert-<token>`), so an older
+  timer never passes for a newer pending apply's.
+- **2026-12-03, spec §6 / D8 / D12 (Phase 5 review): where the review left
+  a choice.**
+  (1) *Traefik's file provider renders Go templates*: every dynamic file is
+  evaluated as a template before it is parsed, so no user-supplied string
+  that reaches a Traefik file may contain `{`, `}` or a backtick (header
+  values were the only field that allowed them; hostnames, paths,
+  basic-auth users, compose service names and generated names never did).
+  On top of validation every file Kubeify writes escapes `{{` (rendered
+  literally by the template engine), the agent refuses a routing document
+  containing `{{` or any field outside its character set, and it confirms
+  a routing change only when Traefik's file provider holds exactly the
+  expected routers (rule and service), services and middlewares — nothing
+  missing, nothing extra. The Kubernetes path (IngressRoute/Middleware
+  CRDs) is not templated, but uses the same validators.
+  (2) *Changing the panel domain while the bootstrap port is closed*: the
+  new name replaces the current one only once it passes the panel check
+  (DNS, a valid certificate on every control-plane Traefik, HTTPS
+  answering). Until then it is kept as the *pending* panel domain — routed
+  and certified next to the current one — and the change answers `412`;
+  saving it again switches. Removing the panel domain reopens the
+  bootstrap port as before.
+  (3) *Name ownership across organizations*: an org's wildcard
+  (`*.base`, or its wildcard base for generated names) may not cover a name
+  another org uses, the panel domain, or the instance's wildcard base; an
+  org's name may not sit under another org's wildcard or base, or directly
+  under the instance's base (generated names live there). Ownership of a
+  name is **not** verified: proving control of a domain with a TXT token
+  before it can be routed is a later option. Instance DNS providers
+  validate org certificates only for names under the instance's wildcard
+  base; any other org name uses the org's own providers (or HTTP-01).
+  (4) *Preview names and Let's Encrypt limits*: when the instance has a
+  wildcard base and an instance DNS provider holding its zone, one
+  instance-owned `*.base` certificate (DNS-01) serves every generated and
+  preview name under it instead of one HTTP-01 certificate per name.
+  (5) *A server removed and joined again*: its new registration starts the
+  routing and certificate revisions over, so the agent forgets the
+  revisions it applied for the earlier registration when it enrolls (the
+  files stay until the new ones arrive).
+- **2026-12-03, spec §7 (Phase 6 workloads): where the spec leaves a
+  choice.**
+  (1) *Canary error rate*: the share of 5xx answers of the canary's Traefik
+  service between the start and end of each step, read from the cluster
+  Traefik's Prometheus counters (`traefik_service_requests_total`, port
+  9100 through the API server's pod proxy — k3s' bundled Traefik serves
+  them). Fewer than `min_requests` (default 20) requests: the step passes on
+  pod health. Unreadable metrics (disabled, another port, no proxy
+  permission): steps are judged on pod health only and the deployment log
+  says so. Pod health = every canary pod ready and no restarts during the
+  hold.
+  (2) *Blue-green mechanism*: two Deployments (`<slug>-blue`/`-green`) and
+  one Service whose selector switches; IngressRoutes target the Service, so
+  the switch is one update. The previous color stays at zero replicas as
+  standby (an instant switch back on a failing post-deploy hook; a rollback
+  to it starts it again). Canary uses Traefik weighted services instead
+  (two Services).
+  (3) *Pod Security levels*: the namespace *enforces* `baseline` at most
+  (`privileged` when a host-escape rule is off) and only *warns/audits*
+  `restricted` under `block_root_user`, because one-click databases share
+  the namespace and are exempt from that rule. Kubeify's own check enforces
+  non-root per workload (`runAsNonRoot`, capabilities dropped).
+  (4) *Override patches*: JSON Patch and JSON Merge Patch, not strategic
+  merge (it needs the API server's schema; JSON Patch edits lists
+  precisely). They are copied into each deployment's snapshot: saving takes
+  effect with the next deploy, approvals cover them, rollbacks re-apply the
+  release's own patches.
+  (5) *Namespace ResourceQuota at twice the Kubeify quota*: rolling surges
+  and blue-green run old and new pods together; Kubeify enforces the exact
+  quota before each deploy.
+  (6) *Kubernetes-mode resources have no server*; their deployments record
+  the server that pinned (and built) the image. Pod terminal sessions record
+  that server too (the column is required). Pod log lines record the
+  cluster ID as `server_id`.
+  (7) *Not translated in Kubernetes mode*: compose stacks (refused,
+  `compose_not_supported`: deploy each service as a resource), Docker
+  restart policies (Deployments always restart pods; hooks and cron pods
+  never), per-file owners of file mounts (Kubernetes sets the mode only).
+  (8) *Managed registry pulls*: its pull tokens are short-lived bearer
+  tokens, which kubelet image pull Secrets cannot carry; external registry
+  and per-resource credentials become `dockerconfigjson` Secrets. Pulling
+  built images from the managed registry in a cluster needs node-level
+  registry configuration (mirror, CA, credentials) from the clusters half.
+  (9) *Certificates for names routed only in a cluster*: IngressRoutes use
+  the certificates Kubeify holds (uploaded, or issued for names it routes
+  on a server, wildcards); automatic ACME issuance for names routed only in
+  a cluster needs the routed-hosts registry and HTTP-01 path to cover
+  clusters (follow-up with the clusters half). Without a certificate the
+  route uses Traefik's default certificate.
+- **2026-12-03, spec §7 cluster lifecycle (Phase 6, clusters half): how
+  Kubeify runs k3s.**
+  (1) *Ingress*: Kubeify installs and owns Traefik in every cluster
+  (namespace `kubeify-system`, pinned CRDs and image, entry points
+  `web`/`websecure`, metrics on :9100, no ACME — D12; it serves every
+  `traefik.io` object in the cluster, so on an imported cluster that already
+  runs a Traefik both controllers see Kubeify's routes) and disables
+  k3s's packaged Traefik, so provisioned and imported clusters run the same
+  controller and the workloads half emits one kind of route.
+  (2) *Load balancers*: ServiceLB (default) or MetalLB in L2 mode with an
+  address pool, both for provisioned clusters; MetalLB and the optional
+  Longhorn come from their upstream charts through k3s's Helm controller.
+  Imported clusters keep their own load balancer; Kubeify installs only
+  Traefik there and never MetalLB or Longhorn. Every provisioned node is
+  labelled `svccontroller.k3s.cattle.io/enablelb=true|false` explicitly;
+  control-plane hosts are never ingress nodes (their 443 belongs to the
+  installer's Traefik).
+  (3) *etcd*: the first server always runs `cluster-init` (embedded etcd)
+  so a one-node control plane can grow to three; control planes of 1 or 3+
+  servers, two are refused (no quorum when one fails). Adding one server to
+  a single-server cluster is refused; add two at once.
+  (4) *Placement on the mesh (D7)*: API server, kubelet, etcd and flannel
+  (VXLAN over the mesh interface) bind to the node's mesh address; the API
+  server reaches kubelets directly (`egress-selector-mode: disabled`). The
+  host firewall lets pod interfaces reach only the API server and kubelet
+  ports on the mesh.
+  (5) *Credentials*: Kubeify's own service account (cluster-admin, long-lived
+  token) instead of k3s's admin client certificate (which k3s rotates on the
+  node); the admin kubeconfig crosses the wire once, sealed to a one-time
+  key. Separate server and agent join tokens.
+  (6) *Imported clusters are read-only* for node lifecycle (no cordon,
+  drain, removal or upgrade); Kubeify reads their nodes and deploys into
+  them.
+  (7) *Environment targets*: an environment is in Docker mode or bound to
+  one cluster; the target changes only while the environment is empty (no
+  in-place migration of resources between runtimes). The namespace is fixed
+  when bound. Clusters belong to the pool: any org may bind an environment
+  to any cluster, as with servers.
+  (8) *Upgrades*: control plane first, one node at a time, one minor
+  version at a time, within the pinned catalogue; a failing node gets its
+  previous binary back (kept on the node, no download) and the upgrade
+  stops with the cluster `degraded`. A rollback across a minor version is
+  best-effort (Kubernetes supports no downgrades); it only happens for a
+  node that never became Ready on the new version.
+  (9) *`--kubeconfig` at install time* is checked by the preflight only;
+  the import itself is done from the dashboard or `POST /clusters/import`
+  after setup (the installer has no admin session, and a host-local
+  kubeconfig usually names `127.0.0.1`, which the control-plane container
+  cannot use).
+- **2026-12-03, spec §8 / D10 (Phase 7, Kubeify self-backups): offline
+  recovery key, not an exported master key.** Self-backups (and, when set,
+  workload backups) carry their content key wrapped twice: for the instance
+  data key and for an X25519 **recovery key** whose private half Kubeify
+  never stores (`kubeify backup recovery-key export` shows it once). The
+  master key travels inside the self-backup sealed to the recovery key
+  only. *Why*: a restore on a fresh machine has no database and no keyring;
+  exporting the master key itself would put the root of every stored
+  secret into routine circulation, while a separate offline key can be
+  rotated without re-encrypting anything and opens nothing but backups.
+  Self-backups refuse to run without a recovery key.
+- **2026-12-03, spec §8 (Phase 7): a restore re-runs the installer.** `kubeify
+  restore` rebuilds the install state from settings the installer records
+  in the database, then runs the regular installer with a hook that loads
+  the dump before the server first starts. The installer's version rules
+  (no downgrade, upgrade path, same Postgres major) apply unchanged, and a
+  restore into a newer release migrates the database on start.
+- **2026-12-03, spec §8 (Phase 7): the new control-plane host takes over the
+  lost one.** After a disaster recovery the new host's agent enrolls as a
+  new server; the old record is removed (certificate revoked, mesh address
+  released), its placements move to the new host and the new host takes
+  its name. Resources that ran on the lost host need a redeploy (their
+  containers and images were on it); the restore says how many. Other
+  servers keep their identity and reconnect on their own, or after
+  `kubeify-agent repoint` when the control plane's address changed.
+
+- **2026-12-03, spec §8 (Phase 7, workload backups): where the spec is
+  open.**
+  (1) *Pipeline placement*: backups and restores run on the agent of the
+  server holding the data (dump → zstd → client-side encryption →
+  destinations); the control plane never sees backup data and holds only
+  wrapped keys, encrypted destination credentials and history. Shared
+  with self-backups through `crates/backup` (`docs/architecture.md`).
+  (2) *Consistency*: databases use logical dumps (one snapshot each for
+  PostgreSQL, InnoDB, the Redis fork; MongoDB per collection without an
+  oplog on a standalone server); volume archives are **crash-consistent**
+  (no pause or fsfreeze: the workload keeps running).
+  (3) *Destinations*: "local disk" is a directory on a chosen server and
+  serves only resources on that server; "another Kubeify server over the
+  mesh" is a store served by that server's agent on its mesh address
+  (port 8447, mTLS with node certificates plus a per-destination token).
+  Endpoints are SSRF-checked; loopback/private endpoints need the instance
+  setting `backup.allow_private_endpoints` (metadata addresses never).
+  SFTP host keys are pinned explicitly after a connection test (trust on
+  first use as a user decision).
+  (4) *Restore modes*: `same` and `other` (another existing resource on
+  any server or environment of the org, same engine) require typing the
+  target's slug and take a safety backup first by default; `new` creates
+  a database of the same engine and version (databases only; volumes
+  restore into an existing resource). Point-in-time = choosing a backup
+  from the list (no WAL/binlog replay).
+  (5) *Retention*: union of keep-last-N and newest-per-day/ISO
+  week/month (in the policy's time zone), applied per policy after each
+  successful backup, across all destinations; manual backups outside a
+  policy are kept until deleted.
+  (6) *Missed schedules*: a slot more than `missed_after_seconds` late
+  (default 1 h), or one whose previous backup is still running, is
+  recorded as `backup.missed`; after downtime only the latest slot runs.
+  (7) *Kubernetes mode*: superseded by the note "Phase 7, Kubernetes-mode
+  backups" below (these backups are no longer refused).
+  (8) *Redis/Valkey restores* rewrite the stopped database's data volume:
+  the RDB becomes the base of a fresh append-only file (the one-click
+  engine runs with `--appendonly yes`, which ignores a plain `dump.rdb`
+  when no AOF exists) and `dump.rdb`.
+  (9) *Test images*: `mirror.gcr.io` does not carry `minio/minio`; the
+  integration tests use a pinned community MinIO server build
+  (`sourcemation/minio@sha256:5380…`) and `mirror.gcr.io/atmoz/sftp`.
+- **2026-12-03, D7 / D12 / spec §7 (Phase 6 finish): built images on
+  nodes, certificates for cluster-only names, ingress class.** Resolves
+  (8) and (9) of the Phase 6 workloads note.
+  (1) *Node pulls from the managed registry*: one node credential per
+  provisioned cluster (basic auth in each node's `registries.yaml`, 0600),
+  exchanged at `/registry/token` — the registry's realm, served by
+  `kubeify-server` and routed only by the control-plane Traefik's `mesh`
+  entrypoint — for five-minute **pull** tokens limited to the repositories
+  of resources in environments bound to that cluster. Rotated every 30
+  days by a `reconfigure` cluster operation (node by node; k3s restarts on
+  each, pods keep running); the previous credential stays valid until
+  every node has the new one (at most 7 days); cluster deletion revokes
+  it. Chosen over per-namespace pull Secrets because kubelet Secrets
+  cannot carry the registry's short-lived bearer tokens, and over a
+  kubelet credential-provider plugin because k3s already renders
+  `registries.yaml` into containerd's configuration.
+  (2) *Imported clusters*: no managed-registry pulls. Their nodes are not
+  on the mesh and do not trust the internal CA, and D7 keeps the registry
+  mesh-only, so a robot credential would not help; deploying a
+  managed-registry image there is refused with a plain reason and orgs
+  use an external registry (`PUT /orgs/{id}/registry`), whose credentials
+  become per-resource pull Secrets.
+  (3) *Token endpoint over plain HTTP on the mesh*: like the HTTP-01 mesh
+  route (Phase 5). The mesh is encrypted and peer-authenticated, pods and
+  workload containers never reach that port, and the credential is
+  scoped, short-lived in effect and rotated; a TLS listener of its own
+  (another internal-CA certificate, another passthrough route) would add
+  moving parts without protecting anything the mesh does not already.
+  (4) *HTTP-01 for names routed only in a cluster*: the narrowest way for
+  the cluster's Traefik pods to reach the responder is the node, not the
+  pods: the agent on every k3s node runs a relay on `<mesh address>:8448`
+  that forwards only challenge `GET`s (base64url tokens, rebuilt
+  requests) to the control-plane hosts' mesh entrypoints and returns only
+  key authorizations. The host firewall lets pods reach the mesh on 6443,
+  10250 and now 8448; everything else on the mesh stays dropped. The
+  reconciler keeps a constant `kubeify-acme-http01` IngressRoute (priority
+  1 000 000, above every rendered route; patches cannot raise a route to
+  it) to a selector-less Service whose EndpointSlices list the Ready
+  nodes, and registers the cluster's TLS names
+  (`set_cluster_routed_hosts`); certificates are delivered as TLS Secrets
+  by the renderer (renewals within a pass, removal prunes the Secret).
+  The agent therefore listens on one port on k3s nodes (it listened on
+  none before). Imported clusters keep using uploads or DNS-01.
+  (5) *Ingress class*: Kubeify's Traefik serves only routes annotated
+  `kubernetes.io/ingress.class: kubeify` and the renderer annotates every
+  IngressRoute (imports that keep their own controller get no
+  annotation), so two Traefiks in one cluster never serve the same route.
+  Revises the clusters half's note (1) ("serves every `traefik.io`
+  object").
+  (6) *No two-node test on vps3 yet*: a second node must be a Kubeify
+  server (the agent under systemd, its own WireGuard interface, its own
+  `inet kubeify` nftables table, k3s's iptables chains and CNI links). A
+  privileged container on vps3 shares the host kernel's network state, so
+  its "node" would rewrite the first node's firewall table and k3s rules
+  rather than be a second host — not a faithful test, and a risk to the
+  test server. Worker join and node-by-node upgrades stay covered by the
+  single-host run (`remote-clusters.sh`, upgrade of the one node) and unit
+  tests of the plan; a real two-host run needs a second disposable server.
+
+- **2026-12-03, spec §8 (Phase 7, Kubernetes-mode backups): where the
+  pipeline runs, what the cluster sees, snapshots.** Supersedes (7) of the
+  workload-backups note above, which refused these backups.
+  (1) *Pipeline placement*: unchanged from Docker mode: dump/archive →
+  zstd → client-side encryption → every destination runs on a Kubeify
+  **agent** (the "runner": a server that is a node of the cluster, k3s
+  servers first; else the server that pinned the resource's release; else
+  any online server). It reads the data with `pods/exec` against the
+  cluster's API server. Chosen over a Job running a Kubeify helper image
+  (would need an image every cluster can pull and the content key and
+  destination credentials inside the cluster, even if only in a
+  short-lived Secret) and over streaming through the control plane (it
+  would see backup data; local-disk and mesh destinations would not work).
+  (2) *What the cluster holds*: no secret of Kubeify's. Per run, the
+  control plane (cluster admin) creates a ServiceAccount, a Role allowing
+  only `pods/exec` (`create`, `get`) on the named pods, and a RoleBinding,
+  and mints a TokenRequest token (≤ 5 h, never stored in a Secret) that
+  goes to the runner in the sealed command; it deletes the ServiceAccount
+  (revoking the token) when the run ends, and sweeps leftovers of dead
+  runs by their `kubeify.dev/expires-at` annotation. Dump credentials stay
+  in the database pod's environment, as in Docker mode. The runner must
+  reach the API server at the address Kubeify uses.
+  (3) *Consistency and restores*: databases dump in their StatefulSet pod
+  (same commands and consistency as Docker mode); claims are archived
+  with `tar` from a read-only busybox helper pod on the claim's node
+  (**crash-consistent**). Restores over data (Redis/Valkey, volumes) scale
+  every StatefulSet/Deployment mounting the claim to zero, rewrite it from
+  a read-write helper pod and scale back; the reconciler leaves the
+  environment alone while a restore is queued or running. Unlike Docker
+  mode the workload is stopped **before** the agent downloads and
+  verifies the backup (the agent cannot scale workloads); nothing is
+  written until verification passed, and a failed verification scales
+  back. `new` restores of volume backups create a `volume` resource and
+  its claim (Kubernetes environments only). Restores across modes work
+  (dump formats are identical).
+  (4) *Restore tests*: a throwaway namespace (PSA baseline, deny-all
+  NetworkPolicy, generated credentials in a Secret, no token) with the
+  engine's pod; Redis RDBs are seeded through an init container before the
+  server starts. The namespace is deleted afterwards.
+  (5) *CSI snapshots* (`method: snapshot`, volumes only, opt-in): a
+  VolumeSnapshot with the class of the claim's CSI driver (refused with
+  the reason when the cluster has none). Snapshots stay in the cluster —
+  usually on the same storage system — so they are restore points, not
+  off-site backups: no destinations, no Kubeify encryption, no restore
+  tests; they restore only within their namespace (the claim is replaced
+  by one restored from the snapshot, after a safety snapshot).
+  (6) *Transient image-pull errors* (found while fixing
+  `kubernetes_workloads_end_to_end`): rollouts no longer fail on the
+  first `ErrImagePull`/`ImagePullBackOff` when the registry rate-limited
+  or briefly failed (HTTP 429/5xx, timeouts): the kubelet retries with
+  backoff and the rollout waits until its deadline. Missing images, bad
+  names and refused credentials still fail at once. The test's flakes
+  were `mirror.gcr.io` 429s ("Quota exceeded … per minute") on the Redis
+  image, not memory limits (the exit 137 in its log is the deliberately
+  crashing canary).
+- **2026-12-03, spec §9 / D11 (Phase 8, host maintenance): where the spec
+  leaves room.**
+  (1) *"Drain or migrate" in Docker mode* is an ordered, verified planned
+  outage: D11 puts every app on exactly one server, so there is nowhere to
+  migrate it. Docker/containerd updates and reboots stop the server's
+  running resources apps first and databases last, apply the change, start
+  them databases first and wait until each is healthy; the plan lists every
+  affected resource and needs the server's name typed. "Migrate" exists in
+  Kubernetes mode only: nodes drain through the Eviction API (pods move;
+  PodDisruptionBudgets hold), and k3s itself is upgraded with the Phase 6
+  node-by-node primitive (one minor version at a time).
+  (2) *Kernel updates only stage the package*; a reboot is its own run,
+  created only with the server's name typed (`POST /servers/{id}/reboot`).
+  Nothing reboots automatically, also not inside a maintenance window.
+  (3) *Who*: every change needs `instance:servers`. The org permission
+  `server:manage` is not used for host maintenance: servers are an
+  install-wide pool (D4) and one server runs every org's workloads, so an
+  org admin cannot schedule outages for other orgs. Reads follow the pool
+  (`server:read` on any org).
+  (4) *Rollback*: packages roll back to the versions installed before the
+  run, from package files the agent saved before the change (`apt-get
+  download` / `dnf download`), falling back to the repository. The agent
+  rolls back by itself when the change or its local check fails (the
+  control plane may be down while Docker restarts on its host); the control
+  plane rolls back again when its own verification (agent back, Docker,
+  workloads that were healthy, edge) regresses against the baseline it
+  took before the run. Problems that existed before a run never fail it.
+  Traefik has nothing to roll back to (the image is pinned by the release)
+  and k3s rolls back inside its cluster operation.
+  (5) *The Kubeify agent item* is shown in the Updates list (installed vs
+  the newest verified release on the instance's channel) but updated by
+  Kubeify's own release process (self-update: signed manifests, batches),
+  not by host-maintenance runs.
+  (6) *Concurrency*: "one server at a time across a cluster" applies per
+  group — each cluster, and the Docker-mode pool as one group — with an
+  instance-wide `concurrency` (default 1). Window runs start inside an open
+  window when their group has a slot and are never interrupted when the
+  window closes; a window closed before they started moves them to the
+  next one. A server without own windows uses its cluster's.
+  (7) *Prune selection*: Kubeify's leftovers (unused images of earlier
+  releases on the server, finished helper containers) and the Engine's
+  unused build cache are pre-selected; images and containers Kubeify did
+  not create are listed but only removed when the admin checks them; volumes
+  are never pre-selected and each needs its name listed plus a typed
+  phrase. Images of retained releases and rollback targets, pinned system
+  images and volumes of live resources are never offered.
+  (8) *Events* (`update.available`, `update.succeeded`, `update.failed`,
+  `disk.low`) are system audit entries on the server, like Phase 7's backup
+  events, so Phase 9's notifications subscribe to one stream; the server
+  event list (`server_events`) is unchanged.
+  (9) *Not in the dashboard yet*: the instance policy (concurrency,
+  detection interval, disk threshold) and scheduling a reboot for the
+  window are API-only (`PUT /host-maintenance/policy`,
+  `POST /servers/{id}/reboot {when: window}`); cluster windows are API-only
+  too (the server page shows them as "From its cluster").
+- **2026-12-03, spec §1 "Updates for Kubeify itself" / D6 / D9 / D10
+  (Phase 8, self-update): where the spec is open, and the deviations.**
+  (1) *Discovery*: releases are found through an unsigned channel pointer
+  (`<base>/download/channel/<stable|beta>.json`, published by the release
+  workflow on a fixed `channel` pre-release), then the versioned manifest
+  and its minisign signature are fetched and verified with the embedded key.
+  The pointer is not trusted: updates only move forward and only to signed
+  releases (a lying source can hide a release, not substitute one). Beta
+  follows the newer of the stable and beta pointers. Air-gapped installs
+  upload the manifest (verified the same way).
+  (2) *cosign*: the updater does not verify cosign signatures of images —
+  keyless verification needs Sigstore/Rekor online, which air-gapped
+  installs lack. Images are bound to the release by their digests in the
+  minisign-signed manifest and always pulled by digest; cosign stays the
+  manual verification path (`docs/release.md`).
+  (3) *Expand/contract*: a migration is contract only with the marker
+  `-- kubeify:phase=contract` (default expand; a test refuses unmarked
+  destructive statements in new migrations). Starting instances apply
+  expand migrations only (a fresh database gets everything); contract
+  migrations run after every control-plane instance runs the new release,
+  and are the point of no return for rollbacks.
+  (4) *Single host vs several*: the host side is the new release's own CLI
+  (`kubeify update` → `update-stage expand` → `install`), started by the
+  host's agent as a transient systemd unit, because the server container has
+  no Docker socket (D7) and only the new release knows its stack. On a
+  single host the swap is the installer's readiness-gated container
+  recreate: the API is unavailable for that swap (seconds to a minute) and
+  "never zero healthy instances" is met by the automatic rollback to the
+  previous containers; with several control-plane hosts (D10: external
+  Postgres) one host is replaced at a time and only while another instance
+  is live.
+  (5) *Health and rollback*: after a host reports success the control plane
+  waits (`updates.health_timeout`, 10 min) for a live instance on the new
+  release and the host's agent reconnected on it; otherwise it runs
+  `kubeify rollback` on that host and every host updated before it. The run
+  ends `rolled_back`. Agents are not rolled back with the control plane
+  (a newer agent works with the older control plane: the protocol is
+  additive).
+  (6) *Agents*: each agent downloads its binary from the release source
+  (so remote agents of an air-gapped install need an `http(s)` mirror; a
+  `file://` mirror works for the control-plane host only). A canary of one,
+  then batches; the rollout stops past the failure threshold, and failed
+  agents restore their previous binary by themselves (watchdog, 5 min).
+  "Update this agent" runs in the background of the instance that received
+  it (not a durable job); the agent's own watchdog covers an interruption.
+  (7) *Self-backup pre-flight*: required by default (24 h); an
+  administrator may start anyway with a reason (audited); automatic updates
+  take a self-backup first; `kubeify update` has `--skip-backup-check`.
+  (8) *Window*: weekly ISO weekdays (none = every day), a local start time
+  and a length in an IANA zone (DST: jiff's compatible rule); a release
+  whose update failed or rolled back is never retried automatically.
+  (9) *Not built*: a signed key-transition record for minisign key
+  rotation (older installs reinstall with `install.sh` after a rotation);
+  the second control-plane instance is still added by hand
+  (`docs/install.md`).
+- **2026-12-03, spec §11 / §3 / §4 (Phase 9, notifications): where the
+  spec leaves room.**
+  (1) *Outbox, not a bus*: every source calls `notify::emit` inside the
+  transaction that records the change (and its audit entry); a
+  leader-elected dispatcher (`LISTEN` + a sweep) plans deliveries in one
+  transaction per event and queues `notify.deliver` jobs. Delivery is
+  at-least-once (a send right before a crash can repeat); webhooks carry a
+  stable `X-Kubeify-Delivery` for receivers to dedupe.
+  (2) *Security alerts stay mailed directly*: the account's own security
+  mail (new sign-in, factor added, two-factor off, token created, repeated
+  failed sign-ins) keeps going out from the sign-in flows, always on, as
+  before; the same changes now also emit `security.*` events that org
+  rules may route to channels (orgs the account belongs to). They are
+  never personal deliveries, so nobody gets them twice. Network-wide
+  brute-force alerts (no account) stay admin mail only.
+  (3) *Rules*: one rule per channel at the org level (also covering events
+  outside projects) and optionally per channel and project, replacing the
+  default for that project (`events: []` mutes). Project rules need
+  `notification:manage` or `project:update` (they can only route the
+  project's own events to channels an admin created); org rules and
+  channels need `notification:manage`.
+  (4) *Personal email* is opt-in per kind (default: `approval.requested`
+  for people who may approve, `notification.channel_disabled` for
+  notification managers) and always filtered by the central policy; there
+  is no personal Slack/Telegram (channels are org objects). One address
+  per email channel (team lists cover several people).
+  (5) *Which "update available"*: both host updates (`update.available`,
+  Phase 8 detection) and Kubeify releases (`kubeify.update_available`,
+  instance admins). *"Server offline"* is announced once a server has
+  stayed offline for the heartbeat grace (`3 × heartbeat + 5 s`), once
+  per outage; flapping within 15 minutes is coalesced per target.
+  (6) *Official hosts*: Slack and Discord URLs must be on their official
+  hosts over HTTPS (`notifications.official_hosts_only`, on by default);
+  generic webhooks may use `http` for LAN receivers but never loopback,
+  link-local/metadata or Kubeify's private networks.
+  (7) *Not built*: digests, quiet hours, per-user chat channels, PagerDuty
+  and similar integrations (a generic webhook covers them).
+
+- **2026-12-03, spec §4 / §7 (Phase 6 independent review fixes): override
+  allow-list, cluster isolation, declared deviations.** Supersedes (2) and
+  (4) of the Phase 6 workloads note where they differ, (5) of the clusters
+  half's note for new clusters, and corrects (5) of the Phase 6 finish note.
+  (1) *Override patches are an allow-list*, not a deny-list: only
+  annotations and labels (no Kubeify, Kubernetes, Traefik, k3s or MetalLB
+  keys), container `resources` and probe timing, termination grace,
+  `affinity` (no `node-role` keys or `matchFields`), topology spread,
+  `tolerations` (none of every taint or of control-plane, critical-addon,
+  unschedulable or Kubeify taints), rollout and history settings, HPA
+  `metrics` (no `External`) and `behavior`, and claim storage increases
+  (the table in `security.md`). Everything else — images, commands,
+  environment, volumes, security contexts, service accounts, priority,
+  node pinning, Service/IngressRoute/Middleware/NetworkPolicy/PDB specs —
+  is refused naming the JSON pointer; Secrets, ConfigMaps, the namespace,
+  its ServiceAccount, quotas and Jobs cannot be targeted. Final checks of
+  every rendered set (release images only, pinned under
+  `require_pinned_digest`; only the resource's own Secrets; no Service
+  `externalIPs`/`externalName`/load balancer fields) and the allowed
+  sources run on every deploy. Stored patches that cannot be read fail the
+  release instead of being dropped.
+  (2) *CVE-2020-8554*: provisioned servers enable `DenyServiceExternalIPs`
+  (with k3s's `NodeRestriction`, which a configured value would replace);
+  earlier servers get it on their next reconfigure or upgrade. Published
+  ports below 1024 or in the reserved set are refused, so no LoadBalancer
+  address captures the mesh entrypoint either. **Deviation kept**: the
+  registry token realm stays plain HTTP on the mesh (finish note (3)):
+  with Service addresses closed, the only remaining path is the
+  WireGuard-encrypted mesh itself; containerd would verify a TLS realm
+  with the registry's CA, but serving it needs a TLS router and an
+  internal-CA certificate on the installer's Traefik — revisit with that.
+  (3) *Instance-owned certificates stay in the ingress namespace*
+  (`kubeify-system`) behind Traefik's `default` TLSStore, selected by SNI;
+  tenant namespaces only ever receive their org's certificates.
+  **Deviation**: imported clusters get no instance certificates (their
+  ingress namespace is not Kubeify's); names covered only by one use the
+  cluster's default certificate there.
+  (4) *Preemption*: a `kubeify-priority` quota of zero pods per
+  namespace, scoped to the PriorityClasses above the cluster's default
+  (the system ones always).
+  (5) *Deploy runs and the reconciler* share a per-resource Postgres
+  advisory lock (session lock on a detached connection; a lost holder's
+  connection closes and releases it); the reconciler only tries it.
+  (6) *Blue-green*: the previous color keeps its pods until the
+  post-deploy hook passed (instant switch back; a rollback switches the
+  Service only to a ready color), then goes to zero. Quota headroom (twice
+  the Kubeify quota) covers the overlap.
+  (7) *Disruption budgets* select only the serving workload's pods (no
+  hook, cron or standby pods) and are not patchable. A drain on a node
+  whose pods cannot move anywhere (single-node clusters, every other node
+  cordoned or not Ready) deletes PDB-protected pods with a warning rather
+  than stalling an upgrade until its timeout.
+  (8) *Published ports on provisioned clusters*: the control plane keeps a
+  per-cluster registry (resources with a workload on the cluster, saved
+  specs) sent to every node with `reconfigure` (`K3sInstall.public_ports`);
+  the nodes' firewalls open them like Docker-published ports, so a port
+  opens within a clusters-leader round of the deploy. A port is published
+  by one resource per cluster (`port_conflict`). A published port in the
+  node port range (30000–32767) is also the Service's node port, so it
+  answers on every node even where ServiceLB does not serve (control-plane
+  hosts); without a load balancer only that range is accepted. Two deploys racing for the same port are not serialized
+  (the second one's LoadBalancer stays pending; noted, not fixed).
+  (9) *Namespaces* are unique per cluster (index on `(cluster_id,
+  cluster_namespace)`, soft-deleted environments included; a contract
+  migration, since only the bind API's own choice can clash); a taken short
+  name falls back to a 12- then 32-hex suffix.
+  (10) *HTTP-01 relay*: 8 connections per source address, 2 s for the
+  request head.
+  (11) *Kubeify's service account* in new provisioned clusters is bound to
+  the scoped `kubeify-control-plane` ClusterRole (no `*`, no `escalate`,
+  `bind` or `impersonate`). **Deviation**: clusters provisioned earlier
+  keep `cluster-admin` until provisioned again (Kubeify does not downgrade
+  its own access in place), and the role stays broad where Kubeify needs
+  it (Secrets, pods/exec, CRDs, ClusterRoles, k3s HelmCharts — whose
+  controller is cluster-admin itself).
+  (12) *Traefik's class filter* covers IngressRoutes only: Middlewares,
+  TLSOptions, TLSStores, TraefikServices and ServersTransports are read
+  from every namespace whatever their annotation. Tenants cannot create
+  those kinds, Middleware specs are not patchable, references cannot cross
+  namespaces, and the `default` TLSStore is Kubeify's.
+  (13) *Deferred*: egress isolation between namespaces (pods may still
+  open outbound connections anywhere the cluster network allows; Kubeify's
+  NetworkPolicies restrict ingress only).
+- **2026-12-03, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
+  independent review fixes): where the fixes chose or deviate.**
+  (1) *Self-backup authenticity*: manifests are signed with an Ed25519 key
+  generated with each recovery key; the control plane keeps it encrypted
+  (instance data key, bound to the recovery key ID) and passes it to the
+  control-plane host's agent inside the sealed backup command, which signs
+  the manifest it writes (that agent already receives the CEK and dumps the
+  database, so it gains no new capability). The verify key travels in the
+  exported key text (`KUBEIFY-RECOVERY-2-…`); for keys set through the API
+  it is shown once more in the dashboard and goes into the key file as a
+  second line. Pre-release format bump: v1 key texts and unsigned
+  backups are refused with an explanation (no migration path).
+  (2) *Contract migrations* wait for every control-plane host's agent
+  version and every instance row (stale ones too, until purged). The
+  server-side step waits up to 30 minutes, then is **skipped** (the run
+  succeeds, the migrations run with the next update) instead of failing the
+  run; the audited override applies only to offline control-plane hosts.
+  `kubeify update` on a host never runs them while another host lags (it
+  says so and leaves them to the control plane).
+  (3) *Rollback on the host*: the agent records a dashboard-run contract
+  through `kubeify update-stage contract-applied` (best effort, logged on
+  the run); `kubeify rollback` also asks the control plane and fails closed
+  without `--force`.
+  (4) *Agent update guard*: a transient `systemd-run --on-active` timer
+  armed by the old binary before the swap runs the kept previous binary as
+  `kubeify-agent update-guard`; if the timer cannot be armed the update is
+  refused. Hosts without systemd keep only the in-process watchdog (they
+  cannot be updated from the control plane anyway).
+  (5) *Retention per destination copy* applies to workload backups and to
+  Kubeify self-backups (a self-backup's copies removed by retention are
+  marked in its per-destination outcome). CSI snapshots form one group.
+  (6) *Prune vs restore*: a `pruning_at` marker set under the backup row's
+  lock; a restore test that is merely `pending` also holds the backup.
+  (7) *Migration rules*: two constraints of
+  `20270130090000_kubernetes_backups.sql` (on a column added in the same
+  statement with a default) are allow-listed in the test with their
+  reasons instead of an `expand-safe` comment, so the already-applied file
+  keeps its checksum.
+  (8) *Local/mesh destinations*: servers are a shared pool with no owner
+  org, so the "unless the server is dedicated to that org" case does not
+  exist yet; org-scope local/mesh destinations always need
+  `instance:servers`. Disaster recovery reads a copy from any non-system
+  path (the stricter roots apply to destinations Kubeify writes to).
+  (9) *Proxy variables*: fixed for the S3 client (the only reqwest client
+  behind the backup SSRF guard). The notifications client
+  (`crates/server/src/notify/net.rs`, Phase 9) also resolves through a
+  guarded resolver but honours proxy variables; left to that phase's owner.
+- **2026-12-03, Activity feed and phone layouts (Phase 9)**: (1) *One
+  feed*: `/projects/{id}/activity` is the project's only history page; the
+  overview shows its latest eight items and links to it. Per-resource lists
+  that are needed to act stay (Deployments as rollback targets, backup
+  points as restore sources, the approvals inbox as a work queue, the
+  server update history); the org/instance audit log stays for
+  `audit:read` (request details, diffs, export). (2) *Kinds*: deploys,
+  approvals, config, domains, backups, mapped from action families in
+  `ActivityKind` (`crates/server/src/api/activity.rs`), filtered in SQL
+  along with environment and actor so pages stay full. (3) *Certificates*
+  are org objects; their events join a project's feed only when every name
+  the certificate covers is one of that project's domains, and count as
+  project-wide (no environment). A certificate shared across projects shows
+  in none of them. (4) *Variable events* expose the variable's name
+  (`metadata.variable`), never its value. (5) *Touch targets*: on phones
+  and coarse pointers every control is 44px through `--control-height`;
+  desktop density is unchanged. Inline links inside sentences are exempt
+  (WCAG 2.5.8), standalone links grow their hit area without moving.
+  (6) *Dialogs* are full-screen sheets below 768px. (7) *Sentence case*
+  stays over the Vercel guideline's Title Case (owner's direction, 01-mono).

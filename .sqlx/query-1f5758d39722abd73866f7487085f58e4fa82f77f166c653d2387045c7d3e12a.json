@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT NULLIF(COALESCE(mesh_status->>'overlay_address', ''), '') AS \"address\"\n           FROM server_network_status WHERE server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "address",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1f5758d39722abd73866f7487085f58e4fa82f77f166c653d2387045c7d3e12a"
+}

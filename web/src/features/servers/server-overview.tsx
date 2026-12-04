@@ -459,6 +459,7 @@ function ControlRouteDown({ problem }: { problem?: string | null }) {
 function firewallState(report: FirewallReport): ReactNode {
   if (report.error) return <Status tone="danger" label="Failing" detail={report.error} />
   if (!report.managed) return <span className={styles.muted}>Not managed by Kubeify</span>
+  if (report.pending) return <Status tone="warning" label="Not confirmed" />
   if (report.drift) return <Status tone="warning" label="Drifted" />
   return "Applied"
 }
@@ -510,6 +511,18 @@ function Firewall({ firewall }: { firewall: Loaded<ServerFirewall> }) {
         {lastError ? (
           <Notice tone="danger" title="The last firewall change didn’t apply">
             The previous rules stay in place and the agent tries again every 30 seconds. {lastError}
+          </Notice>
+        ) : null}
+        {report.pending ? (
+          <Notice tone="warning" title="The firewall change isn’t confirmed">
+            The previous rules come back automatically
+            {report.pending_deadline ? (
+              <>
+                {" "}
+                at <time dateTime={report.pending_deadline}>{formatTimestamp(report.pending_deadline)}</time>
+              </>
+            ) : null}{" "}
+            unless someone runs <span className="mono">kubeify-agent firewall confirm</span> on the server after checking that a new SSH session works.
           </Notice>
         ) : null}
         {report.managed && report.drift && !report.error ? (

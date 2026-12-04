@@ -122,7 +122,7 @@ pub fn public_base_host(state: &AppState) -> Option<String> {
 
 /// HTTP-01 upstreams of non-control-plane edges: every control-plane host's
 /// working mesh address on the control-plane Traefik's `mesh` entrypoint.
-async fn acme_mesh_urls(conn: &mut PgConnection) -> Result<Vec<String>, CoreError> {
+pub async fn acme_mesh_urls(conn: &mut PgConnection) -> Result<Vec<String>, CoreError> {
     let mut urls = Vec::new();
     for cp in db::control_plane_servers(&mut *conn).await? {
         let Some(status) = kubeify_db::mesh::network_status(&mut *conn, cp)
@@ -172,6 +172,13 @@ pub async fn document(
     let mut edge_hosts = Vec::new();
     for d in db::routed_on_server(&mut *conn, server).await? {
         let r = http_route(state, &d).await?;
+        // Rows written before a validation rule existed (or changed behind
+        // the API's back) never reach the agent, which would refuse the
+        // whole document and so every other domain on the server.
+        if let Err(e) = r.validate() {
+            tracing::warn!(domain = %d.id, error = %e, "skipping a domain that fails validation");
+            continue;
+        }
         for host in
             std::iter::once(r.hostname.clone()).chain(www_alias(&r.hostname, r.www_redirect))
         {
@@ -185,17 +192,22 @@ pub async fn document(
     }
     let (acme, control_plane, control_plane_hosts) = if srv.is_control_plane {
         let mut keep: Vec<String> = public_base_host(state).into_iter().collect();
-        keep.retain(|h| Some(h) != settings.panel_domain.as_ref());
+        keep.retain(|h| {
+            Some(h) != settings.panel_domain.as_ref()
+                && Some(h) != settings.panel_domain_pending.as_ref()
+        });
         (
             AcmeTarget::Local,
             Some(ControlPlaneRouting {
                 panel_domain: settings.panel_domain.clone(),
+                panel_pending: settings.panel_domain_pending.clone(),
                 bootstrap_disabled: settings.bootstrap_disabled,
                 keep_sni: keep,
             }),
             settings
                 .panel_domain
                 .iter()
+                .chain(settings.panel_domain_pending.iter())
                 .map(|p| RoutedHost {
                     hostname: p.clone(),
                     org_id: None,
@@ -239,29 +251,34 @@ pub fn hash(spec: &ServerRouting) -> String {
         .collect()
 }
 
-/// Brings a server's routing up to date: bumps the revision when the
-/// document changed and pushes it unless the agent already has it.
-pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreError> {
-    // One sync per server at a time on this instance (API kicks and the
-    // leader loop); waiting holds no database connection. The document is
-    // built before the row lock is taken, so a transaction never waits on
-    // the pool (decrypting basic-auth lines needs connections of its own).
-    let gate = sync_gate(server);
-    let guard = gate.lock().await;
-    let doc = {
-        let mut conn = state
-            .pool
-            .acquire()
-            .await
-            .map_err(kubeify_db::DbError::from)?;
-        document(state, &mut conn, server).await?
-    };
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(kubeify_db::DbError::from)?;
+/// What [`record_document`] stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// The server's current revision (bumped when the document changed).
+    pub revision: i64,
+    /// The document differed from the stored one.
+    pub changed: bool,
+    /// The agent already confirmed this revision without error.
+    pub applied: bool,
+}
+
+/// Stores `doc` as `server`'s routing under the row lock, bumping the
+/// revision when its hash changed. `seen` is the revision read *before*
+/// the document was built: when another instance bumped it since, `doc`
+/// may be older than what that instance stored, so nothing is written and
+/// `None` asks the caller to rebuild (a stale document must never go out
+/// under a newer revision).
+pub async fn record_document(
+    pool: &kubeify_db::PgPool,
+    server: ServerId,
+    seen: i64,
+    doc: &Document,
+) -> Result<Option<Recorded>, CoreError> {
+    let mut tx = pool.begin().await.map_err(kubeify_db::DbError::from)?;
     let row = db::lock_server_routing(&mut tx, server).await?;
+    if row.revision != seen {
+        return Ok(None);
+    }
     let h = hash(&doc.spec);
     let changed = h != row.spec_hash;
     let revision = if changed {
@@ -282,11 +299,74 @@ pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreE
         .await?;
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
-    drop(guard);
-    if !changed && row.applied_revision >= revision && row.last_error.is_none() {
-        return Ok(());
+    Ok(Some(Recorded {
+        revision,
+        changed,
+        applied: row.applied_revision >= revision && row.last_error.is_none(),
+    }))
+}
+
+/// Brings a server's routing up to date: bumps the revision when the
+/// document changed and pushes it unless the agent already has it.
+pub async fn sync_server(state: &AppState, server: ServerId) -> Result<(), CoreError> {
+    // One sync per server at a time on this instance (API kicks and the
+    // leader loop); waiting holds no database connection. The document is
+    // built before the row lock is taken, so a transaction never waits on
+    // the pool (decrypting basic-auth lines needs connections of its own);
+    // another instance may bump the revision meanwhile, which
+    // `record_document` detects (then the document is rebuilt).
+    let gate = sync_gate(server);
+    let guard = gate.lock().await;
+    for _ in 0..5 {
+        let seen = db::server_routing(&state.pool, server)
+            .await?
+            .map_or(0, |r| r.revision);
+        let doc = {
+            let mut conn = state
+                .pool
+                .acquire()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            document(state, &mut conn, server).await?
+        };
+        let Some(rec) = record_document(&state.pool, server, seen, &doc).await? else {
+            continue;
+        };
+        drop(guard);
+        if !rec.changed && rec.applied {
+            return Ok(());
+        }
+        // Pushes may overlap: the agent applies only growing revisions.
+        return push(state, server, rec.revision, &doc.spec).await;
     }
-    // Pushes may overlap: the agent applies only growing revisions.
+    // Other instances keep bumping: the newest of them pushes.
+    tracing::debug!(server = %server, "routing changed concurrently; leaving the push to the newer sync");
+    Ok(())
+}
+
+/// Pushes a server's current routing again even when the agent already
+/// has this revision, so its edge converges to the pinned image and
+/// settings (host maintenance's Traefik update). The agent recreates the
+/// edge only when the image or layout differ.
+///
+/// # Errors
+///
+/// Database errors (a failed push is recorded on the routing row).
+pub async fn repush(state: &AppState, server: ServerId) -> Result<(), CoreError> {
+    let seen = db::server_routing(&state.pool, server)
+        .await?
+        .map_or(0, |r| r.revision);
+    let doc = {
+        let mut conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(kubeify_db::DbError::from)?;
+        document(state, &mut conn, server).await?
+    };
+    let revision = record_document(&state.pool, server, seen, &doc)
+        .await?
+        .map_or(seen, |r| r.revision);
     push(state, server, revision, &doc.spec).await
 }
 

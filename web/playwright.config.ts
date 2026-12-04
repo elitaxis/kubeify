@@ -26,7 +26,7 @@ export default defineConfig({
     {
       name: "chromium",
       dependencies: ["first-run"],
-      testIgnore: [/first-run\.setup\.ts$/, /phase-3\//, /phase-4\//, /phase-5\//],
+      testIgnore: [/first-run\.setup\.ts$/, /phase-3\//, /phase-4\//, /phase-5\//, /phase-6-workloads\//, /phase-6-clusters\//, /phase-8\//, /phase-8-selfupdate\//, /phase-7\//, /phase-9\//, /phase-9-mobile\//],
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
     },
     // Phase 3 adds a (fake, agentless) server to the pool so resources can be placed; it runs after the
@@ -53,6 +53,70 @@ export default defineConfig({
       dependencies: process.env.E2E_PHASE5_ONLY ? ["first-run"] : ["phase-4"],
       testMatch: /phase-5\/.*\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 6 (workloads): Kubernetes-mode resource screens. The cluster endpoints are mocked (the suite has
+    // no cluster); everything else uses the real API. Runs after Phase 5 (it adds its own agentless server).
+    {
+      name: "phase-6-workloads",
+      // E2E_PHASE6W_ONLY=1 with --project=phase-6-workloads skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE6W_ONLY ? ["first-run"] : ["phase-5"],
+      testMatch: /phase-6-workloads\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 6 (clusters): the Clusters view under Servers. The suite has no agents or cluster, so a k3s
+    // cluster is seeded in the database; validation and refusals come from the real API.
+    {
+      name: "phase-6-clusters",
+      // E2E_PHASE6C_ONLY=1 with --project=phase-6-clusters skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE6C_ONLY ? ["first-run"] : ["phase-6-workloads"],
+      testMatch: /phase-6-clusters\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 8 (host maintenance): the server Updates tab. No agent: a detection report and an update
+    // history are seeded; the agent-only endpoints (disk, prune) are answered at the network layer.
+    {
+      name: "phase-8",
+      // E2E_PHASE8_ONLY=1 with --project=phase-8 skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE8_ONLY ? ["first-run"] : ["phase-6-clusters"],
+      testMatch: /phase-8\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 8 (self-update): Settings → Updates. No release source and no agents: a release signed with the
+    // throwaway key in tests/e2e/fixtures/selfupdate is uploaded through the UI, a run history is seeded.
+    {
+      name: "phase-8-selfupdate",
+      // E2E_PHASE8S_ONLY=1 with --project=phase-8-selfupdate skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE8S_ONLY ? ["first-run"] : ["phase-8"],
+      testMatch: /phase-8-selfupdate\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 7: Backups. No agent, so nothing is ever stored: destinations, schedules and Kubeify's own
+    // backup settings go through the real API; one stored backup is seeded to open the restore flow, and
+    // populated states are reviewed on the gallery samples.
+    {
+      name: "phase-7",
+      // E2E_PHASE7_ONLY=1 with --project=phase-7 skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE7_ONLY ? ["first-run"] : ["phase-8-selfupdate"],
+      testMatch: /phase-7\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 9: notifications. Channels point at TEST-NET addresses or get no events; real deliveries are covered
+    // by the Rust tests against mock receivers.
+    {
+      name: "phase-9",
+      // E2E_PHASE9_ONLY=1 with --project=phase-9 skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE9_ONLY ? ["first-run"] : ["phase-7"],
+      testMatch: /phase-9\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 }, storageState: ownerStatePath },
+    },
+    // Phase 9 (phones): every main screen at 375 px (the drawer at 360) with touch: no sideways scroll, 44 px
+    // targets, axe in both themes, screenshots to docs/screenshots/phase-9/mobile/. Runs last.
+    {
+      name: "phase-9-mobile",
+      // E2E_PHASE9M_ONLY=1 with --project=phase-9-mobile skips the earlier suites while iterating.
+      dependencies: process.env.E2E_PHASE9M_ONLY ? ["first-run"] : ["phase-9"],
+      testMatch: /phase-9-mobile\/.*\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], storageState: ownerStatePath },
     },
   ],
   webServer: {

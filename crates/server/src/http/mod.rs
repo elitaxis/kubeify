@@ -105,6 +105,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/.well-known/acme-challenge/{token}",
             get(crate::certs::http01::respond),
+        )
+        // The managed registry's token endpoint for k3s nodes (Phase 6):
+        // only the control-plane Traefik's mesh entrypoint routes it here;
+        // node credentials, rate limited and audited.
+        .route(
+            kubeify_core::routing::traefik::REGISTRY_TOKEN_PATH,
+            get(crate::clusters::registry::endpoint).post(crate::clusters::registry::endpoint),
         );
     if state.config.telemetry.metrics {
         root = root.route("/metrics", get(api::system::metrics));

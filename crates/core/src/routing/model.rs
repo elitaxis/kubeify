@@ -7,6 +7,15 @@
 //! [`crate::validate::domain`], path prefixes and header values have a small
 //! character set (no backticks, quotes or control characters can reach a
 //! rule), CIDRs are parsed.
+//!
+//! Traefik's file provider evaluates every dynamic file as a Go template
+//! before it parses it, so `{{ … }}` in any string would run template
+//! actions (read the proxy's environment, emit arbitrary routers, or break
+//! the whole provider for every tenant). No user string that reaches a
+//! Traefik file may contain `{`, `}` or a backtick ([`template_safe`]); the
+//! agent re-validates the whole document ([`ServerRouting::validate`]) and
+//! every file is escaped once more when it is written
+//! ([`super::traefik::to_file`]).
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -209,12 +218,66 @@ pub fn valid_path_prefix(p: &str) -> bool {
         })
 }
 
-fn valid_header_name(n: &str) -> bool {
+/// Whether `s` is free of the characters Go templates use (`{`, `}`, and
+/// the backtick of raw strings). Every user string written into a Traefik
+/// file must pass this.
+#[must_use]
+pub fn template_safe(s: &str) -> bool {
+    !s.bytes().any(|b| matches!(b, b'{' | b'}' | b'`'))
+}
+
+/// Whether a header name is acceptable (letters, digits, `-`).
+#[must_use]
+pub fn valid_header_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn valid_header_value(v: &str) -> bool {
-    v.len() <= 1024 && v.bytes().all(|b| (0x20..0x7f).contains(&b))
+/// Whether a header value is acceptable: printable ASCII without `{`, `}`
+/// or backticks (see [`template_safe`]), at most 1024 bytes.
+#[must_use]
+pub fn valid_header_value(v: &str) -> bool {
+    v.len() <= 1024 && v.bytes().all(|b| (0x20..0x7f).contains(&b)) && template_safe(v)
+}
+
+/// Whether `h` is a lowercase host name as Kubeify stores it (optionally
+/// `*.`-prefixed): labels of `[a-z0-9-]`, 1–63 bytes, at most 253 overall.
+/// A charset check for re-validating documents (the API applies
+/// [`parse_hostname`]).
+#[must_use]
+pub fn valid_stored_hostname(h: &str) -> bool {
+    let bare = h.strip_prefix("*.").unwrap_or(h);
+    !bare.is_empty()
+        && h.len() <= 253
+        && bare.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Whether `s` is a simple object name (IDs, route keys, network names):
+/// letters, digits, `-`, `_`, `.`, 1–128 bytes, not starting with `.`.
+#[must_use]
+pub fn valid_object_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Whether `line` is a `user:hash` basic-auth line (bcrypt-style hash of
+/// `[A-Za-z0-9./$]`).
+#[must_use]
+pub fn valid_basic_auth_line(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(u, h)| {
+        valid_basic_auth_user(u)
+            && !h.is_empty()
+            && h.len() <= 128
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'$'))
+    })
 }
 
 /// Headers Kubeify sets itself or that would break proxying.
@@ -359,7 +422,7 @@ impl DomainConfig {
                     p.push(
                         &format!("{field}/{k}"),
                         "header_value_invalid",
-                        "printable ASCII only, at most 1024 characters",
+                        "printable ASCII without { } or backticks, at most 1024 characters",
                     );
                 }
                 normalized.insert(k.clone(), v.clone());
@@ -436,11 +499,80 @@ pub struct HttpRoute {
     pub rate_limit: Option<RateLimit>,
 }
 
+impl HttpRoute {
+    /// Re-validates every field that reaches a Traefik file (the control
+    /// plane skips routes failing this; the agent refuses the document).
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = |what: &str| Err(format!("route {:?}: invalid {what}", self.id));
+        if !valid_object_name(&self.id) || self.id.len() > 64 {
+            return bad("id");
+        }
+        if !valid_object_name(&self.key) {
+            return bad("route key");
+        }
+        if !self.network.is_empty() && !valid_object_name(&self.network) {
+            return bad("network");
+        }
+        if !valid_stored_hostname(&self.hostname) {
+            return bad("hostname");
+        }
+        if !valid_path_prefix(&self.path_prefix) {
+            return bad("path prefix");
+        }
+        if self.target_port == 0 {
+            return bad("target port");
+        }
+        if self.www_redirect == WwwRedirect::ApexToWww && !self.hostname.starts_with("www.") {
+            return bad("www redirect");
+        }
+        for headers in [&self.request_headers, &self.response_headers] {
+            if headers.len() > MAX_HEADERS
+                || headers
+                    .iter()
+                    .any(|(k, v)| !valid_header_name(k) || !valid_header_value(v))
+            {
+                return bad("header");
+            }
+        }
+        if self.basic_auth.len() > MAX_BASIC_AUTH_USERS
+            || !self.basic_auth.iter().all(|l| valid_basic_auth_line(l))
+        {
+            return bad("basic-auth line");
+        }
+        if self.ip_allowlist.len() > MAX_ALLOWLIST
+            || !self
+                .ip_allowlist
+                .iter()
+                .all(|c| parse_cidr(c).as_deref() == Some(c.as_str()))
+        {
+            return bad("IP allowlist");
+        }
+        if let Some(r) = self.rate_limit
+            && (!(1..=MAX_RATE).contains(&r.average) || !(1..=MAX_RATE).contains(&r.burst))
+        {
+            return bad("rate limit");
+        }
+        Ok(())
+    }
+}
+
+/// Whether `u` is an `http://<ip>:<port>` URL (mesh challenge upstreams).
+fn valid_mesh_url(u: &str) -> bool {
+    u.strip_prefix("http://")
+        .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+        .is_some()
+}
+
 /// Routing of the installer's Traefik on a control-plane host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlPlaneRouting {
     /// The panel domain (dashboard + API on 443).
     pub panel_domain: Option<String>,
+    /// A new panel domain being prepared while the bootstrap port is
+    /// closed: served (and certified) next to the current one until it
+    /// passes the readiness check, then it replaces it.
+    #[serde(default)]
+    pub panel_pending: Option<String>,
     /// The bootstrap port no longer serves the dashboard.
     pub bootstrap_disabled: bool,
     /// More SNI names the installer's Traefik keeps for itself (the
@@ -481,6 +613,33 @@ pub struct ServerRouting {
 }
 
 impl ServerRouting {
+    /// Re-validates the whole document (the agent runs this before it
+    /// writes anything): every route, the challenge upstreams and the
+    /// control-plane names.
+    pub fn validate(&self) -> Result<(), String> {
+        for r in &self.routes {
+            r.validate()?;
+        }
+        if let AcmeTarget::Mesh { urls } = &self.acme
+            && !urls.iter().all(|u| valid_mesh_url(u))
+        {
+            return Err("invalid challenge upstream".into());
+        }
+        if let Some(cp) = &self.control_plane {
+            let names = cp
+                .panel_domain
+                .iter()
+                .chain(cp.panel_pending.iter())
+                .chain(cp.keep_sni.iter());
+            for n in names {
+                if !valid_stored_hostname(n) || n.starts_with("*.") {
+                    return Err(format!("invalid control-plane name {n:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the edge must serve `web`/`websecure` (80/443).
     #[must_use]
     pub fn http_enabled(&self) -> bool {
@@ -488,7 +647,7 @@ impl ServerRouting {
             || self
                 .control_plane
                 .as_ref()
-                .is_some_and(|c| c.panel_domain.is_some())
+                .is_some_and(|c| c.panel_domain.is_some() || c.panel_pending.is_some())
     }
 
     /// Container ports each route key needs a service for.
@@ -685,5 +844,125 @@ mod tests {
             ["api.example.com", "example.com", "www.example.com"]
         );
         assert!(!ServerRouting::default().http_enabled());
+    }
+
+    /// The payload of the Phase 5 review: printable ASCII that breaks out
+    /// of the header string through Go template actions.
+    pub(crate) const INJECTION: &str = "{{printf `%c%c` 34 125}},{{env `PATH`}}";
+
+    fn http_route() -> HttpRoute {
+        HttpRoute {
+            id: "0190aaaa-bbbb-7ccc-8ddd-eeeeffff0000".into(),
+            key: "0190aaaa-bbbb-7ccc-8ddd-eeeeffff0001_web".into(),
+            network: "kubeify-env-0190aaaa".into(),
+            hostname: "app.example.com".into(),
+            path_prefix: "/api".into(),
+            strip_prefix: true,
+            target_port: 80,
+            https_redirect: true,
+            www_redirect: WwwRedirect::None,
+            request_headers: BTreeMap::from([("X-Env".into(), "prod; a=\"b\"".into())]),
+            response_headers: BTreeMap::new(),
+            basic_auth: vec![
+                "ops:$2y$10$abcdefghijklmnopqrstuuJ8m0yXcAnF6mN0vCq1rTzQx4k3kq6e".into(),
+            ],
+            ip_allowlist: vec!["10.0.0.0/8".into()],
+            rate_limit: Some(RateLimit {
+                average: 5,
+                burst: 10,
+            }),
+        }
+    }
+
+    #[test]
+    fn template_characters_are_refused_in_user_strings() {
+        for bad in [INJECTION, "{{ .Env }}", "a}b", "`x`", "{"] {
+            assert!(!template_safe(bad), "{bad}");
+            assert!(!valid_header_value(bad), "{bad}");
+            let errs = DomainConfig {
+                response_headers: BTreeMap::from([("X-A".into(), bad.into())]),
+                ..cfg("a.example.com")
+            }
+            .normalize(&[80], false);
+            assert_eq!(errs[0].code, "header_value_invalid", "{bad}");
+        }
+        assert!(valid_header_value("max-age=31536000; includeSubDomains"));
+        // Every other user string has a charset without braces.
+        assert!(!valid_basic_auth_user("{{x}}"));
+        assert!(!valid_path_prefix("/{{x}}"));
+        assert!(parse_hostname("{{x}}.example.com").is_err());
+        let errs = DomainConfig {
+            component: Some("{{x}}".into()),
+            ..cfg("a.example.com")
+        }
+        .normalize(&[80], true);
+        assert_eq!(errs[0].field, "component");
+    }
+
+    #[test]
+    fn documents_are_revalidated_field_by_field() {
+        assert_eq!(http_route().validate(), Ok(()));
+        type Breaker = Box<dyn Fn(&mut HttpRoute)>;
+        let breakers: Vec<Breaker> = vec![
+            Box::new(|r| r.id = "a`b".into()),
+            Box::new(|r| r.key = "../x".into()),
+            Box::new(|r| r.network = "net{{x}}".into()),
+            Box::new(|r| r.hostname = "App.example.com".into()),
+            Box::new(|r| r.hostname = "a`.example.com".into()),
+            Box::new(|r| r.path_prefix = "/`)".into()),
+            Box::new(|r| r.target_port = 0),
+            Box::new(|r| {
+                r.response_headers.insert("X-A".into(), INJECTION.into());
+            }),
+            Box::new(|r| {
+                r.request_headers.insert("X A".into(), "1".into());
+            }),
+            Box::new(|r| r.basic_auth = vec!["ops:{{x}}".into()]),
+            Box::new(|r| r.basic_auth = vec!["nohash".into()]),
+            Box::new(|r| r.ip_allowlist = vec!["10.1.2.3/8".into()]),
+            Box::new(|r| {
+                r.rate_limit = Some(RateLimit {
+                    average: 0,
+                    burst: 1,
+                });
+            }),
+            Box::new(|r| r.www_redirect = WwwRedirect::ApexToWww),
+        ];
+        for (i, f) in breakers.iter().enumerate() {
+            let mut r = http_route();
+            f(&mut r);
+            assert!(r.validate().is_err(), "case {i}: {r:?}");
+            let doc = ServerRouting {
+                routes: vec![http_route(), r],
+                ..ServerRouting::default()
+            };
+            assert!(doc.validate().is_err(), "case {i}");
+        }
+        let mut ok = ServerRouting {
+            routes: vec![http_route()],
+            acme: AcmeTarget::Mesh {
+                urls: vec![
+                    "http://10.213.128.1:8445".into(),
+                    "http://[fd00::1]:8445".into(),
+                ],
+            },
+            control_plane: Some(ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                panel_pending: Some("next.example.com".into()),
+                bootstrap_disabled: true,
+                keep_sni: vec!["localhost".into()],
+            }),
+            ..ServerRouting::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        ok.acme = AcmeTarget::Mesh {
+            urls: vec!["http://x`{{y}}:1".into()],
+        };
+        assert!(ok.validate().is_err());
+        ok.acme = AcmeTarget::Local;
+        if let Some(cp) = ok.control_plane.as_mut() {
+            cp.keep_sni = vec!["a.example.com`) || HostSNI(`b".into()];
+        }
+        assert!(ok.validate().is_err());
     }
 }

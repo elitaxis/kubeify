@@ -77,6 +77,30 @@ pub async fn set_routed_hosts(
     Ok(())
 }
 
+/// Replaces the full set of TLS names a Kubernetes cluster routes (the
+/// Kubernetes reconciler, every pass). The certificates leader issues them
+/// like names routed on a server; delivery is the renderer's TLS Secrets
+/// (no agent command). Wakes the certificate reconciler when anything
+/// changed.
+pub async fn set_cluster_routed_hosts(
+    conn: &mut PgConnection,
+    cluster_id: Uuid,
+    hosts: &[RoutedHost],
+) -> Result<(), DbError> {
+    let mut rows: Vec<(String, Option<OrgId>, Option<Uuid>)> = Vec::with_capacity(hosts.len());
+    for h in hosts {
+        let name = normalize(&h.hostname);
+        if name.is_empty() || rows.iter().any(|r| r.0 == name) {
+            continue;
+        }
+        rows.push((name, h.org_id, h.domain_id));
+    }
+    if db::replace_cluster_routed_hosts(conn, cluster_id, &rows).await? {
+        db::notify_changed(conn).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

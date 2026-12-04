@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tls_cluster_routed_hosts\n           WHERE cluster_id = $1 AND NOT (hostname = ANY($2))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bcdabbefe9f4fd45bbf5757bc5f4a80db675dce03f8a9e52d1cf9d410f1633b4"
+}

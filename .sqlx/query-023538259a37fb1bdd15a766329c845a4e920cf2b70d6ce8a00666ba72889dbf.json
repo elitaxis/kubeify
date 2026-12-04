@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO host_alerts (server_id, kind, raised_at) VALUES ($1, $2, now())\n         ON CONFLICT (server_id, kind) DO UPDATE SET raised_at = now()\n             WHERE host_alerts.raised_at < $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "023538259a37fb1bdd15a766329c845a4e920cf2b70d6ce8a00666ba72889dbf"
+}

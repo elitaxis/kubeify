@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_steps\n           SET log = right(log || $3, $4)\n           WHERE run_id = $1 AND key = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2f2a6536c864c9f483be0a300dbf5dadbd855b4f767841ff23dbb4e28e22f7c2"
+}

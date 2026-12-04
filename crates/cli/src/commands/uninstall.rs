@@ -338,6 +338,13 @@ fn remove_state(layout: &Layout) -> Result<()> {
     rm(&layout.release_dir())?;
     rm(&layout.base.join("secrets"))?;
     rm(&layout.traefik_dir())?;
+    // The progress of an unfinished `kubeify restore` (it would block the
+    // next install).
+    rm(&layout.base.join(crate::dr::MARKER_FILE))?;
+    // Self-update history (Phase 8): kept releases and update.json.
+    rm(&crate::selfupdate::releases_dir(layout))?;
+    rm(&crate::selfupdate::state_path(layout))?;
+    rm(&layout.base.join("update.lock"))?;
     // Leaves the directory if the admin put other files there.
     let _ = std::fs::remove_dir(&layout.base);
     Ok(())
@@ -438,6 +445,8 @@ mod tests {
         assert!(d.volume("kubeify-postgres-data").await.unwrap().is_some());
         assert!(layout.state_file().exists());
 
+        // An unfinished restore's marker goes too.
+        std::fs::write(layout.base.join(crate::dr::MARKER_FILE), "{}").unwrap();
         let args = UninstallArgs {
             yes: true,
             purge: true,

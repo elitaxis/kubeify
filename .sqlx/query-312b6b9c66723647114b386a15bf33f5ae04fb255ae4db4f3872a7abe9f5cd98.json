@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE backups SET restore_test_status = $2, restore_test_message = $3,\n                restore_test_output = $4, restore_test_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "312b6b9c66723647114b386a15bf33f5ae04fb255ae4db4f3872a7abe9f5cd98"
+}

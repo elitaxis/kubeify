@@ -69,16 +69,50 @@ pub struct DeployOrigin {
     pub web_url: Option<String>,
 }
 
+/// `host[:port]` of a URL authority, lowercased, without user info. The
+/// port is kept for `http`/`https` unless it is the scheme's default: two
+/// GitHub Enterprise Servers on one host and different ports
+/// (`ghe:8443`, `ghe:9443`) are different servers. Other schemes (SSH)
+/// name a daemon's port, not the server: it is dropped. IPv6 literals keep
+/// their brackets.
+#[must_use]
+pub fn authority_host(scheme: &str, authority: &str) -> String {
+    let a = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .to_ascii_lowercase();
+    let (host, port) = match a.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        Some((h, rest)) => (format!("[{h}]"), rest.strip_prefix(':').map(str::to_owned)),
+        None => match a.rsplit_once(':') {
+            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => {
+                (h.to_owned(), Some(p.to_owned()))
+            }
+            _ => (a.clone(), None),
+        },
+    };
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        _ => None,
+    };
+    match (port, default) {
+        (Some(p), Some(d)) if !p.is_empty() && p != d => format!("{host}:{p}"),
+        _ => host,
+    }
+}
+
 impl DeployOrigin {
     /// The host repositories of this origin live on (`github.com` unless
-    /// the event came from a GitHub Enterprise Server).
+    /// the event came from a GitHub Enterprise Server), with its port when
+    /// it is not the default ([`authority_host`]).
     #[must_use]
     pub fn host(&self) -> String {
         self.web_url
             .as_deref()
-            .and_then(|u| u.split_once("://").map(|(_, r)| r).or(Some(u)))
-            .map(|r| r.split(['/', '?', '#']).next().unwrap_or_default())
-            .map(|h| h.split(':').next().unwrap_or_default().to_ascii_lowercase())
+            .map(|u| u.split_once("://").unwrap_or(("https", u)))
+            .map(|(scheme, r)| {
+                authority_host(scheme, r.split(['/', '?', '#']).next().unwrap_or_default())
+            })
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| "github.com".to_owned())
     }
@@ -133,7 +167,26 @@ mod tests {
             web_url: Some("https://GHE.example.com:8443/".into()),
             ..o
         };
-        assert_eq!(ghes.host(), "ghe.example.com");
+        assert_eq!(ghes.host(), "ghe.example.com:8443");
+        // P4 R1: another server on the same host is another host.
+        let other = DeployOrigin {
+            web_url: Some("https://ghe.example.com:9443".into()),
+            ..ghes.clone()
+        };
+        assert_ne!(other.host(), ghes.host());
+        let default_port = DeployOrigin {
+            web_url: Some("https://ghe.example.com:443".into()),
+            ..ghes.clone()
+        };
+        assert_eq!(default_port.host(), "ghe.example.com");
+        assert_eq!(authority_host("http", "Ghe:80"), "ghe");
+        assert_eq!(authority_host("http", "ghe:8080"), "ghe:8080");
+        assert_eq!(authority_host("ssh", "git@ghe:2222"), "ghe");
+        assert_eq!(
+            authority_host("https", "tok:x@[fd00::1]:8443"),
+            "[fd00::1]:8443"
+        );
+        assert_eq!(authority_host("https", "[fd00::1]"), "[fd00::1]");
         assert_eq!(
             ghes.repository_url().as_deref(),
             Some("https://GHE.example.com:8443/acme/api")

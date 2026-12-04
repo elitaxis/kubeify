@@ -20,6 +20,7 @@ import { SkeletonLines } from "@/components/ui/skeleton"
 import { notify } from "@/components/ui/toast"
 import { environmentSettingsHref, projectPolicyHref } from "@/features/deploy-controls/model"
 import { isPreviewEnvironment } from "@/features/github/previews"
+import { projectNotificationsHref } from "@/features/notifications/model"
 import { InviteDialog, MembershipTable } from "@/features/settings/members-screen"
 import { LoadError } from "@/features/shared/load-error"
 import { api, ApiError } from "@/lib/api"
@@ -177,6 +178,13 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
         <div>
           <Link href={projectPolicyHref(project.id)} className="link">
             {perms.can("settings:manage") ? "Edit runtime policy and quota" : "View runtime policy and quota"}
+          </Link>
+        </div>
+      </Section>
+      <Section id="project-notifications" title="Notifications" layout="aside" description="Which of this project’s events reach the organization’s channels.">
+        <div>
+          <Link href={projectNotificationsHref(project.id)} className="link">
+            {perms.can("project:update") || perms.can("notification:manage") ? "Edit notifications" : "View notifications"}
           </Link>
         </div>
       </Section>

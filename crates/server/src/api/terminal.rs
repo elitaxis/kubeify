@@ -191,6 +191,27 @@ pub async fn open_terminal(
         Permission::TerminalOpen,
     )
     .await?;
+    if r.server_id.is_none()
+        && let Some(t) = crate::k8s::deploy::target(&state, r.environment_id).await?
+    {
+        let command = shell_command(q.shell.as_deref())?;
+        limit_sessions(&state, &caller).await?;
+        return crate::k8s::terminal::open(
+            &state,
+            &caller,
+            &r,
+            t,
+            crate::k8s::terminal::Request {
+                pod: q.container.filter(|c| !c.is_empty()),
+                command,
+                cols: q.cols.unwrap_or(80),
+                rows: q.rows.unwrap_or(24),
+                session: session.as_ref().map(|s| s.id.as_uuid()),
+            },
+            ws,
+        )
+        .await;
+    }
     let server = r.server_id.ok_or_else(|| {
         ApiError::from(CoreError::Conflict(
             "the resource is not placed on a server".into(),
@@ -267,6 +288,7 @@ pub async fn open_terminal(
         record: settings.terminal_recording,
         org: Some(r.org_id),
         title: format!("{} / {container}", r.slug),
+        preopened: None,
     };
     Ok(ws.on_upgrade(move |socket| term::run(socket, bridge)))
 }
@@ -524,6 +546,7 @@ pub async fn open_host_shell(
         record: s.recorded,
         org: None,
         title: format!("host shell on {name}"),
+        preopened: None,
     };
     Ok(ws.on_upgrade(move |socket| term::run(socket, bridge)))
 }

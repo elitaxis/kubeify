@@ -20,6 +20,12 @@ path = "src/main.rs"
 [dependencies]
 kubeify-core.workspace = true
 kubeify-proto.workspace = true
+kubeify-backup.workspace = true
+# Self-update (Phase 8): signed manifests, the embedded release key.
+kubeify-release.workspace = true
+minisign-verify.workspace = true
+semver.workspace = true
+bytes.workspace = true
 
 tokio = { workspace = true, features = ["fs", "process"] }
 tokio-util.workspace = true
@@ -57,8 +63,23 @@ time.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 curve25519-dalek.workspace = true
+# k3s (Phase 6): binary downloads, the sealed admin kubeconfig, its rewrite.
+ureq.workspace = true
+chacha20poly1305.workspace = true
+serde_yaml_ng.workspace = true
+# Kubernetes-mode backups (Phase 7): `pods/exec` with a per-run token.
+kube.workspace = true
+k8s-openapi.workspace = true
+
+[features]
+default = []
+# Test builds only: host maintenance against a simulated package manager
+# when `<state dir>/hostmaint/simulate.json` exists (server integration
+# tests). Never enabled in release builds.
+hostmaint-sim = []
 
 [dev-dependencies]
+kubeify-backup = { workspace = true, features = ["test-local-roots"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

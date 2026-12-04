@@ -52,16 +52,31 @@ use crate::state::AppState;
 /// The preview environment slug of a pull request:
 /// `pr-<number>-<repository hash>-<template>`. The short hash of the
 /// repository ID keeps pull requests of different repositories (same
-/// number, same template) apart.
+/// number, same template) apart. When that is too long the template part
+/// is cut and a short hash of the whole template slug is appended, so two
+/// long templates sharing a prefix still get different slugs.
 #[must_use]
 pub fn preview_slug(number: i64, template_slug: &str, repository_id: i64) -> String {
     use sha2::{Digest, Sha256};
+    let max = kubeify_core::validate::name::MAX_SLUG_LEN;
     let hash = hex::encode(Sha256::digest(repository_id.to_string().as_bytes()));
     let mut s = format!("pr-{number}-{}-{template_slug}", &hash[..4]);
-    s.truncate(kubeify_core::validate::name::MAX_SLUG_LEN);
-    while s.ends_with('-') {
-        s.pop();
+    let trim = |s: &mut String| {
+        while s.ends_with('-') {
+            s.pop();
+        }
+    };
+    if s.len() <= max {
+        trim(&mut s);
+        return s;
     }
+    let tail = format!(
+        "-{}",
+        &hex::encode(Sha256::digest(template_slug.as_bytes()))[..4]
+    );
+    s.truncate(max - tail.len());
+    trim(&mut s);
+    s.push_str(&tail);
     s
 }
 
@@ -342,7 +357,7 @@ async fn update(
                 }
                 Err(refusal) => {
                     sp.rollback().await.map_err(DbError::from)?;
-                    let note = format!("it does not fit the quotas: {refusal}");
+                    let note = refusal;
                     gdb::update_preview(
                         &mut tx,
                         p.id,
@@ -408,7 +423,11 @@ async fn update(
         let started = if ours {
             trigger::deploy(state, r.id, inst.id, origin.clone(), event).await?
         } else if created {
-            deploy_plain(state, &r).await?
+            deploy_plain(state, &r, None).await?
+        } else if never_deployed(state, &r).await? {
+            // A copy whose first deploy failed (or never started): retry
+            // it with this update (once per head commit).
+            deploy_plain(state, &r, Some(&pr.head_sha)).await?
         } else {
             continue;
         };
@@ -432,24 +451,34 @@ async fn update(
     );
     if !refused.is_empty() {
         note.push_str(&format!("; refused: {}", refused.join(", ")));
-        gdb::update_preview(
-            &mut *state.pool.acquire().await.map_err(DbError::from)?,
-            p.id,
-            Some(env.id),
-            &pr.head_sha,
-            &pr.head_ref,
-            pr.fork,
-            secrets,
-            "active",
-            &note,
-        )
-        .await?;
+        // Only while still active: the pull request may have been closed
+        // meanwhile, and a late note must not bring the preview back.
+        gdb::set_active_preview_note(&state.pool, p.id, &note).await?;
     }
     Ok(note)
 }
 
-/// Deploys a copied resource that does not build from the pull request.
-async fn deploy_plain(state: &AppState, r: &Resource) -> Result<Started, CoreError> {
+/// Whether a copied resource has never been deployed successfully and
+/// nothing is in progress for it (its first deploy failed, was cancelled,
+/// or never started).
+async fn never_deployed(state: &AppState, r: &Resource) -> Result<bool, CoreError> {
+    if r.current_deployment_id.is_some() {
+        return Ok(false);
+    }
+    let latest = ddb::list_deployments(&state.pool, r.id, None, 1).await?;
+    Ok(latest
+        .first()
+        .is_none_or(|d| matches!(d.state.as_str(), "failed" | "cancelled")))
+}
+
+/// Deploys a copied resource that does not build from the pull request
+/// (`retry`: the head commit of a later update retrying a failed first
+/// deploy; one attempt per commit).
+async fn deploy_plain(
+    state: &AppState,
+    r: &Resource,
+    retry: Option<&str>,
+) -> Result<Started, CoreError> {
     use crate::deploy::ops::{self, Outcome, Request};
     let (Some(project), Some(env)) = (
         tenancy::get_project(&state.pool, r.project_id).await?,
@@ -459,7 +488,10 @@ async fn deploy_plain(state: &AppState, r: &Resource) -> Result<Started, CoreErr
     };
     let caller = trigger::caller(None);
     let req = Request {
-        idempotency_key: Some(format!("github:preview:{}", r.id)),
+        idempotency_key: Some(match retry {
+            Some(sha) => format!("github:preview:{}:{sha}", r.id),
+            None => format!("github:preview:{}", r.id),
+        }),
         ..Request::new(kubeify_core::deploy::Trigger::Deploy)
     };
     Ok(
@@ -499,8 +531,9 @@ async fn reseal(
 }
 
 /// Creates the preview environment: copies of the template's apps,
-/// services and volumes with their variables. `Ok(Err(why))`: a copy would
-/// exceed a project or environment quota (nothing should be kept).
+/// services and volumes with their variables. `Ok(Err(why))`: the preview
+/// cannot be created — a copy would exceed a project or environment quota,
+/// or the slug is taken (nothing should be kept).
 async fn create_environment(
     state: &AppState,
     conn: &mut sqlx::PgConnection,
@@ -522,16 +555,18 @@ async fn create_environment(
         // Previews inherit the template's protection (approvals) ...
         template.protected,
     )
-    .await
-    .map_err(|e| {
-        if e.unique_violation().is_some() {
-            CoreError::Conflict(format!(
+    .await;
+    let env = match env {
+        Ok(env) => env,
+        // Another environment already has this slug: skip the preview
+        // (the comment says why) rather than failing the event.
+        Err(e) if e.unique_violation().is_some() => {
+            return Ok(Err(format!(
                 "an environment '{slug}' already exists in the project"
-            ))
-        } else {
-            e.into()
+            )));
         }
-    })?;
+        Err(e) => return Err(e.into()),
+    };
     let org = template.org_id;
     gdb::mark_preview_environment(&mut *conn, env.id, org).await?;
     // ... and its deploy controls (allowed sources: a fork's preview also
@@ -555,7 +590,7 @@ async fn create_environment(
             continue;
         }
         if let Err(why) = copy_resource(state, conn, &r, &env, pr, secrets).await? {
-            return Ok(Err(why));
+            return Ok(Err(format!("it does not fit the quotas: {why}")));
         }
     }
     crate::audit::record_system(
@@ -777,6 +812,71 @@ async fn copy_resource(
     Ok(Ok(id))
 }
 
+/// Blanks the secret values copied into live previews whose template no
+/// longer allows them (previews turned off, or secret copying turned off),
+/// and unlinks the variable groups the copies used (leader housekeeping).
+/// Running containers keep their environment until the preview's next
+/// deploy. Returns how many previews changed.
+pub async fn withdraw_secrets(state: &AppState) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for p in gdb::previews_with_withdrawn_secrets(&state.pool).await? {
+        let Some(env) = p.environment_id else {
+            continue;
+        };
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        if !gdb::mark_secrets_withdrawn(&mut tx, p.id).await? {
+            continue;
+        }
+        let mut owners = vec![VarOwner::Environment(env)];
+        for r in ddb::list_resources(&mut *tx, env, false).await? {
+            ddb::set_resource_groups(&mut tx, r.id, &[]).await?;
+            owners.push(VarOwner::Resource(r.id));
+        }
+        let mut blanked = 0;
+        for owner in owners {
+            for v in ddb::list_variables(&mut *tx, owner).await? {
+                if !v.secret {
+                    continue;
+                }
+                let empty = state
+                    .keyring
+                    .encrypt(&snapshot::variable_context(v.org_id, v.id), b"")
+                    .await
+                    .map_err(CoreError::from)?;
+                ddb::update_variable(
+                    &mut tx,
+                    v.id,
+                    &VariableWrite {
+                        name: &v.name,
+                        value: StoredValue::Sealed(&empty),
+                        build: v.build,
+                        runtime: v.runtime,
+                        by: None,
+                    },
+                )
+                .await?;
+                blanked += 1;
+            }
+        }
+        crate::audit::record_system(
+            &mut tx,
+            AuditEntry::new(
+                "github.preview.secrets_withdrawn",
+                AuditTarget::org(p.org_id, "github_preview", p.id, &p.repository)
+                    .in_project(p.project_id)
+                    .in_environment(env),
+            )
+            .metadata(serde_json::json!({
+                "pull_request": p.pull_request, "variables": blanked,
+            })),
+        )
+        .await?;
+        tx.commit().await.map_err(DbError::from)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Tears down previews idle past their TTL (leader housekeeping). Each
 /// row is locked and checked again: a pull request event that just
 /// refreshed it wins.
@@ -818,6 +918,29 @@ pub async fn expire(state: &AppState) -> Result<usize, CoreError> {
 /// removed). Returns how many were removed.
 pub async fn sweep(state: &AppState) -> Result<usize, CoreError> {
     let mut n = 0;
+    // Previews their template's settings no longer allow (a settings
+    // change closes them at once; this catches an event that raced it).
+    for id in gdb::previews_outside_settings(&state.pool, None).await? {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let Some(p) = gdb::get_preview(&mut *tx, id).await? else {
+            continue;
+        };
+        gdb::lock_preview_template(&mut tx, p.template_environment_id).await?;
+        // Re-checked under the template lock.
+        if gdb::previews_outside_settings(&mut *tx, Some(p.template_environment_id))
+            .await?
+            .contains(&id)
+        {
+            n += close_previews(
+                state,
+                &mut tx,
+                &[id],
+                "the template's preview settings no longer allow it",
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(DbError::from)?;
+    }
     for id in gdb::previews_of_deleted_templates(&state.pool).await? {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
         n += close_previews(
@@ -1067,6 +1190,12 @@ mod tests {
         );
         let long = preview_slug(123_456, &"a".repeat(40), 1);
         assert!(long.len() <= 40 && long.starts_with("pr-123456-"));
+        // Long templates sharing a prefix still get different slugs.
+        let a = preview_slug(123_456, &format!("{}-staging", "a".repeat(30)), 1);
+        let b = preview_slug(123_456, &format!("{}-production", "a".repeat(30)), 1);
+        assert_ne!(a, b);
+        assert!(a.len() <= 40 && b.len() <= 40, "{a} {b}");
+        assert!(kubeify_core::validate::Slug::parse(&a).is_ok(), "{a}");
         assert!(kubeify_core::validate::Slug::parse(&long).is_ok());
         assert!(kubeify_core::validate::Slug::parse(&preview_slug(7, "x-", 9)).is_ok());
         assert_eq!(pull_ref(7), "refs/pull/7/head");

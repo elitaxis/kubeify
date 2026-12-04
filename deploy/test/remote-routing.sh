@@ -267,6 +267,30 @@ stop_probes "adding 2 domains"
 [ "$(edge_id)" = "$BEFORE" ] || fail "the edge router was restarted"
 echo "   same kubeify-edge container: $BEFORE"
 
+say "Go-template injection through a header value is refused; other routes survive"
+# Traefik renders dynamic files as Go templates. The review's payload: a
+# printable header value whose template actions leak the proxy's
+# environment (and, crafted further, break out of the JSON string).
+# shellcheck disable=SC2016 # a literal Go template, not shell
+PAYLOAD='{{env `PATH`}}'
+BODY=$(PAYLOAD="$PAYLOAD" D="$D" python3 -c 'import json, os; print(json.dumps({"hostname": "evil." + os.environ["D"], "https_redirect": False, "response_headers": {"X-Leak": os.environ["PAYLOAD"]}}))')
+ST=$(api_status POST "/resources/$WHO/domains" "$BODY")
+[ "$ST" = 422 ] || fail "the API accepted a template payload ($ST)"
+echo "   API: 422 for a header value with template actions"
+# A row that slipped past validation (written behind the API's back): the
+# control plane leaves that domain out, the agent never writes it, the
+# others keep serving.
+on "docker exec kubeify-postgres psql -qtAU kubeify -d kubeify -c \"UPDATE domains SET response_headers = jsonb_build_object('X-Leak', '{{env ' || chr(96) || 'PATH' || chr(96) || '}}') WHERE hostname = 'extra2.$D'\""
+gone2() { [ "$(code "http://extra2.$D/")" = 404 ]; }
+wait_for "the planted domain left out" 90 gone2
+[ "$(code "http://who.$D/")" = 200 ] || fail "who.$D stopped working"
+[ "$(code "http://extra1.$D/")" = 200 ] || fail "extra1.$D stopped working"
+on "docker exec kubeify-edge sh -c 'grep -l \"{{\" /etc/kubeify-edge/dynamic/* 2>/dev/null'" && fail "a dynamic file contains a template action"
+on "docker exec kubeify-edge wget -qO- 'http://127.0.0.1:9180/api/http/middlewares?per_page=1000'" | grep -q '/usr/local/sbin' && fail "the proxy environment leaked into a middleware"
+echo "   planted payload left out; who/extra1 still 200; no template action in the edge's files"
+on "docker exec kubeify-postgres psql -qtAU kubeify -d kubeify -c \"UPDATE domains SET response_headers = '{}'::jsonb WHERE hostname = 'extra2.$D'\""
+wait_for "extra2.$D back" 90 sh -c "[ \"\$(curl -sS -o /dev/null -m 5 -w '%{http_code}' http://extra2.$D/)\" = 200 ]"
+
 say "rolling deploy through a domain (probe loops through app.$D)"
 SPEC=$(api GET "/resources/$SITE" | py "s = d['spec']; s['source']['image'] = '$NGINX_NEW'; print(json.dumps({'spec': s}))")
 api PATCH "/resources/$SITE" "$SPEC" >/dev/null

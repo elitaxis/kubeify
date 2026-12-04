@@ -1,0 +1,1098 @@
+//! Running an update or reboot of one server (`host_update.run`).
+//!
+//! Durable and idempotent: every step is persisted on the run; agent
+//! commands carry idempotency keys derived from the run and step, so a job
+//! retried after a control-plane restart (a Docker update or reboot of the
+//! control-plane host restarts Kubeify itself) re-attaches to the command
+//! it had started instead of starting another one, and skips finished
+//! steps. Cancellation takes effect between steps; a package operation
+//! that started always finishes (the agent never interrupts dpkg/rpm).
+//!
+//! Verification compares against a **baseline** taken before the first
+//! step: a workload that was healthy must be healthy again, Docker must
+//! answer if it did, the edge must serve if it did, and the agent must be
+//! back. Problems that existed before do not fail an update.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use kubeify_core::cluster::{ClusterId, ClusterOperationId};
+use kubeify_core::{ServerId, UserId};
+use kubeify_db::hostmaint as db;
+use kubeify_db::queue::{Job, JobContext, JobError, JobHandler};
+use kubeify_db::servers::{CommandState, Server, ServerStatus};
+use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::plan::{DrainPlan, RunItem, starts};
+use super::{Membership, events, hub, membership};
+use crate::agents::commands::{
+    AgentCommand, CommandOutcome, CommandOutput, DispatchOptions, proto_duration,
+};
+use crate::state::AppState;
+
+/// Runs one host update run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostUpdateJob {
+    /// The run.
+    pub run_id: Uuid,
+}
+
+impl Job for HostUpdateJob {
+    const KIND: &'static str = "host_update.run";
+    // Retried after a control-plane restart (resumes from its steps).
+    const MAX_ATTEMPTS: u32 = 8;
+}
+
+/// Handler of [`HostUpdateJob`].
+#[derive(Debug, Clone)]
+pub struct HostUpdateHandler {
+    /// Server state.
+    pub state: AppState,
+}
+
+/// One step of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[schema(as = HostUpdateStep)]
+pub struct Step {
+    /// Stable key (`baseline`, `os`, `docker`, `drain`, `reboot`, ...).
+    pub key: String,
+    /// Display name.
+    pub title: String,
+    /// `pending`, `running`, `succeeded`, `failed`, `rolled_back`,
+    /// `skipped`, `cancelled`.
+    pub state: String,
+    /// What happened.
+    pub detail: String,
+    /// Started.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    /// Finished.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    /// Step data (baseline, boot ID).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub data: Value,
+}
+
+impl Step {
+    /// A pending step.
+    #[must_use]
+    pub fn new(key: &str, title: &str) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            state: "pending".into(),
+            detail: String::new(),
+            started_at: None,
+            finished_at: None,
+            data: Value::Null,
+        }
+    }
+}
+
+/// The steps of an update run.
+#[must_use]
+pub fn update_steps(items: &[RunItem]) -> Vec<Step> {
+    let mut v = vec![Step::new("baseline", "Record the current health")];
+    for i in items {
+        v.push(Step::new(&i.component, &format!("Update {}", i.label)));
+    }
+    v
+}
+
+/// The steps of a reboot run.
+#[must_use]
+pub fn reboot_steps(m: &Membership) -> Vec<Step> {
+    let mut v = vec![Step::new("baseline", "Record the current health")];
+    if m.provisioned && m.node_name.is_some() {
+        v.push(Step::new("cordon", "Drain the cluster node"));
+    }
+    v.extend([
+        Step::new("drain", "Stop workloads (apps first, databases last)"),
+        Step::new("reboot", "Reboot"),
+        Step::new("back", "Wait for the server to come back"),
+        Step::new("start", "Start workloads (databases first)"),
+    ]);
+    if m.provisioned && m.node_name.is_some() {
+        v.push(Step::new("uncordon", "Uncordon the cluster node"));
+    }
+    v.push(Step::new("verify", "Verify health"));
+    v
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Finish {
+    state: &'static str,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+/// A step's outcome.
+enum Outcome {
+    Done(String),
+    Skipped(String),
+    RolledBack(String),
+    Failed(String, &'static str),
+}
+
+/// The health a verification compares against.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Baseline {
+    docker: bool,
+    edge_serving: bool,
+    healthy: BTreeSet<String>,
+    boot_id: String,
+}
+
+impl Baseline {
+    fn of(h: &pb::HostHealth) -> Self {
+        Self {
+            docker: h.docker_running,
+            edge_serving: h.edge_present && h.edge_serving,
+            healthy: h
+                .workloads
+                .iter()
+                .filter(|w| matches!(w.state.as_str(), "running" | "healthy"))
+                .map(|w| w.resource_id.clone())
+                .collect(),
+            boot_id: h.boot_id.clone(),
+        }
+    }
+
+    /// Regressions of `h` against the baseline.
+    fn regressions(&self, h: &pb::HostHealth) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.docker && !h.docker_running {
+            out.push("the Docker Engine does not answer".into());
+        }
+        if self.edge_serving && !h.edge_serving {
+            out.push("the edge router stopped serving".into());
+        }
+        for w in &h.workloads {
+            if self.healthy.contains(&w.resource_id)
+                && !matches!(w.state.as_str(), "running" | "healthy")
+            {
+                out.push(format!(
+                    "{} is {}",
+                    if w.container.is_empty() {
+                        &w.resource_id
+                    } else {
+                        &w.container
+                    },
+                    w.state
+                ));
+            }
+        }
+        out
+    }
+}
+
+struct Exec<'a> {
+    state: &'a AppState,
+    run: db::Run,
+    server: Server,
+    m: Membership,
+    plan: DrainPlan,
+    items: Vec<RunItem>,
+    steps: Vec<Step>,
+    reboot_required: bool,
+}
+
+impl JobHandler for HostUpdateHandler {
+    type Job = HostUpdateJob;
+
+    async fn handle(&self, job: HostUpdateJob, ctx: JobContext) -> Result<(), JobError> {
+        let Some(run) = db::run(&self.state.pool, job.run_id).await? else {
+            return Ok(());
+        };
+        if run.state != "running" {
+            return Ok(());
+        }
+        let server =
+            kubeify_db::servers::get_server(&self.state.pool, ServerId::from_uuid(run.server_id))
+                .await?;
+        let Some(server) = server.filter(|s| s.removed_at.is_none()) else {
+            finish(
+                &self.state,
+                &run,
+                "",
+                &Finish {
+                    state: "failed",
+                    code: Some("server_removed".into()),
+                    message: Some("the server was removed".into()),
+                },
+                false,
+            )
+            .await?;
+            return Ok(());
+        };
+        let m = membership(&self.state, server.id)
+            .await
+            .map_err(JobError::retryable)?;
+        let mut exec = Exec {
+            state: &self.state,
+            plan: serde_json::from_value(run.plan.clone()).unwrap_or_default(),
+            items: serde_json::from_value(run.items.clone()).unwrap_or_default(),
+            steps: serde_json::from_value(run.steps.clone()).unwrap_or_default(),
+            reboot_required: run.reboot_required,
+            run,
+            server,
+            m,
+        };
+        if exec.run.started_at.is_some() && ctx.attempt() > 1 {
+            exec.log("resuming after an interruption of the control plane")
+                .await;
+        }
+        let result = if exec.run.kind == "reboot" {
+            exec.reboot(&ctx).await
+        } else {
+            exec.update(&ctx).await
+        };
+        match result {
+            Ok(f) => {
+                let name = exec.server.name.clone();
+                finish(&self.state, &exec.run, &name, &f, exec.reboot_required).await?;
+                // Refresh the Updates list in the background.
+                let (state, server) = (self.state.clone(), exec.server.clone());
+                tokio::spawn(async move {
+                    let _ = super::scan::detect(&state, &server, false, "host_update").await;
+                });
+                Ok(())
+            }
+            Err(JobError::Cancelled) => Err(JobError::Cancelled),
+            Err(e) if ctx.is_final_attempt() => {
+                let msg = e.to_string();
+                let name = exec.server.name.clone();
+                finish(
+                    &self.state,
+                    &exec.run,
+                    &name,
+                    &Finish {
+                        state: "failed",
+                        code: Some("run_interrupted".into()),
+                        message: Some(msg),
+                    },
+                    exec.reboot_required,
+                )
+                .await?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+async fn finish(
+    state: &AppState,
+    run: &db::Run,
+    name: &str,
+    f: &Finish,
+    reboot_required: bool,
+) -> Result<(), JobError> {
+    let changed = db::finish_run(
+        &state.pool,
+        run.id,
+        f.state,
+        f.code.as_deref(),
+        f.message.as_deref(),
+        reboot_required,
+    )
+    .await?;
+    if !changed {
+        return Ok(());
+    }
+    let action = match f.state {
+        "succeeded" => "update.succeeded",
+        "cancelled" => return Ok(()),
+        _ => "update.failed",
+    };
+    events::record(
+        state,
+        action,
+        run.server_id,
+        name,
+        json!({
+            "run_id": run.id,
+            "kind": run.kind,
+            "items": run.items,
+            "state": f.state,
+            "rolled_back": f.state == "rolled_back",
+            "error_code": f.code,
+            "error_message": f.message,
+            "reboot_required": reboot_required,
+        }),
+    )
+    .await;
+    Ok(())
+}
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+impl Exec<'_> {
+    async fn log(&self, line: &str) {
+        let stamp = now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let _ = db::append_log(&self.state.pool, self.run.id, &format!("{stamp} {line}\n")).await;
+    }
+
+    async fn save_steps(&self) -> Result<(), JobError> {
+        let v = serde_json::to_value(&self.steps).map_err(JobError::permanent)?;
+        db::set_steps(&self.state.pool, self.run.id, &v).await?;
+        Ok(())
+    }
+
+    async fn set_step(&mut self, i: usize, state: &str, detail: &str) -> Result<(), JobError> {
+        if let Some(s) = self.steps.get_mut(i) {
+            s.state = state.into();
+            s.detail = detail.into();
+            if state == "running" {
+                s.started_at.get_or_insert_with(now);
+            } else {
+                s.finished_at = Some(now());
+            }
+        }
+        self.save_steps().await
+    }
+
+    async fn cancelled(&self, ctx: &JobContext) -> Result<bool, JobError> {
+        ctx.check_cancelled()?;
+        Ok(db::cancel_requested(&self.state.pool, self.run.id).await?)
+    }
+
+    /// Dispatches (or re-attaches to) a command and waits for it.
+    async fn command(
+        &self,
+        key: &str,
+        cmd: &AgentCommand,
+        deliver_within: Duration,
+        timeout: Duration,
+    ) -> Result<CommandOutcome, String> {
+        let hub = hub(self.state).map_err(|e| e.to_string())?;
+        let opts = DispatchOptions {
+            deliver_within,
+            timeout: Some(timeout),
+            idempotency_key: Some(format!("hostupdate:{}:{key}", self.run.id)),
+            requested_by: format!("host_update:{}", self.run.id),
+        };
+        let rec = hub
+            .dispatch(self.server.id, cmd, &opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        let out = hub
+            .wait(rec.id, timeout + Duration::from_secs(60))
+            .await
+            .map_err(|e| e.to_string());
+        // Copy the agent's output into the run log.
+        if let Ok(logs) = kubeify_db::servers::command_logs(&self.state.pool, rec.id, 0).await {
+            let mut text = String::new();
+            for l in logs {
+                text.push_str(&String::from_utf8_lossy(&l.data));
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            if !text.is_empty() {
+                let _ = db::append_log(&self.state.pool, self.run.id, &text).await;
+            }
+        }
+        out
+    }
+
+    /// Waits until the agent is connected again.
+    async fn wait_online(&self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Ok(Some(s)) =
+                kubeify_db::servers::get_server(&self.state.pool, self.server.id).await
+                && s.status == ServerStatus::Online
+            {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// A health report (waiting up to `wait` for `resources`).
+    async fn health(
+        &self,
+        key: &str,
+        resources: &[String],
+        wait: Duration,
+    ) -> Result<pb::HostHealth, String> {
+        let cmd = AgentCommand::HostHealthCheck(Box::new(pb::HostHealthCheck {
+            resource_ids: resources.to_vec(),
+            wait: (!wait.is_zero()).then(|| proto_duration(wait)),
+        }));
+        let o = self
+            .command(
+                key,
+                &cmd,
+                Duration::from_secs(600),
+                wait + Duration::from_secs(120),
+            )
+            .await?;
+        match (o.state, o.output) {
+            (CommandState::Succeeded, Some(CommandOutput::HostHealth(h))) => Ok(*h),
+            (s, _) => Err(o
+                .error_message
+                .unwrap_or_else(|| format!("the health check ended {}", s.as_str()))),
+        }
+    }
+
+    fn all_running(&self) -> Vec<String> {
+        self.plan
+            .stop_order
+            .iter()
+            .map(|r| r.id.to_string())
+            .collect()
+    }
+
+    /// The baseline step (taken once; reused after a resume).
+    async fn baseline(&mut self) -> Result<Baseline, JobError> {
+        let i = self.steps.iter().position(|s| s.key == "baseline");
+        if let Some(i) = i
+            && self.steps[i].state == "succeeded"
+            && let Ok(b) = serde_json::from_value::<Baseline>(self.steps[i].data.clone())
+        {
+            return Ok(b);
+        }
+        // Every running resource on the server counts (also for items
+        // that do not stop them: an OS update must not break them either).
+        let resources: Vec<String> = super::plan::affected(self.state, self.server.id.as_uuid())
+            .await
+            .map_err(JobError::retryable)?
+            .into_iter()
+            .map(|r| r.id.to_string())
+            .collect();
+        let b = match self.health("baseline", &resources, Duration::ZERO).await {
+            Ok(h) => Baseline::of(&h),
+            Err(e) => {
+                self.log(&format!(
+                    "no baseline (the agent did not answer: {e}); verifying against an empty one"
+                ))
+                .await;
+                Baseline::default()
+            }
+        };
+        if let Some(i) = i {
+            self.steps[i].data = serde_json::to_value(&b).unwrap_or(Value::Null);
+            let detail = format!(
+                "Docker {}, edge {}, {} healthy workload(s)",
+                if b.docker { "running" } else { "not running" },
+                if b.edge_serving {
+                    "serving"
+                } else {
+                    "not serving / none"
+                },
+                b.healthy.len()
+            );
+            self.set_step(i, "succeeded", &detail).await?;
+        }
+        Ok(b)
+    }
+
+    /// Server-side verification after a change.
+    async fn verify(&self, key: &str, b: &Baseline) -> Result<(), String> {
+        if !self.wait_online(Duration::from_secs(600)).await {
+            return Err("the agent did not reconnect within 10 minutes".into());
+        }
+        let resources: Vec<String> = b.healthy.iter().cloned().collect();
+        let h = self
+            .health(
+                &format!("verify:{key}:{}", now().unix_timestamp()),
+                &resources,
+                Duration::from_secs(120),
+            )
+            .await?;
+        let problems = b.regressions(&h);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    async fn update(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
+        let b = self.baseline().await?;
+        let mut final_state = "succeeded";
+        let mut error: Option<(String, String)> = None;
+        let items = self.items.clone();
+        for item in &items {
+            let Some(i) = self.steps.iter().position(|s| s.key == item.component) else {
+                continue;
+            };
+            if matches!(
+                self.steps[i].state.as_str(),
+                "succeeded" | "skipped" | "rolled_back" | "failed"
+            ) {
+                if self.steps[i].state == "failed" || self.steps[i].state == "rolled_back" {
+                    final_state = if self.steps[i].state == "rolled_back" {
+                        "rolled_back"
+                    } else {
+                        "failed"
+                    };
+                    error = Some(("item_failed".into(), self.steps[i].detail.clone()));
+                    break;
+                }
+                continue;
+            }
+            if self.cancelled(ctx).await? {
+                return Ok(self.cancel_rest().await);
+            }
+            self.set_step(i, "running", "").await?;
+            self.log(&format!("{}: starting", item.label)).await;
+            let outcome = match item.component.as_str() {
+                "k3s" => self.k3s(item, ctx).await,
+                "traefik" => self.traefik(&b).await,
+                _ => self.packages(item, &b).await,
+            };
+            match outcome {
+                Outcome::Done(d) => {
+                    self.log(&format!("{}: {d}", item.label)).await;
+                    self.set_step(i, "succeeded", &d).await?;
+                }
+                Outcome::Skipped(d) => {
+                    self.log(&format!("{}: skipped: {d}", item.label)).await;
+                    self.set_step(i, "skipped", &d).await?;
+                }
+                Outcome::RolledBack(d) => {
+                    self.log(&format!("{}: rolled back: {d}", item.label)).await;
+                    self.set_step(i, "rolled_back", &d).await?;
+                    final_state = "rolled_back";
+                    error = Some(("update_rolled_back".into(), format!("{}: {d}", item.label)));
+                    break;
+                }
+                Outcome::Failed(d, code) => {
+                    self.log(&format!("{}: failed: {d}", item.label)).await;
+                    self.set_step(i, "failed", &d).await?;
+                    final_state = "failed";
+                    error = Some((code.into(), format!("{}: {d}", item.label)));
+                    break;
+                }
+            }
+        }
+        if final_state != "succeeded" {
+            // Items after a failure do not run.
+            for s in &mut self.steps {
+                if s.state == "pending" {
+                    s.state = "skipped".into();
+                    s.detail = "not run after an earlier failure".into();
+                }
+            }
+            self.save_steps().await?;
+        }
+        Ok(Finish {
+            state: final_state,
+            code: error.as_ref().map(|e| e.0.clone()),
+            message: error.map(|e| e.1),
+        })
+    }
+
+    async fn cancel_rest(&mut self) -> Finish {
+        for s in &mut self.steps {
+            if s.state == "pending" {
+                s.state = "cancelled".into();
+            }
+        }
+        let _ = self.save_steps().await;
+        self.log("cancelled").await;
+        Finish {
+            state: "cancelled",
+            code: Some("cancelled".into()),
+            message: Some("cancelled before the remaining items".into()),
+        }
+    }
+
+    /// A package item: apply (agent drains, verifies locally and rolls
+    /// back by itself), then verify from here; roll back on regressions.
+    async fn packages(&mut self, item: &RunItem, b: &Baseline) -> Outcome {
+        if item.packages.is_empty() {
+            return Outcome::Skipped("no packages selected".into());
+        }
+        let docker = matches!(item.component.as_str(), "docker" | "containerd");
+        let drain: Vec<String> = if docker {
+            self.all_running()
+        } else {
+            Vec::new()
+        };
+        let targets: Vec<pb::host_update_apply::Target> = item
+            .packages
+            .iter()
+            .map(|p| pb::host_update_apply::Target {
+                name: p.name.clone(),
+                version: p.to.clone(),
+            })
+            .collect();
+        let cmd = AgentCommand::HostUpdateApply(Box::new(pb::HostUpdateApply {
+            packages: targets,
+            allow_downgrade: false,
+            drain_resource_ids: drain.clone(),
+            rollback_on_failure: true,
+            run_id: self.run.id.to_string(),
+            verify_docker: docker,
+        }));
+        let o = match self
+            .command(
+                &format!("apply:{}", item.component),
+                &cmd,
+                Duration::from_secs(900),
+                Duration::from_secs(2 * 3600),
+            )
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => return Outcome::Failed(e, "agent_unavailable"),
+        };
+        let applied = match &o.output {
+            Some(CommandOutput::HostUpdateApplied(a)) => Some((**a).clone()),
+            _ => None,
+        };
+        if let Some(a) = &applied {
+            self.reboot_required |= a.reboot_required;
+        }
+        let changes: Vec<pb::PackageChange> = applied
+            .as_ref()
+            .map(|a| a.changes.clone())
+            .unwrap_or_default();
+        let summary = if changes.is_empty() {
+            "nothing changed".to_owned()
+        } else {
+            changes
+                .iter()
+                .map(|c| format!("{} {} → {}", c.name, c.from_version, c.to_version))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if o.state != CommandState::Succeeded {
+            let msg = o
+                .error_message
+                .clone()
+                .unwrap_or_else(|| format!("the update ended {}", o.state.as_str()));
+            return match &applied {
+                Some(a) if a.rolled_back => {
+                    Outcome::RolledBack(format!("{msg}; the previous versions were restored"))
+                }
+                Some(a) if !a.rollback_error.is_empty() => Outcome::Failed(
+                    format!(
+                        "{msg}; restoring the previous versions failed too: {}",
+                        a.rollback_error
+                    ),
+                    "rollback_failed",
+                ),
+                _ => Outcome::Failed(msg, "update_failed"),
+            };
+        }
+        // Verify from the control plane.
+        match self.verify(&item.component, b).await {
+            Ok(()) => Outcome::Done(summary),
+            Err(problem) if changes.is_empty() => Outcome::Failed(
+                format!("{problem} (nothing was changed)"),
+                "verification_failed",
+            ),
+            Err(problem) => {
+                self.log(&format!(
+                    "{}: verification failed ({problem}); restoring the previous versions",
+                    item.label
+                ))
+                .await;
+                let back = AgentCommand::HostUpdateApply(Box::new(pb::HostUpdateApply {
+                    packages: changes
+                        .iter()
+                        .map(|c| pb::host_update_apply::Target {
+                            name: c.name.clone(),
+                            version: c.from_version.clone(),
+                        })
+                        .collect(),
+                    allow_downgrade: true,
+                    drain_resource_ids: drain,
+                    rollback_on_failure: false,
+                    run_id: self.run.id.to_string(),
+                    verify_docker: docker,
+                }));
+                match self
+                    .command(
+                        &format!("rollback:{}", item.component),
+                        &back,
+                        Duration::from_secs(900),
+                        Duration::from_secs(2 * 3600),
+                    )
+                    .await
+                {
+                    Ok(o) if o.state == CommandState::Succeeded => Outcome::RolledBack(format!(
+                        "{problem}; the previous versions were restored"
+                    )),
+                    Ok(o) => Outcome::Failed(
+                        format!(
+                            "{problem}; restoring the previous versions failed: {}",
+                            o.error_message.unwrap_or_default()
+                        ),
+                        "rollback_failed",
+                    ),
+                    Err(e) => Outcome::Failed(
+                        format!("{problem}; restoring the previous versions failed: {e}"),
+                        "rollback_failed",
+                    ),
+                }
+            }
+        }
+    }
+
+    /// k3s: the cluster's node-by-node upgrade (Phase 6 primitive).
+    async fn k3s(&mut self, item: &RunItem, ctx: &JobContext) -> Outcome {
+        let (Some(cluster), true) = (self.m.cluster_id, self.m.provisioned) else {
+            return Outcome::Skipped(
+                "the server is not a node of a cluster Kubeify provisioned".into(),
+            );
+        };
+        let Some(target) = item.to.clone() else {
+            return Outcome::Skipped("no target version".into());
+        };
+        let op = match self.run.cluster_operation_id {
+            Some(op) => op,
+            None => {
+                match crate::clusters::upgrade::start(
+                    self.state,
+                    ClusterId::from_uuid(cluster),
+                    &target,
+                    false,
+                    self.run.requested_by.map(UserId::from_uuid),
+                )
+                .await
+                {
+                    Ok((op, steps)) => {
+                        let op = op.as_uuid();
+                        let _ = db::set_cluster_operation(&self.state.pool, self.run.id, op).await;
+                        self.run.cluster_operation_id = Some(op);
+                        self.log(&format!(
+                            "cluster upgrade to {target} started ({} node step(s))",
+                            steps.len()
+                        ))
+                        .await;
+                        op
+                    }
+                    Err(e) => return Outcome::Failed(e.to_string(), "cluster_upgrade_refused"),
+                }
+            }
+        };
+        loop {
+            match kubeify_db::clusters::get_operation(
+                &self.state.pool,
+                ClusterOperationId::from_uuid(op),
+            )
+            .await
+            {
+                Ok(Some(o)) => match o.state.as_str() {
+                    "succeeded" => {
+                        return Outcome::Done(format!("cluster upgraded to {target}"));
+                    }
+                    "failed" | "cancelled" => {
+                        return Outcome::Failed(
+                            format!(
+                                "the cluster upgrade {}: {} (a failing node gets its previous k3s back; see the cluster's operations)",
+                                o.state,
+                                o.error.unwrap_or_default()
+                            ),
+                            "cluster_upgrade_failed",
+                        );
+                    }
+                    _ => {}
+                },
+                Ok(None) => {
+                    return Outcome::Failed(
+                        "the cluster operation disappeared".into(),
+                        "cluster_upgrade_failed",
+                    );
+                }
+                Err(e) => tracing::warn!(error = %e, "cannot read the cluster operation"),
+            }
+            if ctx.is_cancelled() {
+                return Outcome::Failed("the job was interrupted".into(), "cancelled");
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// Traefik: push the routing again so the edge converges to the pinned
+    /// image, then verify it serves.
+    async fn traefik(&mut self, b: &Baseline) -> Outcome {
+        if let Err(e) = crate::routing::repush(self.state, self.server.id).await {
+            return Outcome::Failed(e.to_string(), "edge_update_failed");
+        }
+        match self.verify("traefik", b).await {
+            Ok(()) => Outcome::Done("the edge runs the pinned image".into()),
+            Err(problem) => Outcome::Failed(
+                format!(
+                    "{problem}. The image is pinned by this Kubeify release, so there is nothing to roll back to; check the server's routing state"
+                ),
+                "edge_update_failed",
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------ reboot
+
+    async fn reboot(&mut self, ctx: &JobContext) -> Result<Finish, JobError> {
+        let b = self.baseline().await?;
+        let stop: Vec<String> = self.all_running();
+        let start: Vec<String> = starts(&self.plan);
+        let keys: Vec<String> = self.steps.iter().map(|s| s.key.clone()).collect();
+        for (i, key) in keys.iter().enumerate() {
+            if key == "baseline" || matches!(self.steps[i].state.as_str(), "succeeded" | "skipped")
+            {
+                continue;
+            }
+            // Cancellation only before the reboot itself.
+            let before_reboot = matches!(key.as_str(), "cordon" | "drain" | "reboot");
+            if before_reboot && self.cancelled(ctx).await? {
+                self.undo_drain(&start).await;
+                return Ok(self.cancel_rest().await);
+            }
+            self.set_step(i, "running", "").await?;
+            let r: Result<String, String> = match key.as_str() {
+                "cordon" => self.cordon(true, ctx).await,
+                "drain" => self.stop_workloads(&stop).await,
+                "reboot" => self.send_reboot(i).await,
+                "back" => self.wait_back(i).await,
+                "start" => self.start_workloads(&start).await,
+                "uncordon" => self.cordon(false, ctx).await,
+                "verify" => self
+                    .verify(
+                        "reboot",
+                        &Baseline {
+                            boot_id: String::new(),
+                            ..b.clone()
+                        },
+                    )
+                    .await
+                    .map(|()| "healthy".to_owned()),
+                _ => Ok(String::new()),
+            };
+            match r {
+                Ok(d) => {
+                    self.log(&format!("{}: {d}", self.steps[i].title)).await;
+                    self.set_step(i, "succeeded", &d).await?;
+                }
+                Err(e) => {
+                    self.log(&format!("{}: failed: {e}", self.steps[i].title))
+                        .await;
+                    self.set_step(i, "failed", &e).await?;
+                    // Before the reboot: bring everything back.
+                    if before_reboot {
+                        self.undo_drain(&start).await;
+                    }
+                    for s in &mut self.steps {
+                        if s.state == "pending" {
+                            s.state = "skipped".into();
+                        }
+                    }
+                    self.save_steps().await?;
+                    return Ok(Finish {
+                        state: "failed",
+                        code: Some("reboot_failed".into()),
+                        message: Some(format!("{}: {e}", self.steps[i].title)),
+                    });
+                }
+            }
+        }
+        self.reboot_required = false;
+        Ok(Finish {
+            state: "succeeded",
+            code: None,
+            message: None,
+        })
+    }
+
+    async fn undo_drain(&mut self, start: &[String]) {
+        if self.steps.iter().any(|s| {
+            s.key == "drain" && matches!(s.state.as_str(), "succeeded" | "failed" | "running")
+        }) {
+            let _ = self.start_workloads(start).await;
+        }
+        if self
+            .steps
+            .iter()
+            .any(|s| s.key == "cordon" && s.state != "pending")
+        {
+            self.log("uncordoning the node again").await;
+            let token = tokio_util::sync::CancellationToken::new();
+            let _ = self.cordon_with(false, &token).await;
+        }
+    }
+
+    async fn cordon(&self, on: bool, ctx: &JobContext) -> Result<String, String> {
+        self.cordon_with(on, &ctx.cancellation_token()).await
+    }
+
+    async fn cordon_with(
+        &self,
+        on: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
+        let (Some(cluster), Some(node)) = (self.m.cluster_id, self.m.node_name.clone()) else {
+            return Ok("not a cluster node".into());
+        };
+        let client = crate::kube_access::client(self.state, ClusterId::from_uuid(cluster))
+            .await
+            .map_err(|e| e.to_string())?;
+        if on {
+            let pool = self.state.pool.clone();
+            let run = self.run.id;
+            let report = move |m: String| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _ = db::append_log(&pool, run, &format!("{m}\n")).await;
+                });
+            };
+            crate::clusters::nodes::drain(
+                &client,
+                &node,
+                false,
+                Duration::from_secs(900),
+                cancel,
+                &report,
+            )
+            .await
+            .map(|p| format!("{node} drained ({} pod(s) evicted)", p.evict.len()))
+        } else {
+            crate::clusters::nodes::set_unschedulable(&client, &node, false)
+                .await
+                .map_err(|e| format!("cannot uncordon {node}: {e}"))?;
+            Ok(format!("{node} uncordoned"))
+        }
+    }
+
+    async fn stop_workloads(&self, stop: &[String]) -> Result<String, String> {
+        if stop.is_empty() {
+            return Ok("no workloads to stop".into());
+        }
+        let cmd = AgentCommand::HostWorkloads(Box::new(pb::HostWorkloads {
+            action: pb::host_workloads::Action::Stop.into(),
+            resource_ids: stop.to_vec(),
+            wait: None,
+        }));
+        let o = self
+            .command(
+                "drain",
+                &cmd,
+                Duration::from_secs(300),
+                Duration::from_secs(900),
+            )
+            .await?;
+        if o.state == CommandState::Succeeded {
+            Ok(format!("{} resource(s) stopped", stop.len()))
+        } else {
+            Err(o
+                .error_message
+                .unwrap_or_else(|| "stopping workloads failed".into()))
+        }
+    }
+
+    async fn start_workloads(&self, start: &[String]) -> Result<String, String> {
+        if start.is_empty() {
+            return Ok("no workloads to start".into());
+        }
+        let cmd = AgentCommand::HostWorkloads(Box::new(pb::HostWorkloads {
+            action: pb::host_workloads::Action::Start.into(),
+            resource_ids: start.to_vec(),
+            wait: Some(proto_duration(Duration::from_secs(180))),
+        }));
+        let o = self
+            .command(
+                "start",
+                &cmd,
+                Duration::from_secs(900),
+                Duration::from_secs(3600),
+            )
+            .await?;
+        match (o.state, o.output) {
+            (CommandState::Succeeded, Some(CommandOutput::HostHealth(h))) => {
+                let bad: Vec<String> = h
+                    .workloads
+                    .iter()
+                    .filter(|w| !matches!(w.state.as_str(), "running" | "healthy"))
+                    .map(|w| format!("{} ({})", w.container, w.state))
+                    .collect();
+                if bad.is_empty() {
+                    Ok(format!("{} resource(s) started", start.len()))
+                } else {
+                    Err(format!("not healthy after starting: {}", bad.join(", ")))
+                }
+            }
+            (s, _) => Err(o
+                .error_message
+                .unwrap_or_else(|| format!("starting workloads ended {}", s.as_str()))),
+        }
+    }
+
+    async fn send_reboot(&mut self, i: usize) -> Result<String, String> {
+        let cmd = AgentCommand::HostReboot(Box::new(pb::HostReboot {
+            run_id: self.run.id.to_string(),
+            delay: Some(proto_duration(Duration::from_secs(10))),
+        }));
+        let o = self
+            .command(
+                "reboot",
+                &cmd,
+                Duration::from_secs(120),
+                Duration::from_secs(300),
+            )
+            .await?;
+        match (o.state, o.output) {
+            (CommandState::Succeeded, Some(CommandOutput::HostReboot(r))) => {
+                self.steps[i].data = json!({ "boot_id": r.boot_id });
+                Ok("reboot scheduled".into())
+            }
+            (s, _) => Err(o
+                .error_message
+                .unwrap_or_else(|| format!("the reboot command ended {}", s.as_str()))),
+        }
+    }
+
+    async fn wait_back(&mut self, _i: usize) -> Result<String, String> {
+        let before = self
+            .steps
+            .iter()
+            .find(|s| s.key == "reboot")
+            .and_then(|s| s.data.get("boot_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25 * 60);
+        // Give the host time to go down.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut n = 0u32;
+        loop {
+            n += 1;
+            if self.wait_online(Duration::from_secs(30)).await
+                && let Ok(h) = self
+                    .health(
+                        &format!("back:{n}:{}", now().unix_timestamp()),
+                        &[],
+                        Duration::ZERO,
+                    )
+                    .await
+                && !h.boot_id.is_empty()
+                && h.boot_id != before
+            {
+                return Ok(format!("back with kernel {}", h.running_kernel));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the server did not come back within 25 minutes".into());
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    }
+}

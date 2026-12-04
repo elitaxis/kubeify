@@ -8,6 +8,8 @@
 //!   API layer maps to RFC 9457 `application/problem+json` responses.
 //! - [`authz`]: permissions, built-in and custom roles, scopes, the
 //!   [`authz::Actor`] and the central policy function [`authz::authorize`].
+//! - [`cluster`]: Kubernetes clusters (Phase 6): the pinned k3s catalogue,
+//!   node configuration, kubeconfig validation, upgrade and drain planning.
 //! - [`deploy`]: Docker-mode deployments (resource spec and validation,
 //!   environment variable references, `.env`, the deployment state machine,
 //!   runtime policies, port allocation, placement).
@@ -26,8 +28,10 @@
 //!   (domains, ports, cron, env var names, image references, names/slugs).
 
 pub mod authz;
+pub mod cluster;
 pub mod deploy;
 pub mod error;
+pub mod hostmaint;
 pub mod id;
 pub mod join_token;
 pub mod mesh;
@@ -36,6 +40,7 @@ pub mod ops;
 pub mod registration;
 pub mod routing;
 pub mod secret;
+pub mod selfbackup;
 pub mod validate;
 
 pub use error::{Error, ErrorCode, FieldError, Result};

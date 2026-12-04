@@ -197,6 +197,9 @@ pub struct Bridge {
     pub org: Option<OrgId>,
     /// Shown in the recording.
     pub title: String,
+    /// A channel opened elsewhere (Kubernetes pod exec); `None`: open
+    /// `open` on `server` through its agent.
+    pub preopened: Option<channels::Channel>,
 }
 
 async fn send_json(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
@@ -208,7 +211,7 @@ async fn send_json(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
 
 /// Runs a terminal session over `socket` until either side ends it.
 #[allow(clippy::too_many_lines)]
-pub async fn run(mut socket: WebSocket, b: Bridge) {
+pub async fn run(mut socket: WebSocket, mut b: Bridge) {
     let _open = b.state.metrics.websocket();
     let state = b.state.clone();
     let Some(hub) = state.agents.clone() else {
@@ -228,15 +231,20 @@ pub async fn run(mut socket: WebSocket, b: Bridge) {
     let mut recorder = b
         .record
         .then(|| Recorder::new(b.org, b.session_id, cols, rows, &b.title));
-    let ch = channels::open(
-        &hub,
-        &state.ops.relays,
-        b.server,
-        &request_id,
-        open,
-        MAX_SESSION,
-    )
-    .await;
+    let ch = match b.preopened.take() {
+        Some(c) => Ok(c),
+        None => {
+            channels::open(
+                &hub,
+                &state.ops.relays,
+                b.server,
+                &request_id,
+                open,
+                MAX_SESSION,
+            )
+            .await
+        }
+    };
     let (mut bytes_in, mut bytes_out) = (0_i64, 0_i64);
     let mut exit_code: Option<i64> = None;
     let reason: String = match ch {

@@ -1,0 +1,221 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, cluster_id, server_id, name, role, state, state_message, ingress,\n                unschedulable, kubelet_version, internal_ip, labels, taints, conditions,\n                capacity, observed_at, created_at\n         FROM cluster_nodes WHERE cluster_id = $1 AND name = $2 AND state <> 'removed'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cluster_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "cluster_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "state_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "state_message"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ingress",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "ingress"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "unschedulable",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "unschedulable"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "kubelet_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "kubelet_version"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "internal_ip",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "internal_ip"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "taints",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "taints"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "conditions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "conditions"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "capacity",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "capacity"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "observed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "observed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "cluster_nodes",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "d7d36ef93104907769e6e71d62a87f642d650491d6f911baa11f78da11485e65"
+}

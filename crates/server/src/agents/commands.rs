@@ -113,6 +113,55 @@ pub enum AgentCommand {
     /// Routing (Phase 5): the server's full HTTP routing (carries
     /// basic-auth hashes).
     EdgeApplyRouting(Box<pb::EdgeApplyRouting>),
+    /// Clusters (Phase 6): install or upgrade k3s (carries join tokens).
+    K3sInstall(Box<pb::K3sInstall>),
+    /// Clusters (Phase 6): remove k3s from the server.
+    K3sUninstall(Box<pb::K3sUninstall>),
+    /// Clusters (Phase 6): report k3s on the server.
+    K3sStatus,
+    /// Backups (Phase 7): back up sources to destinations (carries the
+    /// content key and destination credentials).
+    BackupRun(Box<pb::BackupRun>),
+    /// Backups: verify and restore a backup (carries the content key and
+    /// destination credentials).
+    BackupRestore(Box<pb::BackupRestore>),
+    /// Backups: configure the mesh backup store of the server (token
+    /// hashes).
+    BackupStoreConfigure(Box<pb::BackupStoreConfigure>),
+    /// Backups: delete backups from a destination (credentials).
+    BackupPrune(Box<pb::BackupPrune>),
+    /// Backups: check a destination (credentials).
+    BackupDestinationTest(Box<pb::BackupDestinationTest>),
+    /// Host maintenance (Phase 8): detect available updates.
+    HostUpdatesScan {
+        /// Refresh the package lists first.
+        refresh: bool,
+    },
+    /// Host maintenance: upgrade or roll back named packages (optional
+    /// Docker-mode drain).
+    HostUpdateApply(Box<pb::HostUpdateApply>),
+    /// Host maintenance: health verification.
+    HostHealthCheck(Box<pb::HostHealthCheck>),
+    /// Host maintenance: ordered stop/start of workloads.
+    HostWorkloads(Box<pb::HostWorkloads>),
+    /// Host maintenance: reboot (explicitly confirmed only).
+    HostReboot(Box<pb::HostReboot>),
+    /// Host maintenance: Docker objects for a prune plan.
+    DockerInventory,
+    /// Host maintenance: remove exactly the listed Docker objects.
+    DockerPruneExecute(Box<pb::DockerPruneExecute>),
+    /// Self-update (Phase 8): read a release manifest, signature or channel
+    /// pointer from the release source the host sees.
+    ReleaseFetch(Box<pb::ReleaseFetch>),
+    /// Self-update: start `kubeify update`/`rollback` on a control-plane
+    /// host (detached).
+    SelfUpdateHost(Box<pb::SelfUpdateHost>),
+    /// Self-update: report a host update.
+    SelfUpdateHostStatus(Box<pb::SelfUpdateHostStatus>),
+    /// Self-update: replace the agent binary and restart.
+    SelfUpdateAgent(Box<pb::SelfUpdateAgent>),
+    /// Self-update: restore the agent's previous binary and restart.
+    SelfUpdateAgentRollback,
 }
 
 impl AgentCommand {
@@ -145,6 +194,26 @@ impl AgentCommand {
             Self::RegistryGc(_) => "registry_gc",
             Self::ApplyCertificates(_) => "apply_certificates",
             Self::EdgeApplyRouting(_) => "edge_apply_routing",
+            Self::K3sInstall(_) => "k3s_install",
+            Self::K3sUninstall(_) => "k3s_uninstall",
+            Self::K3sStatus => "k3s_status",
+            Self::BackupRun(_) => "backup_run",
+            Self::BackupRestore(_) => "backup_restore",
+            Self::BackupStoreConfigure(_) => "backup_store_configure",
+            Self::BackupPrune(_) => "backup_prune",
+            Self::BackupDestinationTest(_) => "backup_destination_test",
+            Self::HostUpdatesScan { .. } => "host_updates_scan",
+            Self::HostUpdateApply(_) => "host_update_apply",
+            Self::HostHealthCheck(_) => "host_health_check",
+            Self::HostWorkloads(_) => "host_workloads",
+            Self::HostReboot(_) => "host_reboot",
+            Self::DockerInventory => "docker_inventory",
+            Self::DockerPruneExecute(_) => "docker_prune_execute",
+            Self::ReleaseFetch(_) => "release_fetch",
+            Self::SelfUpdateHost(_) => "self_update_host",
+            Self::SelfUpdateHostStatus(_) => "self_update_host_status",
+            Self::SelfUpdateAgent(_) => "self_update_agent",
+            Self::SelfUpdateAgentRollback => "self_update_agent_rollback",
         }
     }
 
@@ -156,6 +225,12 @@ impl AgentCommand {
             Self::DockerRollout(_) | Self::BuildImage(_) | Self::RegistryEnsure(_) => true,
             Self::ApplyCertificates(_) => true,
             Self::EdgeApplyRouting(_) => true,
+            Self::K3sInstall(_) => true,
+            Self::BackupRun(_)
+            | Self::BackupRestore(_)
+            | Self::BackupStoreConfigure(_)
+            | Self::BackupPrune(_)
+            | Self::BackupDestinationTest(_) => true,
             Self::DockerPullImage(p) => p.auth.is_some(),
             Self::DockerRunJob(_) => true,
             Self::DockerVolumeFiles(f) => !f.data.is_empty(),
@@ -173,7 +248,14 @@ impl AgentCommand {
     /// forever.
     #[must_use]
     pub const fn long_running(&self) -> bool {
-        matches!(self, Self::BuildImage(_) | Self::OpenChannel(_))
+        matches!(
+            self,
+            Self::BuildImage(_)
+                | Self::OpenChannel(_)
+                | Self::BackupRun(_)
+                | Self::BackupRestore(_)
+                | Self::HostUpdateApply(_)
+        )
     }
 
     /// The protobuf command.
@@ -218,6 +300,34 @@ impl AgentCommand {
             Self::RegistryGc(c) => pb::command::Kind::RegistryGc((**c).clone()),
             Self::ApplyCertificates(c) => pb::command::Kind::ApplyCertificates((**c).clone()),
             Self::EdgeApplyRouting(c) => pb::command::Kind::EdgeApplyRouting((**c).clone()),
+            Self::K3sInstall(c) => pb::command::Kind::K3sInstall((**c).clone()),
+            Self::K3sUninstall(c) => pb::command::Kind::K3sUninstall(**c),
+            Self::K3sStatus => pb::command::Kind::K3sStatus(pb::K3sStatus {}),
+            Self::BackupRun(c) => pb::command::Kind::BackupRun((**c).clone()),
+            Self::BackupRestore(c) => pb::command::Kind::BackupRestore((**c).clone()),
+            Self::BackupStoreConfigure(c) => pb::command::Kind::BackupStoreConfigure((**c).clone()),
+            Self::BackupPrune(c) => pb::command::Kind::BackupPrune((**c).clone()),
+            Self::BackupDestinationTest(c) => {
+                pb::command::Kind::BackupDestinationTest((**c).clone())
+            }
+            Self::HostUpdatesScan { refresh } => {
+                pb::command::Kind::HostUpdatesScan(pb::HostUpdatesScan { refresh: *refresh })
+            }
+            Self::HostUpdateApply(c) => pb::command::Kind::HostUpdateApply((**c).clone()),
+            Self::HostHealthCheck(c) => pb::command::Kind::HostHealthCheck((**c).clone()),
+            Self::HostWorkloads(c) => pb::command::Kind::HostWorkloads((**c).clone()),
+            Self::HostReboot(c) => pb::command::Kind::HostReboot((**c).clone()),
+            Self::DockerInventory => {
+                pb::command::Kind::DockerInventory(pb::DockerInventoryRequest {})
+            }
+            Self::DockerPruneExecute(c) => pb::command::Kind::DockerPruneExecute((**c).clone()),
+            Self::ReleaseFetch(c) => pb::command::Kind::ReleaseFetch((**c).clone()),
+            Self::SelfUpdateHost(c) => pb::command::Kind::SelfUpdateHost((**c).clone()),
+            Self::SelfUpdateHostStatus(c) => pb::command::Kind::SelfUpdateHostStatus((**c).clone()),
+            Self::SelfUpdateAgent(c) => pb::command::Kind::SelfUpdateAgent((**c).clone()),
+            Self::SelfUpdateAgentRollback => {
+                pb::command::Kind::SelfUpdateAgentRollback(pb::SelfUpdateAgentRollback {})
+            }
         };
         pb::Command {
             timeout: timeout.map(proto_duration),
@@ -286,6 +396,38 @@ pub enum CommandOutput {
     CertificatesApplied(Box<pb::CertificatesApplied>),
     /// `edge_apply_routing`.
     EdgeRouting(Box<pb::EdgeRoutingStatus>),
+    /// `k3s_install` (the kubeconfig in it is sealed).
+    K3sInstalled(Box<pb::K3sInstalled>),
+    /// `k3s_uninstall`, `k3s_status`.
+    K3sStatus(Box<pb::K3sNodeStatus>),
+    /// `backup_run`.
+    BackupRun(Box<pb::BackupRunResult>),
+    /// `backup_restore`.
+    BackupRestore(Box<pb::BackupRestoreResult>),
+    /// `backup_store_configure`.
+    BackupStore(Box<pb::BackupStoreStatus>),
+    /// `backup_prune`.
+    BackupPrune(Box<pb::BackupPruneResult>),
+    /// `backup_destination_test`.
+    BackupDestinationTest(Box<pb::BackupDestinationTestResult>),
+    /// `host_updates_scan`.
+    HostUpdates(Box<pb::HostUpdatesReport>),
+    /// `host_update_apply` (also on failure: what happened).
+    HostUpdateApplied(Box<pb::HostUpdateApplied>),
+    /// `host_health_check`, `host_workloads`.
+    HostHealth(Box<pb::HostHealth>),
+    /// `host_reboot`.
+    HostReboot(Box<pb::HostRebootScheduled>),
+    /// `docker_inventory`.
+    DockerInventory(Box<pb::DockerInventory>),
+    /// `docker_prune_execute`.
+    DockerPrune(Box<pb::DockerPruneResult>),
+    /// `release_fetch`.
+    ReleaseFile(Box<pb::ReleaseFile>),
+    /// `self_update_host`, `self_update_host_status`.
+    SelfUpdateHost(Box<pb::SelfUpdateHostReport>),
+    /// `self_update_agent`, `self_update_agent_rollback`.
+    SelfUpdateAgent(Box<pb::SelfUpdateAgentResult>),
     /// No output.
     None,
 }
@@ -316,7 +458,9 @@ impl CommandOutput {
             Some(pb::command_result::Output::DockerResourceStatus(r)) => {
                 Self::DockerResourceStatus(Box::new(r.clone()))
             }
-            Some(pb::command_result::Output::DockerRemoved(r)) => Self::DockerRemoved(Box::new(*r)),
+            Some(pb::command_result::Output::DockerRemoved(r)) => {
+                Self::DockerRemoved(Box::new(r.clone()))
+            }
             Some(pb::command_result::Output::ChannelClosed(c)) => {
                 Self::ChannelClosed(Box::new(c.clone()))
             }
@@ -341,6 +485,50 @@ impl CommandOutput {
             }
             Some(pb::command_result::Output::EdgeRouting(r)) => {
                 Self::EdgeRouting(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::K3sInstalled(r)) => {
+                Self::K3sInstalled(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::K3sStatus(r)) => Self::K3sStatus(Box::new(r.clone())),
+            Some(pb::command_result::Output::BackupRun(r)) => Self::BackupRun(Box::new(r.clone())),
+            Some(pb::command_result::Output::BackupRestore(r)) => {
+                Self::BackupRestore(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::BackupStore(r)) => {
+                Self::BackupStore(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::BackupPrune(r)) => {
+                Self::BackupPrune(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::BackupDestinationTest(r)) => {
+                Self::BackupDestinationTest(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::HostUpdates(r)) => {
+                Self::HostUpdates(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::HostUpdateApplied(r)) => {
+                Self::HostUpdateApplied(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::HostHealth(r)) => {
+                Self::HostHealth(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::HostReboot(r)) => {
+                Self::HostReboot(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::DockerInventory(r)) => {
+                Self::DockerInventory(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::DockerPrune(r)) => {
+                Self::DockerPrune(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::ReleaseFile(r)) => {
+                Self::ReleaseFile(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::SelfUpdateHost(r)) => {
+                Self::SelfUpdateHost(Box::new(r.clone()))
+            }
+            Some(pb::command_result::Output::SelfUpdateAgent(r)) => {
+                Self::SelfUpdateAgent(Box::new(r.clone()))
             }
             None => Self::None,
         }

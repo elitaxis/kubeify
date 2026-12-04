@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE clusters SET kubernetes_version = COALESCE($2, kubernetes_version),\n            capabilities = $3, last_checked_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8e1a685f8abcf859e45088eb15792b3225dda31d0ef7d0553f169ef8344261f7"
+}

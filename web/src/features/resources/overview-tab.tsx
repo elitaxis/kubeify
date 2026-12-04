@@ -38,15 +38,33 @@ import {
   triggerPast,
 } from "./model"
 import { ResourceRequests } from "@/features/deploy-controls/requests"
+import { ResourceBackupsCard } from "@/features/backups/resource-section"
+import { KubernetesCluster, KubernetesEvents, KubernetesPods, useKubernetes } from "./kubernetes"
 import { serverName, useResource } from "./resource-screen"
 import styles from "./resources.module.css"
 
 export function OverviewTab() {
   const { resource, servers } = useResource()
+  const cluster = useKubernetes(resource.id)
   const connected = agentConnected(servers.find((server) => server.id === resource.server_id))
-  const key = resource.kind === "volume" || !resource.current_deployment_id || !connected ? null : `/resources/${resource.id}/containers`
+  const key = resource.kind === "volume" || !resource.current_deployment_id || !connected || !resource.server_id ? null : `/resources/${resource.id}/containers`
   const containers = useApi<ContainerList>(key)
   usePolling(key, 15_000)
+  if (cluster.kubernetes && cluster.status) {
+    // Kubernetes mode: pods instead of containers, the cluster instead of host networking.
+    return (
+      <OverviewView
+        replicas={<KubernetesPods />}
+        aside={
+          <>
+            <KubernetesCluster status={cluster.status} />
+            <KubernetesEvents />
+          </>
+        }
+        approvals={<ResourceRequests orgId={resource.org_id} resourceId={resource.id} />}
+      />
+    )
+  }
   return (
     <OverviewView
       containers={containers.data?.status?.containers}
@@ -65,7 +83,12 @@ export function OverviewView({
   containersLoading = false,
   reportedAt,
   approvals,
+  replicas,
+  aside,
 }: {
+  // Kubernetes mode: the pods table and the cluster column replace containers, usage and networking.
+  replicas?: ReactNode
+  aside?: ReactNode
   // Open deployment requests ("Waiting for approval"); the gallery passes samples.
   approvals?: ReactNode
   containers?: ContainerView[]
@@ -73,7 +96,7 @@ export function OverviewView({
   containersLoading?: boolean
   reportedAt?: string | null
 }) {
-  const { resource, deployments, database } = useResource()
+  const { resource, deployments, database, perms } = useResource()
   const now = useNow(1000)
   const active = deployments.find((item) => inFlight(item.state))
   const current = deployments.find((item) => item.current)
@@ -92,18 +115,14 @@ export function OverviewView({
         {approvals}
         {active ? <ActiveDeploy deployment={active} now={now} /> : null}
         <CurrentRelease deployment={current} now={now} />
-        <Replicas containers={containers} error={containersError} loading={containersLoading} reportedAt={reportedAt} />
+        {replicas ?? <Replicas containers={containers} error={containersError} loading={containersLoading} reportedAt={reportedAt} />}
         {database ? <Connection database={database} /> : null}
       </div>
       <div className={styles.stack}>
-        <Usage containers={containers} />
-        {database ? <PublicAccess database={database} /> : <Networking />}
+        {aside ?? <Usage containers={containers} />}
+        {aside ? null : database ? <PublicAccess database={database} /> : <Networking />}
         {database ? (
-          <Section id="backups" title="Backups">
-            <p className={styles.muted}>
-              Backups arrive with Phase 7. They will run <span className="mono">{database.backup.hook.method}</span>.
-            </p>
-          </Section>
+          <ResourceBackupsCard resource={resource} canRead={perms.can("backup:read")} />
         ) : null}
       </div>
     </div>
@@ -189,6 +208,8 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
   const { resource, perms, reload } = useResource()
   const [removing, setRemoving] = useState<ContainerView | null>(null)
   const canOperate = perms.can("resource:operate")
+  // A stopped resource is started as a whole (the API refuses starting one of its containers).
+  const stopped = resource.desired_state === "stopped"
 
   const act = async (container: ContainerView, action: "start" | "stop" | "restart") => {
     try {
@@ -228,10 +249,10 @@ function Replicas({ containers, error, loading, reportedAt }: { containers?: Con
               <ActionMenu
                 label={`Actions for ${row.name}`}
                 items={[
-                  { id: "restart", label: "Restart", onSelect: () => void act(row, "restart") },
+                  { id: "restart", label: stopped ? "Restart (start the resource first)" : "Restart", disabled: stopped, onSelect: () => void act(row, "restart") },
                   row.state === "running"
                     ? { id: "stop", label: "Stop", onSelect: () => void act(row, "stop") }
-                    : { id: "start", label: "Start", onSelect: () => void act(row, "start") },
+                    : { id: "start", label: stopped ? "Start (start the resource first)" : "Start", disabled: stopped, onSelect: () => void act(row, "start") },
                   { id: "remove", label: "Remove…", danger: true, separated: true, onSelect: () => setRemoving(row) },
                 ]}
               />
@@ -356,7 +377,7 @@ function Networking() {
   return (
     <Section id="networking" title="Networking">
       <DetailList items={items} termWidth="8.5rem" />
-      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Domains arrive in Phase 5.</p>
+      <p className={`${styles.note} ${styles.after}`}>Other resources in this environment reach it by name. Public addresses are set on the Domains tab.</p>
     </Section>
   )
 }

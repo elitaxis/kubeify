@@ -1,11 +1,14 @@
 //! Subcommands. Each module exposes `run`.
 
 pub mod admin;
+pub mod backup;
 pub mod install;
 pub mod join;
 pub mod preflight;
+pub mod restore;
 pub mod status;
 pub mod uninstall;
+pub mod update;
 pub mod version;
 
 use crate::docker::{DockerApi, Engine, EngineInfo};

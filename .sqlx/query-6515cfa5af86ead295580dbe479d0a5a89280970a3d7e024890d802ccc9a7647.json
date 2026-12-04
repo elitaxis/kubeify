@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT recovery_public_key FROM self_backup_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recovery_public_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "recovery_public_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "6515cfa5af86ead295580dbe479d0a5a89280970a3d7e024890d802ccc9a7647"
+}

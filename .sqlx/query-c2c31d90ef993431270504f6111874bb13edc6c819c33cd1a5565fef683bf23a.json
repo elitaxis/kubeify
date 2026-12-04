@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE maintenance_windows SET weekdays = $2, start_time = $3, duration_minutes = $4,\n             timezone = $5, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2Array",
+        "Text",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c2c31d90ef993431270504f6111874bb13edc6c819c33cd1a5565fef683bf23a"
+}

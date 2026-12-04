@@ -187,9 +187,22 @@ impl Server {
             crate::deploy::register(&mut registry, &state, &metrics)
                 .map_err(ServerError::Worker)?;
             crate::ops::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
+            crate::backup::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
             crate::github::register(&mut registry, &state, &metrics)
                 .map_err(ServerError::Worker)?;
             crate::certs::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
+            crate::k8s::register(&mut registry, &state, &metrics).map_err(ServerError::Worker)?;
+            crate::selfbackup::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
+            crate::selfupdate::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
+            crate::clusters::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
+            crate::hostmaint::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
+            crate::notify::register(&mut registry, &state, &metrics)
+                .map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
             wc.shutdown_grace = config.jobs.shutdown_grace;
@@ -233,8 +246,15 @@ impl Server {
             background.clone(),
         )));
         tasks.extend(crate::ops::start(&state, &background));
+        tasks.extend(crate::backup::start(&state, &background));
         tasks.extend(crate::routing::start(&state, &background));
         tasks.extend(crate::certs::start(&state, &background));
+        tasks.extend(crate::k8s::reconcile::start(&state, &background));
+        tasks.extend(crate::clusters::start(&state, &background));
+        tasks.extend(crate::hostmaint::start(&state, &background));
+        tasks.extend(crate::selfbackup::start(&state, &background));
+        tasks.extend(crate::selfupdate::start(&state, &background));
+        tasks.extend(crate::notify::start(&state, &background));
 
         let app = crate::http::router(state.clone());
         let http = tokio::spawn(
@@ -401,9 +421,25 @@ pub async fn connect_with_retry(
     }
 }
 
-/// Applies pending migrations under the advisory lock.
+/// Applies pending migrations under the advisory lock: the *expand*
+/// migrations only — contract migrations wait until every control-plane
+/// instance runs this release (the self-updater, `kubeify update`, or
+/// `kubeify-server migrate --phase contract` apply them) — except on a
+/// fresh database, which gets the complete schema.
 pub async fn migrate(pool: &PgPool, cfg: &DatabaseConfig) -> Result<(), ServerError> {
-    let report = kubeify_db::run_migrations(pool, cfg.migration_lock_timeout)
+    let scope = kubeify_db::migrate::startup_scope(pool)
+        .await
+        .map_err(ServerError::Migrate)?;
+    migrate_scoped(pool, cfg, scope).await
+}
+
+/// Applies the pending migrations of `scope` under the advisory lock.
+pub async fn migrate_scoped(
+    pool: &PgPool,
+    cfg: &DatabaseConfig,
+    scope: kubeify_db::MigrationScope,
+) -> Result<(), ServerError> {
+    let report = kubeify_db::run_migrations_scoped(pool, cfg.migration_lock_timeout, scope)
         .await
         .map_err(ServerError::Migrate)?;
     // `kubeify_db` already logs applied migrations.

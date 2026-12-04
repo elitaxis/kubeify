@@ -1,6 +1,4 @@
 //! Command-line definition.
-//!
-//! `restore` arrives in Phase 7.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -54,6 +52,261 @@ pub enum Command {
     /// Account recovery on this server (root): reset a locked-out account,
     /// list instance admins.
     Admin(AdminArgs),
+    /// Kubeify self-backups on the control-plane host (root): take one now,
+    /// list them, export the offline recovery key.
+    Backup(BackupArgs),
+    /// Disaster recovery (root): rebuild the control plane on this machine
+    /// from a Kubeify self-backup (needs the recovery key).
+    Restore(Box<RestoreArgs>),
+    /// Update Kubeify on this control-plane host to a newer signed release
+    /// (root): expand migrations while the current release serves, a
+    /// readiness-gated swap, automatic rollback on failure, then contract
+    /// migrations. `--check` only shows the plan.
+    Update(Box<UpdateArgs>),
+    /// Return this control-plane host to the recorded previous release
+    /// (root), while the current release's contract migrations have not
+    /// run.
+    Rollback(RollbackArgs),
+    /// Internal: a stage of `kubeify update`, run by the new release's CLI.
+    #[command(name = "update-stage", hide = true)]
+    UpdateStage(UpdateStageArgs),
+}
+
+fn parse_channel(s: &str) -> Result<kubeify_release::Channel, String> {
+    kubeify_release::Channel::parse(s).ok_or_else(|| "expected stable or beta".to_owned())
+}
+
+/// `kubeify update`.
+#[derive(Debug, Args, Default)]
+// `--version` names the target release here (`kubeify version` and
+// `kubeify --version` print this binary's own).
+#[command(disable_version_flag = true)]
+pub struct UpdateArgs {
+    /// Show the plan (versions, image digests, migrations) and exit.
+    #[arg(long)]
+    pub check: bool,
+    /// Update to this version [default: the newest on the channel].
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<semver::Version>,
+    /// Release channel to follow when no version is given [default: stable].
+    #[arg(long, value_parser = parse_channel, value_name = "stable|beta")]
+    pub channel: Option<kubeify_release::Channel>,
+    /// Do not ask for confirmation.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Base URL of the release files [default: the install's].
+    #[arg(long, value_name = "URL")]
+    pub download_url: Option<String>,
+    /// Development builds only: trust this minisign public key [default:
+    /// the one `install --dev-trust-key` stored].
+    #[arg(long, value_name = "FILE")]
+    pub dev_trust_key: Option<std::path::PathBuf>,
+    /// Use the signed manifest (`manifest.json` + `.minisig`) in this
+    /// directory instead of downloading it (air-gapped installs).
+    #[arg(long, value_name = "DIR")]
+    pub manifest_dir: Option<std::path::PathBuf>,
+    /// Leave the contract migrations to the control plane (it runs them
+    /// once every control-plane instance is on the new release).
+    #[arg(long)]
+    pub no_contract: bool,
+    /// Update even when the self-backup policy (Settings → Updates)
+    /// requires a more recent self-backup.
+    #[arg(long)]
+    pub skip_backup_check: bool,
+    /// Internal: the control plane's run ID.
+    #[arg(long, hide = true)]
+    pub run_id: Option<String>,
+    /// Internal: keep a JSON status file for the agent.
+    #[arg(long, hide = true)]
+    pub status_file: Option<std::path::PathBuf>,
+}
+
+/// `kubeify rollback`.
+#[derive(Debug, Args, Default)]
+pub struct RollbackArgs {
+    /// Do not ask for confirmation.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Roll back although the control plane cannot be asked whether the
+    /// contract migrations already ran (Docker or the server is down). Only
+    /// when you know they did not: after them the previous release cannot
+    /// use the database.
+    #[arg(long)]
+    pub force: bool,
+    /// Internal: the control plane's run ID.
+    #[arg(long, hide = true)]
+    pub run_id: Option<String>,
+    /// Internal: keep a JSON status file for the agent.
+    #[arg(long, hide = true)]
+    pub status_file: Option<std::path::PathBuf>,
+}
+
+/// Stages of `kubeify update` run by the new release's CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateStage {
+    /// Pull the release's images and apply its expand migrations.
+    Expand,
+    /// Record that the control plane ran `--version`'s contract
+    /// migrations (run by the agent after a dashboard update).
+    ContractApplied,
+}
+
+/// `kubeify update-stage`.
+#[derive(Debug, Args)]
+#[command(disable_version_flag = true)]
+pub struct UpdateStageArgs {
+    /// Stage.
+    #[arg(value_enum)]
+    pub stage: UpdateStage,
+    /// Directory with the verified release manifest.
+    #[arg(long)]
+    pub manifest_dir: Option<std::path::PathBuf>,
+    /// Development trust key.
+    #[arg(long)]
+    pub dev_trust_key: Option<std::path::PathBuf>,
+    /// Release (`contract-applied`).
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+}
+
+/// `kubeify backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// Backup command.
+    #[command(subcommand)]
+    pub command: BackupCommand,
+}
+
+/// `kubeify backup <command>`.
+#[derive(Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Take a self-backup now (database, sealed master key, install
+    /// settings) to the configured destinations, and wait for it.
+    Create {
+        /// Do not wait for the result.
+        #[arg(long)]
+        no_wait: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recent self-backups.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The offline recovery key that decrypts self-backups on a new
+    /// machine.
+    #[command(subcommand, name = "recovery-key")]
+    RecoveryKey(RecoveryKeyCommand),
+}
+
+/// `kubeify backup recovery-key <command>`.
+#[derive(Debug, Subcommand)]
+pub enum RecoveryKeyCommand {
+    /// Generate the recovery key, register its public half with Kubeify
+    /// and show (or write) the private key ONCE. Kubeify never stores the
+    /// private key: keep it offline (password manager, printed copy in a
+    /// safe). Without it a self-backup cannot be restored.
+    Export {
+        /// Write the private key to this file (mode 0600, must not exist)
+        /// instead of printing it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Replace an existing recovery key. Backups taken before keep
+        /// needing the old key.
+        #[arg(long)]
+        rotate: bool,
+        /// Do not ask for confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+/// `kubeify restore`.
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    /// Where the self-backups are: `/path` or `file:///path` (a directory
+    /// on this machine), `s3://bucket[/prefix]`, or
+    /// `sftp://user@host[:port]/path`.
+    #[arg(
+        long,
+        value_name = "DESTINATION",
+        required_unless_present = "from_config"
+    )]
+    pub from: Option<String>,
+    /// A destination configuration (JSON, as Kubeify stores it) instead of
+    /// --from.
+    #[arg(long, value_name = "FILE", conflicts_with = "from")]
+    pub from_config: Option<PathBuf>,
+    /// Restore this backup (ID) instead of the newest.
+    #[arg(long, value_name = "ID")]
+    pub backup: Option<uuid::Uuid>,
+    /// Only list the self-backups on the destination.
+    #[arg(long)]
+    pub list: bool,
+    /// The recovery key (`KUBEIFY-RECOVERY-1-…`) from this file. Without
+    /// it the key is read from KUBEIFY_RECOVERY_KEY or asked for.
+    #[arg(long, value_name = "FILE")]
+    pub recovery_key_file: Option<PathBuf>,
+    /// Restore over an existing installation on this machine (deletes its
+    /// database, containers and secrets; asks to type its host name).
+    #[arg(long)]
+    pub force: bool,
+    /// With --force: the existing installation's host name, typed in
+    /// advance (non-interactive).
+    #[arg(long, value_name = "HOST", requires = "force")]
+    pub confirm: Option<String>,
+    /// Answer yes to confirmations (not to --force's typed one).
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// S3: endpoint URL [default: AWS for --s3-region].
+    #[arg(long, value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+    /// S3: region [default: us-east-1].
+    #[arg(long, value_name = "REGION")]
+    pub s3_region: Option<String>,
+    /// S3: path-style requests (MinIO and most self-hosted stores).
+    #[arg(long)]
+    pub s3_path_style: bool,
+    /// SFTP: the server's pinned host key (`ssh-ed25519 AAAA…`).
+    #[arg(long, value_name = "KEY")]
+    pub sftp_host_key: Option<String>,
+    /// SFTP: private key file (else KUBEIFY_SFTP_PASSWORD).
+    #[arg(long, value_name = "FILE")]
+    pub sftp_key_file: Option<PathBuf>,
+    /// Allow destinations on private or loopback addresses (a backup
+    /// server on your own network).
+    #[arg(long)]
+    pub allow_private_endpoints: bool,
+
+    /// Host name or IP for the new dashboard URL [default: this machine's
+    /// primary IP when the backup's host was an address, else the same
+    /// name].
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+    /// Dashboard port [default: the backup's].
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// The external database to restore into, when the backup came from
+    /// an install with an external database (a file holding the URL).
+    #[arg(long, value_name = "FILE")]
+    pub database_url_file: Option<PathBuf>,
+    /// Host firewall: `ask` or `skip` (as for `install`).
+    #[arg(long, value_enum, default_value_t = FirewallMode::Ask, value_name = "MODE")]
+    pub firewall: FirewallMode,
+    /// Pull images through this registry mirror [default: the backup's].
+    #[arg(long, value_name = "HOST", env = "KUBEIFY_REGISTRY")]
+    pub registry: Option<String>,
+    /// Base URL of the release files [default: the backup's].
+    #[arg(long, value_name = "URL", env = "KUBEIFY_DOWNLOAD_URL")]
+    pub download_url: Option<String>,
+    /// Development builds only: trust this minisign public key for a test
+    /// mirror.
+    #[arg(long, value_name = "FILE", env = "KUBEIFY_DEV_TRUST_KEY")]
+    pub dev_trust_key: Option<PathBuf>,
 }
 
 /// Options shared by `install` and `preflight`.
@@ -349,6 +602,30 @@ mod tests {
     }
 
     #[test]
+    fn contract_applied_stage_and_rollback_force_parse() {
+        let c = Cli::try_parse_from([
+            "kubeify",
+            "update-stage",
+            "contract-applied",
+            "--version",
+            "1.2.3",
+        ])
+        .unwrap();
+        match c.command {
+            Command::UpdateStage(a) => {
+                assert_eq!(a.stage, UpdateStage::ContractApplied);
+                assert_eq!(a.version.as_deref(), Some("1.2.3"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let c = Cli::try_parse_from(["kubeify", "rollback", "--force", "--yes"]).unwrap();
+        match c.command {
+            Command::Rollback(a) => assert!(a.force && a.yes),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn install_flags_pass_through() {
         let cli = Cli::try_parse_from([
             "kubeify",
@@ -450,5 +727,35 @@ mod tests {
         assert!(disable_2fa && remove_passkeys && !keep_sessions && !json);
         assert!(Cli::try_parse_from(["kubeify", "admin", "list-admins", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kubeify", "restore"]).is_err());
+        let cli = Cli::try_parse_from([
+            "kubeify",
+            "restore",
+            "--from",
+            "s3://bucket/kb",
+            "--s3-endpoint",
+            "https://minio.example",
+            "--s3-path-style",
+            "--recovery-key-file",
+            "/root/rk",
+            "--force",
+            "--confirm",
+            "cp.example",
+        ])
+        .unwrap();
+        let Command::Restore(r) = cli.command else {
+            panic!("not restore")
+        };
+        assert_eq!(r.from.as_deref(), Some("s3://bucket/kb"));
+        assert!(r.force && r.s3_path_style);
+        assert!(
+            Cli::try_parse_from(["kubeify", "restore", "--from", "/x", "--confirm", "h"]).is_err(),
+            "--confirm needs --force"
+        );
+        assert!(Cli::try_parse_from(["kubeify", "restore", "--from-config", "/d.json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["kubeify", "backup", "recovery-key", "export", "--out", "/k"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["kubeify", "backup", "create", "--json"]).is_ok());
     }
 }

@@ -20,8 +20,8 @@ export function MobileNav({ workspace }: { workspace?: Workspace }) {
       <DrawerTrigger className={iconButton} aria-label="Open navigation">
         <Menu aria-hidden="true" />
       </DrawerTrigger>
-      <DrawerBackdrop className={styles.drawerBackdrop} />
-      <DrawerContent className={styles.drawer}>
+      <DrawerBackdrop className={styles.drawerBackdrop} data-layer="" />
+      <DrawerContent className={styles.drawer} data-layer="">
         <div className={styles.drawerHeader}>
           <DrawerTitle className="visually-hidden">Navigation</DrawerTitle>
           {workspace ? (

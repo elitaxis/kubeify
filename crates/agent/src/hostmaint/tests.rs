@@ -1,0 +1,323 @@
+//! Host maintenance against fake package managers: every command the agent
+//! runs is recorded; installs change a simulated package database.
+
+use std::sync::{Arc, Mutex};
+
+use kubeify_proto::agent::v1 as pb;
+use tokio_util::sync::CancellationToken;
+
+use super::sim::SimHost as FakeHost;
+use super::*;
+
+#[derive(Debug, Default)]
+struct Sink(Mutex<Vec<String>>);
+
+impl crate::docker::Report for Sink {
+    fn progress(&self, _: Option<u32>, _: String) {}
+    fn log(&self, _: pb::log_chunk::Stream, line: &str) {
+        self.0.lock().unwrap().push(line.to_owned());
+    }
+}
+
+fn target(name: &str, version: &str) -> pb::host_update_apply::Target {
+    pb::host_update_apply::Target {
+        name: name.into(),
+        version: version.into(),
+    }
+}
+
+#[tokio::test]
+async fn scan_flags_security_and_reports_tracked_versions() {
+    let host = FakeHost::apt()
+        .with(
+            "libssl3t64",
+            "3.5.1-1",
+            Some(("3.5.1-1+deb13u1", "trixie-security")),
+        )
+        .with("base-files", "13.8", Some(("13.8+deb13u2", "stable")))
+        .with("docker-ce", "5:29.0.0-1~debian.13~trixie", None)
+        .with("curl", "8.14.1-2", None);
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let r = hm.scan(None, true, "v1.33.4+k3s1".into()).await;
+    assert_eq!(r.package_manager, "apt");
+    assert_eq!(r.packages.len(), 2);
+    let ssl = r.packages.iter().find(|p| p.name == "libssl3t64").unwrap();
+    assert!(ssl.security);
+    assert!(
+        !r.packages
+            .iter()
+            .find(|p| p.name == "base-files")
+            .unwrap()
+            .security
+    );
+    assert_eq!(
+        r.installed.get("docker-ce").unwrap(),
+        "5:29.0.0-1~debian.13~trixie"
+    );
+    assert_eq!(r.k3s_version, "v1.33.4+k3s1");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // Detection changes nothing.
+    assert!(host.calls().iter().all(|c| !c.contains(" install ")));
+}
+
+#[tokio::test]
+async fn dnf_scan_uses_advisories() {
+    let host = FakeHost::dnf()
+        .with(
+            "openssl-libs",
+            "1:3.0.7-25.el9",
+            Some(("1:3.0.7-27.el9", "security")),
+        )
+        .with("tzdata", "2024a-1.el9", Some(("2024b-1.el9", "baseos")));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host), dir.path());
+    let r = hm.scan(None, false, String::new()).await;
+    assert_eq!(r.package_manager, "dnf");
+    let ssl = r
+        .packages
+        .iter()
+        .find(|p| p.name == "openssl-libs")
+        .unwrap();
+    assert!(ssl.security);
+    assert_eq!(ssl.advisories, ["RLSA-2026:1"]);
+    assert_eq!(ssl.current, "1:3.0.7-25.el9");
+    assert!(
+        !r.packages
+            .iter()
+            .find(|p| p.name == "tzdata")
+            .unwrap()
+            .security
+    );
+}
+
+#[tokio::test]
+async fn apply_upgrades_only_named_packages_and_saves_rollback_files() {
+    let host = FakeHost::apt()
+        .with(
+            "curl",
+            "8.14.1-2",
+            Some(("8.14.1-2+deb13u1", "trixie-security")),
+        )
+        .with("vim", "2:9.1-1", Some(("2:9.1-2", "stable")));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let sink = Sink::default();
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("curl", "")],
+                rollback_on_failure: true,
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            &sink,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("curl"), "8.14.1-2+deb13u1");
+    assert_eq!(host.version("vim"), "2:9.1-1", "vim was not named");
+    assert_eq!(out.result.changes.len(), 1);
+    let c = &out.result.changes[0];
+    assert_eq!(
+        (c.from_version.as_str(), c.to_version.as_str()),
+        ("8.14.1-2", "8.14.1-2+deb13u1")
+    );
+    assert!(c.rollback_available);
+    let calls = host.calls();
+    let install = calls.iter().find(|c| c.contains(" install ")).unwrap();
+    assert!(
+        install.contains("--only-upgrade") && install.ends_with(" curl"),
+        "{install}"
+    );
+    assert!(install.contains("--force-confold"));
+
+    // A later rollback (server-side verification failed) uses the saved file.
+    let back = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("curl", "8.14.1-2")],
+                allow_downgrade: true,
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            &sink,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(back.error.is_none(), "{:?}", back.error);
+    assert_eq!(host.version("curl"), "8.14.1-2");
+    assert!(
+        host.calls()
+            .iter()
+            .any(|c| c.contains("--allow-downgrades /"))
+    );
+}
+
+#[tokio::test]
+async fn failed_install_rolls_back_to_the_saved_version() {
+    let host = FakeHost::apt().with("docker-ce", "5:29.0.0-1", Some(("5:29.1.0-1", "trixie")));
+    host.edit(|s| s.fail_install = Some("docker-ce".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("docker-ce", "")],
+                rollback_on_failure: true,
+                run_id: "run-2".into(),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    let err = out.error.unwrap();
+    assert_eq!(err.code, "package_install_failed");
+    assert!(out.result.rolled_back, "{}", out.result.rollback_error);
+    assert_eq!(host.version("docker-ce"), "5:29.0.0-1");
+}
+
+#[tokio::test]
+async fn rollback_without_a_saved_file_uses_the_repository() {
+    let host = FakeHost::dnf().with(
+        "containerd.io",
+        "1.7.28-1.el9",
+        Some(("1.7.29-1.el9", "docker-ce-stable")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let out = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("containerd.io", "")],
+                run_id: "run-3".into(),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(host.version("containerd.io"), "1.7.29-1.el9");
+    assert!(
+        host.calls()
+            .iter()
+            .any(|c| c == "dnf -y upgrade containerd.io")
+    );
+    // Rollback through a fresh run (no saved files there): dnf downgrade.
+    let back = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("containerd.io", "1.7.28-1.el9")],
+                allow_downgrade: true,
+                run_id: "other".into(),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(back.error.is_none(), "{:?}", back.error);
+    assert_eq!(host.version("containerd.io"), "1.7.28-1.el9");
+    assert!(
+        host.calls()
+            .iter()
+            .any(|c| c == "dnf -y downgrade containerd.io-1.7.28-1.el9")
+    );
+}
+
+#[tokio::test]
+async fn refuses_unknown_or_unsafe_packages() {
+    let host = FakeHost::apt().with("curl", "1", Some(("2", "stable")));
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    for (name, code) in [
+        ("-oAPT::x=1", "invalid_command"),
+        ("nginx", "package_not_installed"),
+    ] {
+        let out = hm
+            .apply(
+                None,
+                &pb::HostUpdateApply {
+                    packages: vec![target(name, "")],
+                    ..Default::default()
+                },
+                &Sink::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(out.error.unwrap().code, code);
+    }
+    assert!(host.calls().iter().all(|c| !c.contains(" install ")));
+}
+
+#[tokio::test]
+async fn nothing_reboots_without_a_reboot_command() {
+    let host = FakeHost::apt().with(
+        "linux-image-amd64",
+        "6.12.38-1",
+        Some(("6.12.48-1", "trixie-security")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let hm = HostMaint::with_host(Arc::new(host.clone()), dir.path());
+    let _ = hm.scan(None, true, String::new()).await;
+    let _ = hm
+        .apply(
+            None,
+            &pb::HostUpdateApply {
+                packages: vec![target("linux-image-amd64", "")],
+                run_id: "k".into(),
+                ..Default::default()
+            },
+            &Sink::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+    let _ = hm.health(None, &[], std::time::Duration::ZERO).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(host.snapshot().reboots, 0);
+    assert!(host.calls().iter().all(|c| !c.contains("reboot")));
+    let boot_before = host.snapshot().boot_id;
+    // The explicit command does reboot (after its delay).
+    tokio::time::pause();
+    let r = hm.reboot(
+        &pb::HostReboot {
+            run_id: "r".into(),
+            delay: Some(prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            }),
+        },
+        &Sink::default(),
+    );
+    assert!(r.at.is_some());
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(host.snapshot().reboots, 1);
+    assert_ne!(host.snapshot().boot_id, boot_before);
+}
+
+#[tokio::test]
+async fn reboot_required_from_the_marker_file() {
+    let host = FakeHost::apt();
+    host.edit(|f| {
+        f.files.insert("/run/reboot-required".into(), String::new());
+        f.files.insert(
+            "/run/reboot-required.pkgs".into(),
+            "libc6\nlibc6\nsystemd\n".into(),
+        );
+    });
+    let (req, reasons, _) = Manager::Apt.reboot_state(&host, "x").await;
+    assert!(req);
+    assert!(
+        reasons.iter().any(|r| r.contains("libc6, systemd")),
+        "{reasons:?}"
+    );
+}

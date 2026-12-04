@@ -558,3 +558,33 @@
   display: grid;
   gap: var(--space-3);
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .control[data-size="lg"],
+  .segment,
+  .option {
+    height: auto;
+    min-height: var(--control-height);
+  }
+
+  .control[data-size="lg"] {
+    height: var(--control-height);
+  }
+
+  .segment {
+    min-width: var(--control-height);
+  }
+
+  /* The steppers and the value sit inside the group's 1px edge. */
+  .numberGroup {
+    min-height: calc(var(--control-height) + 2px);
+  }
+
+  /* A switch is toggled by its label too: the label row is the 44 px target. */
+  .switchField .label {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height);
+  }
+}

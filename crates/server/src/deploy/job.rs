@@ -193,6 +193,16 @@ async fn finish(
         if let Some(entry) = outcome_audit(d, &slug, &end) {
             crate::audit::record_system(&mut tx, entry).await?;
         }
+        if let Some(ev) = crate::notify::sources::deploy_finished(
+            d,
+            &slug,
+            end.state,
+            end.code.as_deref(),
+            end.message.as_deref(),
+            end.kept_previous,
+        ) {
+            crate::notify::emit(&mut tx, ev).await?;
+        }
     }
     tx.commit().await.map_err(kubeify_db::DbError::from)?;
     if !finished {
@@ -256,29 +266,51 @@ async fn retire_images(state: &AppState, d: &Deployment) {
     let Ok(releases) = db::successful_releases(&state.pool, d.resource_id, 200).await else {
         return;
     };
-    let (retired, old) = super::retention::to_retire(&releases, keep);
-    if old.is_empty() {
+    let plan = super::retention::retire_plan(&releases, keep);
+    if plan.is_empty() || state.agents.is_none() {
         return;
     }
-    let Some(hub) = state.agents.as_ref() else {
-        return;
-    };
-    let cmd = AgentCommand::DockerRemoveImages(Box::new(pb::DockerRemoveImages { images: old }));
+    let old: std::collections::BTreeSet<String> =
+        plan.iter().flat_map(|(_, i)| i.iter().cloned()).collect();
+    let cmd = AgentCommand::DockerRemoveImages(Box::new(pb::DockerRemoveImages {
+        images: old.into_iter().collect(),
+    }));
     let opts = DispatchOptions {
         deliver_within: Duration::from_secs(300),
         timeout: Some(Duration::from_secs(600)),
         idempotency_key: Some(format!("deploy:{}:retire", d.id)),
         requested_by: format!("deployment:{}", d.id),
     };
-    if let Err(e) = hub.dispatch(d.server_id, &cmd, &opts).await {
-        tracing::warn!(deployment = %d.id, error = %e, "cannot queue image cleanup");
-        return;
-    }
-    // Recorded: these releases stay out of the rollback window even if
-    // `keep_images` is raised later.
-    if let Err(e) = db::mark_images_retired(&state.pool, &retired).await {
-        tracing::warn!(deployment = %d.id, error = %e, "cannot record retired releases");
-    }
+    // In the background (the deployment is done): wait for the agent's
+    // answer and record only the releases whose images it actually removed
+    // — they stay out of the rollback window even if `keep_images` is
+    // raised later. Images still in use (or a failed command) keep their
+    // releases available.
+    let (state, server, id) = (state.clone(), d.server_id, d.id);
+    tokio::spawn(async move {
+        let Some(hub) = state.agents.as_ref() else {
+            return;
+        };
+        let removed = match hub.run(server, &cmd, &opts).await {
+            Ok(o) if o.state == CommandState::Succeeded => match o.output {
+                Some(CommandOutput::DockerRemoved(r)) => r.removed_images,
+                _ => Vec::new(),
+            },
+            Ok(o) => {
+                tracing::warn!(deployment = %id, state = ?o.state, "image cleanup did not finish");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(deployment = %id, error = %e, "cannot run image cleanup");
+                return;
+            }
+        };
+        let removed: std::collections::BTreeSet<String> = removed.into_iter().collect();
+        let retired = super::retention::fully_removed(&plan, &removed);
+        if let Err(e) = db::mark_images_retired(&state.pool, &retired).await {
+            tracing::warn!(deployment = %id, error = %e, "cannot record retired releases");
+        }
+    });
 }
 
 /// Copies a command's progress and output into the deployment and waits
@@ -498,6 +530,23 @@ impl DeployHandler {
         }
         let timeout = state.config.deploy.rollout_timeout;
         let edge = edge_settings(&state.config.deploy);
+        // Kubernetes mode: the environment is bound to a cluster.
+        let k8s_target = crate::k8s::deploy::target(state, resource.environment_id)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?;
+        if let Some(t) = &k8s_target
+            && !trigger.creates_release()
+        {
+            let end =
+                crate::k8s::deploy::run(state, &resource, &d, &mut stages, ctx, t.clone()).await?;
+            let cancelled = end.state == DeploymentState::Cancelled;
+            finish(state, &d, &mut stages, end).await?;
+            return if cancelled {
+                Err(JobError::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
 
         if trigger == Trigger::Stop {
             let cmd = AgentCommand::DockerStopResource(Box::new(pb::DockerStopResource {
@@ -664,6 +713,24 @@ impl DeployHandler {
         let bundle = snapshot::open_bundle(&state.keyring, resource.org_id, resource.id, secrets)
             .await
             .map_err(|e| JobError::permanent(format!("cannot open the snapshot: {e}")))?;
+        if let Some(t) = k8s_target {
+            let end = if d.config["compose"]["services"].is_array() {
+                End::failed(
+                    "compose_not_supported",
+                    "compose stacks run in Docker mode only; deploy each service as its own resource in a Kubernetes environment",
+                    true,
+                )
+            } else {
+                crate::k8s::deploy::run(state, &resource, &d, &mut stages, ctx, t).await?
+            };
+            let cancelled = end.state == DeploymentState::Cancelled;
+            finish(state, &d, &mut stages, end).await?;
+            return if cancelled {
+                Err(JobError::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
         // Compose stacks roll out service by service.
         if d.config["compose"]["services"].is_array() {
             let end = super::build::rollout_compose(

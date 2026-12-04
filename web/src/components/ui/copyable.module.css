@@ -54,3 +54,12 @@
   font-family: var(--font-mono);
   font-size: var(--text-mono);
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .button {
+    width: var(--control-height) !important;
+    height: var(--control-height) !important;
+    margin-block: -10px;
+  }
+}

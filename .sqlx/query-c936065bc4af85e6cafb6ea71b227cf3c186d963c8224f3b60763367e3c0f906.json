@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups SET pruned_at = COALESCE(pruned_at, now()) WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c936065bc4af85e6cafb6ea71b227cf3c186d963c8224f3b60763367e3c0f906"
+}

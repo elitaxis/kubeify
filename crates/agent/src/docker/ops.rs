@@ -199,6 +199,7 @@ pub async fn stop_resource(
         containers: n,
         volumes: 0,
         images: 0,
+        ..Default::default()
     })
 }
 
@@ -332,8 +333,14 @@ pub async fn remove_images(
             )
             .await
         {
-            Ok(_) => out.images += 1,
-            Err(e) if matches!(docker_status(&e), Some(404 | 409)) => {}
+            Ok(_) => {
+                out.images += 1;
+                out.removed_images.push(i.clone());
+            }
+            // Already gone: not on the host any more either.
+            Err(e) if docker_status(&e) == Some(404) => out.removed_images.push(i.clone()),
+            // In use: kept.
+            Err(e) if docker_status(&e) == Some(409) => {}
             Err(e) => {
                 tracing::warn!(image = %i, error = %super::docker_message(&e), "cannot remove image");
             }

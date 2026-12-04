@@ -1,0 +1,446 @@
+//! Phases 7–8 review fixes that need a server but no Docker: who may copy
+//! a backup's data elsewhere (H2), who may create host destinations (L5),
+//! retention never removing a backup a restore uses (M5), and the contract
+//! step waiting for every control-plane host (M6).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::path::Path;
+
+use kubeify_agent::config::Paths;
+use kubeify_agent::mesh::NoMesh;
+use kubeify_core::authz::BuiltinRole;
+use kubeify_db::testing::TestDatabase;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use common::{Api, expect};
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn paths(dir: &Path) -> Paths {
+    Paths {
+        config_dir: dir.join("etc"),
+        state_dir: dir.join("var"),
+    }
+}
+
+struct Ctx {
+    db: TestDatabase,
+    s: kubeify_server::server::RunningServer,
+    owner: kubeify_db::tenancy::User,
+    org: Uuid,
+    server_id: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn setup() -> Ctx {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let enroll = free_port();
+    let s = common::start_with_key(
+        &db,
+        &common::master_key(),
+        &[
+            (
+                "KUBEIFY_AGENT_ENROLL_LISTEN",
+                &format!("127.0.0.1:{enroll}"),
+            ),
+            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let enrolled = kubeify_agent::enroll::enroll(&paths(dir.path()), &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    Ctx {
+        db,
+        s,
+        owner,
+        org,
+        server_id: enrolled.server_id,
+        _dir: dir,
+    }
+}
+
+async fn project(api: &Api, org: &str, name: &str) -> (String, String) {
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": name}),
+        )
+        .await,
+        201,
+    );
+    (
+        p["project"]["id"].as_str().unwrap().to_owned(),
+        p["environments"][0]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn database(api: &Api, env: &str, slug: &str, server: &str) -> String {
+    let d = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/databases"),
+            json!({"name": slug, "slug": slug, "engine": "postgres",
+                   "placement": {"server_id": server}}),
+        )
+        .await,
+        201,
+    );
+    d["id"].as_str().unwrap().to_owned()
+}
+
+async fn member(owner: &Api, org: &str, user: Uuid, role: BuiltinRole, project: &str) {
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": user, "role_id": role.id().to_string(), "project_id": project}),
+            )
+            .await,
+        201,
+    );
+}
+
+/// A stored, successful backup of `resource` (no copies: never read).
+async fn backup_row(db: &TestDatabase, resource: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    let r: Uuid = resource.parse().unwrap();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name,
+             trigger, source_kind, engine, status, dir, finished_at)
+         SELECT $1, org_id, project_id, environment_id, id, slug, 'manual', 'database',
+                'postgres', 'succeeded', 'workloads/' || id || '/' || $1, now()
+         FROM resources WHERE id = $2",
+    )
+    .bind(id)
+    .bind(r)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// H2: restoring into another or a new resource discloses the backup's
+/// data there, so it needs `backup:restore` on the backup's own scope too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_elsewhere_needs_restore_permission_on_the_source() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (prod, prod_env) = project(&owner, &org, "Production").await;
+    let (staging, staging_env) = project(&owner, &org, "Staging").await;
+    let prod_db = database(&owner, &prod_env, "proddb", &c.server_id).await;
+    let staging_db = database(&owner, &staging_env, "stagedb", &c.server_id).await;
+    let b = backup_row(&c.db, &prod_db).await;
+
+    // Viewer on production, Admin on staging.
+    let mixed_user = common::user(&c.db, "mixed@example.com").await;
+    member(
+        &owner,
+        &org,
+        mixed_user.id.as_uuid(),
+        BuiltinRole::Viewer,
+        &prod,
+    )
+    .await;
+    member(
+        &owner,
+        &org,
+        mixed_user.id.as_uuid(),
+        BuiltinRole::Admin,
+        &staging,
+    )
+    .await;
+    // Admin on both.
+    let admin_user = common::user(&c.db, "both@example.com").await;
+    member(
+        &owner,
+        &org,
+        admin_user.id.as_uuid(),
+        BuiltinRole::Admin,
+        &prod,
+    )
+    .await;
+    member(
+        &owner,
+        &org,
+        admin_user.id.as_uuid(),
+        BuiltinRole::Admin,
+        &staging,
+    )
+    .await;
+    let mixed = Api::new(&c.s, Some(&mixed_user));
+    let admin = Api::new(&c.s, Some(&admin_user));
+
+    let other = json!({"mode": "other", "target_resource_id": staging_db, "confirm": "stagedb",
+                       "safety_backup": false});
+    let new = json!({"mode": "new", "new": {"environment_id": staging_env, "name": "copy"}});
+    let same = json!({"mode": "same", "confirm": "proddb"});
+    let path = format!("/api/v1/backups/{b}/restore");
+    // (who, body, allowed)
+    let table: Vec<(&str, &Api, &Value, bool)> = vec![
+        ("viewer-prod/admin-staging other", &mixed, &other, false),
+        ("viewer-prod/admin-staging new", &mixed, &new, false),
+        ("viewer-prod/admin-staging same", &mixed, &same, false),
+        ("admin-both new", &admin, &new, true),
+        ("admin-both other", &admin, &other, true),
+    ];
+    for (who, api, body, allowed) in table {
+        let (st, v) = api.post(&path, (*body).clone()).await;
+        if allowed {
+            assert_ne!(st, StatusCode::FORBIDDEN, "{who}: {v}");
+            assert_ne!(st, StatusCode::NOT_FOUND, "{who}: {v}");
+        } else {
+            assert_eq!(st, StatusCode::FORBIDDEN, "{who}: {v}");
+        }
+    }
+    // The other restore was queued for the admin.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backup_restores WHERE backup_id = $1 AND mode = 'other'",
+    )
+    .bind(b)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    c.s.shutdown().await;
+}
+
+/// L5: org admins create local/mesh destinations (files on a pool server)
+/// only with `instance:servers`; sensitive and system roots are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_destinations_need_the_server_permission() {
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let org_admin_user = common::user(&c.db, "orgadmin@example.com").await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/members"),
+                json!({"user_id": org_admin_user.id, "role_id": BuiltinRole::Admin.id().to_string()}),
+            )
+            .await,
+        201,
+    );
+    let org_admin = Api::new(&c.s, Some(&org_admin_user));
+    let body = |path: &str| {
+        json!({"name": format!("local {path}"), "server_id": c.server_id,
+               "config": {"kind": "local", "path": path}})
+    };
+    let url = format!("/api/v1/orgs/{org}/backup-destinations");
+    let (st, v) = org_admin.post(&url, body("/srv/kubeify-backups")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    // S3 needs no server permission (validation errors are not 403).
+    let (st, v) = org_admin
+        .post(
+            &url,
+            json!({"name": "s3", "config": {"kind": "s3", "endpoint": "https://s3.example.com",
+                   "region": "us-east-1", "bucket": "b", "access_key_id": "a",
+                   "secret_access_key": "s"}}),
+        )
+        .await;
+    assert_ne!(st, StatusCode::FORBIDDEN, "{v}");
+    // The owner (instance admin) may; sensitive roots are refused.
+    for bad in [
+        "/root/b",
+        "/home/x/b",
+        "/tmp",
+        "/var/lib/postgresql/b",
+        "/etc/kubeify",
+    ] {
+        let (st, v) = owner.post(&url, body(bad)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
+    }
+    expect(&owner.post(&url, body("/srv/kubeify-backups")).await, 201);
+    c.s.shutdown().await;
+}
+
+/// M5: retention never deletes a backup a queued restore or restore test
+/// uses, and no restore starts on a backup being pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pruning_skips_backups_in_use() {
+    use kubeify_server::backup::schedule::{Pruned, prune_backup};
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Prune").await;
+    let db_id = database(&owner, &env, "pdb", &c.server_id).await;
+    let state = c.s.state().clone();
+
+    // A queued restore holds the backup.
+    let b = backup_row(&c.db, &db_id).await;
+    let r = expect(
+        &owner
+            .post(
+                &format!("/api/v1/backups/{b}/restore"),
+                json!({"mode": "same", "confirm": "pdb", "safety_backup": false}),
+            )
+            .await,
+        202,
+    );
+    assert_eq!(r["steps"].as_array().unwrap().len(), 3, "{r}");
+    assert!(r["job_id"].is_string(), "{r}");
+    assert_eq!(prune_backup(&state, b, None).await.unwrap(), Pruned::InUse);
+    let (st, _) = owner
+        .delete(&format!("/api/v1/backups/{b}?confirm=pdb"), None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let pruned: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT pruned_at FROM backups WHERE id = $1")
+            .bind(b)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert!(pruned.is_none());
+
+    // A pending restore test holds it too.
+    let t = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET restore_test_status = 'pending' WHERE id = $1")
+        .bind(t)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(prune_backup(&state, t, None).await.unwrap(), Pruned::InUse);
+
+    // Unused: pruned (no copies to delete).
+    let free = backup_row(&c.db, &db_id).await;
+    assert_eq!(
+        prune_backup(&state, free, None).await.unwrap(),
+        Pruned::Complete
+    );
+    // A backup being pruned cannot be restored or restore-tested.
+    let busy = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET pruning_at = now() WHERE id = $1")
+        .bind(busy)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let (st, v) = owner
+        .post(&format!("/api/v1/backups/{busy}/restore-test"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    c.s.shutdown().await;
+}
+
+/// M6: contract migrations wait for every control-plane host (stale or
+/// offline ones too) unless an admin declares a host gone (audited).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contract_waits_for_every_control_plane_host() {
+    use kubeify_server::selfupdate::run::{contract_blockers, ignored_hosts};
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let sid: Uuid = c.server_id.parse().unwrap();
+    // The enrolled host is a control-plane host still on an old release
+    // (and offline: its agent never ran).
+    sqlx::query(
+        "UPDATE servers SET is_control_plane = true, agent_version = '0.0.1' WHERE id = $1",
+    )
+    .bind(sid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    // A stale instance row on the old release.
+    sqlx::query(
+        "INSERT INTO control_plane_instances (id, hostname, version, heartbeat_at)
+         VALUES ($1, 'old-cp', '0.0.1', now() - interval '45 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let to = "9.9.9";
+    let instances =
+        kubeify_db::self_update::live_instances(&c.db.pool, time::OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+    let servers = kubeify_db::servers::list_servers(&c.db.pool, false)
+        .await
+        .unwrap();
+    let b = contract_blockers(&instances, &servers, &[], to);
+    assert!(b.iter().any(|x| x.contains("old-cp")), "{b:?}");
+    assert!(
+        b.iter()
+            .any(|x| x.contains(&c.server_id) && x.contains("0.0.1")),
+        "{b:?}"
+    );
+    // Declared gone on an active update run: the host no longer blocks.
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO self_update_runs (id, kind, from_version, to_version, trigger, state)
+         VALUES ($1, 'update', '0.0.1', $2, 'manual', 'running')",
+    )
+    .bind(run)
+    .bind(to)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/instance/updates/runs/{run}/contract-ignore-host");
+    expect(
+        &owner
+            .post(&path, json!({"server_id": sid, "reason": ""}))
+            .await,
+        422,
+    );
+    let v = expect(
+        &owner
+            .post(
+                &path,
+                json!({"server_id": sid, "reason": "the machine burned down, replaced by cp-2"}),
+            )
+            .await,
+        200,
+    );
+    assert_eq!(
+        v["contract_ignored_hosts"][0]["server_id"],
+        sid.to_string(),
+        "{v}"
+    );
+    let row = kubeify_db::self_update::run(&c.db.pool, run)
+        .await
+        .unwrap()
+        .unwrap();
+    let ignored: Vec<Uuid> = ignored_hosts(&row).iter().map(|h| h.server_id).collect();
+    let b = contract_blockers(&[], &servers, &ignored, to);
+    assert!(b.is_empty(), "{b:?}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'self_update.contract_host_ignored'",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // An online host cannot be declared gone.
+    sqlx::query("UPDATE servers SET status = 'online' WHERE id = $1")
+        .bind(sid)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    expect(
+        &owner
+            .post(
+                &path,
+                json!({"server_id": sid, "reason": "trying anyway for the test"}),
+            )
+            .await,
+        412,
+    );
+    c.s.shutdown().await;
+}

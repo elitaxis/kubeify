@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_update_steps\n           SET state = $3, detail = $4,\n               started_at = CASE WHEN $3 = 'pending' THEN started_at\n                                 ELSE COALESCE(started_at, now()) END,\n               finished_at = CASE WHEN $3 IN ('pending', 'running') THEN NULL ELSE now() END\n           WHERE run_id = $1 AND key = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d9d9dfaef9b57cbbaac30e59b5fade83f85bab512f6c68e315c7fa91ca0605b4"
+}

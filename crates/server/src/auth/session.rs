@@ -388,6 +388,25 @@ pub async fn start(
         .metadata(json!({"methods": methods, "new_device": !known_device})),
     )
     .await?;
+    if had_session && !known_device {
+        crate::notify::emit(
+            &mut *conn,
+            crate::notify::sources::security(
+                "security.new_sign_in",
+                user.id.as_uuid(),
+                &user.email,
+                "New sign-in",
+                &format!(
+                    "Signed in from {} ({}).",
+                    meta.ip
+                        .map_or_else(|| "an unknown address".to_owned(), |ip| ip.to_string()),
+                    meta.user_agent.as_deref().unwrap_or("unknown client"),
+                ),
+                json!({"session_id": id, "ip": meta.ip.map(|ip| ip.to_string())}),
+            ),
+        )
+        .await?;
+    }
     if cfg.notify_new_sign_in && had_session && !known_device {
         super::notify(
             state,

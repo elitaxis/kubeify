@@ -409,6 +409,11 @@ pub struct RoutingSettingsView {
     /// Panel domain: the dashboard and API on 443 (D8). Null: only the
     /// bootstrap port.
     pub panel_domain: Option<String>,
+    /// A new panel domain being prepared while the bootstrap port is
+    /// closed: served next to the current one (its certificate is ordered)
+    /// until it passes the readiness check; save it again to switch. Null:
+    /// none.
+    pub panel_domain_pending: Option<String>,
     /// The bootstrap port no longer serves the dashboard (it still carries
     /// the agents' join endpoint).
     pub bootstrap_disabled: bool,
@@ -428,6 +433,7 @@ impl From<db::RoutingSettings> for RoutingSettingsView {
     fn from(s: db::RoutingSettings) -> Self {
         Self {
             panel_domain: s.panel_domain,
+            panel_domain_pending: s.panel_domain_pending,
             bootstrap_disabled: s.bootstrap_disabled,
             preview_base_domain: s.preview_base_domain,
             sslip_enabled: s.sslip_enabled,
@@ -456,7 +462,12 @@ pub async fn get_routing_settings(
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct RoutingSettingsRequest {
     /// Panel domain ("" to remove; removing it re-enables the bootstrap
-    /// port).
+    /// port). While the bootstrap port is closed a new name replaces the
+    /// current one only once it passes the panel check (DNS, a valid
+    /// certificate on every control-plane Traefik, HTTPS answering);
+    /// until then it is kept as `panel_domain_pending` (served and
+    /// certified next to the current name) and the request fails with
+    /// `412`. Sending the current name cancels a pending change.
     #[serde(default)]
     pub panel_domain: Option<String>,
     /// Disable the bootstrap port for the dashboard. Needs `confirm` (the
@@ -509,7 +520,7 @@ fn name_field(field: &str, input: &str) -> Result<Option<String>, ApiError> {
         (status = 200, description = "Saved; control-plane hosts are updated in the background.", body = RoutingSettingsView),
         (status = 403, description = "Instance admins only.", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "The panel domain is used by an app's domain.", body = Problem, content_type = "application/problem+json"),
-        (status = 412, description = "`panel_not_ready`: the panel domain does not work yet over HTTPS with a valid certificate; the bootstrap port stays.", body = Problem, content_type = "application/problem+json"),
+        (status = 412, description = "The panel domain does not work yet over HTTPS with a valid certificate: the bootstrap port stays open, or (bootstrap port closed) the new name is kept as `panel_domain_pending` next to the current one.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input or missing confirmation.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -521,10 +532,37 @@ pub async fn update_routing_settings(
     caller.authorize_instance(InstancePermission::Settings)?;
     let before = db::settings(&state.pool).await?;
     let mut next = before.clone();
+    // Set when a new panel name is kept pending (bootstrap closed, not
+    // ready yet): saved, then answered with 412.
+    let mut not_ready: Option<String> = None;
     if let Some(p) = &req.panel_domain {
-        next.panel_domain = name_field("panel_domain", p)?;
-        if next.panel_domain.is_none() {
-            next.bootstrap_disabled = false;
+        let want = name_field("panel_domain", p)?;
+        match want {
+            Some(w) if Some(&w) != before.panel_domain.as_ref() && before.bootstrap_disabled => {
+                // The bootstrap port is closed: switching to a name that does
+                // not work yet would lock administrators out. Keep serving
+                // the current name until the new one passes the same check
+                // that closing the bootstrap port needs.
+                let check = panel_check_for(&state, &w).await;
+                if check.ready {
+                    next.panel_domain = Some(w);
+                    next.panel_domain_pending = None;
+                } else {
+                    not_ready = Some(format!(
+                        "{w} is not ready yet: {} The dashboard stays at {}; {w} is served next to it (its certificate is ordered) — save it again once the check passes.",
+                        check.message,
+                        before.panel_domain.as_deref().unwrap_or_default()
+                    ));
+                    next.panel_domain_pending = Some(w);
+                }
+            }
+            want => {
+                if want.is_none() {
+                    next.bootstrap_disabled = false;
+                }
+                next.panel_domain = want;
+                next.panel_domain_pending = None;
+            }
         }
     }
     if let Some(b) = &req.preview_base_domain {
@@ -561,7 +599,10 @@ pub async fn update_routing_settings(
         }
         next.bootstrap_disabled = off && next.panel_domain.is_some();
     }
-    if next.panel_domain.is_some() && next.panel_domain == next.preview_base_domain {
+    if next.preview_base_domain.is_some()
+        && (next.panel_domain == next.preview_base_domain
+            || next.panel_domain_pending == next.preview_base_domain)
+    {
         return Err(CoreError::InvalidInput(vec![kubeify_core::FieldError {
             field: "preview_base_domain".into(),
             code: "same_as_panel".into(),
@@ -570,8 +611,16 @@ pub async fn update_routing_settings(
         .into());
     }
     let mut m = Mutation::begin(&state.pool, &caller).await?;
-    if let Some(p) = &next.panel_domain
-        && next.panel_domain != before.panel_domain
+    for p in [
+        next.panel_domain
+            .as_ref()
+            .filter(|_| next.panel_domain != before.panel_domain),
+        next.panel_domain_pending
+            .as_ref()
+            .filter(|_| next.panel_domain_pending != before.panel_domain_pending),
+    ]
+    .into_iter()
+    .flatten()
     {
         db::lock_hostname(m.conn(), p).await?;
         if !db::by_hostname(&mut *m.conn(), p).await?.is_empty()
@@ -597,6 +646,9 @@ pub async fn update_routing_settings(
     )
     .await?;
     crate::routing::kick_control_plane(&state);
+    if let Some(msg) = not_ready {
+        return Err(CoreError::PreconditionFailed(msg).into());
+    }
     if next.preview_base_domain != before.preview_base_domain || next.sslip_enabled {
         let s = state.clone();
         tokio::spawn(async move {
@@ -758,6 +810,7 @@ pub async fn get_org_routing(
     responses(
         (status = 200, description = "Saved (existing generated names keep their host).", body = OrgRoutingSettings),
         (status = 403, description = "Missing settings:manage on the org.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Names under this base are used by another organization or the instance.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -783,6 +836,37 @@ pub async fn update_org_routing(
         preview_base_domain: base.clone(),
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if let Some(b) = base.as_deref()
+        && before.preview_base_domain.as_deref() != Some(b)
+    {
+        // The org's generated names live under `*.b`: it must not cover
+        // names other orgs (or the instance) use.
+        let wildcard = format!("*.{b}");
+        db::lock_hostname(m.conn(), &wildcard).await?;
+        let settings = db::settings(&mut *m.conn()).await?;
+        let instance = settings
+            .panel_domain
+            .iter()
+            .chain(settings.panel_domain_pending.iter())
+            .any(|p| domains::wildcard_covers(&wildcard, p) || p == b);
+        if instance
+            || db::other_org_with_base(&mut *m.conn(), b, org.id)
+                .await?
+                .is_some()
+            || db::by_hostname(&mut *m.conn(), &wildcard)
+                .await?
+                .iter()
+                .any(|d| d.org_id != org.id)
+            || db::other_org_name_under(&mut *m.conn(), b, org.id)
+                .await?
+                .is_some()
+        {
+            return Err(CoreError::Conflict(format!(
+                "names under '{b}' are already used by another organization or this Kubeify instance"
+            ))
+            .into());
+        }
+    }
     db::put_org_base(m.conn(), org.id, base.as_deref()).await?;
     m.commit(
         AuditEntry::new(

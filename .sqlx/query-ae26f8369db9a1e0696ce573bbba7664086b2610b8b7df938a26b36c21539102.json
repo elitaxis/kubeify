@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE resources\n           SET server_id = $2::uuid,\n               placement = CASE WHEN placement ? 'server_id'\n                                THEN jsonb_set(placement, '{server_id}', to_jsonb($2::uuid::text))\n                                ELSE placement END,\n               updated_at = now()\n           WHERE server_id = $1\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "resources",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ae26f8369db9a1e0696ce573bbba7664086b2610b8b7df938a26b36c21539102"
+}

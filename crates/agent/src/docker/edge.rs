@@ -406,6 +406,22 @@ fn save_routing(edge_dir: &Path, r: &ServerRouting) -> Result<(), RuntimeError> 
     write_atomic(&edge_dir.join("routing.json"), &bytes, 0o600)
 }
 
+/// Forgets the applied routing revision (keeps the routes). Run on
+/// (re-)enrollment: a server removed and joined again starts its
+/// revisions over, and an older stored revision would make the agent
+/// ignore every new routing document.
+pub fn reset_routing_revision(edge_dir: &Path) -> Result<(), RuntimeError> {
+    if !edge_dir.join("routing.json").exists() {
+        return Ok(());
+    }
+    let mut r = load_routing(edge_dir);
+    if r.revision == 0 {
+        return Ok(());
+    }
+    r.revision = 0;
+    save_routing(edge_dir, &r)
+}
+
 fn save_published(edge_dir: &Path, ports: &BTreeSet<(u16, String)>) {
     let list: Vec<String> = ports.iter().map(|(p, t)| format!("{p}/{t}")).collect();
     if let Ok(b) = serde_json::to_vec(&list) {
@@ -481,6 +497,43 @@ async fn upload_files(
     }
 }
 
+/// Dynamic files in the edge that `files` (the full set) do not list,
+/// besides the certificate file.
+#[must_use]
+pub fn stray_files(present: &str, files: &[(String, Vec<u8>)]) -> Vec<String> {
+    present
+        .lines()
+        .map(str::trim)
+        .filter(|f| f.ends_with(".yml") || f.ends_with(".yaml") || f.ends_with(".toml"))
+        .filter(|f| *f != crate::tls_store::EDGE_TLS_FILE && !files.iter().any(|(n, _)| n == f))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Removes dynamic files that are not part of the full set `files` (left
+/// over from a failed change, or put there by anything else), so the edge
+/// serves exactly what the state files describe.
+async fn prune_files(docker: &Docker, files: &[(String, Vec<u8>)]) -> Result<(), RuntimeError> {
+    let out = exec(
+        docker,
+        naming::EDGE_CONTAINER,
+        vec!["ls".into(), "-1".into(), DYNAMIC_DIR.into()],
+        Duration::from_secs(10),
+    )
+    .await?;
+    if out.exit_code != 0 {
+        return Ok(());
+    }
+    let stray = stray_files(&out.output, files);
+    if stray.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = vec!["rm".to_owned(), "-f".to_owned(), "--".to_owned()];
+    cmd.extend(stray.iter().map(|f| format!("{DYNAMIC_DIR}/{f}")));
+    exec(docker, naming::EDGE_CONTAINER, cmd, Duration::from_secs(10)).await?;
+    Ok(())
+}
+
 async fn api_get(docker: &Docker, path: &str) -> Option<Value> {
     let out = exec(
         docker,
@@ -544,14 +597,112 @@ async fn serves(docker: &Docker, r: &ResourceRoutes, http_ports: &[u16]) -> bool
     true
 }
 
-/// Whether Traefik knows every router of `routing`.
-async fn serves_routing(docker: &Docker, routing: &ServerRouting) -> bool {
-    for r in &routing.routes {
-        let name = format!("d-{}-tls", render::compact(&r.id));
-        if api_get(docker, &format!("/api/http/routers/{name}@file"))
-            .await
-            .is_none()
-        {
+/// Object kinds of Traefik's file provider the agent compares.
+const SECTIONS: &[(&str, &str)] = &[
+    ("http", "routers"),
+    ("http", "services"),
+    ("http", "middlewares"),
+    ("tcp", "routers"),
+    ("tcp", "services"),
+    ("udp", "routers"),
+    ("udp", "services"),
+];
+
+/// What Traefik's file provider should hold: per `(protocol, kind)` the
+/// object names, and for HTTP routers their rule and service.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expected {
+    names: BTreeMap<(String, String), BTreeSet<String>>,
+    http_routers: BTreeMap<String, (String, String)>,
+}
+
+/// The objects `files` (Kubeify's dynamic files) define.
+#[must_use]
+pub fn expected_objects(files: &[(String, Vec<u8>)]) -> Expected {
+    let mut out = Expected::default();
+    for (proto, kind) in SECTIONS {
+        out.names
+            .insert(((*proto).to_owned(), (*kind).to_owned()), BTreeSet::new());
+    }
+    for (_, body) in files {
+        let Ok(v) = serde_json::from_slice::<Value>(body) else {
+            continue;
+        };
+        for (proto, kind) in SECTIONS {
+            let Some(objs) = v[*proto][*kind].as_object() else {
+                continue;
+            };
+            for (name, obj) in objs {
+                if let Some(set) = out
+                    .names
+                    .get_mut(&((*proto).to_owned(), (*kind).to_owned()))
+                {
+                    set.insert(format!("{name}@file"));
+                }
+                if *proto == "http" && *kind == "routers" {
+                    out.http_routers.insert(
+                        format!("{name}@file"),
+                        (
+                            obj["rule"].as_str().unwrap_or_default().to_owned(),
+                            obj["service"].as_str().unwrap_or_default().to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether Traefik's API listing `list` of `(proto, kind)` matches
+/// `expected` exactly for the file provider: the same names (nothing
+/// missing, nothing injected) and, for HTTP routers, the same rule and
+/// service.
+#[must_use]
+pub fn listing_matches(expected: &Expected, proto: &str, kind: &str, list: &Value) -> bool {
+    let Some(items) = list.as_array() else {
+        return false;
+    };
+    let file: Vec<&Value> = items
+        .iter()
+        .filter(|o| o["provider"].as_str() == Some("file"))
+        .collect();
+    let got: BTreeSet<String> = file
+        .iter()
+        .filter_map(|o| o["name"].as_str().map(str::to_owned))
+        .collect();
+    let want = expected
+        .names
+        .get(&(proto.to_owned(), kind.to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    if got != want {
+        return false;
+    }
+    if proto == "http" && kind == "routers" {
+        for o in file {
+            let name = o["name"].as_str().unwrap_or_default();
+            let rule = o["rule"].as_str().unwrap_or_default();
+            let service = o["service"].as_str().unwrap_or_default();
+            match expected.http_routers.get(name) {
+                Some((r, s)) if r == rule && s == service => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether Traefik's file provider serves exactly what `files` define:
+/// every router, service and middleware (HTTP routers with their rule and
+/// service), and nothing else.
+async fn serves_routing(docker: &Docker, expected: &Expected) -> bool {
+    for (proto, kind) in SECTIONS {
+        let Some(list) = api_get(docker, &format!("/api/{proto}/{kind}?per_page=100000")).await
+        else {
+            return false;
+        };
+        if !listing_matches(expected, proto, kind, &list) {
             return false;
         }
     }
@@ -736,7 +887,7 @@ fn write_control_plane(
         return Ok(());
     };
     let edge = front_door.then(|| format!("{}:{WEBSECURE_PORT}", naming::EDGE_CONTAINER));
-    let body = render::control_plane(section, edge.as_deref()).to_string();
+    let body = render::to_file(&render::control_plane(section, edge.as_deref()));
     write_atomic(&path, body.as_bytes(), 0o644)?;
     // The installer's Traefik runs as uid 65532 (distroless nonroot).
     let _ = std::os::unix::fs::chown(&path, Some(65532), Some(65532));
@@ -827,15 +978,17 @@ impl Desired {
             let ports = http.get(&key).cloned().unwrap_or_default();
             out.push((
                 format!("{key}.yml"),
-                key_config(&r, &ports).to_string().into_bytes(),
+                render::to_file(&key_config(&r, &ports)).into_bytes(),
             ));
         }
         if only.is_none() {
             out.push((
                 ROUTING_FILE.to_owned(),
-                render::edge_routing(&self.routing, self.local_acme.as_deref())
-                    .to_string()
-                    .into_bytes(),
+                render::to_file(&render::edge_routing(
+                    &self.routing,
+                    self.local_acme.as_deref(),
+                ))
+                .into_bytes(),
             ));
         }
         out
@@ -1099,6 +1252,9 @@ async fn converge(
             Change::Routing => d.files(None),
         };
         upload_files(docker, naming::EDGE_CONTAINER, &files, true).await?;
+        if matches!(change, Change::Routing) {
+            prune_files(docker, &files).await?;
+        }
         confirm_all(docker, &d, change, &files).await?;
     } else {
         if !d.layout.needed() {
@@ -1151,7 +1307,8 @@ async fn confirm_all(
         })
         .collect();
     let routing = matches!(change, Change::Routing);
-    let (keys, http, spec) = (&keys, &http, &d.routing);
+    let expected = expected_objects(files);
+    let (keys, http, expected) = (&keys, &http, &expected);
     confirm(docker, files, move || async move {
         for r in keys {
             let ports = http.get(&r.resource_id).cloned().unwrap_or_default();
@@ -1159,7 +1316,7 @@ async fn confirm_all(
                 return false;
             }
         }
-        !routing || serves_routing(docker, spec).await
+        !routing || serves_routing(docker, expected).await
     })
     .await
 }
@@ -1333,6 +1490,26 @@ async fn discover(docker: &Docker, key: &str, network: &str) -> Option<ResourceR
     })
 }
 
+/// Parses and re-validates a routing document. Traefik renders its files
+/// as Go templates, so a document containing a template action (`{{`) or
+/// any field outside its character set is refused before anything is
+/// written: one bad field must not run template code in the proxy or take
+/// down every other route on the server.
+pub fn parse_routing(bytes: &[u8]) -> Result<ServerRouting, RuntimeError> {
+    if render::has_template_action(bytes) {
+        return Err(RuntimeError::new(
+            "invalid_command",
+            "routing document refused: it contains a template action ({{)",
+        ));
+    }
+    let spec: ServerRouting = serde_json::from_slice(bytes)
+        .map_err(|e| RuntimeError::new("invalid_command", format!("routing document: {e}")))?;
+    spec.validate().map_err(|e| {
+        RuntimeError::new("invalid_command", format!("routing document refused: {e}"))
+    })?;
+    Ok(spec)
+}
+
 /// Applies the server's routing document (`EdgeApplyRouting`): HTTP
 /// routers on the edge (without restarting it unless `web`/`websecure`
 /// appear or disappear) and, on a control-plane host, the installer
@@ -1343,8 +1520,7 @@ pub async fn apply_routing(
     cmd: &pb::EdgeApplyRouting,
     report: &dyn super::Report,
 ) -> Result<pb::EdgeRoutingStatus, RuntimeError> {
-    let mut spec: ServerRouting = serde_json::from_slice(&cmd.spec)
-        .map_err(|e| RuntimeError::new("invalid_command", format!("routing document: {e}")))?;
+    let mut spec = parse_routing(&cmd.spec)?;
     spec.revision = cmd.revision;
     if let Some(bad) = spec.routes.iter().find(|r| !valid_key(&r.key)) {
         return Err(RuntimeError::new(
@@ -1593,6 +1769,11 @@ mod tests {
         };
         save_routing(dir.path(), &spec).unwrap();
         assert_eq!(load_routing(dir.path()), spec);
+        // Re-enrollment forgets the revision, keeps the routes.
+        reset_routing_revision(dir.path()).unwrap();
+        assert_eq!(load_routing(dir.path()).revision, 0);
+        reset_routing_revision(&dir.path().join("missing")).unwrap();
+        save_routing(dir.path(), &spec).unwrap();
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.path().join("routing.json"))
             .unwrap()
@@ -1611,5 +1792,161 @@ mod tests {
         for bad in ["", ".x", "a/b", "../x", "a b"] {
             assert!(!valid_key(bad), "{bad}");
         }
+    }
+
+    fn http_route(id: &str, header: &str) -> kubeify_core::routing::HttpRoute {
+        kubeify_core::routing::HttpRoute {
+            id: id.into(),
+            key: "0190-abc".into(),
+            network: "kubeify-env-x".into(),
+            hostname: format!("{id}.example.com"),
+            path_prefix: "/".into(),
+            strip_prefix: false,
+            target_port: 80,
+            https_redirect: true,
+            www_redirect: kubeify_core::routing::WwwRedirect::None,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::from([("X-A".to_owned(), header.to_owned())]),
+            basic_auth: Vec::new(),
+            ip_allowlist: Vec::new(),
+            rate_limit: None,
+        }
+    }
+
+    #[test]
+    fn routing_documents_with_template_actions_are_refused() {
+        let ok = ServerRouting {
+            routes: vec![http_route("a", "1")],
+            ..ServerRouting::default()
+        };
+        assert_eq!(
+            parse_routing(&serde_json::to_vec(&ok).unwrap()).unwrap(),
+            ok
+        );
+        // The review's payload: a printable header value made of template
+        // actions.
+        let payload = "{{printf `%c%c` 34 125}},{{env `PATH`}}";
+        let bad = ServerRouting {
+            routes: vec![http_route("a", "1"), http_route("b", payload)],
+            ..ServerRouting::default()
+        };
+        let e = parse_routing(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(e.code, "invalid_command");
+        assert!(e.message.contains("template"), "{}", e.message);
+        // Without a literal `{{` (JSON `\u007b` escapes, single braces),
+        // the fields are still refused one by one.
+        let escaped = serde_json::to_string(&ServerRouting {
+            routes: vec![http_route("b", "x}`y")],
+            ..ServerRouting::default()
+        })
+        .unwrap()
+        .replace("x}", "\\u007b\\u007bx}");
+        assert!(!render::has_template_action(escaped.as_bytes()));
+        let e = parse_routing(escaped.as_bytes()).unwrap_err();
+        assert!(e.message.contains("refused"), "{}", e.message);
+        // Other fields too.
+        let mut r = http_route("c", "1");
+        r.hostname = "c.example.com`) || Host(`x".into();
+        let e = parse_routing(
+            &serde_json::to_vec(&ServerRouting {
+                routes: vec![r],
+                ..ServerRouting::default()
+            })
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "invalid_command");
+    }
+
+    #[test]
+    fn the_edge_must_serve_exactly_the_expected_objects() {
+        let spec = ServerRouting {
+            routes: vec![http_route("a", "1")],
+            ..ServerRouting::default()
+        };
+        let files = vec![
+            (
+                ROUTING_FILE.to_owned(),
+                render::to_file(&render::edge_routing(&spec, None)).into_bytes(),
+            ),
+            (
+                "0190-abc.yml".to_owned(),
+                render::to_file(&key_config(&routes(), &[80])).into_bytes(),
+            ),
+        ];
+        let e = expected_objects(&files);
+        let listing = |names: &[(&str, &str, &str)]| -> Value {
+            Value::Array(
+                names
+                    .iter()
+                    .map(|(n, rule, svc)| {
+                        json!({"name": n, "provider": "file", "rule": rule, "service": svc})
+                    })
+                    .chain(std::iter::once(
+                        json!({"name": "api@internal", "provider": "internal"}),
+                    ))
+                    .collect(),
+            )
+        };
+        let good = listing(&[
+            ("d-a-tls@file", "Host(`a.example.com`)", "h-0190abc-80"),
+            ("d-a-web@file", "Host(`a.example.com`)", "noop@internal"),
+        ]);
+        assert!(listing_matches(&e, "http", "routers", &good));
+        // An injected router, a missing one, or a changed rule all fail.
+        let injected = listing(&[
+            ("d-a-tls@file", "Host(`a.example.com`)", "h-0190abc-80"),
+            ("d-a-web@file", "Host(`a.example.com`)", "noop@internal"),
+            ("evil@file", "Host(`x.example.com`)", "h-0190abc-80"),
+        ]);
+        assert!(!listing_matches(&e, "http", "routers", &injected));
+        let missing = listing(&[("d-a-tls@file", "Host(`a.example.com`)", "h-0190abc-80")]);
+        assert!(!listing_matches(&e, "http", "routers", &missing));
+        let changed = listing(&[
+            ("d-a-tls@file", "PathPrefix(`/`)", "h-0190abc-80"),
+            ("d-a-web@file", "Host(`a.example.com`)", "noop@internal"),
+        ]);
+        assert!(!listing_matches(&e, "http", "routers", &changed));
+        let mw = json!([{"name": "kubeify-https-redirect@file", "provider": "file"},
+                        {"name": "d-a-hdr@file", "provider": "file"}]);
+        assert!(listing_matches(&e, "http", "middlewares", &mw));
+        let extra_mw = json!([{"name": "kubeify-https-redirect@file", "provider": "file"},
+                              {"name": "d-a-hdr@file", "provider": "file"},
+                              {"name": "evil@file", "provider": "file"}]);
+        assert!(!listing_matches(&e, "http", "middlewares", &extra_mw));
+        // TCP routers of the key file are expected; nothing else.
+        let want_tcp: Vec<Value> = e.names[&("tcp".to_owned(), "routers".to_owned())]
+            .iter()
+            .map(|n| json!({"name": n, "provider": "file"}))
+            .collect();
+        assert!(!want_tcp.is_empty());
+        assert!(listing_matches(
+            &e,
+            "tcp",
+            "routers",
+            &Value::Array(want_tcp.clone())
+        ));
+        let mut more = want_tcp;
+        more.push(json!({"name": "evil@file", "provider": "file"}));
+        assert!(!listing_matches(&e, "tcp", "routers", &Value::Array(more)));
+        assert!(!listing_matches(
+            &e,
+            "http",
+            "routers",
+            &json!({"not": "a list"})
+        ));
+    }
+
+    #[test]
+    fn stray_dynamic_files_are_found() {
+        let files = vec![
+            (ROUTING_FILE.to_owned(), Vec::new()),
+            ("0190-abc.yml".to_owned(), Vec::new()),
+        ];
+        let present = format!(
+            "{ROUTING_FILE}\n0190-abc.yml\n{}\nold-key.yml\nevil.toml\nnotes.txt\n",
+            crate::tls_store::EDGE_TLS_FILE
+        );
+        assert_eq!(stray_files(&present, &files), ["old-key.yml", "evil.toml"]);
     }
 }

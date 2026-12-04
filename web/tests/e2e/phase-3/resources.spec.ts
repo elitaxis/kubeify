@@ -7,7 +7,7 @@ import { phaseThreeShots, review, settledPage } from "../support/ui"
 // the pool gets one agentless server row to place resources on: deploys stay queued or fail honestly.
 test.describe.configure({ mode: "serial" })
 
-const baseURL = "http://localhost:3100"
+const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3100"
 const serverId = randomUUID()
 const serverName = unique("e2e-host")
 let projectId = ""
@@ -267,9 +267,9 @@ test("a database is created from the catalogue and shows a masked connection", a
   await review(page, "database-overview", phaseThreeShots)
 })
 
-test("the remaining tabs: logs, terminal and the Domains placeholder", async ({ page }) => {
+test("the remaining tabs: logs, terminal and domains", async ({ page }) => {
   await signedIn(page, `/resources/${appId}/domains`)
-  await expect(page.getByText("Domains and TLS arrive in Phase 5.")).toBeVisible()
+  await expect(page.getByRole("table", { name: "Domains of web" })).toBeVisible()
   await review(page, "resource-domains", phaseThreeShots)
 
   await page.goto(`/resources/${appId}/logs`)

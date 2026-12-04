@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE github_deliveries SET state = $2, result = $3, attempts = attempts + 1,\n                processed_at = now(),\n                payload = CASE\n                    WHEN $2 <> 'queued' AND octet_length(payload::text) > $4\n                    THEN jsonb_build_object(\n                        'truncated', true,\n                        'bytes', octet_length(payload::text),\n                        'sha256', encode(sha256(convert_to(payload::text, 'UTF8')), 'hex'))\n                    ELSE payload END\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2f21761e9e658e089068e86f58eaa6c879c49189674dcbfef37ad074d86b36b"
+}

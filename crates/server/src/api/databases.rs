@@ -160,6 +160,21 @@ pub struct DatabaseView {
     /// Created.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Create with `deploy`: the deploy did not start (the database was
+    /// created; deploy it once the reason is resolved). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy_refused: Option<DeployRefusal>,
+}
+
+/// Why the deploy requested with a create did not start (a deploy control
+/// refused it: freeze, allowed sources, runtime policy, quota, ...).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DeployRefusal {
+    /// Machine-readable reason (`frozen`, `quota_exceeded`,
+    /// `policy_violation`, ...).
+    pub code: String,
+    /// What the deploy endpoint would have said.
+    pub message: String,
 }
 
 /// The loud warning shown when a database is published.
@@ -237,6 +252,7 @@ async fn view(state: &AppState, r: &Resource, reveal: bool) -> Result<DatabaseVi
             hook: catalogue::backup_hook(engine),
         },
         created_at: r.created_at,
+        deploy_refused: None,
     })
 }
 
@@ -269,16 +285,19 @@ const fn yes() -> bool {
     true
 }
 
-/// Creates a database (`resource:create`): generated credentials stored as
-/// encrypted variables of the resource, a private data volume, a health
-/// check, never public. Deploys it unless `deploy` is false.
+/// Creates a database (`resource:create`; with `deploy`, also
+/// `deploy:create`): generated credentials stored as encrypted variables of
+/// the resource, a private data volume, a health check, never public.
+/// Deploys it unless `deploy` is false; when a deploy control refuses that
+/// deploy the database is still created (`201`) and `deploy_refused` says
+/// why.
 #[utoipa::path(
     post, path = "/api/v1/environments/{environment_id}/databases", tag = "databases", operation_id = "createDatabase",
     params(("environment_id" = Uuid, Path, description = "Environment ID")),
     request_body = CreateDatabaseRequest,
     responses(
-        (status = 201, description = "Created (and deploying).", body = DatabaseView),
-        (status = 403, description = "Missing resource:create.", body = Problem, content_type = "application/problem+json"),
+        (status = 201, description = "Created (and deploying, or with `deploy_refused`).", body = DatabaseView),
+        (status = 403, description = "Missing resource:create (or deploy:create with `deploy`).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Slug taken or no server available.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input (unknown version, ...).", body = Problem, content_type = "application/problem+json"),
     ),
@@ -300,6 +319,13 @@ pub async fn create_database(
         Permission::ResourceCreate,
         &super::common::environment_target(&env),
     )?;
+    // Creating with a deploy deploys: refused before anything is created.
+    if req.deploy {
+        caller.authorize(
+            Permission::DeployCreate,
+            &super::common::environment_target(&env),
+        )?;
+    }
     let mut fields = Fields::default();
     let (name, slug) = name_and_slug(&mut fields, &req.name, req.slug.as_deref());
     if let Some(s) = &slug
@@ -355,7 +381,11 @@ pub async fn create_database(
         },
     )
     .await?;
-    let server = placement::pick(m.conn(), &req.placement, &spec).await?;
+    let server = if crate::k8s::deploy::target(&state, env.id).await?.is_some() {
+        None
+    } else {
+        Some(placement::pick(m.conn(), &req.placement, &spec).await?)
+    };
     let r = ddb::insert_resource(
         m.conn(),
         &ddb::NewResource {
@@ -367,7 +397,7 @@ pub async fn create_database(
             slug: slug.as_str(),
             name: name.as_str(),
             description: &format!("{} {}", req.engine.label(), version.version),
-            server_id: Some(server),
+            server_id: server,
             placement: &placement_json,
             spec: &spec_json,
             created_by: caller.user_id(),
@@ -375,7 +405,7 @@ pub async fn create_database(
     )
     .await
     .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?;
-    placement::sync_ports(m.conn(), r.id, Some(server), &spec).await?;
+    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
     db::insert_database(
         m.conn(),
         r.id.as_uuid(),
@@ -393,6 +423,7 @@ pub async fn create_database(
         })),
     )
     .await?;
+    let mut deploy_refused = None;
     if req.deploy {
         let project = tenancy::get_project(&state.pool, r.project_id)
             .await?
@@ -408,7 +439,7 @@ pub async fn create_database(
                 id: id.to_string(),
             })
         })?;
-        deploy_ops::start(
+        let started = deploy_ops::start(
             &state,
             &caller,
             &r2,
@@ -419,7 +450,17 @@ pub async fn create_database(
                 ..deploy_ops::Request::new(Trigger::Deploy)
             },
         )
-        .await?;
+        .await;
+        // The database exists either way: a refused deploy is reported
+        // with it, not as an error that hides it.
+        match started {
+            Ok(_) => {}
+            Err(e) if e.status().is_server_error() => return Err(e),
+            Err(e) => {
+                let (code, message) = crate::github::trigger::refusal(&e);
+                deploy_refused = Some(DeployRefusal { code, message });
+            }
+        }
     }
     let r = ddb::get_resource(&state.pool, id).await?.ok_or_else(|| {
         ApiError::from(CoreError::NotFound {
@@ -427,7 +468,9 @@ pub async fn create_database(
             id: id.to_string(),
         })
     })?;
-    Ok((StatusCode::CREATED, Json(view(&state, &r, false).await?)))
+    let mut v = view(&state, &r, false).await?;
+    v.deploy_refused = deploy_refused;
+    Ok((StatusCode::CREATED, Json(v)))
 }
 
 /// Databases of an environment.

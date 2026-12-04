@@ -264,8 +264,9 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
   never from an environment variable. Every secret Kubeify stores is
   encrypted with it, so the installer creates it once and **never replaces
   it**: if the file is missing while the database exists, `kubeify install`
-  refuses and tells you to restore it. Back it up with your database
-  backups.
+  refuses and tells you to restore it. Kubeify self-backups (below) carry
+  it sealed to your offline recovery key, so a self-backup plus the
+  recovery key is enough to rebuild everything.
 - **Setup token**: `kubeify_setup_` plus 52 base32 characters (256 bits),
   printed once at the end of the first install. Only its SHA-256 (hex) is
   stored, mounted read-only at `/run/secrets/kubeify/setup-token-hash`
@@ -280,12 +281,14 @@ with curl). `KUBEIFY_REGISTRY` and `KUBEIFY_DOWNLOAD_URL` are also read by
 | `8443/tcp` (or `--port`) | Traefik, public | Bootstrap dashboard over HTTPS. Allow it in your cloud firewall or security group. |
 | `443/tcp` (or `--join-port`; `0` = not published) | Traefik, public | Agent join endpoint (D7): TLS passthrough for `join.kubeify.internal` (join tokens only) and, with the WireGuard mesh, `relay.kubeify.internal` (agent mTLS, relay for NAT'd servers). Until this host's agent is on the mesh it also routes `control.kubeify.internal`; afterwards that route exists only on the mesh address. With `--join-port 0`, servers join through the dashboard port, which routes the same names. |
 | `51820/udp` | kernel WireGuard (`kubeify0`) | Built-in mesh. The host firewall allows it only from known peers. Allow it in your cloud firewall for servers that should connect directly (others use the relay). |
-| `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), reachable only over the mesh. |
+| `8445/tcp` on the mesh address only | Traefik `mesh` entrypoint | Agent control endpoint (mTLS), the HTTP-01 challenge route for other servers' edges and clusters, and the managed registry's token endpoint for k3s nodes (`/registry/token`), reachable only over the mesh. |
 | `8447/tcp` on the mesh address only | `kubeify-registry` (started with the first build) | The Kubeify-managed image registry (TLS from the internal CA, short-lived tokens), reachable only over the mesh. Nothing to open in cloud firewalls. Runs on the control-plane host unless an admin chooses another server (`PUT /api/v1/instance/registry`). |
 
 Later phases route apps and the panel domain on 80/443; since Phase 4 the one
 HTTP path routed on 443 is the GitHub webhook receiver (see "Connecting
-GitHub"). Agents never listen on any TCP port.
+GitHub"). Agents listen on no TCP port, except on k3s nodes: `8448/tcp` on
+the node's mesh address, the HTTP-01 relay for the cluster's Traefik
+(challenge requests only; nothing to open in cloud firewalls).
 
 **Builds.** The installer does not change for builds: the agent starts the
 BuildKit daemon of the org (`kubeify-buildkitd-<org>`, one per org that builds there; idle ones stop after 15 minutes) on a build server and the registry on
@@ -407,7 +410,15 @@ its own only when the port of the SSH session it runs in is allowed (or,
 without a session, when `sshd -T` and sshd's listening sockets agree on
 allowed ports); otherwise it leaves the change armed, prints a warning and
 you confirm with `kubeify-agent firewall confirm` after checking a new SSH
-session — or let it revert. If an apply fails, the agent keeps the
+session — or let it revert. If you answer after the 3 minutes (the timer
+already restored the old rules), the installer says so instead of
+"confirmed" and records the question as still open: `kubeify status`
+reports it and the next `kubeify install` asks again. With
+`--firewall=skip` the installer records that you manage the firewall
+(a Kubeify firewall still in force from an earlier run stays and is
+reported; `kubeify-agent firewall revert` hands it back) and the firewall
+never makes a re-run repair anything. `kubeify status` also degrades when
+the agent reports a failed apply or no backend. If an apply fails, the agent keeps the
 previous rules, retries every 30 s and reports the error
 (`kubeify-agent firewall status`, `GET /servers/{id}/firewall` →
 `last_error`). Once confirmed, the SSH
@@ -488,6 +499,15 @@ Set `server.public_base_url` (re-run `kubeify install --host
 kubeify.example.com`) so emails, OAuth callbacks and GitHub webhooks use the
 panel domain.
 
+**Changing the panel domain** while the bootstrap port is disabled: the new
+name does not replace the current one until it works. Saving it keeps it as
+the *pending* panel domain (Settings shows "Switching to …"): both names are
+routed on 443 and the new one's certificate is ordered once its DNS points
+at the control plane. *Switch now* re-runs the panel check (DNS, valid
+certificate on every control-plane host, HTTPS answering) and switches only
+when it passes; until then the dashboard stays at the current name.
+*Cancel switch* drops the pending name.
+
 **If the panel domain stops working** after the bootstrap port was
 disabled, re-open the port from the control-plane host:
 
@@ -505,6 +525,23 @@ The control plane applies it within seconds (audited as
 sslip.io-style names (`web.203-0-113-7.sslip.io`): no DNS setup, but a
 third-party DNS service sees every lookup and the names are guessable, so
 keep them for trying things out.
+
+**Previews and certificate limits.** Every generated or preview name needs
+a certificate, and Let's Encrypt limits how many certificates one
+registered domain gets per week (50) and how often the same name set is
+issued (5 per week). Pull request previews come and go quickly, so with a
+wildcard base also add an **instance DNS provider** holding the base's zone
+(*Settings → Instance → Certificates*): Kubeify then orders a single
+`*.apps.example.com` certificate (DNS-01) and serves every name under the
+base with it. Without one, each name gets its own HTTP-01 certificate,
+which busy repositories can run into the limits with. sslip.io-style names
+share `sslip.io`'s limits with everyone and often get no certificate.
+
+**Who may use which names.** Organizations cannot route a name another
+organization uses, a wildcard covering one, the panel domain, or names
+directly under the instance's wildcard base (generated names live there).
+Kubeify does not verify that an organization controls a domain; keep
+untrusted organizations off shared instances, or check new domains.
 
 ## TLS certificates (Phase 5)
 
@@ -602,6 +639,15 @@ requests, installations). That needs:
    passthrough or `404`. The server verifies every delivery's HMAC
    signature. On the bootstrap port (8443) the whole API is routed as
    before.
+
+   The per-address part of that limit (and the server's own) keys on the
+   sender's real address: the installer's Traefik does not trust incoming
+   `X-Forwarded-For` headers (it replaces them with the address it saw),
+   and the server trusts `X-Forwarded-For` only from the stack's internal
+   network (`--internal-subnet`, i.e. from Traefik). Do not put another
+   proxy in front of port 443 that rewrites the client address unless you
+   also add it to `server.rate_limit.trusted_proxies`; otherwise every
+   delivery shares that proxy's bucket.
 3. **A certificate GitHub trusts.** Until panel domains with Let's Encrypt
    arrive (Phase 5), 443 presents the installer's self-signed bootstrap
    certificate, which GitHub refuses. Either point the panel domain's DNS at
@@ -646,6 +692,225 @@ real thing once:
 6. In the app's settings on GitHub, "Recent deliveries": every delivery is
    `200`/`202`. Redeliver one: Kubeify answers `200 duplicate`.
 
+## Kubernetes mode (Phase 6)
+
+`--mode=k8s` keeps the control plane in Docker (D9); Kubernetes runs your
+workloads. The preflight reports `no k3s yet` (fine: Kubeify installs it
+later), a k3s Kubeify installed, or a k3s it did **not** install (a warning:
+Kubeify does not adopt it). `--kubeconfig` is checked for reachability.
+
+**Create a cluster** (Servers → Clusters → Create cluster, or `POST
+/api/v1/clusters`): choose online servers of the pool and their roles —
+one control-plane node, or three or more for a highly available control
+plane (embedded etcd; two are refused) — plus workers. Each server must
+have its mesh up: the API server, kubelet, etcd and pod network bind to the
+mesh address. Kubeify downloads the pinned k3s binary on each server
+(GitHub releases; for air-gapped installs set `clusters.k3s_download_url`
+to a mirror with the same layout, `https://` or `file://` on the servers;
+the checksum must still match), installs Traefik as the ingress
+controller, and ServiceLB (node addresses; control-plane hosts never
+answer, their 443 is the installer's) or MetalLB with an address pool.
+Optional Longhorn needs `open-iscsi` on the nodes. Registry mirrors
+(`{"docker.io": ["https://mirror.gcr.io"]}`) are written to every node.
+
+**Import a cluster** (Servers → Clusters → Import cluster, or `POST
+/api/v1/clusters/import`): paste a kubeconfig with inline credentials (a
+service account token or a client certificate). Its API server must be
+reachable from the control plane over the mesh or a private network;
+loopback and metadata addresses are refused (allowlist a host with
+`deploy.allowed_internal_hosts` if you really mean it). The credentials
+need at least `nodes:list`; cluster-admin is recommended so the reconciler
+can deploy. Kubeify then installs its Traefik (optional; it serves only
+routes of the `kubeify` ingress class, so a Traefik the cluster already
+runs keeps its own routes) and shows the nodes read-only. Imported
+clusters cannot pull images from Kubeify's managed registry (it is
+reachable only on the mesh): set an external registry for the org
+(Settings → Registry) before deploying built images there, and use
+uploaded or DNS-01 certificates for their domains. A k3s's `/etc/rancher/k3s/k3s.yaml` points at
+`127.0.0.1`: replace the address with one the control plane reaches (the
+node's mesh address) and make sure it is in the API certificate
+(`--tls-san`).
+
+**Built images and certificates on provisioned clusters**: each cluster's
+nodes hold a registry credential (in `/etc/rancher/k3s/registries.yaml`,
+0600) for pulling images Kubeify built; it is rotated every 30 days
+(`clusters.registry_credential_rotation`; k3s restarts on each node in
+turn, running pods are kept). Domains routed in the cluster get
+certificates automatically through the cluster's Traefik (HTTP-01), as on
+servers.
+
+**Environments**: an environment deploys to Docker (default) or to one
+cluster (Environment settings → Runtime, `PUT
+/environments/{id}/runtime`), in a namespace Kubeify creates. The target
+can change only while the environment has no resources.
+
+**Nodes and upgrades**: cordon, drain (PodDisruptionBudgets hold), add and
+remove nodes from the cluster page; upgrades go one node at a time,
+control plane first, one minor version at a time, and roll a failing node
+back. Removing the cluster uninstalls k3s from every node (its workloads and
+volumes go with it); a cluster with bound environments cannot be removed.
+
+**Tested on**: Debian 13 x86_64 (k3s v1.35.10+k3s1 → v1.36.6+k3s1 on a
+control-plane host, `deploy/test/remote-clusters.sh`).
+
+## Backing up Kubeify itself and disaster recovery (Phase 7)
+
+A **self-backup** is everything a new machine needs to rebuild this
+control plane: a consistent `pg_dump` of the control-plane database (users,
+orgs, projects, resources, the internal CA, certificates, every encrypted
+secret and the wrapped data keys), the secrets master key and the host's
+install settings. What is in it and how it is encrypted:
+`docs/security.md` ("Kubeify self-backups and the recovery key").
+
+### 1. Create the recovery key (once)
+
+On the control-plane host:
+
+```sh
+sudo kubeify backup recovery-key export             # prints the key ONCE
+sudo kubeify backup recovery-key export --out /root/kubeify-recovery.key   # or writes it (0600)
+```
+
+The private key (`KUBEIFY-RECOVERY-2-…`) is generated on this host and
+**never stored by Kubeify**: only its public half is registered (shown in
+Backups → Kubeify itself as `rk-…`). Store it **offline and away from the
+backups** — a password manager entry, a printed copy in a safe, ideally
+both. Whoever holds the key *and* a backup can read every secret Kubeify
+stores; without the key a self-backup cannot be restored. Self-backups
+refuse to run until a recovery key is set.
+
+The exported text also carries the **manifest verify key**: every
+self-backup is signed by a key the control plane keeps, and `kubeify
+restore` checks that signature with the verify key from *your* key text, so
+someone who can write to the destination and knows the public half cannot
+plant a backup that restores. A key set from the dashboard ("Use a key
+generated elsewhere") gets its verify key there (`kubeify-sv1-…`): put that
+line into the key file under the private key. Keys exported by earlier
+pre-releases (`KUBEIFY-RECOVERY-1-…` alone) cannot authenticate backups:
+export a new key with `--rotate` and take a new backup.
+
+`--rotate` replaces the key; backups taken before keep needing the old one
+(their `recovery_key_id` says which), so keep it until they have expired.
+
+### 2. Destinations and schedule
+
+Self-backups use instance-scoped backup destinations (S3-compatible, SFTP,
+a directory on a server's disk; Backups → Kubeify itself → Destinations,
+`/api/v1/instance/backup-destinations`). For disaster recovery choose at
+least one that **survives the machine**: S3/R2/B2/MinIO elsewhere, SFTP to
+another host, or a local directory on a disk you can move. A mesh
+destination (another server's agent) works for backups but cannot be read
+by `kubeify restore` directly (copy its directory first).
+
+Then in Backups → Kubeify itself (or `PATCH
+/api/v1/instance/self-backup`): pick the destinations, the cron schedule
+(default `0 3 * * *` UTC, off until enabled) and retention (keep the last
+N, plus daily/weekly/monthly).
+
+```sh
+sudo kubeify backup create      # take one now and wait (exit 1 if it failed)
+sudo kubeify backup list
+```
+
+Each backup is a directory `self/<backup id>/` on every destination:
+`manifest.json` (plaintext labels: Kubeify version, schema version,
+installation ID, recovery key ID; the rest is MAC'd) and `postgres.kbk`
+(compressed, encrypted). Failed and missed runs are recorded and audited
+(`self_backup.failed`, `self_backup.missed`) for notifications.
+
+### 3. Restore on a new machine
+
+On a fresh Linux server (same requirements as an install; the preflight
+runs):
+
+```sh
+curl -fsSL https://get.kubeify.dev | sudo KUBEIFY_S3_ACCESS_KEY_ID=… KUBEIFY_S3_SECRET_ACCESS_KEY=… \
+  sh -s -- restore --from s3://my-bucket/kubeify \
+    --s3-endpoint https://minio.example:9000 --s3-path-style \
+    --recovery-key-file /root/kubeify-recovery.key
+```
+
+(`install.sh` installs the verified `kubeify` CLI and runs `kubeify restore`
+with your arguments; with the CLI already installed run `sudo kubeify
+restore …` directly. Restore with the release the backup came from or a
+newer one: `KUBEIFY_VERSION=<version>`.)
+
+`--from` takes `/path` (a directory on this machine), `s3://bucket[/prefix]`
+(keys in `KUBEIFY_S3_ACCESS_KEY_ID`/`KUBEIFY_S3_SECRET_ACCESS_KEY`),
+`sftp://user@host[:port]/path` (`--sftp-host-key` pinned, `--sftp-key-file`
+or `KUBEIFY_SFTP_PASSWORD`), or `--from-config dest.json`. Add `--list` to
+only list the backups there; `--backup <id>` picks one (default: the
+newest that opens with the key and verifies; newer ones that do not are
+skipped and reported). The key can also come from `KUBEIFY_RECOVERY_KEY`
+or a prompt (not echoed).
+Destinations on private addresses need `--allow-private-endpoints`.
+
+What it does, in order:
+
+1. Refuses if Kubeify is already installed here, unless `--force`.
+2. Lists `self/` and picks the backup (see `--backup` above).
+3. Verifies the manifest signature with the verify key from your key text,
+   opens the backup with the recovery key, verifies the manifest MAC and
+   every object's SHA-256, then checks the (now authenticated) labels: a
+   backup from a **newer** Kubeify or schema than this `kubeify` is refused
+   (use that release or newer); same or older is fine (the server migrates
+   it on start). Nothing on the machine changes before this — also not with
+   `--force`: only after the plan is confirmed and you type the existing
+   install's host name (`--confirm <host>` for scripts) are that
+   installation's containers, database and secrets deleted.
+4. Writes the master key from the backup and an install state with the
+   backup's settings (prefix, port, mode, mesh, CIDR, panel domain,
+   mirror). The dashboard host becomes this machine's IP unless the old
+   host was a DNS name (`--host` overrides).
+5. Runs the installer (signed release manifest, `--dev-trust-key`,
+   `--download-url`, `--registry`, `--firewall` as for `install`; the
+   version rules of `install` apply: no downgrade, Postgres major must
+   match). After the images are pulled the bundled Postgres starts alone and
+   the dump is loaded into an empty schema; only then do the server and
+   the dashboard start (on the restored data, with the restored CA).
+6. Enrolls this host's agent and lets it **take over the lost
+   control-plane host**: resources that were placed there move to this
+   host, the old server record is removed (its certificate revoked, its
+   mesh address released) and this host takes its name. Those resources
+   need a **redeploy** (their containers were on the lost machine); the
+   summary lists how many.
+
+`/etc/kubeify/restore.json` records the progress. If anything fails, fix it
+and run the same command again: it resumes (the dump is loaded once);
+`kubeify install` refuses to run while a restore is unfinished. Running it
+again after success does nothing.
+
+External database: pass `--database-url-file` with the (new or emptied)
+database to restore into; the dump is loaded there with the release's
+Postgres image.
+
+### 4. Other servers
+
+Joined servers keep their identity: the CA is restored, so their
+certificates stay valid and they reconnect by themselves when they can reach
+the new control plane at an address they know (the join address they
+enrolled with, or the control endpoints it announced). If the control
+plane's address changed (new IP, no DNS name), on each server:
+
+```sh
+sudo kubeify-agent repoint --server <new-host>:443   # the join port (443 unless --join-port)
+sudo systemctl restart kubeify-agent
+```
+
+`repoint` keeps the server's identity and only replaces where it connects;
+the new control plane then announces its mesh endpoints. Servers that were
+removed after the backup was taken come back as removed records; servers
+that joined after it must join again.
+
+### What a restore does not bring back
+
+- Containers and volumes on the lost machine (apps, one-click databases
+  that ran there): redeploy apps; restore databases and volumes from their
+  workload backups (Backups).
+- Images built into the Kubeify-managed registry on the lost host: rebuild
+  (redeploy builds them again).
+- Audit entries and deployments after the backup was taken.
+
 ## Status, repair and upgrade
 
 ```sh
@@ -654,13 +919,97 @@ kubeify status --json   # machine-readable; exit code 2 when degraded
 kubeify install         # on an installed server: repair (reconcile to the manifest)
 ```
 
-To upgrade, run the installer from a newer release:
-`curl ... | sh -s -- --version X.Y.Z`. That binary installs its own release.
 The installer refuses to:
 
 - downgrade
 - skip past a release's `min_compatible_version`
 - change Postgres' major version
+
+## Updating Kubeify (Phase 8)
+
+Kubeify updates itself from signed releases. Three ways, all the same
+procedure underneath:
+
+- **Dashboard** — Settings → Updates: the running release, the release
+  channel (**stable** or **beta**; beta also gets stable releases), the
+  newest release offered with its notes, **Update to X.Y.Z** with the plan
+  (images by digest, the expand and contract migrations, control-plane
+  hosts in order, agent batches, the self-backup check), progress per step
+  with the host's output, cancel before the first host is replaced,
+  history, and **Roll back** while that is still possible. Optional
+  **automatic updates** in a weekly window (days, local start time, length,
+  time zone). Every server's agent version is listed with **Update agent**.
+- **On the control-plane host** (single-host installs, recovery, scripts):
+
+  ```sh
+  sudo kubeify update --check            # the plan for the newest release on the channel
+  sudo kubeify update                    # update (asks first; --yes for scripts)
+  sudo kubeify update --version 1.4.2    # a specific release
+  sudo kubeify update --channel beta
+  sudo kubeify rollback                  # back to the previous release (see below)
+  ```
+
+- **Re-running the installer** of a newer release (`curl … | sh -s --
+  --version X.Y.Z`) still works; it applies the contract migrations at the
+  end.
+
+What an update does, on each control-plane host in turn:
+
+1. verifies the release's signed manifest with the key compiled into
+   Kubeify (and refuses downgrades, releases that require an intermediate
+   one — `min_compatible_version` —, and a Postgres major change);
+2. downloads that release's `kubeify` binary (SHA-256 from the signed
+   manifest), pulls its images **by digest**, and applies its **expand**
+   migrations in a one-off container while the current release keeps
+   serving;
+3. replaces the containers with the new release, each waiting for its
+   readiness check, and checks the dashboard through Traefik and this
+   host's agent;
+4. if anything fails, it **rolls back on its own**: the previous release's
+   installer brings the previous containers back (the expand migrations
+   are backward compatible, so the previous release works with the
+   database);
+5. once every control-plane host and instance runs the new release, the
+   **contract** migrations run — from then on a rollback is refused;
+6. the other servers' agents are updated in batches (one canary first —
+   a failed canary always stops the rollout; the batch size, pause and
+   failure limit are in Settings → Updates). An agent downloads its new
+   binary from the release source, checks the signature and SHA-256,
+   refuses a release older than itself, swaps it atomically and restarts;
+   if the new binary does not reach the control plane within five minutes
+   the previous one comes back — by the new binary's own watchdog, or, if
+   the new binary crashes before it gets that far, by a transient systemd
+   timer the old binary armed before the swap
+   (`kubeify-agent-update-guard-*`).
+
+**Self-backup first.** By default an update refuses to start without a
+Kubeify self-backup from the last 24 hours (Settings → Updates; the
+dashboard lets an administrator go ahead with a reason, which is audited;
+automatic updates take a backup first; `kubeify update --skip-backup-check`
+on the host).
+
+**Rollback.** `kubeify rollback` (or **Roll back** in the dashboard)
+returns to the release before the last update with that release's own
+installer, as long as the newer release's contract migrations have not run.
+After them, restore a self-backup (`kubeify restore`) instead. The host
+learns about contract migrations the control plane ran (its agent records
+them in `update.json`) and also asks the control plane; when Docker or the
+server is down it refuses unless `--force` (only when you know they did not
+run).
+
+**Several control-plane hosts.** Each host is updated in turn; a host's
+update checks only that host's own agent. Contract migrations run once
+every control-plane host and instance runs the new release; the control
+plane waits up to 30 minutes for that (a host that is gone for good can be
+declared so on the run, audited with a reason — or removed from the pool)
+and otherwise leaves them to the next update.
+
+**Files** on the control-plane host: `/etc/kubeify/update.json` (current
+and previous release, whether the contract migrations are pending),
+`/etc/kubeify/releases/<version>/` (the `kubeify` binary and signed
+manifest of the last few releases). A dashboard update runs `kubeify
+update` as the transient systemd unit `kubeify-self-update-<run>`
+(`journalctl -u 'kubeify-self-update-*'`).
 
 ## Uninstall
 
@@ -817,14 +1166,18 @@ commands are routed to the instance holding the agent's stream.
    443 and the dashboard port) and set it as the join address
    (`agent.join_address`) so agents can fail over between instances.
 
-The bundled Postgres is single-node and cannot be shared. Automating this
-(and rolling updates across instances) is Phase 8.
+The bundled Postgres is single-node and cannot be shared. Adding the second
+instance stays manual; **updates** roll across the instances one host at a
+time (Settings → Updates): a host is replaced only while another instance
+serves, and the contract migrations wait until every instance runs the new
+release.
 
 ## Mirrors and air-gapped installs
 
 - **Release files**: copy the release assets into the same layout as GitHub,
   `<base>/download/v<version>/<file>` (plus `<base>/latest/download/` if you
-  want "latest"). Then set `KUBEIFY_DOWNLOAD_URL=<base>`. `https://`, `http://`
+  want "latest", and `<base>/download/channel/stable.json` /
+  `beta.json` for update checks). Then set `KUBEIFY_DOWNLOAD_URL=<base>`. `https://`, `http://`
   and `file:///path` all work for `kubeify install`: the manifest is
   signature-checked, so the transport is not the trust anchor. `install.sh`
   is stricter, because it verifies the CLI binary only against `SHA256SUMS`
@@ -840,6 +1193,15 @@ The bundled Postgres is single-node and cannot be shared. Automating this
   `mirror.example.com/elitaxis/kubeify-server@sha256:…`. Docker Hub images
   map to `mirror.example.com/library/<name>`. Images are still pulled by
   digest, so a mirror cannot substitute different content.
+- **Updates**: the control plane checks the mirror the install recorded
+  (`--download-url`; override with `updates.download_url`, turn checks off
+  with `updates.enabled=false`). A `file://` mirror on the control-plane
+  host is read through that host's agent; other servers' agents download
+  their binaries from the same base, so for agents on other machines use an
+  `http(s)://` mirror they can reach. Without any mirror, upload a release's
+  `manifest.json` and `manifest.json.minisig` in Settings → Updates
+  (**Upload a release**) or pass `kubeify update --manifest-dir <dir>`: the
+  signature is verified exactly as for a discovered release.
 
 ## Troubleshooting
 

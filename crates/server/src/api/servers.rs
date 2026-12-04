@@ -403,6 +403,23 @@ pub async fn remove_server(
         return Err(control_plane_refusal());
     }
     check_confirm(&req.confirm, &s.name)?;
+    // Phase 6: a cluster node leaves its cluster first (drain, etcd).
+    if let Some(n) = kubeify_db::clusters::node_of_server(&mut *m.conn(), id).await? {
+        let cluster = kubeify_db::clusters::get_cluster(&mut *m.conn(), n.cluster_id)
+            .await?
+            .map_or_else(String::new, |c| c.name);
+        return Err(ApiError::new(
+            kubeify_core::ErrorCode::Conflict,
+            format!(
+                "this server is node {} of cluster {cluster}; remove it from the cluster first",
+                n.name
+            ),
+        )
+        .with_extension(
+            "reason",
+            serde_json::Value::String("server_in_cluster".into()),
+        ));
+    }
     db::mark_removed(m.conn(), id, caller.user_id()).await?;
     if let Some(hub) = &state.agents {
         hub.mesh()

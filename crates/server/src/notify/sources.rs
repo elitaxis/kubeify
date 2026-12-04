@@ -1,0 +1,465 @@
+//! Events of each source, built from the source's own rows. Sources call
+//! one of these and pass the result to [`super::emit`] in the transaction
+//! that records the change (and its audit entry).
+
+use kubeify_core::deploy::DeploymentState;
+use kubeify_db::backups::{Backup, Restore};
+use kubeify_db::deploy::Deployment;
+use kubeify_db::deploy_controls::DeploymentRequest;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::event::{Event, Severity};
+use crate::audit::AuditTarget;
+
+impl Event {
+    /// Takes the org, project, environment and (for `resource` targets)
+    /// resource of an audit target.
+    #[must_use]
+    pub fn scope_of(mut self, t: &AuditTarget) -> Self {
+        self.org_id = t.org_id.map(|o| o.as_uuid());
+        self.project_id = t.project_id.map(|p| p.as_uuid());
+        self.environment_id = t.environment_id.map(|e| e.as_uuid());
+        if t.kind == "resource" {
+            self.resource_id = t.id.as_deref().and_then(|s| s.parse().ok());
+        }
+        self
+    }
+}
+
+fn deployments_link(resource: Uuid) -> String {
+    format!("/resources/{resource}/deployments")
+}
+
+/// `deploy.started` for a queued deploy, redeploy or rollback (other
+/// operations are not announced when they start).
+#[must_use]
+pub fn deploy_started(d: &Deployment, slug: &str) -> Option<Event> {
+    if !matches!(d.trigger.as_str(), "deploy" | "redeploy" | "rollback") {
+        return None;
+    }
+    Some(
+        Event::new(
+            "deploy.started",
+            format!("{slug}: {} #{} started", d.trigger, d.number),
+        )
+        .org(d.org_id.as_uuid())
+        .project(d.project_id.as_uuid())
+        .environment(d.environment_id.as_uuid())
+        .resource(d.resource_id.as_uuid())
+        .actor(&d.requested_label)
+        .link(deployments_link(d.resource_id.as_uuid()))
+        .meta(json!({
+            "deployment_id": d.id,
+            "number": d.number,
+            "trigger": d.trigger,
+            "image": d.image,
+        })),
+    )
+}
+
+/// `deploy.succeeded` (deploy, redeploy, rollback) or `deploy.failed`
+/// (any operation) for a finished deployment. `message` is already
+/// scrubbed of secret values.
+#[must_use]
+pub fn deploy_finished(
+    d: &Deployment,
+    slug: &str,
+    state: DeploymentState,
+    code: Option<&str>,
+    message: Option<&str>,
+    kept_previous: bool,
+) -> Option<Event> {
+    let (kind, title) = match state {
+        DeploymentState::Succeeded
+            if matches!(d.trigger.as_str(), "deploy" | "redeploy" | "rollback") =>
+        {
+            (
+                "deploy.succeeded",
+                format!("{slug}: {} #{} succeeded", d.trigger, d.number),
+            )
+        }
+        DeploymentState::Failed => (
+            "deploy.failed",
+            format!("{slug}: {} #{} failed", d.trigger, d.number),
+        ),
+        _ => return None,
+    };
+    let mut detail = message.unwrap_or_default().to_owned();
+    if state == DeploymentState::Failed && kept_previous {
+        detail.push_str(if detail.is_empty() {
+            "The previous release keeps serving."
+        } else {
+            " The previous release keeps serving."
+        });
+    }
+    Some(
+        Event::new(kind, title)
+            .org(d.org_id.as_uuid())
+            .project(d.project_id.as_uuid())
+            .environment(d.environment_id.as_uuid())
+            .resource(d.resource_id.as_uuid())
+            .actor(&d.requested_label)
+            .detail(detail)
+            .link(deployments_link(d.resource_id.as_uuid()))
+            .meta(json!({
+                "deployment_id": d.id,
+                "number": d.number,
+                "trigger": d.trigger,
+                "error_code": code,
+                "kept_previous": kept_previous,
+            })),
+    )
+}
+
+/// `approval.requested` for a new deployment request.
+#[must_use]
+pub fn approval_requested(r: &DeploymentRequest, slug: &str) -> Event {
+    let needs = if r.required_approvals == 1 {
+        "1 approval".to_owned()
+    } else {
+        format!("{} approvals", r.required_approvals)
+    };
+    let mut detail = format!(
+        "{} asked to {} {slug}; it needs {needs}.",
+        r.requested_label, r.trigger
+    );
+    if !r.reason.trim().is_empty() {
+        detail.push_str(&format!(" Reason: {}", r.reason.trim()));
+    }
+    Event::new(
+        "approval.requested",
+        format!("{slug}: {} #{} waits for approval", r.trigger, r.number),
+    )
+    .org(r.org_id.as_uuid())
+    .project(r.project_id.as_uuid())
+    .environment(r.environment_id.as_uuid())
+    .resource(r.resource_id.as_uuid())
+    .actor(&r.requested_label)
+    .detail(detail)
+    .link(format!("/projects/approvals/{}", r.id))
+    .meta(json!({
+        "request_id": r.id,
+        "number": r.number,
+        "trigger": r.trigger,
+        "required_approvals": r.required_approvals,
+        "approver_role_id": r.approver_role_id,
+        "requested_by": r.requested_by,
+        "expires_at": r.expires_at.unix_timestamp(),
+    }))
+}
+
+fn text(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The event of a backup audit action (`backup.succeeded`, ...); `None`
+/// for actions that are not notified (`backup.pruned`, passed restore
+/// tests).
+#[must_use]
+pub fn backup(action: &str, b: &Backup, target: &AuditTarget, meta: &Value) -> Option<Event> {
+    let name = &b.resource_name;
+    let (kind, title): (&'static str, String) = match action {
+        "backup.succeeded" => ("backup.succeeded", format!("{name}: backup succeeded")),
+        "backup.partial" => (
+            "backup.partial",
+            format!("{name}: backup reached only some destinations"),
+        ),
+        "backup.failed" => ("backup.failed", format!("{name}: backup failed")),
+        "backup.missed" => (
+            "backup.missed",
+            format!("{name}: a scheduled backup was missed"),
+        ),
+        "backup.restore_test_failed" => (
+            "backup.restore_test_failed",
+            format!("{name}: restore test failed"),
+        ),
+        _ => return None,
+    };
+    let detail = text(meta, "error")
+        .or_else(|| text(meta, "message"))
+        .or_else(|| text(meta, "reason"))
+        .unwrap_or_default();
+    Some(
+        Event::new(kind, title)
+            .scope_of(target)
+            .detail(detail)
+            .link(format!("/backups/{}", b.id))
+            .meta(json!({
+                "backup_id": b.id,
+                "policy_id": b.policy_id,
+                "trigger": meta.get("trigger"),
+            })),
+    )
+}
+
+/// The event of a finished restore (`restore.succeeded` / `restore.failed`;
+/// cancellations are not notified).
+#[must_use]
+pub fn restore(
+    action: &str,
+    r: &Restore,
+    b: &Backup,
+    target: &AuditTarget,
+    meta: &Value,
+) -> Option<Event> {
+    let name = &r.target_resource_name;
+    let (kind, title): (&'static str, String) = match action {
+        "restore.succeeded" => ("restore.succeeded", format!("{name}: restore finished")),
+        "restore.failed" => ("restore.failed", format!("{name}: restore failed")),
+        _ => return None,
+    };
+    Some(
+        Event::new(kind, title)
+            .scope_of(target)
+            .detail(text(meta, "error").unwrap_or_default())
+            .link(format!("/backups/{}", b.id))
+            .meta(json!({"restore_id": r.id, "backup_id": b.id, "mode": r.mode})),
+    )
+}
+
+/// `certificate.expiring`.
+#[must_use]
+pub fn certificate_expiring(
+    c: &kubeify_db::certs::Certificate,
+    days_left: i64,
+    reason: &str,
+) -> Event {
+    let names = c.domains.join(", ");
+    let when = match days_left {
+        0 => "has expired".to_owned(),
+        1 => "expires within a day".to_owned(),
+        n => format!("expires in {n} days"),
+    };
+    let severity = if days_left <= 3 || reason.contains("fail") {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    let link = match c.org_id {
+        Some(_) => format!("/settings/certificates/{}", c.id),
+        None => "/settings/instance/certificates".to_owned(),
+    };
+    let mut e = Event::new(
+        "certificate.expiring",
+        format!("Certificate for {names} {when}"),
+    )
+    .severity(severity)
+    .detail(format!("{}.", capitalize(reason)))
+    .link(link)
+    .coalesce(format!("certificate.expiring:{}", c.id))
+    .meta(json!({
+        "certificate_id": c.id,
+        "domains": c.domains,
+        "days_left": days_left,
+        "source": c.source,
+    }));
+    if let Some(o) = c.org_id {
+        e = e.org(o.as_uuid());
+    }
+    e
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// `server.offline`.
+#[must_use]
+pub fn server_offline(server: Uuid, name: &str) -> Event {
+    Event::new("server.offline", format!("Server {name} is offline"))
+        .server(server)
+        .detail("No heartbeat from its agent. Workloads on it may be unreachable.")
+        .link(format!("/servers/{server}"))
+        .coalesce(format!("server.offline:{server}"))
+        .meta(json!({"server_id": server, "server_name": name}))
+}
+
+/// Announces servers that stayed offline for longer than `grace` (once per
+/// outage; a server that reconnects within the grace period is never
+/// announced) and forgets the announcement of servers back online. Run by
+/// the agents leader after its offline sweep.
+pub async fn announce_offline_servers(pool: &kubeify_db::PgPool, grace: std::time::Duration) {
+    let r = async {
+        kubeify_db::notify::clear_online_servers(pool).await?;
+        let before = time::OffsetDateTime::now_utc()
+            - time::Duration::try_from(grace).unwrap_or(time::Duration::MINUTE);
+        let mut tx = pool.begin().await?;
+        let due = kubeify_db::notify::claim_offline_servers(&mut *tx, before).await?;
+        for (id, name) in &due {
+            tracing::info!(server = %id, %name, "announcing server offline");
+            super::emit(&mut tx, server_offline(*id, name)).await?;
+        }
+        tx.commit().await?;
+        Ok::<(), kubeify_db::DbError>(())
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "cannot announce offline servers");
+    }
+}
+
+/// The event of a host maintenance action (`disk.low`, `update.*`).
+#[must_use]
+pub fn host(action: &str, server: Uuid, name: &str, meta: &Value) -> Option<Event> {
+    let e = match action {
+        "disk.low" => {
+            let free = meta.get("free_percent").and_then(Value::as_f64).unwrap_or(0.0);
+            Event::new("disk.low", format!("Server {name} is low on disk space"))
+                .detail(format!(
+                    "{free:.1}% of the root filesystem is free (threshold {}%).",
+                    meta.get("threshold_percent").and_then(Value::as_i64).unwrap_or(0)
+                ))
+                .link(format!("/servers/{server}/updates"))
+                .coalesce(format!("disk.low:{server}"))
+                .meta(json!({
+                    "free_percent": meta.get("free_percent"),
+                    "available_bytes": meta.get("available_bytes"),
+                    "total_bytes": meta.get("total_bytes"),
+                }))
+        }
+        "update.available" => {
+            let security = meta.get("security_updates").and_then(Value::as_u64).unwrap_or(0);
+            let items = meta.get("items").and_then(Value::as_array).map_or(0, Vec::len);
+            let mut e = Event::new("update.available", format!("Updates available for server {name}"))
+                .detail(if security > 0 {
+                    format!("{items} components can be updated, with {security} security updates.")
+                } else {
+                    format!("{items} components can be updated.")
+                })
+                .link(format!("/servers/{server}/updates"))
+                .meta(json!({"items": meta.get("items"), "security_updates": security}));
+            if security > 0 {
+                e = e.severity(Severity::Warning);
+            }
+            e
+        }
+        "update.succeeded" => Event::new("update.succeeded", format!("Server {name} was updated"))
+            .link(format!("/servers/{server}/updates"))
+            .meta(json!({"run_id": meta.get("run_id"), "kind": meta.get("kind"), "reboot_required": meta.get("reboot_required")})),
+        "update.failed" => {
+            let rolled_back = meta.get("rolled_back").and_then(Value::as_bool).unwrap_or(false);
+            Event::new("update.failed", format!("Update of server {name} failed"))
+                .detail(format!(
+                    "{}{}",
+                    text(meta, "error_message").unwrap_or_default(),
+                    if rolled_back { " It was rolled back." } else { "" }
+                ))
+                .link(format!("/servers/{server}/updates"))
+                .meta(json!({"run_id": meta.get("run_id"), "kind": meta.get("kind"), "rolled_back": rolled_back, "error_code": meta.get("error_code")}))
+        }
+        _ => return None,
+    };
+    Some(
+        e.server(server)
+            .meta_merge(json!({"server_id": server, "server_name": name})),
+    )
+}
+
+impl Event {
+    fn meta_merge(mut self, extra: Value) -> Self {
+        if let (Some(m), Value::Object(x)) = (self.metadata.as_object_mut(), extra) {
+            for (k, v) in x {
+                m.entry(k).or_insert(v);
+            }
+        }
+        self
+    }
+}
+
+/// `kubeify.update_available`.
+#[must_use]
+pub fn kubeify_update_available(version: &str, current: &str) -> Event {
+    Event::new(
+        "kubeify.update_available",
+        format!("Kubeify {version} is available"),
+    )
+    .detail(format!("This installation runs {current}."))
+    .link("/settings/instance/updates")
+    .meta(json!({"version": version, "current_version": current}))
+}
+
+/// A security event about `user`'s account (emailed to them directly by
+/// the sign-in flows; routed to org channels by rules).
+#[must_use]
+pub fn security(
+    kind: &'static str,
+    user: Uuid,
+    email: &str,
+    title: &str,
+    detail: &str,
+    meta: Value,
+) -> Event {
+    Event::new(kind, format!("{title}: {email}"))
+        .subject(user)
+        .actor(email)
+        .detail(detail)
+        .link("/settings/audit")
+        .meta(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_events_map() {
+        let s = Uuid::now_v7();
+        let e = host(
+            "disk.low",
+            s,
+            "db-1",
+            &json!({"free_percent": 4.25, "threshold_percent": 10}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, "disk.low");
+        assert_eq!(
+            e.coalesce_key.as_deref(),
+            Some(format!("disk.low:{s}").as_str())
+        );
+        assert!(
+            e.detail
+                .as_deref()
+                .unwrap()
+                .contains("4.2% of the root filesystem")
+        );
+        assert_eq!(e.metadata["server_name"], "db-1");
+        let u = host(
+            "update.available",
+            s,
+            "db-1",
+            &json!({"items": [{}, {}], "security_updates": 3}),
+        )
+        .unwrap();
+        assert_eq!(u.severity, Severity::Warning);
+        assert!(host("docker.prune", s, "x", &json!({})).is_none());
+    }
+
+    #[test]
+    fn server_offline_coalesces() {
+        let s = Uuid::now_v7();
+        let e = server_offline(s, "web-1");
+        assert_eq!(e.coalesce_key, Some(format!("server.offline:{s}")));
+        assert_eq!(e.server_id, Some(s));
+        assert_eq!(e.org_id, None);
+    }
+
+    #[test]
+    fn security_events_carry_the_subject() {
+        let u = Uuid::now_v7();
+        let e = security(
+            "security.token_created",
+            u,
+            "a@b.c",
+            "API token created",
+            "Token “ci”",
+            json!({"token_name": "ci"}),
+        );
+        assert_eq!(e.subject_user_id, Some(u));
+        assert_eq!(e.title, "API token created: a@b.c");
+    }
+}

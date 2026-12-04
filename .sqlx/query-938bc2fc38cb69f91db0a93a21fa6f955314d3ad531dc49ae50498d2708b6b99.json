@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id FROM backups b\n         WHERE b.status IN ('queued', 'running') AND b.job_id IS NOT NULL\n           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = b.job_id\n                           AND j.state IN ('queued', 'running'))\n           AND b.created_at < now() - interval '1 minute'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "938bc2fc38cb69f91db0a93a21fa6f955314d3ad531dc49ae50498d2708b6b99"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE self_backups SET status = 'cancelled', error = $2, finished_at = now()\n           WHERE id = $1 AND status IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "66a007bbe172cd3723898baf6a4b48b0682d0da3bff0a6f78c34242929e3ae04"
+}

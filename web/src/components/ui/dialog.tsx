@@ -80,8 +80,8 @@ export function TaskDialog({
           {trigger.label}
         </DialogTrigger>
       ) : null}
-      <DialogBackdrop className={styles.backdrop} />
-      <DialogContent className={styles.content} data-size={size}>
+      <DialogBackdrop className={styles.backdrop} data-layer="" />
+      <DialogContent className={styles.content} data-layer="" data-size={size}>
         <div className={styles.header}>
           <DialogTitle className={styles.title}>{title}</DialogTitle>
           {description ? <DialogDescription className={styles.description}>{description}</DialogDescription> : null}
@@ -148,6 +148,8 @@ export interface DestructiveConfirmProps {
   resourceKind: string
   actionLabel: string
   consequences: readonly string[]
+  // Defaults to "Type the <kind> name to confirm"; for an ID or other value that isn't a name.
+  confirmLabel?: string
   onConfirm: () => void | Promise<void>
   // Defaults to "This can’t be undone." Soft deletes say how to get it back instead.
   description?: ReactNode
@@ -167,6 +169,7 @@ export function DestructiveConfirm({
   resourceKind,
   actionLabel,
   consequences,
+  confirmLabel,
   onConfirm,
   description = "This can’t be undone. Here’s what happens:",
   trigger = true,
@@ -203,8 +206,8 @@ export function DestructiveConfirm({
           <AlertDialogTrigger className={buttonClass({ variant: "danger-secondary", size: triggerSize })}>{triggerLabel ?? actionLabel}</AlertDialogTrigger>
         )
       ) : null}
-      <AlertDialogBackdrop className={styles.backdrop} />
-      <AlertDialogContent className={styles.content}>
+      <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
+      <AlertDialogContent className={styles.content} data-layer="">
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>
             {actionLabel} <span translate="no">{resourceName}</span>?
@@ -220,7 +223,7 @@ export function DestructiveConfirm({
           ))}
         </ul>
         <FormField
-          label={`Type the ${resourceKind} name to confirm`}
+          label={confirmLabel ?? `Type the ${resourceKind} name to confirm`}
           description={
             <span id={hintId}>
               Enter <span className={styles.name}>{resourceName}</span> exactly.
@@ -279,8 +282,8 @@ export interface ConfirmDialogProps {
 export function ConfirmDialog({ title, description, confirmLabel, onConfirm, open, onOpenChange, tone = "default", children }: ConfirmDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogBackdrop className={styles.backdrop} />
-      <AlertDialogContent className={styles.content}>
+      <AlertDialogBackdrop className={styles.backdrop} data-layer="" />
+      <AlertDialogContent className={styles.content} data-layer="">
         <div className={styles.header}>
           <AlertDialogTitle className={styles.title}>{title}</AlertDialogTitle>
           <AlertDialogDescription className={styles.description}>{description}</AlertDialogDescription>

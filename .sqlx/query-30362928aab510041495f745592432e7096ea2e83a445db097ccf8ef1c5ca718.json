@@ -1,0 +1,281 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, server_id, group_key, kind, items, plan, timing, state, window_start, window_end,\n                steps, log, error_code, error_message, reboot_required, cluster_operation_id,\n                job_id, requested_by, cancel_requested_at, created_at, started_at, finished_at\n         FROM host_update_runs WHERE server_id = $1\n         ORDER BY created_at DESC LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "group_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "group_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "items",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "items"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "plan",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "plan"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "timing",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "timing"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "window_start",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "window_start"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "window_end",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "window_end"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "steps",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "steps"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "log",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "log"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "reboot_required",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "reboot_required"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "cluster_operation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "cluster_operation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "cancel_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "cancel_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "host_update_runs",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "30362928aab510041495f745592432e7096ea2e83a445db097ccf8ef1c5ca718"
+}

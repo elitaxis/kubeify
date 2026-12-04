@@ -11,6 +11,8 @@
 //! - **preview comments**: one comment per pull request and template,
 //!   created once and edited in place when the preview changes.
 //! - **housekeeping** ([`housekeeping`], run by the maintenance leader):
+//!   secret values copied into live previews are blanked once their
+//!   template stops allowing them (previews or secret copying turned off);
 //!   previews past their TTL and orphaned previews are torn down;
 //!   deliveries older than 14 days (or beyond 2000 per app), body hashes
 //!   older than 90 days, statuses older than 30 days and abandoned manifest
@@ -19,7 +21,6 @@
 use std::time::Duration;
 
 use kubeify_core::Error as CoreError;
-use kubeify_db::DbError;
 use kubeify_db::github::{self as gdb, StatusWrite};
 use kubeify_db::tenancy;
 use serde_json::json;
@@ -62,6 +63,13 @@ pub async fn once(state: &AppState) -> Result<(), CoreError> {
 /// the sweep never both act on one); old deliveries, body hashes, statuses,
 /// waiting-deploy rows and abandoned manifest flows are removed.
 pub async fn housekeeping(state: &AppState) -> Result<(), CoreError> {
+    let withdrawn = preview::withdraw_secrets(state).await?;
+    if withdrawn > 0 {
+        tracing::info!(
+            count = withdrawn,
+            "blanked copied secrets in previews whose template no longer allows them"
+        );
+    }
     let expired = preview::expire(state).await?;
     if expired > 0 {
         tracing::info!(count = expired, "removed expired pull request previews");
@@ -184,71 +192,80 @@ async fn report_statuses(state: &AppState) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Posts or edits preview comments. Each preview is claimed with one
+/// statement and written back with another: no transaction or row lock is
+/// held while GitHub is called.
 async fn comments(state: &AppState) -> Result<(), CoreError> {
     for candidate in gdb::previews_to_comment(&state.pool).await? {
-        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-        let Some(p) = gdb::try_lock_preview(&mut tx, candidate.id).await? else {
+        let Some(p) = gdb::claim_preview_comment(&state.pool, candidate.id).await? else {
             continue;
         };
-        let template = tenancy::get_environment(&mut *tx, p.template_environment_id)
-            .await?
-            .map_or_else(|| "?".to_owned(), |e| e.slug);
-        let (lines, states) = match (p.state.as_str(), p.environment_id) {
-            ("active", Some(env)) => preview::comment_lines(state, env).await?,
-            _ => (Vec::new(), Vec::new()),
-        };
-        let dashboard = match (
-            state.config.server.public_base_url.as_deref(),
-            p.environment_id,
-        ) {
-            (Some(b), Some(env)) if p.state == "active" => Some(format!(
-                "{}/projects/{}/environments/{env}",
-                b.trim_end_matches('/'),
-                p.project_id
-            )),
-            _ => None,
-        };
-        let body = preview::comment_body(&p, &template, &lines, &states, dashboard.as_deref());
-        let hash = hex::encode(Sha256::digest(body.as_bytes()));
-        if p.comment_hash.as_deref() == Some(hash.as_str()) {
-            continue;
+        let result = comment_once(state, &p).await;
+        if let Err(e) = result {
+            // The claim lapses after two minutes: that is the retry delay.
+            tracing::debug!(preview = %p.id, error = %e, "cannot post the preview comment");
         }
-        let Some(inst) = gdb::get_installation(&mut *tx, p.installation_ref).await? else {
-            continue;
-        };
-        let Some(app) = gdb::get_app(&mut *tx, inst.app_ref).await? else {
-            continue;
-        };
-        let number = i64::from(p.pull_request);
-        let posted = match p.comment_id {
-            Some(id) => {
-                client::update_comment(state, &app, inst.installation_id, &p.repository, id, &body)
-                    .await
-                    .map(|()| id)
-            }
-            None => {
-                client::create_comment(
-                    state,
-                    &app,
-                    inst.installation_id,
-                    &p.repository,
-                    number,
-                    &body,
-                )
+    }
+    Ok(())
+}
+
+async fn comment_once(state: &AppState, p: &gdb::Preview) -> Result<(), CoreError> {
+    let template = tenancy::get_environment(&state.pool, p.template_environment_id)
+        .await?
+        .map_or_else(|| "?".to_owned(), |e| e.slug);
+    let (lines, states) = match (p.state.as_str(), p.environment_id) {
+        ("active", Some(env)) => preview::comment_lines(state, env).await?,
+        _ => (Vec::new(), Vec::new()),
+    };
+    let dashboard = match (
+        state.config.server.public_base_url.as_deref(),
+        p.environment_id,
+    ) {
+        (Some(b), Some(env)) if p.state == "active" => Some(format!(
+            "{}/projects/{}/environments/{env}",
+            b.trim_end_matches('/'),
+            p.project_id
+        )),
+        _ => None,
+    };
+    let body = preview::comment_body(p, &template, &lines, &states, dashboard.as_deref());
+    let hash = hex::encode(Sha256::digest(body.as_bytes()));
+    if p.comment_hash.as_deref() == Some(hash.as_str()) {
+        gdb::release_preview_comment(&state.pool, p.id).await?;
+        return Ok(());
+    }
+    let Some(inst) = gdb::get_installation(&state.pool, p.installation_ref).await? else {
+        return Ok(());
+    };
+    let Some(app) = gdb::get_app(&state.pool, inst.app_ref).await? else {
+        return Ok(());
+    };
+    let number = i64::from(p.pull_request);
+    let posted = match p.comment_id {
+        Some(id) => {
+            client::update_comment(state, &app, inst.installation_id, &p.repository, id, &body)
                 .await
-            }
-        };
-        match posted {
-            Ok(id) => gdb::set_preview_comment(&mut *tx, p.id, id, &hash).await?,
-            // The comment was deleted on GitHub: post a new one next time.
-            Err(e) if e.is_not_found() && p.comment_id.is_some() => {
-                gdb::clear_preview_comment(&mut *tx, p.id).await?;
-            }
-            Err(e) => {
-                tracing::debug!(preview = %p.id, error = %e, "cannot post the preview comment")
-            }
+                .map(|()| id)
         }
-        tx.commit().await.map_err(DbError::from)?;
+        None => {
+            client::create_comment(
+                state,
+                &app,
+                inst.installation_id,
+                &p.repository,
+                number,
+                &body,
+            )
+            .await
+        }
+    };
+    match posted {
+        Ok(id) => gdb::set_preview_comment(&state.pool, p.id, id, &hash).await?,
+        // The comment was deleted on GitHub: post a new one next time.
+        Err(e) if e.is_not_found() && p.comment_id.is_some() => {
+            gdb::clear_preview_comment(&state.pool, p.id).await?;
+        }
+        Err(e) => return Err(CoreError::Conflict(e.to_string())),
     }
     Ok(())
 }

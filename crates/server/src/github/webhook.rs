@@ -440,7 +440,9 @@ async fn process(
             else {
                 return Ok(Outcome::Ignored("unknown installation".into()));
             };
-            if inst.suspended {
+            // A suspended installation previews nothing, but a pull request
+            // closed meanwhile still tears its previews down.
+            if inst.suspended && pr.action != events::PrAction::Close {
                 return Ok(Outcome::Ignored("the installation is suspended".into()));
             }
             preview::on_pull_request(state, app, &inst, &pr, ev)
@@ -522,11 +524,38 @@ async fn installation(
                 "installation {gh_id} removed ({n} preview(s) removed)"
             )))
         }
-        "suspend" | "unsuspend" => {
-            gdb::set_installation_suspended(&state.pool, app.id, gh_id, action == "suspend")
-                .await?;
+        "suspend" => {
+            // Suspended: nothing of it keeps running or waiting — its
+            // previews are closed, its waiting deploys dropped, and the
+            // cached app credentials forgotten.
+            let mut tx = state
+                .pool
+                .begin()
+                .await
+                .map_err(kubeify_db::DbError::from)?;
+            gdb::set_installation_suspended(&mut *tx, app.id, gh_id, true).await?;
+            let ids = gdb::active_previews_of_app(&mut *tx, app.id, Some(gh_id)).await?;
+            let n = preview::close_previews(
+                state,
+                &mut tx,
+                &ids,
+                "the GitHub App installation was suspended",
+            )
+            .await?;
+            let waiting = match gdb::installation_by_github_id(&mut *tx, app.id, gh_id).await? {
+                Some(i) => gdb::delete_pending_deploys_of_installation(&mut *tx, i.id).await?,
+                None => 0,
+            };
+            tx.commit().await.map_err(kubeify_db::DbError::from)?;
+            super::client::forget_app(app.id);
             Ok(Outcome::Processed(format!(
-                "installation {gh_id} {action}ed"
+                "installation {gh_id} suspended ({n} preview(s) removed, {waiting} waiting deploy(s) dropped)"
+            )))
+        }
+        "unsuspend" => {
+            gdb::set_installation_suspended(&state.pool, app.id, gh_id, false).await?;
+            Ok(Outcome::Processed(format!(
+                "installation {gh_id} unsuspended"
             )))
         }
         _ => {

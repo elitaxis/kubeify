@@ -378,6 +378,18 @@ async fn report_failure(
         let account = email.unwrap_or("(several accounts)").to_owned();
         let when = super::when_now();
         if user_alert && let Some(u) = &user {
+            crate::notify::emit(
+                &mut tx,
+                crate::notify::sources::security(
+                    "security.brute_force",
+                    u.id.as_uuid(),
+                    &u.email,
+                    "Repeated failed sign-ins",
+                    &format!("{attempts} failed attempts; the last from {ip}."),
+                    json!({"scope": scope, "method": method, "attempts": attempts, "ip": ip}),
+                ),
+            )
+            .await?;
             super::notify(
                 state,
                 &mut tx,

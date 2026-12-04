@@ -1,0 +1,206 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT installation_id, enabled, schedule, timezone, keep_last, keep_daily,\n                  keep_weekly, keep_monthly, recovery_public_key, recovery_key_id,\n                  recovery_key_set_at, manifest_verify_key, next_run_at, install_settings,\n                  install_settings_at, updated_at\n           FROM self_backup_settings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "installation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "schedule",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "schedule"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "timezone",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "timezone"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "keep_last",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "keep_last"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "keep_daily",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "keep_daily"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "keep_weekly",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "keep_weekly"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "keep_monthly",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "keep_monthly"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "recovery_public_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "recovery_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "recovery_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "recovery_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "recovery_key_set_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "recovery_key_set_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "manifest_verify_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "manifest_verify_key"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "next_run_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "next_run_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "install_settings",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "install_settings"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "install_settings_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "install_settings_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "self_backup_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "d173a93a051996dc5b69aecc190fcc54d7840734a41d3f8518e49b03938b8995"
+}

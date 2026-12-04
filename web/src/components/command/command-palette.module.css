@@ -254,3 +254,11 @@
 .shortcut {
   margin-left: auto;
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .iconTrigger {
+    width: var(--control-height);
+    height: var(--control-height);
+  }
+}

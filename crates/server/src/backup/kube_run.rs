@@ -1,0 +1,661 @@
+//! Kubernetes-mode runs: backups (archives through an agent, CSI
+//! snapshots in the cluster), restores and restore tests, on top of the
+//! cluster primitives in [`super::kube`]. See that module for the design
+//! and the trust model.
+
+use std::time::Duration;
+
+use kubeify_core::ResourceId;
+use kubeify_core::ops::database::Engine;
+use kubeify_db::backups::{self as db, Backup, BackupFinish};
+use kubeify_db::deploy::{self as ddb, Resource};
+use kubeify_proto::agent::v1 as pb;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::kube::{self, Grant, Quiesced, Site};
+use super::run::{self, AgentBackupOutcome, AgentBackupPlan};
+use super::{engines, events};
+use crate::state::AppState;
+
+/// How long a CSI snapshot may take to become ready.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1800);
+
+fn s(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Cluster objects of a run to remove afterwards (and workloads to scale
+/// back).
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    client: Option<kube::Site>,
+    grant: Option<Grant>,
+    helper: Option<String>,
+    quiesced: Option<Quiesced>,
+    namespace: Option<String>,
+}
+
+impl Cleanup {
+    fn for_site(site: &Site) -> Self {
+        Self {
+            client: Some(site.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// Removes the run's objects and scales back what was stopped.
+    pub async fn run(self) {
+        let Some(site) = self.client else {
+            return;
+        };
+        if let Some(g) = &self.grant {
+            kube::revoke(&site.client, g).await;
+        }
+        if let Some(h) = &self.helper {
+            kube::delete_pod(&site.client, site.ns(), h).await;
+        }
+        if let Some(ns) = &self.namespace {
+            kube::delete_namespace(&site.client, ns).await;
+        }
+        if let Some(q) = &self.quiesced {
+            // The helper must be gone before a ReadWriteOnce claim can be
+            // mounted elsewhere; the workloads wait for that themselves.
+            kube::resume(&site.client, site.ns(), q).await;
+        }
+    }
+}
+
+/// The Kubernetes details recorded on a backup.
+fn details(site: &Site) -> serde_json::Value {
+    json!({"cluster_id": site.cluster(), "namespace": site.ns()})
+}
+
+async fn record(state: &AppState, b: &Backup, v: &serde_json::Value) -> Result<(), String> {
+    db::set_backup_kubernetes(&state.pool, b.id, v)
+        .await
+        .map_err(s)
+}
+
+/// Removes what a backup run recorded (a retried job, or after the
+/// command): its access objects and helper pod. Best effort.
+pub async fn cleanup_recorded(state: &AppState, b: &Backup) {
+    let Ok(Some(fresh)) = db::get_backup(&state.pool, b.id).await else {
+        return;
+    };
+    let Some(k) = fresh.kubernetes else {
+        return;
+    };
+    let (Some(cluster), Some(ns)) = (
+        k["cluster_id"]
+            .as_str()
+            .and_then(|c| c.parse::<Uuid>().ok()),
+        k["namespace"].as_str(),
+    ) else {
+        return;
+    };
+    let Ok(client) = crate::k8s::deploy::client(state, cluster).await else {
+        return;
+    };
+    if let Some(name) = k["grant"].as_str() {
+        kube::revoke(
+            &client,
+            &Grant {
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+            },
+        )
+        .await;
+    }
+    if let Some(h) = k["helper"].as_str() {
+        kube::delete_pod(&client, ns, h).await;
+    }
+}
+
+/// An archive of a Kubernetes-mode database (dump in its pod) or claim
+/// (tar in a read-only helper pod), through the runner's pipeline.
+pub async fn archive(
+    state: &AppState,
+    b: &Backup,
+    r: &Resource,
+    site: &Site,
+    cancel: Option<&CancellationToken>,
+) -> Result<AgentBackupOutcome, String> {
+    let runner = kube::runner(state, site.cluster(), Some(r)).await?;
+    let endpoint = kube::endpoint(state, site.cluster()).await?;
+    let (mut src, mut labels) = run::source(state, r, &b.source_kind, b.volume.as_deref())
+        .await
+        .map_err(s)?;
+    let ns = site.ns().to_owned();
+    labels.insert("mode".into(), "kubernetes".into());
+    labels.insert("namespace".into(), ns.clone());
+    let name = kube::run_name(b.id);
+    let mut rec = details(site);
+    rec["grant"] = json!(name);
+    let mut cleanup = Cleanup::for_site(site);
+    let (pod, container, command) = match &src.source {
+        Some(pb::backup_artifact_source::Source::Exec(e)) => (
+            kube::database_pod(&site.client, &ns, r).await?,
+            kube::APP_CONTAINER,
+            e.command.clone(),
+        ),
+        Some(pb::backup_artifact_source::Source::Volume(_)) => {
+            let claim = kube::claim_of(r, b.volume.as_deref().unwrap_or("data"));
+            rec["claim"] = json!(claim);
+            rec["helper"] = json!(name);
+            record(state, b, &rec).await?;
+            let h = kube::helper_pod(&site.client, &ns, &claim, false, b.id).await?;
+            cleanup.helper = Some(h.clone());
+            (
+                h,
+                kube::HELPER_CONTAINER,
+                vec![
+                    "tar".into(),
+                    "-C".into(),
+                    kube::HELPER_MOUNT.into(),
+                    "-cf".into(),
+                    "-".into(),
+                    ".".into(),
+                ],
+            )
+        }
+        _ => return Err("unknown backup source".into()),
+    };
+    if let Some(size) = claim_size(site, rec["claim"].as_str()).await {
+        rec["claim_size"] = json!(size);
+    }
+    let res = async {
+        record(state, b, &rec).await?;
+        let (g, token) =
+            kube::grant(&site.client, &ns, &name, std::slice::from_ref(&pod), b.id).await?;
+        cleanup.grant = Some(g);
+        src.source = Some(pb::backup_artifact_source::Source::KubeExec(
+            pb::BackupKubeExecSource {
+                cluster: Some(kube::agent_endpoint(&endpoint, &token)),
+                namespace: ns.clone(),
+                pod: pod.clone(),
+                container: container.to_owned(),
+                command,
+            },
+        ));
+        let copies = db::list_copies(&state.pool, &[b.id]).await.map_err(s)?;
+        let (cek, wraps) = run::content_key(state, b).await?;
+        let plan = AgentBackupPlan {
+            server_id: runner,
+            backup_id: b.id,
+            scope: "workload",
+            dir: b.dir.clone(),
+            cek,
+            key_wraps: wraps,
+            labels,
+            recovery_sealed: std::collections::BTreeMap::new(),
+            destinations: copies.iter().map(|c| c.destination_id).collect(),
+            artifacts: vec![src],
+            timeout: super::RUN_TIMEOUT,
+            requested_by: format!("backup:{}", b.id),
+            idempotency_key: Some(format!("backup-run:{}", b.id)),
+            manifest_signing_key: None,
+        };
+        let d = run::dispatch_backup(state, &plan).await.map_err(s)?;
+        db::start_backup(
+            &state.pool,
+            b.id,
+            runner.as_uuid(),
+            Some(d.command.as_uuid()),
+        )
+        .await
+        .map_err(s)?;
+        for r in &d.refused {
+            db::upsert_copy(&state.pool, b.id, r.id, "failed", 0, &r.error)
+                .await
+                .map_err(s)?;
+        }
+        run::await_command(state, d.command, &d.refused, cancel).await
+    }
+    .await;
+    cleanup.run().await;
+    res
+}
+
+async fn claim_size(site: &Site, claim: Option<&str>) -> Option<String> {
+    let claim = claim?;
+    let api: ::kube::Api<k8s_openapi::api::core::v1::PersistentVolumeClaim> =
+        ::kube::Api::namespaced(site.client.clone(), site.ns());
+    let c = api.get_opt(claim).await.ok().flatten()?;
+    c.status
+        .and_then(|st| st.capacity)
+        .and_then(|cap| cap.get("storage").map(|q| q.0.clone()))
+        .or_else(|| {
+            c.spec
+                .and_then(|sp| sp.resources)
+                .and_then(|r| r.requests)
+                .and_then(|r| r.get("storage").map(|q| q.0.clone()))
+        })
+}
+
+/// What a snapshot produced.
+#[derive(Debug, Clone)]
+pub struct SnapshotOutcome {
+    /// VolumeSnapshot name.
+    pub name: String,
+    /// Its class.
+    pub class: String,
+    /// Restore size (`1Gi`).
+    pub size: Option<String>,
+}
+
+/// A CSI snapshot of a Kubernetes-mode claim (no agent, no destinations).
+pub async fn snapshot(state: &AppState, b: &Backup) -> Result<SnapshotOutcome, String> {
+    let rid = b
+        .resource_id
+        .ok_or_else(|| "the resource no longer exists".to_owned())?;
+    let r = ddb::get_resource(&state.pool, ResourceId::from_uuid(rid))
+        .await
+        .map_err(s)?
+        .filter(|r| r.deleted_at.is_none())
+        .ok_or_else(|| "the resource no longer exists".to_owned())?;
+    let site = kube::site(state, r.environment_id)
+        .await?
+        .ok_or_else(|| "snapshots need an environment bound to a Kubernetes cluster".to_owned())?;
+    let claim = kube::claim_of(&r, b.volume.as_deref().unwrap_or("data"));
+    let mut rec = details(&site);
+    rec["claim"] = json!(claim);
+    record(state, b, &rec).await?;
+    db::start_cluster_backup(&state.pool, b.id)
+        .await
+        .map_err(s)?;
+    let class = kube::snapshot_class(&site.client, site.ns(), &claim).await?;
+    rec["snapshot_class"] = json!(class);
+    rec["snapshot"] = json!(kube::snapshot_name(&claim, b.id));
+    record(state, b, &rec).await?;
+    let (name, size) = kube::take_snapshot(
+        &site.client,
+        site.ns(),
+        &claim,
+        &class,
+        b.id,
+        SNAPSHOT_TIMEOUT,
+    )
+    .await?;
+    Ok(SnapshotOutcome { name, class, size })
+}
+
+/// Records a snapshot's outcome (and its event, retention).
+pub async fn finish_snapshot(
+    state: &AppState,
+    b: &Backup,
+    outcome: Result<SnapshotOutcome, String>,
+) -> Result<Backup, kubeify_core::Error> {
+    let (f, action, meta) = match &outcome {
+        Ok(o) => {
+            db::set_backup_kubernetes(
+                &state.pool,
+                b.id,
+                &json!({"snapshot": o.name, "snapshot_class": o.class, "restore_size": o.size}),
+            )
+            .await?;
+            let bytes = o
+                .size
+                .as_deref()
+                .map(kube::bytes_of)
+                .and_then(|v| i64::try_from(v).ok());
+            (
+                BackupFinish {
+                    status: "succeeded".into(),
+                    stored_size: bytes,
+                    ..BackupFinish::default()
+                },
+                "backup.succeeded",
+                json!({"method": "snapshot", "snapshot": o.name, "restore_size": o.size,
+                       "trigger": b.trigger}),
+            )
+        }
+        Err(e) => (
+            BackupFinish {
+                status: "failed".into(),
+                error: Some(e.clone()),
+                ..BackupFinish::default()
+            },
+            "backup.failed",
+            json!({"method": "snapshot", "error": e, "trigger": b.trigger}),
+        ),
+    };
+    let finished = db::finish_backup(&state.pool, b.id, &f).await?;
+    let fresh =
+        db::get_backup(&state.pool, b.id)
+            .await?
+            .ok_or_else(|| kubeify_core::Error::NotFound {
+                kind: "backup",
+                id: b.id.to_string(),
+            })?;
+    if finished {
+        if let Err(e) = events::record(state, action, &fresh, meta).await {
+            tracing::warn!(error = %e, "cannot record the backup event");
+        }
+        if fresh.status == "succeeded"
+            && let Some(p) = fresh.policy_id
+        {
+            super::schedule::queue_prune(state, p).await?;
+        }
+    }
+    Ok(fresh)
+}
+
+/// Deletes a snapshot backup's VolumeSnapshot (retention, deletion).
+pub async fn delete_snapshot(state: &AppState, b: &Backup) -> Result<(), String> {
+    let Some(k) = &b.kubernetes else {
+        return Ok(());
+    };
+    let (Some(cluster), Some(ns), Some(name)) = (
+        k["cluster_id"]
+            .as_str()
+            .and_then(|c| c.parse::<Uuid>().ok()),
+        k["namespace"].as_str(),
+        k["snapshot"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let client = crate::k8s::deploy::client(state, cluster)
+        .await
+        .map_err(s)?;
+    kube::delete_snapshot(&client, ns, name).await
+}
+
+// ---------------------------------------------------------------- restores
+
+/// A prepared Kubernetes restore target.
+#[derive(Debug)]
+pub struct Prepared {
+    /// What the agent restores into.
+    pub artifact: pb::BackupRestoreArtifact,
+    /// What to undo afterwards.
+    pub cleanup: Cleanup,
+}
+
+const TAR_RESTORE: &str =
+    "cd /v && find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xf - -C /v";
+
+/// Prepares a restore into a Kubernetes-mode resource: SQL engines and
+/// MongoDB restore through their tool in the running pod; Redis/Valkey
+/// and volumes stop the claim's workloads and rewrite the claim from a
+/// read-write helper pod. `run` names the cluster objects.
+pub async fn prepare_restore(
+    state: &AppState,
+    b: &Backup,
+    manifest_db: &str,
+    target: &Resource,
+    target_volume: Option<&str>,
+    site: &Site,
+    run: Uuid,
+) -> Result<Prepared, String> {
+    let endpoint = kube::endpoint(state, site.cluster()).await?;
+    let ns = site.ns().to_owned();
+    let name = kube::run_name(run);
+    let mut cleanup = Cleanup::for_site(site);
+    let res = async {
+        let (artifact_name, pod, container, command) = match b.source_kind.as_str() {
+            "database" => {
+                let engine = b
+                    .engine
+                    .as_deref()
+                    .and_then(Engine::parse)
+                    .ok_or_else(|| "the backup has no engine".to_owned())?;
+                let t = kubeify_db::ops::get_database(&state.pool, target.id.as_uuid())
+                    .await
+                    .map_err(s)?
+                    .ok_or_else(|| "the target is not a database".to_owned())?;
+                if Engine::parse(&t.engine) != Some(engine) {
+                    return Err(format!(
+                        "the backup is a {} dump; the target runs {}",
+                        engine.label(),
+                        t.engine
+                    ));
+                }
+                match engines::restore(engine) {
+                    Some(cmd) => {
+                        let pod = kube::database_pod(&site.client, &ns, target).await?;
+                        let env = engines::restore_env(engine, manifest_db);
+                        let command = if env.is_empty() {
+                            cmd
+                        } else {
+                            // exec has no environment: `env` sets it.
+                            std::iter::once("env".to_owned())
+                                .chain(env)
+                                .chain(cmd)
+                                .collect()
+                        };
+                        (
+                            engines::DATABASE_ARTIFACT,
+                            pod,
+                            kube::APP_CONTAINER,
+                            command,
+                        )
+                    }
+                    None => {
+                        let claim = kube::claim_of(target, "data");
+                        cleanup.quiesced = Some(kube::quiesce(&site.client, &ns, &claim).await?);
+                        let h = kube::helper_pod(&site.client, &ns, &claim, true, run).await?;
+                        cleanup.helper = Some(h.clone());
+                        (
+                            engines::DATABASE_ARTIFACT,
+                            h,
+                            kube::HELPER_CONTAINER,
+                            vec![
+                                "sh".into(),
+                                "-c".into(),
+                                engines::REDIS_RESTORE_SCRIPT.into(),
+                            ],
+                        )
+                    }
+                }
+            }
+            "volume" => {
+                let v = target_volume.or(b.volume.as_deref()).unwrap_or("data");
+                let claim = kube::claim_of(target, v);
+                cleanup.quiesced = Some(kube::quiesce(&site.client, &ns, &claim).await?);
+                let h = kube::helper_pod(&site.client, &ns, &claim, true, run).await?;
+                cleanup.helper = Some(h.clone());
+                (
+                    engines::VOLUME_ARTIFACT,
+                    h,
+                    kube::HELPER_CONTAINER,
+                    vec!["sh".into(), "-c".into(), TAR_RESTORE.into()],
+                )
+            }
+            other => return Err(format!("unknown backup source {other}")),
+        };
+        let (g, token) =
+            kube::grant(&site.client, &ns, &name, std::slice::from_ref(&pod), run).await?;
+        cleanup.grant = Some(g);
+        Ok(pb::BackupRestoreArtifact {
+            name: artifact_name.into(),
+            target: Some(pb::backup_restore_artifact::Target::KubeExec(
+                pb::BackupKubeExecTarget {
+                    cluster: Some(kube::agent_endpoint(&endpoint, &token)),
+                    namespace: ns.clone(),
+                    pod,
+                    container: container.into(),
+                    command,
+                },
+            )),
+        })
+    }
+    .await;
+    match res {
+        Ok(artifact) => Ok(Prepared { artifact, cleanup }),
+        Err(e) => {
+            cleanup.run().await;
+            Err(e)
+        }
+    }
+}
+
+/// Restores a snapshot backup over `target`'s claim (same namespace):
+/// scale down, replace the claim by one restored from the snapshot,
+/// scale back.
+pub async fn restore_snapshot(
+    state: &AppState,
+    b: &Backup,
+    target: &Resource,
+    target_volume: Option<&str>,
+) -> Result<(), String> {
+    let k = b
+        .kubernetes
+        .clone()
+        .ok_or_else(|| "the snapshot's details are missing".to_owned())?;
+    let snap = k["snapshot"]
+        .as_str()
+        .ok_or_else(|| "the snapshot's name is missing".to_owned())?
+        .to_owned();
+    let site = kube::site(state, target.environment_id)
+        .await?
+        .ok_or_else(|| "snapshots restore into Kubernetes-mode resources only".to_owned())?;
+    if k["cluster_id"].as_str() != Some(site.cluster().to_string().as_str())
+        || k["namespace"].as_str() != Some(site.ns())
+    {
+        return Err(
+            "a snapshot restores only within its own namespace (restore an archive into other environments)"
+                .into(),
+        );
+    }
+    let v = target_volume.or(b.volume.as_deref()).unwrap_or("data");
+    let claim = kube::claim_of(target, v);
+    let size = k["restore_size"].as_str().map(str::to_owned);
+    let claims: ::kube::Api<k8s_openapi::api::core::v1::PersistentVolumeClaim> =
+        ::kube::Api::namespaced(site.client.clone(), site.ns());
+    let exists = claims.get_opt(&claim).await.map_err(s)?.is_some();
+    if !exists {
+        // A new volume resource: its claim from the snapshot, shaped like
+        // the source claim, labelled as the new resource's.
+        let source = k["claim"]
+            .as_str()
+            .ok_or_else(|| "the snapshot's claim is unknown".to_owned())?;
+        let mut template = claims.get_opt(source).await.map_err(s)?.ok_or_else(|| {
+            format!("the snapshot's source claim {source} is gone; restore over an existing claim")
+        })?;
+        template.metadata.labels = Some(crate::k8s::labels::resource(
+            target.org_id.as_uuid(),
+            target.project_id.as_uuid(),
+            target.environment_id.as_uuid(),
+            target.id.as_uuid(),
+            &target.slug,
+        ));
+        let fresh = kube::claim_from_snapshot(&claim, site.ns(), &template, &snap, size.as_deref());
+        claims
+            .create(&::kube::api::PostParams::default(), &fresh)
+            .await
+            .map_err(s)?;
+        return Ok(());
+    }
+    let q = kube::quiesce(&site.client, site.ns(), &claim).await?;
+    let res =
+        kube::replace_claim_from_snapshot(&site.client, site.ns(), &claim, &snap, size.as_deref())
+            .await;
+    kube::resume(&site.client, site.ns(), &q).await;
+    res
+}
+
+/// Creates the claim of a new `volume` resource in a Kubernetes
+/// environment (archive restores into a new claim): the cluster's default
+/// class, ReadWriteOnce, at least the source claim's size.
+pub async fn ensure_new_claim(
+    target: &Resource,
+    site: &Site,
+    min_size: Option<&str>,
+) -> Result<(), String> {
+    use k8s_openapi::api::core::v1::{
+        PersistentVolumeClaim, PersistentVolumeClaimSpec, VolumeResourceRequirements,
+    };
+    let claim = kube::claim_of(target, "data");
+    let api: ::kube::Api<PersistentVolumeClaim> =
+        ::kube::Api::namespaced(site.client.clone(), site.ns());
+    if api.get_opt(&claim).await.map_err(s)?.is_some() {
+        return Ok(());
+    }
+    let size = min_size.unwrap_or("1Gi").to_owned();
+    let pvc = PersistentVolumeClaim {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            name: Some(claim.clone()),
+            namespace: Some(site.ns().to_owned()),
+            labels: Some(crate::k8s::labels::resource(
+                target.org_id.as_uuid(),
+                target.project_id.as_uuid(),
+                target.environment_id.as_uuid(),
+                target.id.as_uuid(),
+                &target.slug,
+            )),
+            ..Default::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec!["ReadWriteOnce".into()]),
+            storage_class_name: site.target.cluster.default_storage_class.clone(),
+            resources: Some(VolumeResourceRequirements {
+                requests: Some(
+                    [(
+                        "storage".to_owned(),
+                        k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..VolumeResourceRequirements::default()
+            }),
+            ..PersistentVolumeClaimSpec::default()
+        }),
+        ..PersistentVolumeClaim::default()
+    };
+    api.create(&::kube::api::PostParams::default(), &pvc)
+        .await
+        .map_err(s)?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ restore tests
+
+/// Prepares a restore test in the backup's cluster: a throwaway
+/// namespace with the engine pod (or a busybox for volumes), and a grant
+/// to exec into it. The cleanup deletes the namespace.
+pub async fn prepare_restore_test(
+    state: &AppState,
+    b: &Backup,
+    site: &Site,
+    scratch: &pb::BackupScratchTarget,
+) -> Result<Prepared, String> {
+    let endpoint = kube::endpoint(state, site.cluster()).await?;
+    let mut t = kube::start_scratch(&site.client, scratch, b.id).await?;
+    let ns = t.namespace.clone();
+    let cleanup = Cleanup {
+        client: Some(site.clone()),
+        namespace: Some(ns.clone()),
+        ..Cleanup::default()
+    };
+    match kube::grant(
+        &site.client,
+        &ns,
+        &kube::run_name(b.id),
+        &[kube::SCRATCH_POD.to_owned()],
+        b.id,
+    )
+    .await
+    {
+        Ok((_, token)) => {
+            t.cluster = Some(kube::agent_endpoint(&endpoint, &token));
+            Ok(Prepared {
+                artifact: pb::BackupRestoreArtifact {
+                    name: if b.source_kind == "database" {
+                        engines::DATABASE_ARTIFACT.into()
+                    } else {
+                        engines::VOLUME_ARTIFACT.into()
+                    },
+                    target: Some(pb::backup_restore_artifact::Target::KubeScratch(t)),
+                },
+                cleanup,
+            })
+        }
+        Err(e) => {
+            cleanup.run().await;
+            Err(e)
+        }
+    }
+}

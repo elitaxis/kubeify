@@ -842,7 +842,12 @@ pub async fn create_resource(
         },
     )
     .await?;
-    let server = placement::pick(m.conn(), &req.placement, &spec).await?;
+    let k8s = crate::k8s::deploy::target(&state, env.id).await?.is_some();
+    let server = if k8s {
+        None
+    } else {
+        Some(placement::pick(m.conn(), &req.placement, &spec).await?)
+    };
     let r = db::insert_resource(
         m.conn(),
         &db::NewResource {
@@ -854,7 +859,7 @@ pub async fn create_resource(
             slug: slug.as_str(),
             name: name.as_str(),
             description: &description,
-            server_id: Some(server),
+            server_id: server,
             placement: &placement_json,
             spec: &spec_json,
             created_by: caller.user_id(),
@@ -862,7 +867,7 @@ pub async fn create_resource(
     )
     .await
     .map_err(|e| conflict_on_unique(e, "resource", slug.as_str()))?;
-    placement::sync_ports(m.conn(), r.id, Some(server), &spec).await?;
+    placement::sync_ports(m.conn(), r.id, server, &spec).await?;
     store_files(&state, m.conn(), &r, &spec, req.files, &[]).await?;
     if let Some(creds) = req.registry {
         let mut f = Fields::default();
@@ -1009,7 +1014,11 @@ pub async fn update_resource(
     )
     .await?;
     let requested_server = placement.server_id.map(ServerId::from_uuid);
+    let k8s = crate::k8s::deploy::target(&state, locked.environment_id)
+        .await?
+        .is_some();
     let server = match (requested_server, locked.server_id) {
+        _ if k8s => None,
         (Some(s), Some(cur)) if s == cur => Some(cur),
         (None, Some(cur)) => Some(cur),
         _ => Some(placement::pick(m.conn(), &placement, &spec).await?),

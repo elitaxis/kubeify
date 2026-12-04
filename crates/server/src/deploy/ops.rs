@@ -270,10 +270,26 @@ pub async fn start(
             && let Some(existing) =
                 kubeify_db::deploy_controls::get_request(&state.pool, id).await?
         {
-            return Ok(Outcome::AwaitingApproval {
-                request: Box::new(existing),
-                created: false,
-            });
+            // Only a live request is the earlier outcome; a dispatched one
+            // replays as its deployment. A rejected, expired, superseded,
+            // cancelled or failed one is not "awaiting approval": the key
+            // is released and this is a fresh attempt.
+            if matches!(existing.state.as_str(), "pending" | "approved") {
+                return Ok(Outcome::AwaitingApproval {
+                    request: Box::new(existing),
+                    created: false,
+                });
+            }
+            if existing.state == "dispatched"
+                && let Some(d) = existing.deployment_id
+                && let Some(deployment) = db::get_deployment(&state.pool, d).await?
+            {
+                return Ok(Outcome::Queued {
+                    deployment: Box::new(deployment),
+                    created: false,
+                });
+            }
+            kubeify_db::deploy_controls::release_request_key(&state.pool, id).await?;
         }
     }
     check_request(caller, resource, &req)?;
@@ -306,9 +322,10 @@ pub async fn start(
     }
     let spec: ResourceSpec = serde_json::from_value(resource.spec.clone())
         .map_err(|e| ApiError::from(CoreError::internal(e)))?;
-    let server_id = resource
-        .server_id
-        .ok_or_else(|| conflict("the resource is not placed on a server"))?;
+    let server_id = match resource.server_id {
+        Some(s) => s,
+        None => crate::k8s::deploy::anchor_server(state, resource, &spec).await?,
+    };
     let current = match resource.current_deployment_id {
         Some(id) => db::get_deployment(&state.pool, id).await?,
         None => None,
@@ -330,6 +347,7 @@ pub async fn start(
             .await?;
             let snap = snapshot::build(state, resource, &spec, project, env, &caller.actor).await?;
             let mut config = snap.config;
+            crate::k8s::deploy::snapshot_extras(state, resource, &mut config).await?;
             // GitHub deploys build exactly the commit the event named.
             if let Some(o) = &req.origin {
                 config["origin"] =
@@ -657,6 +675,9 @@ pub(crate) async fn insert_and_enqueue(
         .await?
         .id();
     db::set_deployment_job(&mut *conn, id, job).await?;
+    if let Some(ev) = crate::notify::sources::deploy_started(&d, &e.resource.slug) {
+        crate::notify::emit(&mut *conn, ev).await?;
+    }
     Ok(d)
 }
 

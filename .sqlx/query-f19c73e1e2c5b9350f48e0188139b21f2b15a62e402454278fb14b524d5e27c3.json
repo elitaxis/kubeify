@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO k8s_workloads (resource_id, cluster_id, namespace, release_id, deployment_id,\n               strategy, active_color, standby_release_id, replicas, stopped, restart_nonce,\n               applied_hash, applied_at, last_error)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), NULL)\n           ON CONFLICT (resource_id) DO UPDATE SET\n               cluster_id = EXCLUDED.cluster_id, namespace = EXCLUDED.namespace,\n               release_id = EXCLUDED.release_id, deployment_id = EXCLUDED.deployment_id,\n               strategy = EXCLUDED.strategy, active_color = EXCLUDED.active_color,\n               standby_release_id = EXCLUDED.standby_release_id, replicas = EXCLUDED.replicas,\n               stopped = EXCLUDED.stopped, restart_nonce = EXCLUDED.restart_nonce,\n               applied_hash = EXCLUDED.applied_hash, applied_at = now(), last_error = NULL,\n               updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int4",
+        "Bool",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f19c73e1e2c5b9350f48e0188139b21f2b15a62e402454278fb14b524d5e27c3"
+}

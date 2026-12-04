@@ -151,11 +151,21 @@ pub async fn run(
         root: "/".into(),
     })
     .with_network(mesh.clone(), firewall.clone())
-    .with_docker(rt.clone());
+    .with_docker(rt.clone())
+    .with_k3s(crate::k3s::K3sHost::new(paths.state_dir.clone()).with_firewall(firewall.clone()))
+    .with_backup(paths.clone())
+    .with_hostmaint(crate::hostmaint::HostMaint::new(&paths.state_dir))
+    .with_selfupdate(crate::selfupdate::SelfUpdater::new(&paths));
     // Per-org BuildKit daemons: stop idle ones, drop the least recently
     // used orgs' state beyond the cap (and the shared builder of earlier
     // releases).
     tokio::spawn(crate::docker::build::builder_sweeper(rt, stop.clone()));
+    // k3s nodes: the HTTP-01 relay for the cluster's Traefik (runs only
+    // when `k3s.json` lists the control plane's responders).
+    tokio::spawn(crate::acme_relay::run(
+        paths.state_dir.clone(),
+        stop.clone(),
+    ));
     // Container logs go to the control plane whenever a stream is up.
     executor.start_log_shipper(paths.state_dir.clone(), stop.clone());
     // Bring the mesh back first (reboot, agent upgrade): the control
@@ -185,6 +195,11 @@ pub async fn run(
         warnings.push(format!(
             "the mesh could not be brought up when the agent started (retrying): {e}"
         ));
+    }
+    // Self-update (Phase 8): arm the watchdog of a pending agent update
+    // (confirmed by the next Welcome) or report a rolled-back one.
+    if let Some(note) = crate::selfupdate::on_start(&paths, stop.clone()) {
+        warnings.push(note);
     }
     let mut last_locate: Option<Instant> = None;
     loop {
@@ -478,6 +493,7 @@ async fn session(
     warnings.clear();
     tracing::info!(%endpoint, instance = %welcome.instance_id, "connected to the control plane");
     status.set(State::Connected, endpoint, &welcome.instance_id, None);
+    crate::selfupdate::confirm(paths);
     executor.attach(tx.clone());
 
     let started = Instant::now();

@@ -17,6 +17,14 @@
 //! current release (their limits come from the compose file; a service
 //! without a limit counts 0 — Kubernetes quotas in Phase 6 close this).
 //!
+//! A deployment in flight (queued, building, pushing or deploying; not a
+//! stop) counts from the moment it is queued, with its own snapshot's
+//! replicas and limits — a resource's first deploy has no current release
+//! yet and a rollback runs an older snapshot — so several resources
+//! deployed at once cannot together exceed a quota each fits alone. While
+//! a rollout runs, a resource counts the larger of its current release and
+//! the deployment in flight in every dimension.
+//!
 //! Checked at resource create/update/restore, at scale, and at every
 //! deploy, redeploy, rollback and start (under a per-project advisory
 //! lock, so concurrent changes cannot both fit the last slot).
@@ -56,6 +64,19 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// The larger of two usages, per dimension.
+    fn max(&self, o: &Self) -> Self {
+        Self {
+            resources: self.resources.max(o.resources),
+            replicas: self.replicas.max(o.replicas),
+            cpu_millicores: self.cpu_millicores.max(o.cpu_millicores),
+            memory_mb: self.memory_mb.max(o.memory_mb),
+            storage_mb: self.storage_mb.max(o.storage_mb),
+            unlimited_cpu: self.unlimited_cpu || o.unlimited_cpu,
+            unlimited_memory: self.unlimited_memory || o.unlimited_memory,
+        }
+    }
+
     fn add(&mut self, o: &Self) {
         self.resources += o.resources;
         self.replicas += o.replicas;
@@ -196,13 +217,32 @@ pub struct Subject<'a> {
 }
 
 fn row_usage(r: &QuotaResource) -> Usage {
+    let kind = ResourceKind::parse(&r.kind);
     let spec: ResourceSpec = serde_json::from_value(r.spec.clone()).unwrap_or_default();
-    usage_of(
-        ResourceKind::parse(&r.kind),
+    let current = usage_of(
+        kind,
         &spec,
         r.deployed && r.desired_state == "running",
         r.compose_services.as_ref(),
-    )
+    );
+    // A deployment in flight runs its own snapshot (with its replicas).
+    let Some(inflight) = r
+        .inflight_spec
+        .as_ref()
+        .and_then(|s| serde_json::from_value::<ResourceSpec>(s.clone()).ok())
+    else {
+        return current;
+    };
+    let mut run = inflight;
+    run.replicas = r
+        .inflight_replicas
+        .and_then(|n| u32::try_from(n.max(0)).ok())
+        .unwrap_or(run.replicas);
+    let services = r
+        .inflight_compose_services
+        .as_ref()
+        .or(r.compose_services.as_ref());
+    current.max(&usage_of(kind, &run, true, services))
 }
 
 /// Usage of a project and of each of its environments.
@@ -440,6 +480,9 @@ mod tests {
             desired_state: desired.into(),
             deployed,
             compose_services: None,
+            inflight_spec: None,
+            inflight_replicas: None,
+            inflight_compose_services: None,
         };
         let rows = vec![
             row(e1, 2, true, "running"),
@@ -453,5 +496,56 @@ mod tests {
         assert_eq!(envs[&e2].replicas, 1);
         let (p, _) = totals(&rows, Some(rows[0].id));
         assert_eq!((p.resources, p.replicas), (3, 1));
+    }
+
+    /// P4 R1: a deployment in flight counts before it lands — a first
+    /// deploy (no current release yet), a rollback to a bigger snapshot,
+    /// a start of a stopped resource — with its own snapshot's replicas
+    /// and limits; during a rollout the larger of both counts.
+    #[test]
+    fn deployments_in_flight_count() {
+        let env = EnvironmentId::generate();
+        let snap = |replicas: u32, cpu: u32| {
+            json!({"source": {"type": "image", "image": "nginx:1"}, "replicas": replicas,
+                   "limits": {"cpu_millicores": cpu, "memory_mb": 64}})
+        };
+        let row = |deployed, desired: &str, inflight: Option<(u32, i32, u32)>| QuotaResource {
+            id: ResourceId::generate(),
+            environment_id: env,
+            kind: "app".into(),
+            spec: snap(1, 100),
+            desired_state: desired.into(),
+            deployed,
+            compose_services: None,
+            inflight_spec: inflight.map(|(r, _, cpu)| snap(r, cpu)),
+            inflight_replicas: inflight.map(|(_, n, _)| n),
+            inflight_compose_services: None,
+        };
+        // Never deployed, first deploy queued: 2 replicas × 250m.
+        let first = row(false, "running", Some((1, 2, 250)));
+        let u = row_usage(&first);
+        assert_eq!((u.replicas, u.cpu_millicores, u.memory_mb), (2, 500, 128));
+        // Without the deployment it counts nothing running.
+        assert_eq!(row_usage(&row(false, "running", None)).replicas, 0);
+        // Running 1 × 100m, rolling back to 3 × 50m: the larger per
+        // dimension (3 replicas, 150m).
+        let u = row_usage(&row(true, "running", Some((3, 3, 50))));
+        assert_eq!((u.replicas, u.cpu_millicores), (3, 150));
+        // Stopped, being started.
+        let u = row_usage(&row(true, "stopped", Some((1, 1, 100))));
+        assert_eq!(u.replicas, 1);
+        // Several first deploys at once add up.
+        let rows = vec![first.clone(), row(false, "running", Some((1, 2, 250)))];
+        let (p, envs) = totals(&rows, None);
+        assert_eq!((p.replicas, p.cpu_millicores), (4, 1000));
+        assert_eq!(envs[&env].replicas, 4);
+        let limits = QuotaLimits {
+            max_replicas: Some(3),
+            ..QuotaLimits::default()
+        };
+        assert_eq!(
+            check(&limits, &p, &Usage::default()).map(|e| e.dimension),
+            Some("replicas")
+        );
     }
 }

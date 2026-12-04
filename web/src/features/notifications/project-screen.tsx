@@ -1,0 +1,187 @@
+"use client"
+
+import type { Route } from "next"
+import Link from "next/link"
+import { useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { DataTable, StackedCell, type Column } from "@/components/ui/data-table"
+import { TaskDialog } from "@/components/ui/dialog"
+import { FormField, RadioField, SelectInput } from "@/components/ui/forms"
+import { Notice } from "@/components/ui/notice"
+import { PageHeader } from "@/components/ui/page-header"
+import { Section } from "@/components/ui/section"
+import { SkeletonLines } from "@/components/ui/skeleton"
+import { notify } from "@/components/ui/toast"
+import { LoadError } from "@/features/shared/load-error"
+import { api, ApiError } from "@/lib/api"
+import type { CatalogueView, ChannelList, ChannelView, NotificationRule, NotificationRules, NotificationSeverity, ProjectDetail } from "@/lib/api/types"
+import { invalidate, useApi } from "@/lib/data"
+import { EventPicker } from "./event-picker"
+import { CATALOG_KEY, compress, expand, kindLabels, notificationsHref, severityLabel, severityOptions, summarize } from "./model"
+import styles from "./notifications.module.css"
+
+export function ProjectNotificationsScreen({ projectId }: { projectId: string }) {
+  const detail = useApi<ProjectDetail>(`/projects/${projectId}`)
+  const project = detail.data?.project
+  const rules = useApi<NotificationRules>(`/projects/${projectId}/notification-rules`)
+  const channels = useApi<ChannelList>(project ? `/orgs/${project.org_id}/notification-channels` : null)
+  const catalogue = useApi<CatalogueView>(CATALOG_KEY)
+  const trail = [{ label: "Projects", href: "/projects" as Route }, ...(project ? [{ label: project.name, href: `/projects/${project.id}` as Route }] : [])]
+
+  if (detail.error && !detail.data) {
+    const missing = detail.error instanceof ApiError && detail.error.status === 404
+    return (
+      <>
+        <PageHeader title="Notifications" trail={trail} />
+        {missing ? <Notice title="This project doesn’t exist, or you don’t have access to it." /> : <LoadError error={detail.error} onRetry={() => detail.reload()} what="the project" />}
+      </>
+    )
+  }
+  return (
+    <>
+      <PageHeader title="Notifications" trail={trail} description={project ? `What ${project.name}’s deploys, approvals and backups send, and where.` : undefined} />
+      <Section
+        id="project-channels"
+        title="Channels"
+        description={
+          <>
+            Each channel follows the{" "}
+            <Link href={notificationsHref} className="link">
+              organization’s defaults
+            </Link>{" "}
+            unless this project chooses differently.
+          </>
+        }
+      >
+        {(rules.error && !rules.data) || (channels.error && !channels.data) ? (
+          <LoadError error={rules.error ?? channels.error} onRetry={() => Promise.all([rules.reload(), channels.reload()]).then(() => undefined)} what="notification rules" />
+        ) : !rules.data || !channels.data || !catalogue.data ? (
+          <SkeletonLines lines={4} label="Loading notification rules…" />
+        ) : channels.data.channels.length === 0 ? (
+          <p className={styles.summary}>The organization has no notification channels yet.</p>
+        ) : (
+          <ProjectRules projectId={projectId} rules={rules.data} channels={channels.data.channels} catalogue={catalogue.data} />
+        )}
+      </Section>
+    </>
+  )
+}
+
+type Choice = "default" | "custom" | "none"
+
+function describe(own: NotificationRule | undefined, fallback: NotificationRule | undefined, catalogue: CatalogueView): { primary: string; secondary: string } {
+  if (own && own.events.length === 0) return { primary: "Nothing from this project", secondary: "Muted here" }
+  if (own) return { primary: summarize(own.events, catalogue), secondary: `This project · ${severityLabel(own.min_severity).toLowerCase()}` }
+  if (fallback) return { primary: summarize(fallback.events, catalogue), secondary: "Organization default" }
+  return { primary: "Nothing", secondary: "Organization default" }
+}
+
+function ProjectRules({ projectId, rules, channels, catalogue }: { projectId: string; rules: NotificationRules; channels: ChannelView[]; catalogue: CatalogueView }) {
+  const [editing, setEditing] = useState<ChannelView | null>(null)
+  const own = useMemo(() => new Map(rules.rules.map((r) => [r.channel_id, r])), [rules])
+  const defaults = useMemo(() => new Map(rules.org_defaults.map((r) => [r.channel_id, r])), [rules])
+  const rows = channels.map((channel) => ({ channel, own: own.get(channel.id), fallback: defaults.get(channel.id) }))
+  const path = `/projects/${projectId}/notification-rules`
+
+  const columns: Column<(typeof rows)[number]>[] = [
+    { key: "channel", header: "Channel", cell: (r) => <StackedCell primary={r.channel.name} secondary={kindLabels[r.channel.kind]} />, sortValue: (r) => r.channel.name.toLowerCase() },
+    {
+      key: "events",
+      header: "Events from this project",
+      cell: (r) => {
+        const d = describe(r.own, r.fallback, catalogue)
+        return <StackedCell primary={d.primary} secondary={d.secondary} />
+      },
+    },
+    {
+      key: "actions",
+      header: "",
+      align: "end",
+      cell: (r) =>
+        rules.can_edit ? (
+          <Button size="sm" onClick={() => setEditing(r.channel)} aria-label={`Change events for ${r.channel.name}`}>
+            Change
+          </Button>
+        ) : null,
+    },
+  ]
+
+  return (
+    <>
+      <DataTable label="Channels for this project" columns={columns} rows={rows} rowKey={(r) => r.channel.id} defaultSort={{ key: "channel", direction: "ascending" }} />
+      {!rules.can_edit ? <p className={styles.note}>Changing these needs project:update or notification:manage.</p> : null}
+      {editing ? (
+        <ProjectRuleDialog
+          key={editing.id}
+          channel={editing}
+          catalogue={catalogue}
+          own={own.get(editing.id)}
+          fallback={defaults.get(editing.id)}
+          onClose={() => setEditing(null)}
+          onSave={async (choice, events, severity) => {
+            const next = rules.rules.filter((r) => r.channel_id !== editing.id).map((r) => ({ channel_id: r.channel_id, events: r.events, min_severity: r.min_severity }))
+            if (choice === "none") next.push({ channel_id: editing.id, events: [], min_severity: "info" })
+            if (choice === "custom") next.push({ channel_id: editing.id, events, min_severity: severity })
+            await api.put(path, { rules: next })
+            notify.success(`Saved what this project sends to ${editing.name}`)
+            await invalidate(path)
+          }}
+        />
+      ) : null}
+    </>
+  )
+}
+
+function ProjectRuleDialog({
+  channel,
+  catalogue,
+  own,
+  fallback,
+  onClose,
+  onSave,
+}: {
+  channel: ChannelView
+  catalogue: CatalogueView
+  own: NotificationRule | undefined
+  fallback: NotificationRule | undefined
+  onClose: () => void
+  onSave: (choice: Choice, events: string[], severity: NotificationSeverity) => Promise<void>
+}) {
+  const [choice, setChoice] = useState<Choice>(own ? (own.events.length === 0 ? "none" : "custom") : "default")
+  const [kinds, setKinds] = useState<Set<string>>(() => expand(own?.events.length ? own.events : (fallback?.events ?? []), catalogue))
+  const [severity, setSeverity] = useState<NotificationSeverity>(own?.min_severity ?? fallback?.min_severity ?? "info")
+  const projectKinds = catalogue.kinds.filter((k) => ["deploy", "approval", "backup"].includes(k.group))
+  return (
+    <TaskDialog
+      open
+      onOpenChange={(open) => (open ? null : onClose())}
+      size="lg"
+      title={`This project and ${channel.name}`}
+      submitLabel="Save"
+      submitDisabled={choice === "custom" && kinds.size === 0}
+      onSubmit={async () => {
+        await onSave(choice, compress(kinds, catalogue, projectKinds), severity)
+      }}
+    >
+      <RadioField
+        label="Send"
+        name="project-rule-choice"
+        value={choice}
+        onValueChange={(value) => setChoice(value as Choice)}
+        options={[
+          { value: "default", label: "Follow the organization", description: fallback ? summarize(fallback.events, catalogue) : "The organization sends nothing here." },
+          { value: "custom", label: "Choose for this project" },
+          { value: "none", label: "Nothing from this project" },
+        ]}
+      />
+      {choice === "custom" ? (
+        <>
+          <EventPicker catalogue={catalogue} value={kinds} onChange={setKinds} available={projectKinds} label="Events from this project" />
+          <FormField label="Severity">
+            <SelectInput name="project-rule-severity" options={severityOptions} value={severity} onValueChange={(value) => setSeverity((value ?? "info") as NotificationSeverity)} />
+          </FormField>
+        </>
+      ) : null}
+    </TaskDialog>
+  )
+}

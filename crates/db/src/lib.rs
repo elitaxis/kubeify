@@ -19,6 +19,12 @@
 //!   deployments and their logs, host port allocations.
 //! - [`deploy_controls`]: environment approval settings and allowed sources,
 //!   freeze windows, runtime policies, quotas, deployment requests.
+//! - [`clusters`]: Kubernetes clusters (Phase 6): clusters, nodes,
+//!   operations, events, the environment ↔ cluster binding.
+//! - [`k8s`]: Kubernetes-mode workloads (Phase 6): applied state, observed
+//!   status, override patches.
+//! - [`notify`]: notifications (Phase 9): channels, routing rules,
+//!   personal settings, the event outbox and the delivery log.
 //! - [`builds`]: Git credentials, pinned SSH host keys, build results,
 //!   compose port allocations, the managed registry, org registry settings.
 //! - `testing` (feature `testing`): throwaway databases for integration tests.
@@ -29,22 +35,30 @@
 pub mod activity;
 pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod builds;
 pub mod certs;
+pub mod cluster_registry;
+pub mod clusters;
 pub mod deploy;
 pub mod deploy_controls;
 pub mod error;
 pub mod github;
+pub mod hostmaint;
+pub mod k8s;
 pub mod keys;
 pub mod leader;
 pub mod lock;
 pub mod mail;
 pub mod mesh;
 pub mod migrate;
+pub mod notify;
 pub mod ops;
 pub mod pool;
 pub mod queue;
 pub mod routing;
+pub mod self_backup;
+pub mod self_update;
 pub mod servers;
 pub mod tenancy;
 #[cfg(feature = "testing")]
@@ -53,6 +67,6 @@ pub mod testing;
 pub use error::DbError;
 pub use leader::{LeaderConfig, LeaderElection, LeaderHandle, Leadership};
 pub use lock::LockKey;
-pub use migrate::run_migrations;
+pub use migrate::{MigrationScope, run_migrations, run_migrations_scoped};
 pub use pool::{DbConfig, connect};
 pub use sqlx::PgPool;

@@ -27,6 +27,75 @@ Breaking changes are split across releases:
 3. **Contract** (release N+1 or later, once no release older than N can be
    running): remove the old structure.
 
+### Marking a migration: `-- kubeify:phase=contract`
+
+Since Phase 8 the self-updater runs the two halves at different times, so
+every migration says which half it belongs to:
+
+- **expand** (the default, no marker): backward compatible with the
+  previous release. Applied by a starting instance, by `kubeify-server
+  migrate` (the default `--phase startup`) and by the self-updater's
+  "expand" step, which runs the *new* release's migrations in a one-off
+  container **while the old release keeps serving**.
+- **contract**: removes or tightens what the previous release still uses.
+  Put this line in the leading comment block of the file (after
+  `-- no-transaction` when the file has one):
+
+  ```sql
+  -- kubeify:phase=contract
+  ALTER TABLE things DROP COLUMN legacy_name;
+  ```
+
+  Contract migrations run only once **every** control-plane instance runs
+  the new release: the self-update run's "Contract migrations" step (in the
+  new binary, after the health checks), `kubeify update` on a single host
+  (after its checks; not with `--no-contract`), a plain `kubeify install`
+  upgrade (at the end), or `kubeify-server migrate --phase contract` by
+  hand. They are the **point of no return**: the previous release can no
+  longer run against the database, so `kubeify rollback` and the
+  dashboard's rollback are refused afterwards.
+
+Starting instances apply expand migrations only; a **fresh** database (no
+migration applied yet) gets everything, since there is no previous release
+to stay compatible with. Readiness (`/api/v1/ready`) requires every expand
+migration of the binary, not the contract ones (they may legitimately be
+pending during an update). The release manifest lists every migration with
+its phase (`cargo xtask release-manifest` reads the markers), so the update
+plan shows what will run before anything starts.
+
+Enforced by `kubeify_db::migrate::tests` (and `cargo xtask
+release-manifest`):
+
+- every marker parses (`expand` or `contract`; a typo or a marker after the
+  first statement is an error, so a contract migration can never silently
+  run as expand);
+- migrations after `20270120120000` **without** the contract marker contain
+  nothing the previous release can trip over (the check is conservative):
+  - `DROP TABLE/TYPE/VIEW/MATERIALIZED VIEW`, `TRUNCATE`, `DROP
+    FUNCTION/PROCEDURE/TRIGGER`;
+  - `ALTER TABLE … DROP COLUMN / RENAME / SET NOT NULL / TYPE / DROP
+    CONSTRAINT / ALTER COLUMN … DROP DEFAULT`;
+  - on a table that already exists: `ADD CONSTRAINT` (and `ADD CHECK /
+    UNIQUE / PRIMARY KEY / FOREIGN KEY / EXCLUDE`), `ADD COLUMN … NOT NULL`
+    without a `DEFAULT`, `CREATE UNIQUE INDEX`;
+  - data changes (`UPDATE`, `DELETE`) and `DO` blocks.
+
+  Statements on tables the same migration creates are not checked. When a
+  flagged statement is genuinely safe for the previous release (a backfill
+  of a column it ignores, a constraint only a new column with a default can
+  violate), put `-- kubeify:expand-safe: <why, at least 10 characters>`
+  right before it (or inside it); the reason is part of the review. The
+  statement splitter understands quotes, `$tag$` bodies and comments.
+  Older files are grandfathered; committed migrations are never edited
+  (two statements written before these rules are listed with their reasons
+  in the test instead, so applied migrations keep their checksums).
+
+`crates/db/tests/expand_contract.rs` and `crates/server/tests/self_update.rs`
+exercise it end to end: an expand migration applied while code of the
+previous release keeps reading and writing, an old instance restarting on
+the expanded schema, two instances migrating at once, then the contract
+migration breaking the old code — which is exactly why it comes last.
+
 ### Recipes
 
 **Add a column**
@@ -45,7 +114,11 @@ Breaking changes are split across releases:
 1. N: stop reading and writing it in code. If it is `NOT NULL` without a
    default, the same release's migration makes it nullable (or adds a
    default), so the new binary's inserts, which omit it, succeed.
-2. N+1: `ALTER TABLE ... DROP COLUMN` (no running release uses it anymore).
+2. N+1: `ALTER TABLE ... DROP COLUMN` in a migration marked
+   `-- kubeify:phase=contract` (no running release uses it anymore).
+
+Every "remove the old structure" step of the recipes below is a contract
+migration.
 
 **Change a column type**: treat it as add-new + backfill + rename (above).
 

@@ -43,3 +43,10 @@
   margin: var(--space-1) calc(var(--space-1) * -1);
   background: var(--color-border);
 }
+
+/* Phones and touch screens: every control is at least 44 px (WCAG 2.5.5 target size). */
+@media (max-width: 56.25rem), (pointer: coarse) {
+  .item {
+    height: var(--control-height);
+  }
+}

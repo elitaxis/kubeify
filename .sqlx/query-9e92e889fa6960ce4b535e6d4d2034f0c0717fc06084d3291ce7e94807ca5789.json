@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cluster_nodes SET state = 'removed', updated_at = now()\n         WHERE cluster_id = $1 AND state <> 'removed' AND server_id IS NULL\n           AND NOT (name = ANY($2))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e92e889fa6960ce4b535e6d4d2034f0c0717fc06084d3291ce7e94807ca5789"
+}
