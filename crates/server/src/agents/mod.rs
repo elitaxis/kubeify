@@ -105,6 +105,9 @@ pub const WRITE_HOLD: Duration = Duration::from_secs(375 * 60);
 
 /// The agent's never-interrupt window for a write that started: its
 /// cleanup grace (120 s) plus 6 h. `agent.write_hold` must cover it.
+/// Both count from the command's deadline, however late it was
+/// delivered: delivery hands the agent only the time left until the
+/// deadline (`Hub::try_deliver`), never a fresh full timeout.
 pub const AGENT_WRITE_WINDOW: Duration = Duration::from_secs(120 + 6 * 3600);
 
 /// How much longer the relay waits at a command's deadline for a write

@@ -73,6 +73,18 @@ fn restore_key(id: Uuid) -> String {
     format!("backup-restore:{id}")
 }
 
+/// The idempotency key of a restore test's agent command: one per test
+/// (`run`, the job queued for it, `backups.restore_test_run`), so testing
+/// the same backup on the same server again dispatches a new command
+/// instead of returning the last test's finished one. Tests queued by an
+/// older release have no run.
+fn restore_test_key(backup: Uuid, run: Option<Uuid>) -> String {
+    match run {
+        Some(run) => format!("backup-restore-test:{backup}:{run}"),
+        None => format!("backup-restore-test:{backup}"),
+    }
+}
+
 /// What another control-plane instance needs to take a restore over
 /// (`backup_restores.run_state`), recorded before the command is
 /// dispatched (DS 7–8 N12): the server the command goes to and, in
@@ -155,15 +167,17 @@ pub struct RestoreTestHandler {
     pub state: AppState,
 }
 
-/// Queues a restore test of a backup.
+/// Queues a restore test of a backup and records it as the backup's
+/// current test.
 pub async fn queue_restore_test(state: &AppState, backup_id: Uuid) -> Result<(), CoreError> {
-    state
+    let q = state
         .queue
         .enqueue(
             &RestoreTestJob { backup_id },
             EnqueueOptions::new().idempotency_key(format!("backup-restore-test:{backup_id}")),
         )
         .await?;
+    db::set_restore_test_run(&state.pool, backup_id, q.id().as_uuid()).await?;
     Ok(())
 }
 
@@ -586,23 +600,36 @@ pub async fn finish_stuck(state: &AppState, id: Uuid) -> Result<(), kubeify_db::
     }
 }
 
-/// Cancels a restore whose job is gone but whose agent command may still
-/// run (taken over after a crash): asks the agent to stop (it stops only
-/// before it writes the target) and leaves the row to [`finish_stuck`],
-/// which records what really happened. False when no command is live.
+/// Cancels a restore whose job is gone (taken over after a crash). A
+/// command an attempt left running is asked to stop (it stops only before
+/// it writes the target) and the row is left to [`finish_stuck`], which
+/// records what really happened. A command that already answered (or was
+/// pruned) is finished now by [`finish_stuck`]: its real result, after the
+/// cleanup the attempt recorded (DS 7–8 R5 note 2). False when no command
+/// was dispatched: nothing reached the agent, the caller cancels the row
+/// (after this ran the recorded cleanup of a prepare that got that far).
 pub async fn cancel_orphaned(state: &AppState, r: &Restore) -> Result<bool, kubeify_db::DbError> {
     let Some(c) = dispatched(state, r).await? else {
+        recorded_cleanup(state, r.id).await;
         return Ok(false);
     };
-    let Ok(hub) = super::hub(state) else {
-        return Ok(false);
-    };
-    match hub.get(c).await {
-        Ok(o) if !o.state.is_terminal() => {
-            let _ = hub.cancel(c, "cancelled via API").await;
+    match sdb::get_command(&state.pool, c).await? {
+        Some(rec) if !rec.state.is_terminal() => {
+            match super::hub(state) {
+                Ok(hub) => {
+                    let _ = hub.cancel(c, "cancelled via API").await;
+                }
+                Err(e) => {
+                    tracing::warn!(restore = %r.id, error = %e,
+                        "cannot ask the agent to stop the restore");
+                }
+            }
             Ok(true)
         }
-        _ => Ok(false),
+        _ => {
+            finish_stuck(state, r.id).await?;
+            Ok(true)
+        }
     }
 }
 
@@ -831,8 +858,21 @@ impl JobHandler for RestoreTestHandler {
         if !matches!(b.status.as_str(), "succeeded" | "partial") {
             return Ok(());
         }
+        // One command per test: keyed by this test's job, which a re-run
+        // of the job (released at a restart) shares.
+        let run = ctx.id().as_uuid();
+        let recorded = db::restore_test_run(&state.pool, b.id).await?;
+        match recorded {
+            Some(r) if r != run => {
+                tracing::info!(backup = %b.id, job = %run,
+                    "a newer restore test of the backup was requested; skipping this one");
+                return Ok(());
+            }
+            Some(_) => {}
+            None => db::set_restore_test_run(&state.pool, b.id, run).await?,
+        }
         db::set_restore_test(&state.pool, b.id, "running", None, None).await?;
-        let key = format!("backup-restore-test:{}", b.id);
+        let key = restore_test_key(b.id, Some(run));
         let mut interrupted = false;
         let outcome: Result<pb::BackupRestoreResult, String> = async {
             if b.method == "snapshot" {
@@ -847,10 +887,17 @@ impl JobHandler for RestoreTestHandler {
             // An earlier attempt (released at a control-plane restart) left
             // its command running: wait for it instead of recreating the
             // namespace it restores into (DS 7–8 N12).
-            if let Some(cmd) = sdb::live_command_by_key(&state.pool, &key)
+            let mut live = sdb::live_command_by_key(&state.pool, &key)
                 .await
-                .map_err(|e| e.to_string())?
-            {
+                .map_err(|e| e.to_string())?;
+            if live.is_none() && recorded.is_none() {
+                // Queued by an older release, whose commands are keyed
+                // by the backup only.
+                live = sdb::live_command_by_key(&state.pool, &restore_test_key(b.id, None))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(cmd) = live {
                 let Some(res) = await_restore(state, cmd, &ctx).await else {
                     interrupted = true;
                     return Err("interrupted".to_owned());
@@ -955,52 +1002,96 @@ impl JobHandler for RestoreTestHandler {
         if interrupted {
             return Err(JobError::Cancelled);
         }
-        match outcome {
-            Ok(res) => {
-                let a = res.artifacts.first().cloned().unwrap_or_default();
-                let passed = a.exit_code == 0;
-                let output = a.verify_output.trim().to_owned();
-                let msg = if passed {
-                    format!(
-                        "restored {} bytes into a throwaway {} and verified it",
-                        a.bytes,
-                        if b.kubernetes.is_some() {
-                            "pod (own namespace)"
-                        } else {
-                            "container"
-                        }
-                    )
-                } else {
-                    format!("the verification exited with status {}", a.exit_code)
-                };
-                db::set_restore_test(
-                    &state.pool,
-                    b.id,
-                    if passed { "passed" } else { "failed" },
-                    Some(&msg),
-                    Some(&output),
-                )
-                .await?;
-                let action = if passed {
-                    "backup.restore_test_passed"
-                } else {
-                    "backup.restore_test_failed"
-                };
-                let _ =
-                    events::record(state, action, &b, json!({"message": msg, "output": output}))
-                        .await;
-            }
-            Err(e) => {
-                db::set_restore_test(&state.pool, b.id, "failed", Some(&e), None).await?;
-                let _ = events::record(
-                    state,
-                    "backup.restore_test_failed",
-                    &b,
-                    json!({"message": e}),
-                )
-                .await;
-            }
-        }
+        let (status, msg, output) = test_verdict(&b, outcome);
+        db::set_restore_test(&state.pool, b.id, status, Some(&msg), output.as_deref()).await?;
+        test_event(state, &b, status, &msg, output.as_deref()).await;
         Ok(())
     }
+}
+
+/// What a restore test's outcome records: status, message and the
+/// verification output.
+fn test_verdict(
+    b: &Backup,
+    outcome: Result<pb::BackupRestoreResult, String>,
+) -> (&'static str, String, Option<String>) {
+    match outcome {
+        Ok(res) => {
+            let a = res.artifacts.first().cloned().unwrap_or_default();
+            let passed = a.exit_code == 0;
+            let output = a.verify_output.trim().to_owned();
+            let msg = if passed {
+                format!(
+                    "restored {} bytes into a throwaway {} and verified it",
+                    a.bytes,
+                    if b.kubernetes.is_some() {
+                        "pod (own namespace)"
+                    } else {
+                        "container"
+                    }
+                )
+            } else {
+                format!("the verification exited with status {}", a.exit_code)
+            };
+            (if passed { "passed" } else { "failed" }, msg, Some(output))
+        }
+        Err(e) => ("failed", e, None),
+    }
+}
+
+async fn test_event(state: &AppState, b: &Backup, status: &str, msg: &str, output: Option<&str>) {
+    let (action, meta) = match (status, output) {
+        ("passed", Some(o)) => (
+            "backup.restore_test_passed",
+            json!({"message": msg, "output": o}),
+        ),
+        (_, Some(o)) => (
+            "backup.restore_test_failed",
+            json!({"message": msg, "output": o}),
+        ),
+        (_, None) => ("backup.restore_test_failed", json!({"message": msg})),
+    };
+    let _ = events::record(state, action, b, meta).await;
+}
+
+/// A restore test whose job ended without finishing it (control-plane
+/// crash): finished from its agent command once that answered — its real
+/// result, after removing the scratch namespace (Kubernetes) — like
+/// [`finish_stuck`] does for restores (DS 7–8 R5 note 1). Left alone while
+/// the command is live (the agent may still read the backup); without a
+/// command it failed.
+pub async fn finish_stuck_test(state: &AppState, backup: Uuid) -> Result<(), kubeify_db::DbError> {
+    let Some(b) = db::get_backup(&state.pool, backup).await? else {
+        return Ok(());
+    };
+    let run = db::restore_test_run(&state.pool, b.id).await?;
+    let key = restore_test_key(b.id, run);
+    let outcome = match sdb::last_command_by_key(&state.pool, &key).await? {
+        Some(rec) if !rec.state.is_terminal() => return Ok(()),
+        Some(rec) => restore_result(CommandOutcome::from_record(&rec)),
+        None => Err("the restore test was interrupted".to_owned()),
+    };
+    match super::kube::site(
+        state,
+        kubeify_core::EnvironmentId::from_uuid(b.environment_id),
+    )
+    .await
+    {
+        Ok(Some(site)) => {
+            super::kube_run::restore_test_cleanup(&site, b.id)
+                .run()
+                .await
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(backup = %b.id, error = %e,
+                "cannot reach the cluster to remove the restore test's namespace");
+        }
+    }
+    let (status, msg, output) = test_verdict(&b, outcome);
+    if db::finish_restore_test(&state.pool, b.id, status, Some(&msg), output.as_deref()).await? {
+        tracing::warn!(backup = %b.id, status, "finished an interrupted restore test");
+        test_event(state, &b, status, &msg, output.as_deref()).await;
+    }
+    Ok(())
 }

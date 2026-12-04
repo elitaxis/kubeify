@@ -504,6 +504,58 @@ async fn takeover_cleanup(
     assert_no_leftovers(kube, ns).await;
 }
 
+/// Council R5 (DS 7–8 note 1): a restore test whose job died after its
+/// agent command answered is finished from that answer by the sweep — not
+/// failed as interrupted — and its scratch namespace is removed.
+async fn test_takeover_cleanup(
+    db: &TestDatabase,
+    s: &kubeify_server::RunningServer,
+    kube: &kube::Client,
+    backup: &str,
+) {
+    let id: Uuid = backup.parse().unwrap();
+    let name = kubeify_server::backup::kube::scratch_namespace_name(id);
+    // What an instance that died mid-test left behind.
+    let nss: Api<Namespace> = Api::all(kube.clone());
+    let ns: Namespace = serde_json::from_value(json!({
+        "metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "kubeify",
+                                              "kubeify.dev/role": "restore-test"}}
+    }))
+    .unwrap();
+    nss.create(&PostParams::default(), &ns).await.unwrap();
+    sqlx::query(
+        "UPDATE backups SET restore_test_status = 'running', restore_test_message = NULL,
+                restore_test_at = now() - interval '5 minutes'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_server::backup::restore::finish_stuck_test(s.state(), id)
+        .await
+        .unwrap();
+    let (status, msg): (String, Option<String>) = sqlx::query_as(
+        "SELECT restore_test_status, restore_test_message FROM backups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "passed", "{msg:?}");
+    wait_for(
+        "the scratch namespace removed",
+        Duration::from_secs(180),
+        || async {
+            nss.get_opt(&name)
+                .await
+                .unwrap()
+                .is_none_or(|n| n.metadata.deletion_timestamp.is_some())
+        },
+    )
+    .await;
+}
+
 /// Nothing of a run stays in the namespace: per-run ServiceAccounts and
 /// helper pods (restore-test namespaces terminate in the background).
 async fn assert_no_leftovers(client: &kube::Client, ns: &str) {
@@ -879,6 +931,7 @@ async fn kubernetes_backups_end_to_end() {
                    "confirm_no_safety_backup": "no safety backup"}),
     )
     .await;
+    Box::pin(test_takeover_cleanup(&db, &s, &kube, &b1_id)).await;
     // Scaled back to one replica, with the backed-up data.
     let sets: Api<StatefulSet> = Api::namespaced(kube.clone(), &ns_prod);
     assert_eq!(

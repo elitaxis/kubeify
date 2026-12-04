@@ -1402,6 +1402,28 @@ pub async fn command_id_by_key<'e>(
     .await?)
 }
 
+/// The newest command with an idempotency key, on any server and in any
+/// state (what an interrupted job's last attempt dispatched).
+pub async fn last_command_by_key<'e>(
+    e: impl PgExecutor<'e>,
+    key: &str,
+) -> Result<Option<CommandRecord>, DbError> {
+    sqlx::query_as!(
+        CommandRow,
+        r#"SELECT id AS "id: AgentCommandId", server_id AS "server_id: ServerId", kind, payload,
+           idempotency_key, state, holder_instance AS "holder_instance: InstanceId", requested_by,
+           created_at, deliver_by, deadline, started_at, finished_at, cancel_requested_at,
+           cancel_reason, progress_percent, progress_message, result, error_code, error_message,
+           log_bytes FROM agent_commands
+         WHERE idempotency_key = $1 ORDER BY created_at DESC LIMIT 1"#,
+        key,
+    )
+    .fetch_optional(e)
+    .await?
+    .map(TryInto::try_into)
+    .transpose()
+}
+
 /// A pending or running command with an idempotency key, on any server
 /// (an earlier attempt of a job whose runner may have changed since).
 pub async fn live_command_by_key<'e>(

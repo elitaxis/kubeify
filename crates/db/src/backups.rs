@@ -1397,30 +1397,89 @@ pub async fn stuck_restores<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbE
     .await?)
 }
 
-/// Fails restore tests left `pending`/`running` by a job that
-/// ended without finishing them (control-plane crash); otherwise retention
-/// treats the backup as in use forever. Returns the backups.
-pub async fn fail_stuck_restore_tests<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+/// Restore tests left `pending`/`running` by a job that ended without
+/// finishing them (control-plane crash); otherwise retention treats the
+/// backup as in use forever. Those whose agent command is still live are
+/// left alone (the agent may still be reading the backup, DS 7–8 N12);
+/// the caller finishes the others from their command
+/// ([`finish_restore_test`]). Only the current test counts
+/// ([`set_restore_test_run`]: its job, and its command keyed
+/// `backup-restore-test:<backup>:<run>`); rows of older releases have no
+/// run and the commands and auto-test jobs keyed `backup-restore-test:<backup>`.
+pub async fn stuck_restore_tests<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar!(
-        "UPDATE backups b
-            SET restore_test_status = 'failed',
-                restore_test_message = 'the restore test was interrupted',
-                restore_test_at = now()
+        "SELECT b.id FROM backups b
           WHERE b.restore_test_status IN ('pending', 'running')
             AND b.status NOT IN ('queued', 'running')
             AND COALESCE(b.restore_test_at, b.finished_at) < now() - interval '2 minutes'
             AND NOT EXISTS (SELECT 1 FROM jobs j
                             WHERE j.kind = 'backup.restore_test'
-                              AND j.idempotency_key = 'backup-restore-test:' || b.id::text
+                              AND (j.id = b.restore_test_run
+                                   OR j.idempotency_key = 'backup-restore-test:' || b.id::text)
                               AND j.state IN ('queued', 'running'))
-            -- The agent may still be reading the backup (DS 7–8 N12).
             AND NOT EXISTS (SELECT 1 FROM agent_commands c
                             WHERE c.idempotency_key = 'backup-restore-test:' || b.id::text
-                              AND c.state IN ('pending', 'running'))
-          RETURNING b.id"
+                                      || COALESCE(':' || b.restore_test_run::text, '')
+                              AND c.state IN ('pending', 'running'))"
     )
     .fetch_all(e)
     .await?)
+}
+
+/// Records the current restore test of a backup: the job queued for it.
+/// Its agent command is keyed by it, so a new test of the same backup on
+/// the same server dispatches a new command, and only this test's job and
+/// command count for the sweep ([`stuck_restore_tests`]) and a re-run.
+pub async fn set_restore_test_run<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    run: Uuid,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE backups SET restore_test_run = $2 WHERE id = $1",
+        id,
+        run
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// See [`set_restore_test_run`]; `None` for tests queued by an older
+/// release.
+pub async fn restore_test_run<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT restore_test_run FROM backups WHERE id = $1", id)
+            .fetch_optional(e)
+            .await?
+            .flatten(),
+    )
+}
+
+/// Records the outcome of a restore test that is still `pending` or
+/// `running` (once: false if something else finished it).
+pub async fn finish_restore_test<'e>(
+    e: impl PgExecutor<'e>,
+    id: Uuid,
+    status: &str,
+    message: Option<&str>,
+    output: Option<&str>,
+) -> Result<bool, DbError> {
+    let r = sqlx::query!(
+        "UPDATE backups SET restore_test_status = $2, restore_test_message = $3,
+                restore_test_output = $4, restore_test_at = now()
+         WHERE id = $1 AND restore_test_status IN ('pending', 'running')",
+        id,
+        status,
+        message,
+        output
+    )
+    .execute(e)
+    .await?;
+    Ok(r.rows_affected() > 0)
 }
 
 /// The mesh (overlay) address a server's agent reported, if any.

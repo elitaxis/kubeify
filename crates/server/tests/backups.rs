@@ -1075,6 +1075,52 @@ async fn database_backups_restores_and_restore_tests() {
             "{out}"
         );
     }
+    // Testing the same backup again on the same server runs a new test:
+    // its own agent command (not the last test's finished one), whose
+    // result is recorded.
+    let commands = |b: String| {
+        let pool = ctx.db.pool.clone();
+        async move {
+            sqlx::query_as::<_, (uuid::Uuid, String, Option<time::OffsetDateTime>)>(
+                "SELECT id, state, finished_at FROM agent_commands
+                  WHERE idempotency_key LIKE 'backup-restore-test:' || $1 || ':%'
+                  ORDER BY created_at",
+            )
+            .bind(b)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let retested = backups[1].clone();
+    let first = commands(retested.clone()).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let first_at = wait_restore_test(&api, &retested).await["restore_test_at"].clone();
+    expect(
+        &api.post(
+            &format!("/api/v1/backups/{retested}/restore-test"),
+            json!({}),
+        )
+        .await,
+        202,
+    );
+    let t = wait_restore_test(&api, &retested).await;
+    assert_eq!(t["restore_test_status"], "passed", "{t}");
+    assert_ne!(t["restore_test_at"], first_at, "the second result recorded");
+    let both = commands(retested.clone()).await;
+    assert_eq!(both.len(), 2, "a second command dispatched: {both:?}");
+    assert_ne!(both[0].0, both[1].0);
+    assert!(both.iter().all(|c| c.1 == "succeeded"), "{both:?}");
+    let recorded_at: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT restore_test_at FROM backups WHERE id = $1::uuid")
+            .bind(&retested)
+            .fetch_one(&ctx.db.pool)
+            .await
+            .unwrap();
+    assert!(
+        both[1].2.is_some_and(|f| recorded_at >= f),
+        "recorded from the second command: {both:?} {recorded_at}"
+    );
     // The throwaway containers are gone.
     assert!(
         docker(&[
