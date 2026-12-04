@@ -1159,6 +1159,15 @@ async fn restore_command(
     server: &str,
     restore: Uuid,
 ) -> Uuid {
+    keyed_restore_command(s, server, &format!("backup-restore:{restore}")).await
+}
+
+/// A restore command with an idempotency key (see [`restore_command`]).
+async fn keyed_restore_command(
+    s: &kubeify_server::server::RunningServer,
+    server: &str,
+    key: &str,
+) -> Uuid {
     use kubeify_server::agents::commands::{AgentCommand, DispatchOptions};
     let hub = s.state().agents.as_ref().unwrap();
     hub.dispatch(
@@ -1167,7 +1176,7 @@ async fn restore_command(
         &DispatchOptions {
             deliver_within: std::time::Duration::from_secs(3600),
             timeout: Some(std::time::Duration::from_secs(4 * 3600)),
-            idempotency_key: Some(format!("backup-restore:{restore}")),
+            idempotency_key: Some(key.to_owned()),
             requested_by: "test".into(),
         },
     )
@@ -1179,6 +1188,25 @@ async fn restore_command(
 
 /// The agent's answer to a restore command.
 async fn answer(db: &TestDatabase, command: Uuid, ok: bool) {
+    use kubeify_proto::agent::v1 as pb;
+    let output = ok.then(|| {
+        pb::command_result::Output::BackupRestore(pb::BackupRestoreResult {
+            artifacts: vec![pb::BackupRestoreOutcome {
+                bytes: 42,
+                ..Default::default()
+            }],
+        })
+    });
+    answer_with(db, command, ok, output).await;
+}
+
+/// The agent's answer to a command, with its output.
+async fn answer_with(
+    db: &TestDatabase,
+    command: Uuid,
+    ok: bool,
+    output: Option<kubeify_proto::agent::v1::command_result::Output>,
+) {
     use kubeify_db::servers::{self as sdb, CommandState};
     use kubeify_proto::agent::v1 as pb;
     use prost::Message;
@@ -1194,14 +1222,7 @@ async fn answer(db: &TestDatabase, command: Uuid, ok: bool) {
         } else {
             "disk full".into()
         },
-        output: ok.then(|| {
-            pb::command_result::Output::BackupRestore(pb::BackupRestoreResult {
-                artifacts: vec![pb::BackupRestoreOutcome {
-                    bytes: 42,
-                    ..Default::default()
-                }],
-            })
-        }),
+        output,
         ..Default::default()
     }
     .encode_to_vec();
@@ -1536,4 +1557,465 @@ async fn a_restart_leaves_the_restore_command_running() {
     })
     .await;
     s2.shutdown().await;
+}
+
+async fn restore_test_status(db: &TestDatabase, backup: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT restore_test_status, restore_test_message FROM backups WHERE id = $1")
+        .bind(backup)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+/// A restore test an earlier attempt or instance left `running`, as old
+/// as the sweep requires; `run` is the current test (its job's ID), `None`
+/// for one queued by an older release.
+async fn running_restore_test(db: &TestDatabase, backup: Uuid, run: Option<Uuid>) {
+    sqlx::query(
+        "UPDATE backups SET restore_test_status = 'running', restore_test_message = NULL,
+                restore_test_at = now() - interval '5 minutes', restore_test_run = $2
+         WHERE id = $1",
+    )
+    .bind(backup)
+    .bind(run)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// Council R5 (DS 7–8 note 1): restore tests survive a control-plane
+/// restart or crash like restores. A re-run of the job takes over the
+/// command an earlier attempt left running (no second command); when the
+/// job died, the scheduler's sweep leaves the test `running` while the
+/// command is live and then records the command's real result (a passed
+/// test is not reported failed); only without a command does it fail as
+/// interrupted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_tests_survive_a_control_plane_crash() {
+    Box::pin(restore_test_takeover_body()).await;
+}
+
+async fn restore_test_takeover_body() {
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::backup::restore::RestoreTestJob;
+    use kubeify_server::backup::schedule::tick;
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Tests").await;
+    let state = c.s.state();
+    let key = |b: Uuid, run: Uuid| format!("backup-restore-test:{b}:{run}");
+    let legacy_key = |b: Uuid| format!("backup-restore-test:{b}");
+    let commands_for = |b: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM agent_commands
+                  WHERE idempotency_key = 'backup-restore-test:' || $1
+                     OR idempotency_key LIKE 'backup-restore-test:' || $1 || ':%'",
+            )
+            .bind(b.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let taken_over = |b: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            wait_until("the test taken over", || async {
+                sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(
+                    "SELECT restore_test_at FROM backups WHERE id = $1",
+                )
+                .bind(b)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .is_some_and(|t| t > time::OffsetDateTime::now_utc() - time::Duration::minutes(1))
+            })
+            .await;
+        }
+    };
+
+    // 1. Re-run with a live command: taken over, finished from its answer.
+    // The job, its run and its command appear together (the command keyed
+    // by the job, as an earlier attempt of it dispatched).
+    let d1 = database(&owner, &env, "ttdb1", &c.server_id).await;
+    let b1 = backup_row(&c.db, &d1).await;
+    let mut tx = c.db.pool.begin().await.unwrap();
+    let job1 = state
+        .queue
+        .enqueue_in(
+            &mut tx,
+            &RestoreTestJob { backup_id: b1 },
+            EnqueueOptions::new(),
+        )
+        .await
+        .unwrap()
+        .id()
+        .as_uuid();
+    running_restore_test(&c.db, b1, Some(job1)).await;
+    let cmd1 = keyed_restore_command(&c.s, &c.server_id, &key(b1, job1)).await;
+    tx.commit().await.unwrap();
+    taken_over(b1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(restore_test_status(&c.db, b1).await.0, "running");
+    assert_eq!(commands_for(b1).await, 1, "no second command");
+    answer(&c.db, cmd1, true).await;
+    wait_until("the answer recorded", || async {
+        restore_test_status(&c.db, b1).await.0 == "passed"
+    })
+    .await;
+    assert_eq!(commands_for(b1).await, 1);
+
+    // 1b. The same for a test queued by an older release (no run, the
+    // command keyed by the backup only).
+    let d1b = database(&owner, &env, "ttdb1b", &c.server_id).await;
+    let b1b = backup_row(&c.db, &d1b).await;
+    running_restore_test(&c.db, b1b, None).await;
+    let cmd1b = keyed_restore_command(&c.s, &c.server_id, &legacy_key(b1b)).await;
+    state
+        .queue
+        .enqueue(&RestoreTestJob { backup_id: b1b }, EnqueueOptions::new())
+        .await
+        .unwrap();
+    taken_over(b1b).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(restore_test_status(&c.db, b1b).await.0, "running");
+    assert_eq!(commands_for(b1b).await, 1, "no second command");
+    answer(&c.db, cmd1b, true).await;
+    wait_until("the answer recorded", || async {
+        restore_test_status(&c.db, b1b).await.0 == "passed"
+    })
+    .await;
+
+    // 2. The job died, the command answered: the sweep records the answer.
+    let d2 = database(&owner, &env, "ttdb2", &c.server_id).await;
+    let b2 = backup_row(&c.db, &d2).await;
+    let run2 = Uuid::now_v7();
+    running_restore_test(&c.db, b2, Some(run2)).await;
+    let cmd2 = keyed_restore_command(&c.s, &c.server_id, &key(b2, run2)).await;
+    answer(&c.db, cmd2, true).await;
+    tick(state).await.unwrap();
+    let (st, msg) = restore_test_status(&c.db, b2).await;
+    assert_eq!(st, "passed", "{msg:?}");
+    assert!(msg.unwrap_or_default().contains("restored 42 bytes"));
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'backup.restore_test_passed'
+           AND metadata->>'backup_id' = $1",
+    )
+    .bind(b2.to_string())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1, "the result recorded as an event");
+
+    // 3. The job died, the command is live: left running, then recorded.
+    let d3 = database(&owner, &env, "ttdb3", &c.server_id).await;
+    let b3 = backup_row(&c.db, &d3).await;
+    let run3 = Uuid::now_v7();
+    running_restore_test(&c.db, b3, Some(run3)).await;
+    let cmd3 = keyed_restore_command(&c.s, &c.server_id, &key(b3, run3)).await;
+    tick(state).await.unwrap();
+    assert_eq!(restore_test_status(&c.db, b3).await.0, "running");
+    answer(&c.db, cmd3, false).await;
+    tick(state).await.unwrap();
+    assert_eq!(
+        restore_test_status(&c.db, b3).await,
+        ("failed".to_owned(), Some("disk full".to_owned()))
+    );
+
+    // 4. No command: interrupted before anything ran.
+    let d4 = database(&owner, &env, "ttdb4", &c.server_id).await;
+    let b4 = backup_row(&c.db, &d4).await;
+    running_restore_test(&c.db, b4, Some(Uuid::now_v7())).await;
+    tick(state).await.unwrap();
+    assert_eq!(
+        restore_test_status(&c.db, b4).await,
+        (
+            "failed".to_owned(),
+            Some("the restore test was interrupted".to_owned())
+        )
+    );
+
+    c.s.shutdown().await;
+}
+
+/// Each restore test's agent command is keyed by its run (the job queued
+/// for it), not by the backup: testing a backup again on the same server
+/// is never answered — by a re-run or by the sweep — with the last test's
+/// finished command, and a job superseded by a newer test of its backup
+/// does nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_tests_are_keyed_per_run() {
+    Box::pin(restore_test_runs_body()).await;
+}
+
+async fn restore_test_runs_body() {
+    use kubeify_db::queue::EnqueueOptions;
+    use kubeify_server::backup::restore::RestoreTestJob;
+    use kubeify_server::backup::schedule::tick;
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Runs").await;
+    let state = c.s.state();
+    let key = |b: Uuid, run: Uuid| format!("backup-restore-test:{b}:{run}");
+    let commands_for = |b: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM agent_commands
+                  WHERE idempotency_key LIKE 'backup-restore-test:' || $1 || '%'",
+            )
+            .bind(b.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A second test of a backup on the same server: never finished from
+    // the first test's command. The first test passed from its command;
+    // the second one's job died before dispatching, so it failed as
+    // interrupted (not "passed" from the old answer).
+    let d5 = database(&owner, &env, "ttdb5", &c.server_id).await;
+    let b5 = backup_row(&c.db, &d5).await;
+    let first = Uuid::now_v7();
+    running_restore_test(&c.db, b5, Some(first)).await;
+    let cmd5 = keyed_restore_command(&c.s, &c.server_id, &key(b5, first)).await;
+    answer(&c.db, cmd5, true).await;
+    tick(state).await.unwrap();
+    assert_eq!(restore_test_status(&c.db, b5).await.0, "passed");
+    running_restore_test(&c.db, b5, Some(Uuid::now_v7())).await;
+    tick(state).await.unwrap();
+    assert_eq!(
+        restore_test_status(&c.db, b5).await,
+        (
+            "failed".to_owned(),
+            Some("the restore test was interrupted".to_owned())
+        )
+    );
+    // Its command is its own: a live one keeps the second test running.
+    let second = Uuid::now_v7();
+    running_restore_test(&c.db, b5, Some(second)).await;
+    let cmd5b = keyed_restore_command(&c.s, &c.server_id, &key(b5, second)).await;
+    assert_ne!(cmd5b, cmd5, "a new command for the new test");
+    tick(state).await.unwrap();
+    assert_eq!(restore_test_status(&c.db, b5).await.0, "running");
+    answer(&c.db, cmd5b, false).await;
+    tick(state).await.unwrap();
+    assert_eq!(
+        restore_test_status(&c.db, b5).await,
+        ("failed".to_owned(), Some("disk full".to_owned()))
+    );
+
+    // A job superseded by a newer test of its backup does nothing.
+    let d6 = database(&owner, &env, "ttdb6", &c.server_id).await;
+    let b6 = backup_row(&c.db, &d6).await;
+    running_restore_test(&c.db, b6, Some(Uuid::now_v7())).await;
+    let stale = state
+        .queue
+        .enqueue(&RestoreTestJob { backup_id: b6 }, EnqueueOptions::new())
+        .await
+        .unwrap()
+        .id()
+        .as_uuid();
+    wait_until("the superseded job finished", || async {
+        sqlx::query_scalar::<_, String>("SELECT state FROM jobs WHERE id = $1")
+            .bind(stale)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap()
+            == "succeeded"
+    })
+    .await;
+    // Untouched by the job (the background sweep may have failed it as
+    // interrupted meanwhile; a job that ran would have failed it for its
+    // missing copy).
+    let (st, msg) = restore_test_status(&c.db, b6).await;
+    assert!(
+        st == "running" || msg.as_deref() == Some("the restore test was interrupted"),
+        "{st} {msg:?}"
+    );
+    assert_eq!(commands_for(b6).await, 0);
+    c.s.shutdown().await;
+}
+
+/// Council R5 (DS 7–8 note 2): cancelling a restore whose job is gone and
+/// whose command already answered records that answer (after the cleanup
+/// the attempt recorded) instead of "cancelled"; with no command at all
+/// it is cancelled as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_a_crash_records_the_answer() {
+    Box::pin(cancel_after_crash_body()).await;
+}
+
+async fn cancel_after_crash_body() {
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let (_, env) = project(&owner, &c.org.to_string(), "Cancel").await;
+    let cancel = |r: Uuid| {
+        let owner = owner.clone();
+        async move {
+            expect(
+                &owner
+                    .post(&format!("/api/v1/backup-restores/{r}/cancel"), json!({}))
+                    .await,
+                202,
+            )
+        }
+    };
+    // Succeeded (command found by its idempotency key, not on the row).
+    let d1 = database(&owner, &env, "cdb1", &c.server_id).await;
+    let b1 = backup_row(&c.db, &d1).await;
+    let r1 = running_restore(
+        &c.db,
+        c.org,
+        b1,
+        &d1,
+        &c.server_id,
+        Some(Uuid::now_v7()),
+        None,
+    )
+    .await;
+    let cmd1 = restore_command(&c.s, &c.server_id, r1).await;
+    answer(&c.db, cmd1, true).await;
+    let v = cancel(r1).await;
+    assert_eq!(v["status"], "succeeded", "{v}");
+    // Failed: its error, not "cancelled".
+    let d2 = database(&owner, &env, "cdb2", &c.server_id).await;
+    let b2 = backup_row(&c.db, &d2).await;
+    let cmd2 = keyed_restore_command(&c.s, &c.server_id, "unused").await;
+    let r2 = running_restore(
+        &c.db,
+        c.org,
+        b2,
+        &d2,
+        &c.server_id,
+        Some(Uuid::now_v7()),
+        Some(cmd2),
+    )
+    .await;
+    answer(&c.db, cmd2, false).await;
+    let v = cancel(r2).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(
+        restore_status(&c.db, r2).await.1.as_deref(),
+        Some("disk full")
+    );
+    // No command: nothing reached the agent, cancelled.
+    let d3 = database(&owner, &env, "cdb3", &c.server_id).await;
+    let b3 = backup_row(&c.db, &d3).await;
+    let r3 = running_restore(
+        &c.db,
+        c.org,
+        b3,
+        &d3,
+        &c.server_id,
+        Some(Uuid::now_v7()),
+        None,
+    )
+    .await;
+    let v = cancel(r3).await;
+    assert_eq!(v["status"], "cancelled", "{v}");
+    c.s.shutdown().await;
+}
+
+/// Council R5 (DS 7–8 note 3): a Docker prune execution whose request is
+/// cut (request limit, client gone) while the agent still prunes records
+/// its result and the `docker.prune.result` audit entry once the agent
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_execution_records_its_result_after_the_request_is_cut() {
+    use kubeify_proto::agent::v1 as pb;
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let server: Uuid = c.server_id.parse().unwrap();
+    let name: String = sqlx::query_scalar("SELECT name FROM servers WHERE id = $1")
+        .bind(server)
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap();
+    let plan = Uuid::now_v7();
+    kubeify_db::hostmaint::insert_prune_plan(
+        &c.db.pool,
+        plan,
+        server,
+        &json!({
+            "candidates": [{"kind": "image", "id": "sha256:old", "name": "old:1", "size": 10,
+                            "kubeify": true, "default_selected": true, "reason": ""}],
+            "protected": [],
+            "usage": {"images_bytes": 10, "containers_bytes": 0, "volumes_bytes": 0,
+                      "build_cache_bytes": 0, "reclaimable_bytes": 10},
+        }),
+        &[],
+        None,
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(30),
+    )
+    .await
+    .unwrap();
+    // The agent (offline here) is slow: the request is cut first.
+    let cut = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        owner.post(
+            &format!("/api/v1/servers/{server}/docker/prune"),
+            json!({"plan_id": plan, "confirm": name}),
+        ),
+    )
+    .await;
+    assert!(cut.is_err(), "the request waits for the agent: {cut:?}");
+    let command = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM agent_commands WHERE idempotency_key = $1")
+            .bind(format!("prune:{plan}"))
+            .fetch_optional(&c.db.pool)
+            .await
+            .unwrap()
+    };
+    wait_until("the prune dispatched", || async {
+        command().await.is_some()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let item = pb::docker_prune_result::Item {
+        kind: "image".into(),
+        id: "sha256:old".into(),
+        size: 10,
+        reason: String::new(),
+    };
+    answer_with(
+        &c.db,
+        command().await.unwrap(),
+        true,
+        Some(pb::command_result::Output::DockerPrune(
+            pb::DockerPruneResult {
+                removed: vec![item],
+                skipped: Vec::new(),
+                reclaimed_bytes: 10,
+            },
+        )),
+    )
+    .await;
+    wait_until("the result recorded", || async {
+        sqlx::query_scalar::<_, Option<serde_json::Value>>(
+            "SELECT result FROM docker_prune_plans WHERE id = $1",
+        )
+        .bind(plan)
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap()
+        .is_some_and(|r| r["reclaimed_bytes"] == 10)
+    })
+    .await;
+    wait_until("the result audited", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action = 'docker.prune.result'
+               AND metadata->>'plan_id' = $1 AND (metadata->>'removed')::int = 1",
+        )
+        .bind(plan.to_string())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap()
+            == 1
+    })
+    .await;
+    c.s.shutdown().await;
 }

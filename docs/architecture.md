@@ -2418,9 +2418,21 @@ so the target stays locked for backups, other restores and the Kubernetes
 reconciler — and, once the command answered, runs the recorded cleanup and
 finishes the row from the answer. Without a command nothing was written:
 the row fails. Cancelling such a restore asks the agent (which stops only
-before it writes) and the sweep records the outcome. Restore tests take an
-earlier attempt's live command over the same way (their namespace is
-deterministic) and are not failed as interrupted while it runs.
+before it writes) and the sweep records the outcome; a command that
+already answered is recorded at once (after the recorded cleanup), not
+overwritten with "cancelled". Restore tests take an earlier attempt's live
+command over the same way (their namespace is deterministic) and are not
+failed as interrupted while it runs; once their job died and the command
+answered, the sweep removes the scratch namespace and records the
+command's result (failed as interrupted only without a command). Each test
+is its own run: queuing one records its job on the backup
+(`restore_test_run`) and its command is keyed
+`backup-restore-test:<backup>:<run>`, so testing a backup again on the same
+server dispatches a new command instead of returning the last test's
+finished one; a re-run of the job shares the key, the sweep looks only at
+the current run's job and command, and a job superseded by a newer test of
+its backup does nothing. Tests queued by an older release (no run) keep the
+key `backup-restore-test:<backup>`.
 
 ### Restore tests
 
@@ -2668,8 +2680,11 @@ Both requests wait for their agent command synchronously. The inventory
 (`system df`, container sizes) can take tens of seconds on a daemon with
 many volumes or images, so these two routes are not cut at
 `server.request_timeout`; they answer within 220 s (the plan's command
-is bounded at 180 s plus 30 s for delivery; an execution that runs
-longer keeps going on the agent).
+is bounded at 180 s plus 30 s for delivery). An execution that runs
+longer keeps going on the agent: its command and records (the plan's
+result, the `docker.prune.result` or `docker.prune.failed` audit entry)
+run in their own task, so they are recorded even when the request is cut
+(504) or the client goes away; the plan shows the result afterwards.
 
 ### Disk
 

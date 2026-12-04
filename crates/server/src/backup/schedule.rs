@@ -168,9 +168,10 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
             let _ = run::finish(state, &b, Err("the backup was interrupted".into())).await;
         }
     }
-    // Restore tests whose job died: they no longer hold the backup.
-    for id in db::fail_stuck_restore_tests(&state.pool).await? {
-        tracing::warn!(backup = %id, "failed an interrupted restore test");
+    // Restore tests whose job died: finished from their agent command
+    // (they no longer hold the backup), left alone while it runs.
+    for id in db::stuck_restore_tests(&state.pool).await? {
+        super::restore::finish_stuck_test(state, id).await?;
     }
     // Prune markers of prunes that died: the backups are usable again
     // (retention picks them up on its next run).

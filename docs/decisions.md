@@ -1471,10 +1471,29 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   must be at least the agent's window (362 min) unless
   `agent.write_hold_unchecked` (tests). Not done: recording a live
   `kubeify restore --force --reason` in the audit log — the log lives in
-  the database the restore replaces (and `restore-fixup` records none); the
+  the database the restore replaces (`restore-fixup` records only
+  `self_backup.restored` afterwards, not the override or its reason); the
   override is printed and in the CLI log. (5) The Docker prune plan and
   execution requests answer within 220 s instead of being cut at
   `server.request_timeout` (30 s): the agent's daemon inventory (`system
   df`, container sizes) takes tens of seconds on a busy daemon. The API
   stays synchronous (no proxy in front of the API imposes a shorter
-  response timeout).
+  response timeout); an execution still running at 220 s keeps going and
+  records its result and audit entry when the agent answers.
+  Round 5 follow-ups: a restore test whose job died is finished from its
+  command (its real result, after removing the scratch namespace) like a
+  restore; cancelling a restore whose job is gone and whose command
+  already answered records that answer (after the recorded cleanup)
+  instead of "cancelled"; a restore test's command is keyed by its run
+  (the job queued for it, `backups.restore_test_run`) instead of the
+  backup alone, so testing the same backup again on the same server runs
+  a new test rather than returning the last one's finished command (the
+  agent-command key is unique per server). Known residuals, accepted: cleanup is recorded
+  only after `prepare_restore`, so a hard abort inside it leaves the
+  workloads to the reconciler and the helper to its deadline; no test has
+  a second instance adopt a live Kubernetes restore; the relay's 10 s
+  second look cannot rescue a report lost entirely at the deadline, and a
+  steady frame stream postpones the deadline (the agent's own timeout
+  still ends it); two sweeps during a leadership overlap may both run a
+  restore's cleanup; an older control plane shows the agent's bare
+  repeated write reports as empty progress during a rolling upgrade.

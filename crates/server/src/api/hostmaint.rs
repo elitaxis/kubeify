@@ -1319,34 +1319,39 @@ pub async fn execute_prune(
         })).collect::<Vec<_>>(),
     })))
     .await?;
-    let r = hostmaint::prune::execute(
-        &state,
-        &s,
-        plan.id,
-        &checked,
-        caller.user_id().map(|u| u.as_uuid()),
-    )
-    .await;
-    // The request entry above is committed before the agent runs; the
-    // result (or the failure) is recorded too (GLM R1 low 10).
-    let result = match &r {
-        Ok(v) => AuditEntry::new("docker.prune.result", target(&s)).metadata(json!({
-            "plan_id": plan.id,
-            "removed": v.removed.len(),
-            "skipped": v.skipped.len(),
-            "reclaimed_bytes": v.reclaimed_bytes,
-        })),
-        Err(e) => AuditEntry::new("docker.prune.failed", target(&s)).metadata(json!({
-            "plan_id": plan.id,
-            "error": e.public_message(),
-        })),
-    };
-    if let Err(e) = Mutation::begin(&state.pool, &caller)
-        .await?
-        .commit(result)
-        .await
-    {
-        tracing::warn!(error = ?e, "cannot record the prune result");
-    }
+    // The agent run and its records (plan result, `docker.prune.result` /
+    // `.failed` audit) complete in their own task: the plan is claimed and
+    // the agent keeps pruning even when this request is cut (request
+    // limit, client gone), so the result is recorded regardless (DS 7–8
+    // R5 note 3). The response still waits for it.
+    let by = caller.user_id().map(|u| u.as_uuid());
+    let run = tokio::spawn(async move {
+        let r = hostmaint::prune::execute(&state, &s, plan.id, &checked, by).await;
+        // The request entry above is committed before the agent runs; the
+        // result (or the failure) is recorded too (GLM R1 low 10).
+        let result = match &r {
+            Ok(v) => AuditEntry::new("docker.prune.result", target(&s)).metadata(json!({
+                "plan_id": plan.id,
+                "removed": v.removed.len(),
+                "skipped": v.skipped.len(),
+                "reclaimed_bytes": v.reclaimed_bytes,
+            })),
+            Err(e) => AuditEntry::new("docker.prune.failed", target(&s)).metadata(json!({
+                "plan_id": plan.id,
+                "error": e.public_message(),
+            })),
+        };
+        let recorded = match Mutation::begin(&state.pool, &caller).await {
+            Ok(m) => m.commit(result).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = recorded {
+            tracing::warn!(error = ?e, "cannot record the prune result");
+        }
+        r
+    });
+    let r = run.await.map_err(|e| {
+        ApiError::internal(std::io::Error::other(format!("the prune task failed: {e}")))
+    })?;
     Ok(Json(r?))
 }

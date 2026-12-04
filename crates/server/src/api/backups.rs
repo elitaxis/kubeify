@@ -2177,7 +2177,7 @@ pub async fn restore_test(
         return Err(conflict("the backup is being removed by retention"));
     }
     db::set_restore_test(m.conn(), id, "pending", None, None).await?;
-    state
+    let q = state
         .queue
         .enqueue_in(
             m.conn(),
@@ -2185,6 +2185,9 @@ pub async fn restore_test(
             kubeify_db::queue::EnqueueOptions::new(),
         )
         .await?;
+    // The current test: its command is keyed by this job, so a re-test
+    // on the same server runs again instead of returning the last result.
+    db::set_restore_test_run(m.conn(), id, q.id().as_uuid()).await?;
     m.commit(
         AuditEntry::new(
             "backup.restore_test",
