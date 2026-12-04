@@ -112,6 +112,22 @@ pub struct Executor {
 /// cancellation or its timeout to clean up after itself.
 pub const CLEANUP_GRACE: Duration = Duration::from_secs(120);
 
+/// How often a command that started a write that must finish repeats the
+/// report while it runs, so a report lost or late at the deadline (or sent
+/// to a stream that ended) is refreshed (DS 7–8 N13).
+pub const WRITE_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+fn write_report(request_id: &str) -> pb::Envelope {
+    envelope(
+        request_id,
+        Payload::Progress(pb::Progress {
+            percent: None,
+            message: String::new(),
+            write_started: true,
+        }),
+    )
+}
+
 /// Resolves when a cancelled (or timed-out) command may be dropped: `grace`
 /// after cancellation, unless the command latched `write_started` by then
 /// (a restore writing its target): such a command is never dropped
@@ -311,9 +327,33 @@ impl Executor {
             .unwrap_or(0)
     }
 
-    /// Routes frames to a new stream (after `Welcome`).
+    /// Routes frames to a new stream (after `Welcome`). Writes in flight
+    /// are reported again to it (the control plane re-attaches them).
     pub fn attach(&self, sink: Sink) {
         let _ = self.sink.send(Some(sink));
+        let writing: Vec<String> = self
+            .state
+            .lock()
+            .map(|s| {
+                s.running
+                    .iter()
+                    .filter(|(_, r)| r.write_started.load(std::sync::atomic::Ordering::SeqCst))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in writing {
+            self.emit(write_report(&id));
+        }
+    }
+
+    /// Whether a running command started a write that must finish.
+    fn writing(&self, request_id: &str) -> bool {
+        self.state.lock().is_ok_and(|s| {
+            s.running
+                .get(request_id)
+                .is_some_and(|r| r.write_started.load(std::sync::atomic::Ordering::SeqCst))
+        })
     }
 
     /// The stream ended: hold frames until the next one. Interactive
@@ -380,12 +420,13 @@ impl Executor {
                     | Some(pb::command::Kind::BackupRestore(_))
             );
             // A package operation that started is never interrupted (a
-            // half-run dpkg/rpm breaks the host): it finishes even past
-            // cancellation or its timeout.
+            // half-run dpkg/rpm breaks the host): the apply latches
+            // `write_started` before its first change, which gives it
+            // `NEVER_INTERRUPT` past the grace (see `interruption`) and tells
+            // the control plane to wait as long (DS 7–8 N14). Before that it
+            // only reads and downloads.
             let host_update = matches!(command.kind, Some(pb::command::Kind::HostUpdateApply(_)));
-            let grace = if host_update {
-                crate::hostmaint::NEVER_INTERRUPT
-            } else if cooperative {
+            let grace = if cooperative || host_update {
                 CLEANUP_GRACE
             } else {
                 Duration::ZERO
@@ -429,8 +470,10 @@ impl Executor {
 
     /// A running command started a write that must finish (see
     /// [`interruption`]).
-    /// The control plane is told once, so it keeps waiting for the result
-    /// past the command's deadline too (DS 7–8 N6).
+    /// The control plane is told right away, so it keeps waiting for the
+    /// result past the command's deadline too (DS 7–8 N6), and again every
+    /// [`WRITE_REPORT_EVERY`], with every progress report and on every new
+    /// stream until the command ends (DS 7–8 N13).
     fn latch_write_started(&self, request_id: &str) {
         let first = match self.state.lock() {
             Ok(s) => s.running.get(request_id).is_some_and(|r| {
@@ -440,14 +483,18 @@ impl Executor {
             Err(_) => false,
         };
         if first {
-            self.emit(envelope(
-                request_id,
-                Payload::Progress(pb::Progress {
-                    percent: None,
-                    message: String::new(),
-                    write_started: true,
-                }),
-            ));
+            self.emit(write_report(request_id));
+            let exec = self.clone();
+            let id = request_id.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(WRITE_REPORT_EVERY).await;
+                    if !exec.writing(&id) {
+                        break;
+                    }
+                    exec.emit(write_report(&id));
+                }
+            });
         }
     }
 
@@ -470,12 +517,13 @@ impl Executor {
     }
 
     fn progress(&self, request_id: &str, percent: Option<u32>, message: String) {
+        let write_started = self.writing(request_id);
         self.emit(envelope(
             request_id,
             Payload::Progress(pb::Progress {
                 percent,
                 message,
-                write_started: false,
+                write_started,
             }),
         ));
     }
@@ -1258,7 +1306,8 @@ mod tests {
         assert_eq!(started.elapsed().as_secs(), CLEANUP_GRACE.as_secs());
 
         // Through the executor: the report's latch reaches the wrapper, and
-        // the control plane is told once (council R3, DS 7–8 N6).
+        // the control plane is told (council R3, DS 7–8 N6) — once per
+        // latch here; repeats are covered by `write_reports_repeat`.
         let ex = Executor::new(src());
         let (tx, mut rx) = mpsc::channel(256);
         ex.attach(tx);
@@ -1296,6 +1345,86 @@ mod tests {
             }
         }
         assert_eq!(reported, vec!["w".to_owned()]);
+    }
+
+    /// DS 7–8 N13: a write report is repeated while the write runs — on a
+    /// timer, with every progress report and on a new stream — so one lost
+    /// or late at the deadline is refreshed; it stops with the command.
+    #[tokio::test(start_paused = true)]
+    async fn write_reports_repeat() {
+        use crate::docker::Report as _;
+        let ex = Executor::new(src());
+        let (tx, mut rx) = mpsc::channel(256);
+        ex.attach(tx);
+        let sleep = pb::command::Kind::Sleep(pb::Sleep {
+            duration: Some(prost_types::Duration {
+                seconds: 3600,
+                nanos: 0,
+            }),
+        });
+        ex.start("w".into(), cmd(sleep, None, ""));
+        tokio::task::yield_now().await;
+        let report = ExecReport {
+            exec: ex.clone(),
+            request_id: "w".into(),
+            offset: Mutex::new(0),
+        };
+        // (The sleep itself reports progress every second as well.)
+        let drain = |rx: &mut mpsc::Receiver<pb::Envelope>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|e| match e.payload {
+                    Some(Payload::Progress(p)) => Some(p),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let bare = |ps: &[pb::Progress]| {
+            ps.iter()
+                .filter(|p| p.write_started && p.percent.is_none() && p.message.is_empty())
+                .count()
+        };
+        let settle = || async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+        // Before the latch, progress carries no write report.
+        report.progress(Some(1), "downloading".into());
+        settle().await;
+        let ps = drain(&mut rx);
+        assert!(
+            ps.iter()
+                .any(|p| p.message == "downloading" && !p.write_started)
+        );
+        assert_eq!(bare(&ps), 0);
+        report.write_started();
+        settle().await;
+        assert_eq!(bare(&drain(&mut rx)), 1);
+        // Progress repeats it.
+        report.progress(Some(50), "writing".into());
+        settle().await;
+        let ps = drain(&mut rx);
+        assert!(ps.iter().any(|p| p.message == "writing" && p.write_started));
+        // So does the timer.
+        tokio::time::advance(WRITE_REPORT_EVERY + Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(bare(&drain(&mut rx)), 1);
+        // And a new stream.
+        ex.detach();
+        let (tx2, mut rx2) = mpsc::channel(256);
+        ex.attach(tx2);
+        settle().await;
+        assert_eq!(bare(&drain(&mut rx2)), 1);
+        // Once the command ended, nothing more.
+        if let Ok(mut st) = ex.state.lock() {
+            st.running.remove("w");
+        }
+        tokio::time::advance(2 * WRITE_REPORT_EVERY).await;
+        settle().await;
+        let ps = drain(&mut rx2);
+        assert_eq!(bare(&ps), 0);
+        assert!(ps.iter().all(|p| !p.write_started));
+        assert!(!ex.writing("w"));
     }
 
     #[tokio::test]

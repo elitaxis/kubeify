@@ -1205,7 +1205,10 @@ pub async fn get_disk(
 /// Plans a Docker prune (`instance:servers`): exactly what would be
 /// removed, what is pre-selected (Kubeify's own leftovers) and what never
 /// is (images of retained releases and rollback targets, Kubeify's system
-/// images, data of live resources, anything in use).
+/// images, data of live resources, anything in use). The agent lists the
+/// whole daemon first, which a busy one takes tens of seconds for: this
+/// request may take up to a few minutes (it is not cut at
+/// `server.request_timeout`).
 #[utoipa::path(
     post, path = "/api/v1/servers/{server_id}/docker/prune/plan", tag = "maintenance", operation_id = "planDockerPrune",
     params(("server_id" = Uuid, Path, description = "Server ID.")),

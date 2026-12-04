@@ -10,6 +10,7 @@ use kubeify_core::ops::database::Engine;
 use kubeify_db::backups::{self as db, Backup, BackupFinish};
 use kubeify_db::deploy::{self as ddb, Resource};
 use kubeify_proto::agent::v1 as pb;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -26,43 +27,138 @@ fn s(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The cluster and namespace a cleanup works in.
+#[derive(Clone)]
+struct Place {
+    client: ::kube::Client,
+    cluster: Uuid,
+    ns: String,
+}
+
 /// Cluster objects of a run to remove afterwards (and workloads to scale
 /// back).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Cleanup {
-    client: Option<kube::Site>,
+    place: Option<Place>,
     grant: Option<Grant>,
     helper: Option<String>,
     quiesced: Option<Quiesced>,
     namespace: Option<String>,
 }
 
+impl std::fmt::Debug for Cleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cleanup")
+            .field("cluster", &self.place.as_ref().map(|p| p.cluster))
+            .field("grant", &self.grant)
+            .field("helper", &self.helper)
+            .field("quiesced", &self.quiesced)
+            .field("namespace", &self.namespace)
+            .finish()
+    }
+}
+
+/// A [`Cleanup`] as recorded on a restore row, so any control-plane
+/// instance can run it once the agent answered (DS 7–8 N12).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupRecord {
+    /// Cluster.
+    pub cluster_id: Uuid,
+    /// Namespace of the grant, helper pod and workloads.
+    pub namespace: String,
+    /// Grant (ServiceAccount/Role/RoleBinding) name.
+    #[serde(default)]
+    pub grant: Option<String>,
+    /// Helper pod.
+    #[serde(default)]
+    pub helper: Option<String>,
+    /// Workloads scaled to zero: `(kind, name, replicas before)`.
+    #[serde(default)]
+    pub scaled: Vec<(String, String, i32)>,
+    /// Throwaway namespace to delete.
+    #[serde(default)]
+    pub scratch_namespace: Option<String>,
+}
+
 impl Cleanup {
     fn for_site(site: &Site) -> Self {
         Self {
-            client: Some(site.clone()),
+            place: Some(Place {
+                client: site.client.clone(),
+                cluster: site.cluster(),
+                ns: site.ns().to_owned(),
+            }),
             ..Self::default()
         }
     }
 
+    /// What to record so another instance can run this cleanup (`None`:
+    /// nothing to do).
+    #[must_use]
+    pub fn record(&self) -> Option<CleanupRecord> {
+        let p = self.place.as_ref()?;
+        Some(CleanupRecord {
+            cluster_id: p.cluster,
+            namespace: p.ns.clone(),
+            grant: self.grant.as_ref().map(|g| g.name.clone()),
+            helper: self.helper.clone(),
+            scaled: self
+                .quiesced
+                .as_ref()
+                .map(|q| q.scaled.clone())
+                .unwrap_or_default(),
+            scratch_namespace: self.namespace.clone(),
+        })
+    }
+
+    /// Rebuilds a recorded cleanup (`None` when the cluster is gone or
+    /// unreachable; its objects then expire by themselves).
+    pub async fn from_record(state: &AppState, r: &CleanupRecord) -> Option<Self> {
+        let client = match crate::k8s::deploy::client(state, r.cluster_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(cluster = %r.cluster_id, error = %e,
+                    "cannot reach the cluster to clean up after a restore");
+                return None;
+            }
+        };
+        Some(Self {
+            place: Some(Place {
+                client,
+                cluster: r.cluster_id,
+                ns: r.namespace.clone(),
+            }),
+            grant: r.grant.as_ref().map(|name| Grant {
+                namespace: r.namespace.clone(),
+                name: name.clone(),
+            }),
+            helper: r.helper.clone(),
+            quiesced: (!r.scaled.is_empty()).then(|| Quiesced {
+                scaled: r.scaled.clone(),
+            }),
+            namespace: r.scratch_namespace.clone(),
+        })
+    }
+
     /// Removes the run's objects and scales back what was stopped.
+    /// Idempotent (a takeover may run it again).
     pub async fn run(self) {
-        let Some(site) = self.client else {
+        let Some(p) = self.place else {
             return;
         };
         if let Some(g) = &self.grant {
-            kube::revoke(&site.client, g).await;
+            kube::revoke(&p.client, g).await;
         }
         if let Some(h) = &self.helper {
-            kube::delete_pod(&site.client, site.ns(), h).await;
+            kube::delete_pod(&p.client, &p.ns, h).await;
         }
         if let Some(ns) = &self.namespace {
-            kube::delete_namespace(&site.client, ns).await;
+            kube::delete_namespace(&p.client, ns).await;
         }
         if let Some(q) = &self.quiesced {
             // The helper must be gone before a ReadWriteOnce claim can be
             // mounted elsewhere; the workloads wait for that themselves.
-            kube::resume(&site.client, site.ns(), q).await;
+            kube::resume(&p.client, &p.ns, q).await;
         }
     }
 }
@@ -145,7 +241,7 @@ pub async fn archive(
             rec["claim"] = json!(claim);
             rec["helper"] = json!(name);
             record(state, b, &rec).await?;
-            let h = kube::helper_pod(&site.client, &ns, &claim, false, b.id).await?;
+            let h = kube::helper_pod(&site.client, &ns, &claim, None, b.id).await?;
             cleanup.helper = Some(h.clone());
             (
                 h,
@@ -392,6 +488,9 @@ pub async fn prepare_restore(
     let endpoint = kube::endpoint(state, site.cluster()).await?;
     let ns = site.ns().to_owned();
     let name = kube::run_name(run);
+    // The writable helper outlives the control plane's wait for a write
+    // that started (`agent.write_hold`, DS 7–8 N15).
+    let write_hold = super::hub(state).map_err(s)?.config().write_hold;
     let mut cleanup = Cleanup::for_site(site);
     let res = async {
         let (artifact_name, pod, container, command) = match b.source_kind.as_str() {
@@ -435,7 +534,8 @@ pub async fn prepare_restore(
                     None => {
                         let claim = kube::claim_of(target, "data");
                         cleanup.quiesced = Some(kube::quiesce(&site.client, &ns, &claim).await?);
-                        let h = kube::helper_pod(&site.client, &ns, &claim, true, run).await?;
+                        let h = kube::helper_pod(&site.client, &ns, &claim, Some(write_hold), run)
+                            .await?;
                         cleanup.helper = Some(h.clone());
                         (
                             engines::DATABASE_ARTIFACT,
@@ -454,7 +554,7 @@ pub async fn prepare_restore(
                 let v = target_volume.or(b.volume.as_deref()).unwrap_or("data");
                 let claim = kube::claim_of(target, v);
                 cleanup.quiesced = Some(kube::quiesce(&site.client, &ns, &claim).await?);
-                let h = kube::helper_pod(&site.client, &ns, &claim, true, run).await?;
+                let h = kube::helper_pod(&site.client, &ns, &claim, Some(write_hold), run).await?;
                 cleanup.helper = Some(h.clone());
                 (
                     engines::VOLUME_ARTIFACT,
@@ -613,6 +713,17 @@ pub async fn ensure_new_claim(
 
 // ------------------------------------------------------------ restore tests
 
+/// The cleanup of a restore test in `site` (its throwaway namespace,
+/// which holds its grant): what [`prepare_restore_test`] returns, for a
+/// job that takes over an earlier attempt's live command.
+#[must_use]
+pub fn restore_test_cleanup(site: &Site, backup: Uuid) -> Cleanup {
+    Cleanup {
+        namespace: Some(kube::scratch_namespace_name(backup)),
+        ..Cleanup::for_site(site)
+    }
+}
+
 /// Prepares a restore test in the backup's cluster: a throwaway
 /// namespace with the engine pod (or a busybox for volumes), and a grant
 /// to exec into it. The cleanup deletes the namespace.
@@ -626,9 +737,8 @@ pub async fn prepare_restore_test(
     let mut t = kube::start_scratch(&site.client, scratch, b.id).await?;
     let ns = t.namespace.clone();
     let cleanup = Cleanup {
-        client: Some(site.clone()),
         namespace: Some(ns.clone()),
-        ..Cleanup::default()
+        ..Cleanup::for_site(site)
     };
     match kube::grant(
         &site.client,

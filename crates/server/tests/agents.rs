@@ -1484,7 +1484,10 @@ async fn a_started_write_is_waited_for_past_the_deadline() {
         &common::master_key(),
         &ports,
         &endpoint,
-        &[("KUBEIFY_AGENT_WRITE_HOLD", "60s")],
+        &[
+            ("KUBEIFY_AGENT_WRITE_HOLD", "60s"),
+            ("KUBEIFY_AGENT_WRITE_HOLD_UNCHECKED", "true"),
+        ],
     )
     .await;
     let api = Api::new(&s, Some(&owner));
@@ -1616,6 +1619,43 @@ async fn a_started_write_is_waited_for_past_the_deadline() {
         db::write_started(&db.pool, c.id).await.unwrap().is_none(),
         "plain progress is not a write"
     );
+
+    // 4. Council R4 (DS 7–8 N13): a write report that arrives just after
+    //    the relay's first look at the deadline (+5 s) is still seen (it
+    //    looks again WRITE_REPORT_GRACE later), and one carried by a
+    //    progress report records both.
+    let e = dispatch().await;
+    assert_eq!(next_command(&mut inbound, e.id).await, e.id.to_string());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(state(e.id).await, CommandState::Running, "a last look");
+    send(e.id.to_string(), started(Some(40), true)).await;
+    wait_for("late write recorded", Duration::from_secs(10), || async {
+        db::write_started(&db.pool, e.id).await.unwrap().is_some()
+    })
+    .await;
+    wait_for("progress recorded", Duration::from_secs(10), || async {
+        db::get_command(&db.pool, e.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .progress_percent
+            == Some(40)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(state(e.id).await, CommandState::Running, "held");
+    send(
+        e.id.to_string(),
+        Payload::CommandResult(pb::CommandResult {
+            status: pb::command_result::Status::Succeeded.into(),
+            ..pb::CommandResult::default()
+        }),
+    )
+    .await;
+    wait_for("answered", Duration::from_secs(10), || async {
+        state(e.id).await == CommandState::Succeeded
+    })
+    .await;
 
     beat.abort();
     drop(tx);

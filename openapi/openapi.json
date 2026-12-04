@@ -21000,7 +21000,7 @@
         "tags": [
           "maintenance"
         ],
-        "summary": "Plans a Docker prune (`instance:servers`): exactly what would be\nremoved, what is pre-selected (Kubeify's own leftovers) and what never\nis (images of retained releases and rollback targets, Kubeify's system\nimages, data of live resources, anything in use).",
+        "summary": "Plans a Docker prune (`instance:servers`): exactly what would be\nremoved, what is pre-selected (Kubeify's own leftovers) and what never\nis (images of retained releases and rollback targets, Kubeify's system\nimages, data of live resources, anything in use). The agent lists the\nwhole daemon first, which a busy one takes tens of seconds for: this\nrequest may take up to a few minutes (it is not cut at\n`server.request_timeout`).",
         "operationId": "planDockerPrune",
         "parameters": [
           {
@@ -40290,7 +40290,7 @@
           "stored_copies": {
             "type": "integer",
             "format": "int64",
-            "description": "Complete copies on destinations that still exist (0 once pruned or\nwhen every destination it was written to was deleted)."
+            "description": "Complete copies on destinations that still exist (0 once pruned or\nwhen every destination it was written to was deleted). Exception:\nthe run a `kubeify restore` rebuilt the control plane from, whose\ncopy list was recorded before that copy was written, counts the\nconfigured self-backup destinations instead."
           },
           "stored_size": {
             "type": "integer",

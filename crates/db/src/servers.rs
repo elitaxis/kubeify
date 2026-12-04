@@ -1385,6 +1385,39 @@ pub async fn get_command<'e>(
     .transpose()
 }
 
+/// The command queued for `server` with an idempotency key, if any (a
+/// caller that crashed between dispatching and recording it).
+pub async fn command_id_by_key<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    key: &str,
+) -> Result<Option<AgentCommandId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id: AgentCommandId" FROM agent_commands
+           WHERE server_id = $1 AND idempotency_key = $2"#,
+        server as ServerId,
+        key,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// A pending or running command with an idempotency key, on any server
+/// (an earlier attempt of a job whose runner may have changed since).
+pub async fn live_command_by_key<'e>(
+    e: impl PgExecutor<'e>,
+    key: &str,
+) -> Result<Option<AgentCommandId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id: AgentCommandId" FROM agent_commands
+           WHERE state IN ('pending', 'running') AND idempotency_key = $1
+           ORDER BY created_at DESC LIMIT 1"#,
+        key,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
 /// Claims a pending command for delivery by `instance` over the agent
 /// stream `session` (state `running`). Only succeeds while that stream is
 /// the server's current one (`servers.session_instance` /

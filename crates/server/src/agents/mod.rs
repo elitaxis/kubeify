@@ -103,6 +103,14 @@ pub const COMMAND_DETACH_GRACE: Duration = Duration::from_secs(150);
 /// margin.
 pub const WRITE_HOLD: Duration = Duration::from_secs(375 * 60);
 
+/// The agent's never-interrupt window for a write that started: its
+/// cleanup grace (120 s) plus 6 h. `agent.write_hold` must cover it.
+pub const AGENT_WRITE_WINDOW: Duration = Duration::from_secs(120 + 6 * 3600);
+
+/// How much longer the relay waits at a command's deadline for a write
+/// report still in flight before it times the command out (DS 7–8 N13).
+pub const WRITE_REPORT_GRACE: Duration = Duration::from_secs(10);
+
 /// Start-up failures of the agent subsystem.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -970,9 +978,22 @@ impl AgentHub {
         // The agent reported a write that must finish (possibly to an
         // earlier relay of this command, before a reconnect).
         let mut write_started = false;
+        // ... and that report is in the database (retried until it is).
+        let mut marked = false;
         let mut held = false;
+        // One extra short wait at the deadline for a write report still in
+        // flight (DS 7–8 N13).
+        let mut last_call = false;
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
         loop {
+            if write_started && !marked {
+                match db::mark_write_started(&self.pool, id).await {
+                    // `false`: the command is no longer running.
+                    Ok(_) => marked = true,
+                    Err(e) => tracing::warn!(command = %id, error = %e,
+                        "cannot record that the command started writing; will retry"),
+                }
+            }
             let expired = async {
                 match deadline {
                     // Give the agent a moment to report its own timeout.
@@ -980,7 +1001,11 @@ impl AgentHub {
                     None => std::future::pending().await,
                 }
             };
+            // Frames first: a write report already queued must be seen
+            // before the deadline decides.
             let frame = tokio::select! {
+                biased;
+                f = rx.recv() => f,
                 () = expired => {
                     // A write that started is never dropped by the agent
                     // (its timeout only cancels what has not started):
@@ -996,13 +1021,21 @@ impl AgentHub {
                             "the command is past its deadline but writing; waiting for it");
                         continue;
                     }
+                    // A write that started right at the deadline may be
+                    // reported a moment later (behind other frames, or to
+                    // another instance after a reconnect): look again
+                    // shortly before giving up on it (DS 7–8 N13).
+                    if !held && !last_call {
+                        last_call = true;
+                        deadline = deadline.map(|d| d + WRITE_REPORT_GRACE);
+                        continue;
+                    }
                     handle.cancel(&request_id, "deadline exceeded").await;
                     handle.detach(&request_id);
                     self.finish(id, CommandState::TimedOut, None, Some("timed_out"),
                         Some("the command ran past its deadline")).await;
                     return;
                 }
-                f = rx.recv() => f,
             };
             if matches!(
                 frame,
@@ -1011,14 +1044,15 @@ impl AgentHub {
                 acked = true;
             }
             match frame {
-                Some(Frame::Progress(p)) if p.write_started => {
+                // A bare write report (the agent repeats it while writing
+                // and after a reconnect); recorded at the top of the loop.
+                Some(Frame::Progress(p))
+                    if p.write_started && p.percent.is_none() && p.message.is_empty() =>
+                {
                     write_started = true;
-                    if let Err(e) = db::mark_write_started(&self.pool, id).await {
-                        tracing::warn!(command = %id, error = %e,
-                            "cannot record that the command started writing");
-                    }
                 }
                 Some(Frame::Progress(p)) => {
+                    write_started |= p.write_started;
                     // At most four progress writes per second.
                     if last_progress.elapsed() >= Duration::from_millis(250) {
                         last_progress = tokio::time::Instant::now();

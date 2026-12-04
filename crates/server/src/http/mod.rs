@@ -14,7 +14,9 @@
 //!    problem+json (axum/tower rejections: 405, 413, ...) is rewritten.
 //! 5. **panic catcher** — a panicking handler yields a generic 500.
 //! 6. **security headers** — `nosniff`, `Cache-Control: no-store`.
-//! 7. **timeout** — `server.request_timeout`, then 504 `timeout`.
+//! 7. **timeout** — `server.request_timeout`, then 504 `timeout`. The
+//!    Docker prune routes wait on an agent listing or changing the whole
+//!    daemon and get [`DOCKER_PRUNE_REQUEST_TIMEOUT`] instead.
 //! 8. **rate limit** — every request under `/api` (including unmatched
 //!    paths answered by the 404 fallback) except health/readiness.
 //! 9. **body limit** — `server.body_limit`, then 413 (the GitHub webhook
@@ -312,9 +314,31 @@ pub async fn problem_safety_net(req: Request, next: Next) -> Response {
 
 /// Bounds handler time; on expiry returns 504 `timeout`.
 pub async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
+    let limit = request_limit(req.method(), req.uri().path(), limit);
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(response) => response,
         Err(_) => ApiError::from(kubeify_core::Error::Timeout).into_response(),
+    }
+}
+
+/// How long a Docker prune plan or execution may take to answer. Both
+/// wait synchronously for an agent command that inventories the daemon
+/// (`system df`, container sizes), which a daemon with many volumes or
+/// images answers in tens of seconds; the plan's command is bounded at
+/// 180 s plus 30 s for delivery.
+pub const DOCKER_PRUNE_REQUEST_TIMEOUT: Duration = Duration::from_secs(220);
+
+/// The timeout of one request: `server.request_timeout`, or longer for
+/// the Docker prune routes (never shorter).
+fn request_limit(method: &http::Method, path: &str, default: Duration) -> Duration {
+    let prune = *method == http::Method::POST
+        && path.starts_with("/api/v1/servers/")
+        && (path.ends_with("/docker/prune/plan") || path.ends_with("/docker/prune"))
+        && path.matches('/').count() <= 7;
+    if prune {
+        default.max(DOCKER_PRUNE_REQUEST_TIMEOUT)
+    } else {
+        default
     }
 }
 
@@ -339,6 +363,40 @@ mod tests {
         for custom in ["FOO", "PROPFIND", "X-RANDOM-1234"] {
             let m = http::Method::from_bytes(custom.as_bytes()).unwrap();
             assert_eq!(metric_method(&m), "other");
+        }
+    }
+
+    #[test]
+    fn docker_prune_routes_wait_longer() {
+        use super::{DOCKER_PRUNE_REQUEST_TIMEOUT as LONG, request_limit};
+        use http::Method;
+        use std::time::Duration;
+        let d = Duration::from_secs(30);
+        let id = "/api/v1/servers/0190c0de-0000-7000-8000-000000000000";
+        assert_eq!(
+            request_limit(&Method::POST, &format!("{id}/docker/prune/plan"), d),
+            LONG
+        );
+        assert_eq!(
+            request_limit(&Method::POST, &format!("{id}/docker/prune"), d),
+            LONG
+        );
+        // Never shorter than the configured limit.
+        let big = Duration::from_secs(600);
+        assert_eq!(
+            request_limit(&Method::POST, &format!("{id}/docker/prune"), big),
+            big
+        );
+        for (m, p) in [
+            (Method::GET, format!("{id}/docker/prune/plan")),
+            (Method::POST, format!("{id}/updates/detect")),
+            (
+                Method::POST,
+                "/api/v1/servers/x/y/z/docker/prune".to_owned(),
+            ),
+            (Method::POST, "/api/v1/docker/prune".to_owned()),
+        ] {
+            assert_eq!(request_limit(&m, &p, d), d, "{m} {p}");
         }
     }
 

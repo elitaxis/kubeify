@@ -409,6 +409,101 @@ async fn eventually(client: &kube::Client, ns: &str, workload: &str, script: &st
     panic!("{workload}: `{script}` printed {last:?}, want {want:?}");
 }
 
+/// Council R4 (DS 7–8 N12): a restore records, before it dispatches,
+/// what any instance needs to clean up after it (helper pod, grant,
+/// workloads scaled to zero), and an instance that takes over an
+/// interrupted restore runs that cleanup once the agent's command
+/// answered and finishes the row from the answer.
+async fn takeover_cleanup(
+    db: &TestDatabase,
+    s: &kubeify_server::RunningServer,
+    kube: &kube::Client,
+    ns: &str,
+    restore: Uuid,
+) {
+    let rs = kubeify_db::backups::restore_run_state(&db.pool, restore)
+        .await
+        .unwrap()
+        .expect("run state recorded");
+    let k = &rs["kubernetes"];
+    assert_eq!(k["namespace"], ns, "{rs}");
+    let helper = k["helper"].as_str().unwrap();
+    assert!(helper.starts_with("kubeify-backup-"), "{rs}");
+    assert_eq!(k["grant"], helper, "{rs}");
+    assert_eq!(k["scaled"], json!([["StatefulSet", "cache", 1]]), "{rs}");
+    let command: Uuid =
+        sqlx::query_scalar("SELECT agent_command_id FROM backup_restores WHERE id = $1")
+            .bind(restore)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+    // What an instance that died mid-restore left behind.
+    let name = "kubeify-backup-takeover";
+    let sas: Api<ServiceAccount> = Api::namespaced(kube.clone(), ns);
+    let sa: ServiceAccount = serde_json::from_value(json!({
+        "metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "kubeify",
+                                              "kubeify.dev/role": "backup-access"}}
+    }))
+    .unwrap();
+    sas.create(&PostParams::default(), &sa).await.unwrap();
+    let pods: Api<Pod> = Api::namespaced(kube.clone(), ns);
+    let pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "kubeify",
+                                              "kubeify.dev/role": "backup"}},
+        "spec": {"containers": [{"name": "helper", "image": BUSYBOX, "command": ["sleep", "600"]}],
+                 "terminationGracePeriodSeconds": 0}
+    }))
+    .unwrap();
+    pods.create(&PostParams::default(), &pod).await.unwrap();
+    let sets: Api<StatefulSet> = Api::namespaced(kube.clone(), ns);
+    sets.patch(
+        "cache",
+        &kube::api::PatchParams::default(),
+        &kube::api::Patch::Merge(json!({"spec": {"replicas": 0}})),
+    )
+    .await
+    .unwrap();
+    // Its restore row: the job is gone, the command answered.
+    let id = Uuid::now_v7();
+    let state = json!({
+        "server_id": rs["server_id"],
+        "kubernetes": {"cluster_id": k["cluster_id"], "namespace": ns, "grant": name,
+                       "helper": name, "scaled": [["StatefulSet", "cache", 1]]},
+    });
+    sqlx::query(
+        "INSERT INTO backup_restores (id, org_id, backup_id, target_resource_id,
+             target_resource_name, mode, status, job_id, agent_command_id, run_state,
+             started_at, created_at)
+         SELECT $1, org_id, backup_id, target_resource_id, target_resource_name, mode,
+                'running', $2, $3, $4, now(), now() - interval '5 minutes'
+         FROM backup_restores WHERE id = $5",
+    )
+    .bind(id)
+    .bind(Uuid::now_v7())
+    .bind(command)
+    .bind(&state)
+    .bind(restore)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_server::backup::restore::finish_stuck(s.state(), id)
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM backup_restores WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "succeeded");
+    assert_eq!(
+        sets.get("cache").await.unwrap().spec.unwrap().replicas,
+        Some(1),
+        "scaled back"
+    );
+    assert_no_leftovers(kube, ns).await;
+}
+
 /// Nothing of a run stays in the namespace: per-run ServiceAccounts and
 /// helper pods (restore-test namespaces terminate in the background).
 async fn assert_no_leftovers(client: &kube::Client, ns: &str) {
@@ -777,7 +872,7 @@ async fn kubernetes_backups_end_to_end() {
     let rb_id = rb["id"].as_str().unwrap().to_owned();
     sh(&kube, &ns_prod, &rpod, "app", &cli("SET greeting changed")).await;
     sh(&kube, &ns_prod, &rpod, "app", &cli("SET extra 1")).await;
-    restore(
+    let rr = restore(
         &api,
         &rb_id,
         json!({"mode": "same", "confirm": "cache", "safety_backup": false,
@@ -793,6 +888,9 @@ async fn kubernetes_backups_end_to_end() {
     eventually(&kube, &ns_prod, "cache", &cli("GET greeting"), "hello").await;
     eventually(&kube, &ns_prod, "cache", &cli("EXISTS extra"), "0").await;
     assert_no_leftovers(&kube, &ns_prod).await;
+    let rr_id: Uuid = rr["id"].as_str().unwrap().parse().unwrap();
+    Box::pin(takeover_cleanup(&db, &s, &kube, &ns_prod, rr_id)).await;
+    eventually(&kube, &ns_prod, "cache", &cli("GET greeting"), "hello").await;
 
     // ------------------------------------------------------ PVC archive
     let app = expect(
