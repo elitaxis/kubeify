@@ -99,6 +99,8 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
   }, [live, isVolume, snapshot, backup.engine])
 
   const confirmTarget: RestoreTargetResource | null = mode === "same" ? live : mode === "other" ? target : null
+  // The one volume the safety backup reads and the restore overwrites.
+  const overwritten = isVolume ? (mode === "same" ? (backup.volume ?? null) : mode === "other" ? targetVolume : null) : null
   // Replaced in place: without a safety backup the current data is gone for good.
   const unrecoverable = !snapshot && (isVolume || REDIS.has(backup.engine ?? ""))
   const needsNoSafetyPhrase = Boolean(confirmTarget) && unrecoverable && !safety
@@ -217,6 +219,12 @@ export function RestoreDialog({ backup, kubernetes, onClose }: RestoreDialogProp
         <div className={styles.choice}>
           <Notice tone="danger" title={`${confirmTarget.name}’s current data is replaced.`}>
             {mode === "same" ? "Changes made since this backup are lost unless the safety backup keeps them." : "Its data is overwritten with another resource’s backup."}
+            {overwritten ? (
+              <>
+                {" "}
+                Volume <span className={styles.mono}>{overwritten}</span> is backed up first and overwritten.
+              </>
+            ) : null}
           </Notice>
           <ul className={styles.affected}>
             {downtimeLines(backup, kubernetes).map((line) => (

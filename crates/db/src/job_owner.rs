@@ -1,7 +1,9 @@
 //! What a background job belongs to, for authorizing reads of its state
 //! (`GET /jobs/{id}`): the deployment, backup, restore, cron run,
 //! self-backup, update run or cluster operation that recorded the job's ID
-//! (or, for a restore test, the backup in its payload).
+//! (or, from the job's payload: the backup of a restore test, the backup
+//! policy of a retention run, the certificate of an ACME order, the
+//! resource of a teardown).
 
 use kubeify_core::JobId;
 use uuid::Uuid;
@@ -11,8 +13,9 @@ use crate::DbError;
 /// The object a job belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobOwner {
-    /// `deployment`, `backup`, `restore`, `cron_run`, `self_backup`,
-    /// `self_update`, `host_update`, `cluster_operation`, `registry_gc`.
+    /// `deployment`, `backup` (also restore tests and retention runs),
+    /// `restore`, `cron_run`, `teardown`, `certificate`, `self_backup`, `self_update`,
+    /// `host_update`, `cluster_operation`, `registry_gc`.
     pub kind: String,
     /// Org (org-owned objects).
     pub org_id: Option<Uuid>,
@@ -42,6 +45,20 @@ pub async fn job_owner<'e>(
              SELECT 'backup', b.org_id, b.project_id, b.environment_id, b.resource_id
                FROM jobs j JOIN backups b ON j.payload ->> 'backup_id' = b.id::text
               WHERE j.id = $1 AND j.kind = 'backup.restore_test'
+             UNION ALL
+             SELECT 'backup', res.org_id, res.project_id, res.environment_id, res.id
+               FROM jobs j
+               JOIN backup_policies p ON j.payload ->> 'policy_id' = p.id::text
+               JOIN resources res ON res.id = p.resource_id
+              WHERE j.id = $1 AND j.kind = 'backup.prune'
+             UNION ALL
+             SELECT 'teardown', res.org_id, res.project_id, res.environment_id, res.id
+               FROM jobs j JOIN resources res ON j.payload ->> 'resource_id' = res.id::text
+              WHERE j.id = $1 AND j.kind IN ('resource.teardown', 'k8s.teardown')
+             UNION ALL
+             SELECT 'certificate', c.org_id, NULL::uuid, NULL::uuid, NULL::uuid
+               FROM jobs j JOIN certificates c ON j.payload ->> 'certificate_id' = c.id::text
+              WHERE j.id = $1 AND j.kind = 'cert.issue'
              UNION ALL
              SELECT 'restore', b.org_id, b.project_id, b.environment_id, b.resource_id
                FROM backup_restores r JOIN backups b ON b.id = r.backup_id

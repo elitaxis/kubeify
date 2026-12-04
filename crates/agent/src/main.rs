@@ -58,6 +58,10 @@ enum Command {
         /// Replace an existing identity.
         #[arg(long)]
         force: bool,
+        /// Other orgs' apps or builds run on this server: turn off the host
+        /// shell and privileged workloads in `agent.toml`.
+        #[arg(long)]
+        shared: bool,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -258,8 +262,9 @@ fn main() -> ExitCode {
                 token,
                 server,
                 force,
+                shared,
                 json,
-            } => match enroll::enroll(&paths, &token, server.as_deref(), host_network(&paths).0.as_ref(), force).await {
+            } => match enroll::enroll_with(&paths, &token, server.as_deref(), host_network(&paths).0.as_ref(), force, shared).await {
                 Ok(e) if json => {
                     println!(
                         "{}",

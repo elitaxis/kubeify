@@ -293,7 +293,13 @@ pub const KEYS: &[Key] = &[
         "secrets.vault_transit.address",
         Kind::Str,
         "",
-        "Vault/OpenBao address for the `vault_transit` master key provider, e.g. https://vault.internal:8200.",
+        "Vault/OpenBao address for the `vault_transit` master key provider, e.g. https://vault.internal:8200. Must be https:// (the token and the unwrapped master key cross this connection) unless secrets.vault_transit.allow_insecure_http is set.",
+    ),
+    key(
+        "secrets.vault_transit.allow_insecure_http",
+        Kind::Bool,
+        "false",
+        "Accept a plain http:// Vault address. Development only (a local OpenBao dev server): the Vault token and the unwrapped master key then cross the network in cleartext. Logged as a warning at every start. Never in production.",
     ),
     key(
         "secrets.vault_transit.mount",
@@ -499,7 +505,7 @@ pub const KEYS: &[Key] = &[
         "jobs.classes",
         Kind::List,
         "",
-        "Job class sizes, overriding the built-in ones: <class>=<slots>[/<per-key>] (e.g. workload=8/3, control=6; per-key 0 = no cap). Built in: control=4, workload=4/2, backup=2/2, delivery=2/1, maintenance=2. A new name defines a class (use with jobs.class_kinds).",
+        "Job class sizes, overriding the built-in ones: <class>=<slots>[/<per-key>] (e.g. workload=8/3, control=6; per-key 0 = no cap). Built in: control=4, retention=2, workload=4/2, backup=2/2, acme=3/1, delivery=2/1, maintenance=2. A new name defines a class (use with jobs.class_kinds).",
     ),
     key(
         "jobs.class_kinds",
@@ -1232,7 +1238,12 @@ fn build_job_classes(r: &mut Reader<'_>) -> Vec<kubeify_db::queue::ClassSpec> {
             r.err(
                 "jobs.class_kinds",
                 format_args!(
-                    "'{entry}': no class '{class}' (built-in: control, workload, backup, delivery, maintenance; define others in jobs.classes)"
+                    "'{entry}': no class '{class}' (built-in: {}; define others in jobs.classes)",
+                    crate::jobs::CLASSES
+                        .iter()
+                        .map(|c| c.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             );
             continue;
@@ -2156,6 +2167,15 @@ fn build(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> Option<Config> {
         check_interval: r.duration("leader.check_interval", secs(5), Duration::from_millis(50)),
     };
     let secrets = build_secrets(r);
+    if let Some(v) = &secrets.vault_transit
+        && !is_https_url(&v.address)
+    {
+        warnings.push(format!(
+            "secrets.vault_transit.allow_insecure_http is set: the Vault token and the \
+             unwrapped master key cross {} in cleartext. Development only; never in production.",
+            v.address
+        ));
+    }
     let auth = build_auth(r);
     let agent = build_agent(r, &server, warnings);
     let deploy = build_deploy(r);
@@ -2953,6 +2973,7 @@ fn build_vault_transit(r: &mut Reader<'_>) -> Option<VaultTransitConfig> {
         Duration::from_millis(100),
     );
     let retries = r.int("secrets.vault_transit.retries", 3_u32, 0, 10);
+    let allow_insecure_http = r.bool("secrets.vault_transit.allow_insecure_http", false);
 
     let Some(address) = address else {
         let any = [
@@ -2972,6 +2993,17 @@ fn build_vault_transit(r: &mut Reader<'_>) -> Option<VaultTransitConfig> {
     };
     let mut ok = true;
     let address = match normalize_http_url(&address, false) {
+        // The Vault token and the unwrapped master key cross this
+        // connection: cleartext only with the explicit development opt-in.
+        Ok(a) if !allow_insecure_http && !is_https_url(&a) => {
+            r.err(
+                "secrets.vault_transit.address",
+                "must be an https:// URL (the Vault token and the unwrapped master key \
+                 cross this connection); for a local development server only, set \
+                 secrets.vault_transit.allow_insecure_http = true",
+            );
+            None
+        }
         Ok(a) => Some(a),
         Err(e) => {
             r.err("secrets.vault_transit.address", e);
@@ -3049,6 +3081,13 @@ fn build_vault_transit(r: &mut Reader<'_>) -> Option<VaultTransitConfig> {
         }),
         _ => None,
     }
+}
+
+/// Whether a normalized URL uses `https://` (scheme compared
+/// case-insensitively).
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// A Vault path segment list: ASCII letters, digits, `-`, `_`, `.`, `/`
@@ -3570,6 +3609,58 @@ mod tests {
     }
 
     #[test]
+    fn vault_transit_requires_https_unless_dev_opt_in() {
+        let base = [
+            DB,
+            ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "vault_transit"),
+            ("KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS", "http://vault:8200"),
+            ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify"),
+            ("KUBEIFY_SECRETS_VAULT_TRANSIT_TOKEN", "s.tok"),
+        ];
+        // Cleartext refused by default (the token and the unwrapped
+        // master key would cross it).
+        let errs = errors(load_from(None, &env(&base)));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("secrets.vault_transit.address") && e.contains("https://")),
+            "{errs:?}"
+        );
+        let mut upper = base.to_vec();
+        upper[2] = (
+            "KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS",
+            "HTTPS://vault:8200",
+        );
+        assert!(load_from(None, &env(&upper)).is_ok());
+        // An explicit false is the default.
+        let mut off = base.to_vec();
+        off.push(("KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP", "false"));
+        assert!(load_from(None, &env(&off)).is_err());
+        // The development opt-in accepts it, with a warning at every start.
+        let mut dev = base.to_vec();
+        dev.push(("KUBEIFY_SECRETS_VAULT_TRANSIT_ALLOW_INSECURE_HTTP", "true"));
+        let l = load_from(None, &env(&dev)).unwrap();
+        assert_eq!(
+            l.config.secrets.vault_transit.unwrap().address,
+            "http://vault:8200"
+        );
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("allow_insecure_http") && w.contains("cleartext")),
+            "{:?}",
+            l.warnings
+        );
+        // https never warns.
+        let mut tls = dev.clone();
+        tls[2] = (
+            "KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS",
+            "https://vault:8200",
+        );
+        let l = load_from(None, &env(&tls)).unwrap();
+        assert!(!l.warnings.iter().any(|w| w.contains("allow_insecure_http")));
+    }
+
+    #[test]
     fn master_key_providers_and_vault_transit() {
         let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
         let dir = tempfile::tempdir().unwrap();
@@ -3622,7 +3713,7 @@ mod tests {
                 ("KUBEIFY_SECRETS_MASTER_KEY_PROVIDER", "vault_transit"),
                 (
                     "KUBEIFY_SECRETS_VAULT_TRANSIT_ADDRESS",
-                    "http://10.0.0.5:8200",
+                    "https://10.0.0.5:8200",
                 ),
                 ("KUBEIFY_SECRETS_VAULT_TRANSIT_KEY", "kubeify"),
                 ("KUBEIFY_SECRETS_VAULT_TRANSIT_MOUNT", "kms/transit"),

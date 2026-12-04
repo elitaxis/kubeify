@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id AS \"id: ClusterId\", c.name, c.dedicated_org_id AS \"org: OrgId\"\n           FROM cluster_nodes n JOIN clusters c ON c.id = n.cluster_id\n           WHERE n.server_id = $1 AND n.state <> 'removed' AND c.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: ClusterId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "dedicated_org_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "5e2da0374f96b21861314d9e18ed2e93f8202cf126723605ae7a9a9bfd2a0165"
+}

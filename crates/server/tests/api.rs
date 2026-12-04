@@ -998,6 +998,121 @@ async fn job_reads_are_authorized_through_their_owner() {
             .unwrap();
         assert!(r.status().is_client_error(), "{}", r.status());
     }
+    // Certificate orders (`cert.issue`, final council): readable by whoever
+    // may read the certificate (as `GET /certificates/{id}`) — org members
+    // for an org certificate, instance settings for an instance one.
+    let org = kubeify_db::tenancy::create_org(&db.pool, "certs-org", "Certs", false)
+        .await
+        .unwrap();
+    for (org_id, member_reads) in [(Some(org.id.as_uuid()), true), (None, false)] {
+        let cert = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO certificates (id, org_id, source, name, domains)
+             VALUES ($1, $2, 'acme', 'web', ARRAY['web.example.com'])",
+        )
+        .bind(cert)
+        .bind(org_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let order = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, payload, run_at)
+             VALUES ($1, 'cert.issue', $2, now() + interval '1 day')",
+        )
+        .bind(order)
+        .bind(json!({"certificate_id": cert, "force": false}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let path = format!("/api/v1/jobs/{order}");
+        let r = admin.get(url(&s, &path)).send().await.unwrap();
+        if member_reads {
+            // The instance admin is not a member of that org.
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        } else {
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(json_body(r).await["kind"], "cert.issue");
+        }
+        // Not a member (yet): 404.
+        let r = plain.get(url(&s, &path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{org_id:?}");
+        if member_reads {
+            kubeify_db::tenancy::create_membership(
+                &db.pool,
+                plain_user.id,
+                &kubeify_core::authz::Scope::Org { org_id: org.id },
+                kubeify_core::authz::BuiltinRole::Viewer.id(),
+                None,
+            )
+            .await
+            .unwrap();
+            let r = plain.get(url(&s, &path)).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(json_body(r).await["kind"], "cert.issue");
+        } else {
+            // An instance certificate needs instance settings.
+            let r = plain.get(url(&s, &path)).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    // A resource's teardown (`resource.teardown`, `k8s.teardown`; final
+    // council DeepSeek F5): `resource:read` on the (soft-deleted) resource.
+    // The plain user is a viewer of `certs-org` by now.
+    let (project, env, res) = (
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+    );
+    sqlx::query("INSERT INTO projects (id, org_id, slug, name) VALUES ($1, $2, 'p', 'P')")
+        .bind(project)
+        .bind(org.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO environments (id, org_id, project_id, slug, name) VALUES ($1, $2, $3, 'prod', 'Prod')",
+    )
+    .bind(env)
+    .bind(org.id.as_uuid())
+    .bind(project)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO resources (id, org_id, project_id, environment_id, kind, slug, name, spec,
+                                deleted_at, purge_after)
+         VALUES ($1, $2, $3, $4, 'app', 'web', 'Web', '{}', now(), now() + interval '7 days')",
+    )
+    .bind(res)
+    .bind(org.id.as_uuid())
+    .bind(project)
+    .bind(env)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for kind in ["resource.teardown", "k8s.teardown"] {
+        let teardown = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, payload, run_at)
+             VALUES ($1, $2, $3, now() + interval '1 day')",
+        )
+        .bind(teardown)
+        .bind(kind)
+        .bind(json!({"resource_id": res, "remove_volumes": false}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let path = format!("/api/v1/jobs/{teardown}");
+        let r = plain.get(url(&s, &path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{kind}");
+        assert_eq!(json_body(r).await["kind"], kind);
+        // The instance admin is no member of that org.
+        let r = admin.get(url(&s, &path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{kind}");
+    }
+
     let demo = enqueue(&s, json!({"steps": 1, "step_ms": 0})).await;
     let r = plain
         .get(url(&s, &format!("/api/v1/jobs/{demo}")))

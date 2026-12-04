@@ -526,6 +526,44 @@ pub fn claim_of(r: &Resource, volume: &str) -> String {
     }
 }
 
+/// Whether a claim carries `resource`'s ownership label.
+#[must_use]
+pub fn claim_owned_by(c: &PersistentVolumeClaim, resource: Uuid) -> bool {
+    c.metadata
+        .labels
+        .as_ref()
+        .and_then(|m| m.get(l::RESOURCE))
+        .is_some_and(|v| *v == resource.to_string())
+}
+
+/// Reads `claim` and checks it belongs to `r` (its resource label). Claim
+/// names are built from the slug and the mount name, so two resources can
+/// name the same claim (`web` + `cache-data`, `web-cache` + `data`);
+/// only the label says whose data it holds (final council Sol #3).
+pub async fn owned_claim(
+    client: &kube::Client,
+    ns: &str,
+    claim: &str,
+    r: &Resource,
+) -> Result<PersistentVolumeClaim, String> {
+    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
+    let c = api
+        .get_opt(claim)
+        .await
+        .map_err(|e| kerr("reading the claim", &e))?
+        .ok_or_else(|| {
+            format!("the claim {claim} does not exist in the cluster (deploy the resource first)")
+        })?;
+    if claim_owned_by(&c, r.id.as_uuid()) {
+        Ok(c)
+    } else {
+        Err(format!(
+            "the claim {claim} belongs to another resource, not {}; nothing was changed",
+            r.slug
+        ))
+    }
+}
+
 /// Pods (not finished) that mount `claim`.
 async fn claim_users(client: &kube::Client, ns: &str, claim: &str) -> Result<Vec<Pod>, String> {
     let api: Api<Pod> = Api::namespaced(client.clone(), ns);
@@ -836,41 +874,87 @@ async fn scale(
     r.map_err(|e| kerr(&format!("scaling {kind} {name}"), &e))
 }
 
-/// Scales every StatefulSet and Deployment mounting `claim` to zero and
-/// waits until no pod uses it. The reconciler leaves resources with a
-/// restore in flight alone; [`resume`] scales them back.
-pub async fn quiesce(client: &kube::Client, ns: &str, claim: &str) -> Result<Quiesced, String> {
-    let mut q = Quiesced::default();
+/// The replicas to restore: what runs now, except that a count an earlier
+/// attempt recorded wins (that attempt may have scaled the workload to
+/// zero already; final council Sol #2). Workloads at zero with no record
+/// are left out.
+#[must_use]
+pub fn merge_plan(
+    current: Vec<(String, String, i32)>,
+    prior: &[(String, String, i32)],
+) -> Vec<(String, String, i32)> {
+    current
+        .into_iter()
+        .filter_map(|(kind, name, n)| {
+            let n = prior
+                .iter()
+                .find(|(k, m, _)| *k == kind && *m == name)
+                .map_or(n, |(_, _, p)| *p);
+            (n > 0).then_some((kind, name, n))
+        })
+        .collect()
+}
+
+/// The StatefulSets and Deployments mounting `claim` with their replicas
+/// (read only; see [`merge_plan`] for `prior`). Recorded before
+/// [`quiesce_apply`] changes anything.
+pub async fn quiesce_plan(
+    client: &kube::Client,
+    ns: &str,
+    claim: &str,
+    prior: &[(String, String, i32)],
+) -> Result<Quiesced, String> {
     let sets: Api<StatefulSet> = Api::namespaced(client.clone(), ns);
     let deps: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    let res = async {
-        for s in sets
-            .list(&ListParams::default())
-            .await
-            .map_err(|e| kerr("listing StatefulSets", &e))?
-            .items
-        {
-            let spec = s.spec.unwrap_or_default();
-            let n = spec.replicas.unwrap_or(1);
-            if n > 0 && template_uses(Some(&spec.template), claim) {
-                let name = s.metadata.name.unwrap_or_default();
-                scale(client, ns, "StatefulSet", &name, 0).await?;
-                q.scaled.push(("StatefulSet".into(), name, n));
-            }
+    let mut current = Vec::new();
+    for s in sets
+        .list(&ListParams::default())
+        .await
+        .map_err(|e| kerr("listing StatefulSets", &e))?
+        .items
+    {
+        let spec = s.spec.unwrap_or_default();
+        if template_uses(Some(&spec.template), claim) {
+            current.push((
+                "StatefulSet".to_owned(),
+                s.metadata.name.unwrap_or_default(),
+                spec.replicas.unwrap_or(1),
+            ));
         }
-        for d in deps
-            .list(&ListParams::default())
-            .await
-            .map_err(|e| kerr("listing Deployments", &e))?
-            .items
-        {
-            let spec = d.spec.unwrap_or_default();
-            let n = spec.replicas.unwrap_or(1);
-            if n > 0 && template_uses(Some(&spec.template), claim) {
-                let name = d.metadata.name.unwrap_or_default();
-                scale(client, ns, "Deployment", &name, 0).await?;
-                q.scaled.push(("Deployment".into(), name, n));
-            }
+    }
+    for d in deps
+        .list(&ListParams::default())
+        .await
+        .map_err(|e| kerr("listing Deployments", &e))?
+        .items
+    {
+        let spec = d.spec.unwrap_or_default();
+        if template_uses(Some(&spec.template), claim) {
+            current.push((
+                "Deployment".to_owned(),
+                d.metadata.name.unwrap_or_default(),
+                spec.replicas.unwrap_or(1),
+            ));
+        }
+    }
+    Ok(Quiesced {
+        scaled: merge_plan(current, prior),
+    })
+}
+
+/// Scales the planned workloads to zero and waits until no pod uses
+/// `claim`. Idempotent (a re-run scales what is at zero already). On
+/// failure they are scaled back. The reconciler leaves resources with a
+/// restore in flight alone; [`resume`] scales them back.
+pub async fn quiesce_apply(
+    client: &kube::Client,
+    ns: &str,
+    claim: &str,
+    q: &Quiesced,
+) -> Result<(), String> {
+    let res = async {
+        for (kind, name, _) in &q.scaled {
+            scale(client, ns, kind, name, 0).await?;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
@@ -892,16 +976,13 @@ pub async fn quiesce(client: &kube::Client, ns: &str, claim: &str) -> Result<Qui
         }
     }
     .await;
-    match res {
-        Ok(()) => Ok(q),
-        Err(e) => {
-            resume(client, ns, &q).await;
-            Err(e)
-        }
+    if res.is_err() {
+        resume(client, ns, q).await;
     }
+    res
 }
 
-/// Scales back what [`quiesce`] stopped. Best effort (the reconciler
+/// Scales back what [`quiesce_apply`] stopped. Best effort (the reconciler
 /// re-applies the recorded replicas on its next pass anyway).
 pub async fn resume(client: &kube::Client, ns: &str, q: &Quiesced) {
     for (kind, name, n) in &q.scaled {
@@ -1417,26 +1498,20 @@ pub fn bytes_of(q: &str) -> u128 {
     }
 }
 
-/// Replaces `claim` by a claim restored from `snapshot` (same name and
-/// spec). The claim's workloads must be scaled down ([`quiesce`]); the
-/// old volume is released by its reclaim policy.
-pub async fn replace_claim_from_snapshot(
-    client: &kube::Client,
-    ns: &str,
-    claim: &str,
-    snapshot: &str,
-    min_size: Option<&str>,
-) -> Result<(), String> {
+/// Deletes `claim` and waits until it is gone (its workloads must be
+/// scaled down, [`quiesce_apply`]; the old volume is released by its
+/// reclaim policy). A claim already gone is fine.
+pub async fn delete_claim(client: &kube::Client, ns: &str, claim: &str) -> Result<(), String> {
     let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
-    let current = api
-        .get_opt(claim)
-        .await
-        .map_err(|e| kerr("reading the claim", &e))?
-        .ok_or_else(|| format!("the claim {claim} does not exist"))?;
-    let fresh = claim_from_snapshot(claim, ns, &current, snapshot, min_size);
-    api.delete(claim, &DeleteParams::foreground())
-        .await
-        .map_err(|e| kerr("deleting the claim", &e))?;
+    match api.delete(claim, &DeleteParams::foreground()).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(e)) if e.code == 404 => return Ok(()),
+        Err(e) => return Err(kerr("deleting the claim", &e)),
+    }
+    wait_claim_gone(&api, claim).await
+}
+
+async fn wait_claim_gone(api: &Api<PersistentVolumeClaim>, claim: &str) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     while api.get_opt(claim).await.ok().flatten().is_some() {
         if tokio::time::Instant::now() >= deadline {
@@ -1444,15 +1519,76 @@ pub async fn replace_claim_from_snapshot(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    api.create(&PostParams::default(), &fresh)
-        .await
-        .map_err(|e| kerr("creating the claim from the snapshot", &e))?;
     Ok(())
+}
+
+/// Whether `claim` exists now. A claim being deleted counts as gone (this
+/// waits for it).
+pub async fn claim_present(client: &kube::Client, ns: &str, claim: &str) -> Result<bool, String> {
+    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
+    match api
+        .get_opt(claim)
+        .await
+        .map_err(|e| kerr("reading the claim", &e))?
+    {
+        Some(c) if c.metadata.deletion_timestamp.is_some() => {
+            wait_claim_gone(&api, claim).await?;
+            Ok(false)
+        }
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Creates a claim (an object recorded before; an existing claim of that
+/// name is left as it is).
+pub async fn create_claim(
+    client: &kube::Client,
+    ns: &str,
+    claim: &PersistentVolumeClaim,
+) -> Result<(), String> {
+    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
+    match api.create(&PostParams::default(), claim).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
+        Err(e) => Err(kerr("creating the claim from the snapshot", &e)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_replicas_win_over_a_scaled_down_workload() {
+        let row = |k: &str, n: &str, r: i32| (k.to_owned(), n.to_owned(), r);
+        // A first attempt: what runs now; workloads at zero are left out.
+        assert_eq!(
+            merge_plan(
+                vec![row("StatefulSet", "db", 2), row("Deployment", "idle", 0)],
+                &[]
+            ),
+            vec![row("StatefulSet", "db", 2)]
+        );
+        // A re-run after the first attempt scaled down: never 0.
+        assert_eq!(
+            merge_plan(
+                vec![row("StatefulSet", "db", 0), row("Deployment", "web", 3)],
+                &[row("StatefulSet", "db", 2), row("Deployment", "gone", 1)]
+            ),
+            vec![row("StatefulSet", "db", 2), row("Deployment", "web", 3)]
+        );
+    }
+
+    #[test]
+    fn claims_belong_to_their_labelled_resource() {
+        let r = Uuid::now_v7();
+        let mut c = PersistentVolumeClaim::default();
+        assert!(!claim_owned_by(&c, r), "unlabelled");
+        c.metadata.labels = Some(BTreeMap::from([(l::RESOURCE.to_owned(), r.to_string())]));
+        assert!(claim_owned_by(&c, r));
+        assert!(!claim_owned_by(&c, Uuid::now_v7()), "another resource's");
+    }
 
     #[test]
     fn exec_role_names_its_pods_only() {

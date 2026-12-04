@@ -209,7 +209,8 @@ systemctl enable --now docker
 | `--jobs-class CLASS=SLOTS[/CAP]` | built-in sizes | Background job class size for the control plane, e.g. `workload=8/3` (`/0` removes the per-key cap). Repeatable; given at all, the list replaces the remembered one, and `--jobs-class default` clears it. See [Tuning background jobs](#tuning-background-jobs). |
 | `--jobs-class-kind KIND=CLASS` | | Move a job kind to another class, e.g. `cron.run=maintenance`. Repeatable, remembered like `--jobs-class`. |
 | `--master-key-provider file\|vault-transit` | `file` | Where the secrets master key lives: a key file on this host, or wrapped by a HashiCorp Vault / OpenBao Transit key (no key file). Switching an existing installation moves the key while the server runs. See [Master key in Vault or OpenBao](#master-key-in-vault-or-openbao). |
-| `--vault-addr URL` | | `vault-transit`: Vault/OpenBao address, e.g. `https://vault.internal:8200`. |
+| `--vault-addr URL` | | `vault-transit`: Vault/OpenBao address, e.g. `https://vault.internal:8200`. Must be `https://` (the Vault token and the unwrapped master key cross it). |
+| `--vault-allow-insecure-http` | off | `vault-transit`: accept a plain `http://` `--vault-addr`. **Development only** (a local OpenBao dev server): the token and the master key then cross the network in cleartext; the server logs a warning at every start. Remembered while the address stays `http://`. |
 | `--vault-transit-key NAME` | | `vault-transit`: the Transit key that wraps the master key. |
 | `--vault-transit-mount PATH` | `transit` | `vault-transit`: mount path of the Transit engine. |
 | `--vault-namespace NS` | | `vault-transit`: Vault Enterprise / OpenBao namespace (an empty value clears it). |
@@ -1260,8 +1261,12 @@ the command it shows, as root, on the new server:
 
 ```sh
 curl -fsSL https://github.com/elitaxis/kubeify/releases/download/vX.Y.Z/install.sh \
-  | KUBEIFY_JOIN_TOKEN='kbj1_...' sh -s -- --version X.Y.Z join --server 'cp.example.com:443'
+  | KUBEIFY_JOIN_TOKEN='kbj1_...' sh -s -- --version X.Y.Z join --server 'cp.example.com:443' --shared
 ```
+
+The command answers whether other orgs' work may run on the server
+(`--shared`, or `--shared=false`; see
+[Servers shared between organizations](#servers-shared-between-organizations)).
 
 The token travels in the environment, so it never shows up in the process
 list (`ps`); start the line with a space if your shell keeps such lines out
@@ -1277,7 +1282,9 @@ but never connected is removed after 24 hours (`agent.pending_expiry`).
    binary's SHA-256, installs it to `/usr/local/bin/kubeify-agent`;
 3. runs `kubeify-agent enroll`: the key is generated on this server, only a
    CSR is sent, over TLS that must chain to the pinned CA; the certificate,
-   key and CA bundle go to `/etc/kubeify-agent/` (root-only);
+   key and CA bundle go to `/etc/kubeify-agent/` (root-only); a shared
+   server (`--shared`, or "yes" to the question) gets `allow_host_shell`
+   and `allow_privileged_workloads` set to `false` in `agent.toml`;
 4. installs and starts `kubeify-agent.service` (and
    `kubeify-network.service` for boot) and waits until the agent is
    connected (through the control-plane endpoints the control plane
@@ -1340,6 +1347,34 @@ so a second org created later never inherits host access. Dedicating the
 **control-plane host** is allowed with a warning: that org's admins could
 then take over the whole installation.
 
+Dedication holds on the machines themselves:
+
+- A cluster's dedication is its nodes' too. The servers of a k3s cluster
+  dedicated to an org take only that org's Docker resources and builds as
+  well; a node's dedication changes only with its cluster's. A server
+  dedicated to another org cannot join the cluster, nor can a shared
+  server that still runs other orgs' resources or builds. A new cluster
+  whose servers are all dedicated to one org is dedicated to it. A server
+  removed from a cluster keeps the cluster's dedication.
+- Changing or removing a dedication is refused while the dedicated org
+  runs workloads there that use host-level access (privileged, host
+  network, host paths, runtime sockets), deploys them, or builds there:
+  stop or move them first. An empty target changes freely.
+- Once the dedicated org could use host-level access there (its policy
+  turned a host-escape rule off and it deployed), the change also needs a
+  confirmation: that org may have changed the host itself. **Reprovision
+  the server (or the cluster's nodes) before sharing it with other orgs**,
+  then confirm in the dashboard (or `acknowledge_host_access: true`); the
+  confirmation is audited.
+
+**Joining a shared server.** Servers → Add server asks whether other
+orgs' apps or builds may run on the new server (on by default once the
+instance has more than one org). When they may, the join command carries
+`--shared` and the new agent's `agent.toml` gets both switches below set to
+`false`; otherwise it carries `--shared=false`. `kubeify join` without the
+flag asks the same question on the terminal (no terminal, or `--yes`: not
+shared).
+
 **Agent switches.** Two settings in `/etc/kubeify-agent/agent.toml` make
 the agent refuse work whatever the control plane sends (defence in depth if
 the control plane is misconfigured or compromised):
@@ -1349,11 +1384,11 @@ allow_host_shell = false           # no root shells on this host from the dashbo
 allow_privileged_workloads = false # no privileged containers, host path mounts or host network
 ```
 
-Both default to `true`, because the installer cannot know which servers
-will be shared, and single-org installs keep working unchanged. Set them on
-every server that runs several orgs' work, then
-`systemctl restart kubeify-agent`; a re-join keeps them. Refused commands
-fail with `refused_by_agent`.
+They default to `true` on servers joined as not shared (and on the
+control-plane host), so single-org installs keep working unchanged. Set
+them on every server that runs several orgs' work (joining with `--shared`
+does it), then `systemctl restart kubeify-agent`; a re-join keeps them.
+Refused commands fail with `refused_by_agent`.
 
 **Also on shared servers:**
 
@@ -1404,7 +1439,8 @@ release.
 Deploys, backups, certificate work, mail and notifications run as jobs on
 every control-plane instance, grouped into concurrency classes with their
 own slots (`docs/architecture.md`, "Job concurrency classes"): short
-`control` jobs keep running while every deploy slot is busy, and one
+`control` jobs keep running while every deploy slot is busy, backup
+retention runs in its own small `retention` class, and one
 organization runs at most 2 deploys and 2 backups at a time across the
 whole installation. The defaults suit a few dozen servers; the load test
 in `docs/testing/load.md` ran 50+ apps on 6 servers with them.

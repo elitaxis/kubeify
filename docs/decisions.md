@@ -30,17 +30,18 @@ semantics, event names) are not repeated here; they are in the notes.
 | Runtime policies (§4) | `block_root_user` needs an explicit non-root `user` (the image's `USER` is not inspected); host-escape rules can be relaxed only on servers/clusters dedicated to the org. | [n10](#n10), [n38](#n38) |
 | Routing (§6) | Control-plane hosts keep 443 for the installer's Traefik (app names pass through to the edge); changing the set of raw published ports restarts the edge (~1 s); sslip.io names are off by default. | [n13](#n13), [n14](#n14), [n15](#n15) |
 | Certificates (§6) | ACME is done by the control plane, one account per instance; DNS-01 providers are Cloudflare, Route 53 and RFC 2136. | D12, [n18](#n18), [n40](#n40) |
-| Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port. | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38) |
+| Kubernetes (§7) | PSA enforces `baseline` at most; overrides are JSON Patch/Merge Patch on an allow-list; imported clusters are read-only for node lifecycle and get no instance certificates; clusters provisioned before the scoped role keep `cluster-admin`; Traefik reads Secrets cluster-wide; egress isolation still allows the internet and LAN addresses; two concurrent deploys can race for one published port (the collision is named afterwards, not prevented). | [n23](#n23), [n24](#n24), [n34](#n34), [n38](#n38), [n47](#n47) |
 | Backups (§8) | Volume archives are crash-consistent; point in time = choosing a backup (no WAL/binlog replay); "local disk" serves resources on that server; CSI snapshots stay in the cluster. | [n28](#n28), [n30](#n30) |
 | Disaster recovery (§8) | Restores need the offline recovery key (the master key is never exported); the new host takes over the lost one. | [n25](#n25), [n26](#n26), [n27](#n27) |
 | Host maintenance (§9) | Docker-mode "drain" is a verified planned outage; kernel updates only stage the package; the agent item is updated by self-update; only instance admins run host maintenance; some policy settings are API-only. | [n31](#n31), [n39](#n39) |
 | Self-update (§1) | A single control-plane host has a short API gap during the swap (rolled back automatically if unhealthy); `kubeify update` uses a lease row; no signed key-transition record for rotating the minisign key. | [n32](#n32), [n35](#n35), [n39](#n39) |
 | Sign-up (§2, §3) | Open registration also needs a mail provider (addresses are verified); adding an existing user to an org sends an invite. | [n37](#n37) |
-| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` default to `true`; turning them off is the hardening for servers shared between orgs. | [n37](#n37), [n38](#n38) |
+| Shared servers (§4) | `agent.toml` switches `allow_host_shell` / `allow_privileged_workloads` are `false` on servers joined as shared (asked at join, default yes once the instance has a second org) and `true` otherwise; turning them off is the hardening for servers shared between orgs. A dedicated host returns to the pool only without host-access workloads and, once host access was possible, with an acknowledgement (reprovisioning is the operator's). | [n37](#n37), [n38](#n38), [n48](#n48) |
 | Notifications (§3, §11) | Delivery is at-least-once; the account's own security mail stays direct mail; no digests or quiet hours. | [n33](#n33) |
 | UI (§12) | Sentence case instead of the Vercel guideline's Title Case. | [n36](#n36) |
 | Installer testing (§14 Phase 1) | Verified in CI in systemd containers of every supported distro on x86_64 and aarch64 runners plus full installs on one real Debian 13 x86_64 server, not on fresh VMs of every distro and architecture. | [n42](#n42) |
 | Secrets (§5) | The external KMS for the master key is Vault/OpenBao Transit only, and it wraps the master key, which each instance holds unwrapped in memory. | [n44](#n44) |
+| Long operations (§10) | Each operation has its own cancel (deployments, backups, restores, cron runs, cluster operations, update runs); the generic job cancel and job event stream are development-only. `GET /jobs/{id}` serves only jobs that belong to an object the caller may read. | [n47](#n47) |
 
 ## Decisions before Phase 0
 
@@ -1497,3 +1498,120 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   still ends it); two sweeps during a leadership overlap may both run a
   restore's cleanup; an older control plane shows the agent's bare
   repeated write reports as empty progress during a rolling upgrade.
+- <a id="n47"></a>**2026-12-04, spec §5 / §7 / §10 / §11 / §13 / D6 (final
+  council follow-ups, part B).** (1) *Vault Transit needs TLS*:
+  `secrets.vault_transit.address` must be `https://` (the Vault token and
+  the unwrapped master key cross that connection). A plain `http://`
+  address is refused unless `secrets.vault_transit.allow_insecure_http =
+  true` (installer: `--vault-allow-insecure-http`, remembered while the
+  address stays http), a development-only opt-in for a local OpenBao dev
+  server that logs a warning at every start; it is not refused in release
+  builds, so a test server can still be reached from them. (2) *Expired or
+  rejected cluster tokens recover*: a provisioned cluster whose Kubeify
+  token expired (the control plane was down past its expiry, so the leader
+  could not renew it with itself) or is answered `401` by the API server
+  gets a `reconfigure` queued by the clusters leader even while the
+  cluster reports unreachable; that reconfigure asks the first server for
+  its admin kubeconfig (sealed, as for legacy Secret tokens), mints a new
+  token and records why. The server node goes first, and a reconfigure that
+  could not reissue the token fails, so the leader retries (every 10
+  minutes after a failure). Imported clusters still replace their
+  kubeconfig through the API. (3) *Job classes*: the fair claim leaves out
+  keys already at their cap before it cuts its 2,000-job window, so one
+  org's backlog cannot hide another org's eligible job; `backup.prune` moved
+  from `control` to a new `retention` class (2 slots), since a prune waits
+  on agents serially. (4) *Notifications are authorized at delivery*: each
+  attempt (retries too) checks again that a personal recipient may still
+  read the event and that a user's own security event still goes to an
+  org that user administers; otherwise the delivery is `skipped` with the
+  reason. (5) *The agent's Git/registry host guard fails closed*: a name
+  it cannot resolve (DNS error, timeout, no address) stops the build or
+  check with the retryable `git_unreachable` / `registry_unreachable`
+  instead of letting the tool resolve it unchecked (the DNS-rebinding
+  residual of [n37](#n37) after a successful check remains). (6) *Release
+  gate*: `release.yml` builds, signs and publishes nothing until its
+  `ci-passed` job finds a successful `ci.yml` run of the tagged commit
+  (push, dispatch or schedule; pull request runs test a merge commit and do
+  not count); a run in progress is waited for. (7) *Job reads*: `GET
+  /jobs/{id}` also serves certificate orders (`cert.issue`, to whoever may
+  read the certificate) and retention runs (`backup.prune`, backup read on
+  the resource); mail, notification deliveries, webhooks, certificate
+  delivery and teardown jobs stay internal (`404`). Cancellation stays per
+  operation; the generic job cancel and event stream stay
+  development-only, recorded as a deviation. (8) *Published-port race* (GLM
+  F3, [n38](#n38) (3)): after a Kubernetes release is recorded, a published
+  port another resource of the cluster also publishes is named in the
+  deployment log and as a cluster event; the race itself is not prevented.
+  DeepSeek's final review: (9) *Cross-instance data-key eviction*: org
+  deletion and data-key rotation send `NOTIFY kubeify_keys` in their
+  transaction; every instance's keyring listens and drops that owner's
+  unwrapped keys, and clears its whole cache when its listener connection
+  drops or reconnects (a missed eviction only costs a reload). (10)
+  *Teardown jobs* (`resource.teardown`, `k8s.teardown`) are readable at
+  `GET /jobs/{id}` with `resource:read` on the deleted resource. (11) The
+  docs: residual risks of restores and updates ([n45](#n45),
+  [n46](#n46)) and of imported clusters without recorded networks are
+  listed in `security.md`; the spec-coverage gaps are kept as resolved
+  gaps for the record.
+- <a id="n48"></a>**2026-12-04, spec §4 / §7 / §8 / D11 (final council
+  follow-ups, part A).** (1) *Dedication holds on the physical hosts*
+  (Sol #1; extends [n38](#n38) (1)): the servers of a k3s cluster carry
+  the cluster's dedication in their own `dedicated_org_id` (Docker
+  placement, builds and the policy ceiling follow it); a node's dedication
+  changes only with its cluster's (`409 server_in_cluster`); dedicating a
+  cluster is refused while a node is dedicated to another org or runs
+  another org's resources or builds; a server joins a cluster only with a
+  compatible dedication (dedicated to another org, or dedicated while the
+  cluster is shared, or running other orgs' work while the cluster is
+  dedicated: refused per node); a new cluster whose servers are all
+  dedicated to one org is dedicated to it; a server that leaves a cluster
+  keeps its dedication. Changing or removing a dedication is refused while
+  the dedicated org runs or deploys workloads that use host-level access
+  there (current releases, saved specs, in-flight deployments, compose
+  services) or builds there (`relaxed_workloads_present`,
+  `builds_running`): stop or move them first; an empty target changes
+  freely. The first deploy checked against a dedication that lets the org
+  loosen a host-escape rule records host access on the target
+  (`host_access_org_id`, `host_access_at`; a cluster's on its nodes too,
+  and a leaving node keeps it); after that a change needs
+  `acknowledge_host_access: true` (audited as `acknowledged_host_access`,
+  clears the record), and the docs tell the operator to reprovision the
+  host before sharing it. Targets dedicated before this release count as
+  having granted host access. *Why not reprovision automatically*: Kubeify
+  cannot reinstall a host's OS; it can only refuse and say so. Per-org
+  BuildKit state of an org that built on a host is not tracked by the
+  control plane (it leaves by LRU eviction); listed as a residual.
+  (2) *Kubernetes restores record before they change* (Sol #2; extends
+  [n46](#n46)): the plan — original replica counts, helper and grant
+  names, for CSI snapshot restores the replacement claim (spec, labels,
+  snapshot source) — is recorded on the restore row before the first
+  change, and each step when done (`scaled`, `helper`, `grant`,
+  `claim_deleted`, `claim_created`). A re-run resumes a CSI restore from
+  its steps without reading the original claim, and re-prepares an
+  archive restore with the recorded counts winning over what runs now. The
+  recorded cleanup completes a claim replacement whose original is gone
+  (then the restore counts as succeeded) and scales back to the recorded
+  counts. This closes [n46](#n46)'s residual "cleanup is recorded only
+  after `prepare_restore`". (3) *One target volume per restore* (Sol #3):
+  resolved when the restore is requested — the given mount name, else the
+  backed-up volume's; a `volume` resource's own; else one of the target's
+  own volumes (`422 target_volume volume_unknown`; database dumps take
+  none, `not_a_volume_backup`) — stored on the row
+  (`backup_restores.target_volume`), named by the typed confirmation's
+  error and used by both the safety backup and the write. In Kubernetes
+  mode the claim must carry the target's `kubeify.dev/resource-id` label
+  (checked before the safety backup, before scaling down, and by archive
+  backups); claim names (`<slug>-<volume>`) can collide, labels cannot.
+  (4) *Join question for shared servers* (GLM final F1, supersedes the
+  default in [n37](#n37) (8) for joined servers): Add server asks whether
+  other orgs' work may run on the server (default yes once the instance
+  has more than one org, otherwise no, so single-org installs keep
+  today's behaviour); the join command carries `--shared` or
+  `--shared=false`; `kubeify join` without it asks on the terminal (no
+  terminal or `--yes`: not shared); `kubeify-agent enroll --shared` writes
+  both `agent.toml` switches `false` (a re-join without it keeps the
+  host's switches). The control-plane host's agent keeps the defaults.
+  (5) *Restore tests are tenant work* (DeepSeek final F1): manual and
+  automatic restore tests are queued with their org's fairness key, so
+  they count against the `backup` class's 2-per-org cap like backups and
+  restores.

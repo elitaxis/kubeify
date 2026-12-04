@@ -4,7 +4,7 @@ How the build covers [`spec.md`](spec.md), requirement by requirement.
 Status was checked against the code and the tests, not only against the
 other docs. Where Kubeify deliberately differs from the spec, the
 **Decision** column links the agreed decision in
-[`decisions.md`](decisions.md) (`D1`–`D14` are the table rows, `n1`–`n43`
+[`decisions.md`](decisions.md) (`D1`–`D14` are the table rows, `n1`–`n47`
 the dated notes); [`decisions.md` § Current deviations](decisions.md#current-deviations)
 lists all of them in one table.
 
@@ -28,15 +28,16 @@ Requirement rows in sections "Clean-room rule" to "13. Quality bar":
 
 | | Count |
 |---|---|
-| Done | 131 |
-| Deviation | 40 |
+| Done | 130 |
+| Deviation | 41 |
 | Not done | 0 |
 
-### Gaps
+### Resolved gaps (for the record)
 
-Requirements that are not done, or done in a way no decision covers yet.
-None is a small change that could simply be finished here; each needs the
-owner's call.
+Three requirements were still open when this document was first written;
+all three have since been built or decided, so nothing here waits for the
+owner. The real-host checks that remain are on the
+[owner checklist](owner-checklist.md).
 
 | # | Gap | Size | Where it stands |
 |---|---|---|---|
@@ -134,7 +135,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Minimal images, non-root, cosign keyless, SBOM and provenance | Done | `deploy/docker/*.Dockerfile` (distroless, nonroot); `release.yml` `publish-images` | D6 |
 | Immutable semver tags plus moving `stable`/`beta`; always deploy by digest | Done | `release.yml` (channel tags move only for the channel head); installer and updater pull by digest | — |
 | CLI binary on GitHub Releases with checksums and signatures | Done | `release.yml` `release` job | D6 |
-| CI builds, tests, signs and publishes on every tagged release; updater reads the manifest | Done | `.github/workflows/release.yml` (never run against the real repository here: owner checklist) | — |
+| CI builds, tests, signs and publishes on every tagged release; updater reads the manifest | Done | `.github/workflows/release.yml`: its `ci-passed` job needs a successful `ci.yml` run of the tagged commit (push, dispatch or schedule; waited for while running) before anything is built, signed or published (added 2026-12-04, [n47](decisions.md#n47)); neither workflow has run against the real repository yet (owner checklist) | [n47](decisions.md#n47) |
 | `--registry` / mirror option | Done | `kubeify install --registry`, `KUBEIFY_DOWNLOAD_URL`, `docs/install.md` "Mirrors and air-gapped installs" | — |
 
 ### Preflight
@@ -211,7 +212,7 @@ They are on the [owner checklist](owner-checklist.md).
 | BuildKit with layer caching, build secrets, multi-arch | Deviation | one BuildKit daemon per org per build server | [n5](decisions.md#n5) |
 | Build server or `builder` label, never a production node unless allowed | Done | `build.server_id`, labels, `allow_app_server` | — |
 | Managed private registry on the mesh, or an external one | Deviation | managed registry token realm is plain HTTP on the (encrypted) mesh; imported clusters need an external registry | [n29](decisions.md#n29), [n34](decisions.md#n34) |
-| Live build logs over WebSocket | Done | `api/builds.rs` | — |
+| Live build logs over WebSocket | Done | build output is part of the deployment's log: live at `GET /deployments/{id}/events` (WebSocket, `api/deployments.rs`), stored at `GET /deployments/{id}/logs` | — |
 
 ### Deploys
 
@@ -306,7 +307,7 @@ They are on the [owner checklist](owner-checklist.md).
 | Rate limiting and lockout on auth, brute-force alerts | Done | `auth/throttle.rs`; `auth.rs` | — |
 | No plaintext secrets, no secrets in logs, no Docker socket / kube API outside the mesh | Deviation | short secrets are not masked | [n11](decisions.md#n11) |
 | Disk-space and certificate-expiry alerts | Done | `disk.low`, `certificate.*` events | — |
-| Long operations are idempotent jobs, retryable, cancellable, with progress | Done | `crates/db/src/queue.rs`, `GET /jobs/{id}` | — |
+| Long operations are idempotent jobs, retryable, cancellable, with progress | Deviation | durable, idempotent, retried jobs with progress (`crates/db/src/queue`); progress is read through `GET /jobs/{id}`, authorized by the object the job belongs to (deployments, backups, restores and restore tests, retention runs, cron runs, certificate orders, self-backups, update runs, cluster operations, registry GC; other kinds are internal); cancellation is per operation (deployments and their requests, backups, restores, cron runs, cluster operations, server and Kubeify update runs), and the generic `POST /jobs/{id}/cancel` and job event stream are development-only | [n47](decisions.md#n47) |
 
 ## 11. Notifications and integrations
 
@@ -365,4 +366,4 @@ They are on the [owner checklist](owner-checklist.md).
 | 7 Backups and restore | Done | — |
 | 8 Host maintenance and self-update | Done | dnf only simulated (owner checklist) |
 | 9 Notifications and polish | Done | — |
-| 10 Hardening | Done | security reviews A and B with fixes ([n37](decisions.md#n37), [n38](decisions.md#n38)), [load](testing/load.md) and [chaos](testing/chaos.md) tests, these docs |
+| 10 Hardening | Deviation | security reviews A and B with fixes ([n37](decisions.md#n37), [n38](decisions.md#n38)), [load](testing/load.md) and [chaos](testing/chaos.md) tests, these docs, and the final council's fixes ([n47](decisions.md#n47)). Not exercised: silent host loss (packets dropped without a reset) and an HA Postgres failover (owner checklist); generic job cancellation stays development-only (§10 above); the shared-server residuals in [`security.md` § Known residual risks](security.md#known-residual-risks) |

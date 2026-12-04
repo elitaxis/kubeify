@@ -284,6 +284,86 @@ async fn per_key_cap_is_cluster_wide_and_round_robin() {
     assert!(elapsed < Duration::from_secs(12), "took {elapsed:?}");
 }
 
+/// Regression (final council): the fair claim used to cut the first 2,000
+/// due jobs before dropping keys at their cap. An org with more than 2,000
+/// queued jobs already running its two could then hide another org's
+/// eligible job, leaving slots idle. Capped keys are now excluded first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capped_key_backlog_beyond_the_window_does_not_block_another_key() {
+    let db = db().await;
+    let queue = JobQueue::new(db.pool.clone());
+    let release = Arc::new(Notify::new());
+    let done_fast: Arc<Mutex<Vec<u32>>> = Arc::default();
+
+    // Org A: 2,100 due jobs (more than the claim window), queued first.
+    let template = Slow {
+        n: 0,
+        key: Some("org:a".to_owned()),
+    };
+    queue
+        .enqueue(&template, EnqueueOptions::new().fairness_key("org:a"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, payload, fairness_key, priority, max_attempts, run_at)
+         SELECT gen_random_uuid(), kind, payload, fairness_key, priority, max_attempts, run_at
+         FROM jobs, generate_series(1, 2099)
+         WHERE kind = $1",
+    )
+    .bind(Slow::KIND)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut cfg = fast_config("window");
+    // Before the fix org B never started, however often the worker
+    // polled: every claim saw only org A's (capped) jobs.
+    cfg.poll_interval = Duration::from_secs(2);
+    cfg.classes = vec![ClassSpec::new("deploy", &[Slow::KIND], 4).per_key(2)];
+    let w = Worker::new(
+        queue.clone(),
+        registry(release.clone(), done_fast.clone()),
+        cfg,
+    )
+    .unwrap()
+    .spawn();
+    eventually(T, "org:a at its cap", || async {
+        (running(&db.pool, Slow::KIND).await == 2).then_some(())
+    })
+    .await;
+
+    // Org B's job is due after all of A's.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    queue
+        .enqueue(
+            &Slow {
+                n: 1,
+                key: Some("org:b".to_owned()),
+            },
+            EnqueueOptions::new().fairness_key("org:b"),
+        )
+        .await
+        .unwrap();
+    eventually(T, "org:b's job to start beside org:a's backlog", || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE state = 'running' AND fairness_key = 'org:b'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        (n == 1).then_some(())
+    })
+    .await;
+    let a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE state = 'running' AND fairness_key = 'org:a'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(a, 2, "org:a stays at its cap");
+    release.notify_waiters();
+    w.shutdown().await;
+}
+
 #[tokio::test]
 async fn class_config_validation() {
     let mut registry = JobRegistry::new();

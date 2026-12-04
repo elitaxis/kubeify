@@ -498,12 +498,16 @@ providers: [{slug, kind, name}], setup_available}` decides what to show.
   `connected_to` (control-plane instance). Poll it (e.g. every 10 s);
   heartbeats are not pushed over WebSocket yet.
 - Add server: `POST /join-tokens {server_name?, labels?, ttl_seconds?,
-  join_address?}` → show `command` once with a copy button, the expiry
+  join_address?, shared?}` → show `command` once with a copy button, the expiry
   (`expires_at`) and the CA fingerprint (`ca_fingerprint`) the agent will
   pin. Then poll the list until a server with that name appears. The
   command passes the token as `KUBEIFY_JOIN_TOKEN` (never as an argument):
   `curl -fsSL '<install.sh>' | KUBEIFY_JOIN_TOKEN='kbj1_…' sh -s --
-  --version X join --server '<address>'`. A server that enrolls but never
+  --version X join --server '<address>' --shared[=false]`. `shared`
+  (default: `true` when the instance has more than one org, echoed in the
+  answer) says whether other orgs' work may run on the server: `--shared`
+  makes the agent write `allow_host_shell = false` and
+  `allow_privileged_workloads = false` to its `agent.toml`. A server that enrolls but never
   connects is removed after `agent.pending_expiry` (24 h) with a
   `pending_expired` event.
 - Server page: `GET /servers/{id}`, history `GET /servers/{id}/metrics`
@@ -1238,7 +1242,7 @@ or the operation itself.
 | `GET /clusters` | `[Cluster]`: name, `kind` (`k3s`/`imported`), `status` (`provisioning`, `ready`, `degraded`, `unreachable`, `upgrading`, `failed`, `deleting`) + `status_message`, versions, `api_url`, `load_balancer`, `longhorn`, `addons_state`, `ingress_address`, `capabilities`, `node_count`, `ready_nodes`, `environment_count`, `dedicated_org_id` (`null`: shared), `credential_scope` (`full` = cluster-admin, `scoped`, `unknown`: from the RBAC self-check), `credential_expires_at` (provisioned clusters' short-lived token; `null`: imported, or the legacy long-lived token until the next reconfigure), `ingress_namespace` / `ingress_class` (imports keeping their own Traefik). |
 | `POST /clusters` | Provision k3s: `{name, version?, nodes: [{server_id, role: server\|agent, ingress?, labels?, taints?}], load_balancer?: servicelb\|metallb, metallb_addresses?, longhorn?, default_storage_class?, cluster_cidr?, service_cidr?, registry_mirrors?}`. `202`. `422` codes: `invalid_cluster_name`, `unknown_k3s_version`, `control_plane_size` (0 or 2 servers), `server_in_cluster`, `server_offline`, `unsupported_arch`, `control_plane_host_ingress`, `reserved_label`, `invalid_node`, `invalid_cidr`, `overlapping_networks`, `invalid_address_range`, `invalid_mirror`. |
 | `POST /clusters/import` | `{name, kubeconfig, context?, default_storage_class?, install_ingress?, ingress_namespace?, ingress_class?}` (schema `ImportClusterRequest`) → `201 ClusterDetail`. `422` field codes on `kubeconfig.*`: `invalid_kubeconfig` (field names the offending key, e.g. `kubeconfig.users[admin].user.exec`), `api_server_not_allowed`, `cluster_unreachable`, `insufficient_permissions`. With `install_ingress: false` the cluster keeps its own Traefik: `ingress_namespace` and `ingress_class` are required (`required`), and `install_ingress` `ingress_not_compatible` refuses a cluster without the `traefik.io/v1alpha1` IngressRoute/Middleware CRDs or without a Traefik pod (`app.kubernetes.io/name=traefik`) in that namespace. The kubeconfig is never returned. |
-| `PUT /clusters/{id}/dedication` | `{org_id \| null}` (`instance:servers`) → `ClusterDetail`. Dedicates the cluster to one org (only its environments bind; only its policy may loosen the host-escape rules there) or returns it to the pool; `409 reason: other_orgs_present` while another org's environments are bound; `422 org_unknown`. Audited `cluster.dedicate`. |
+| `PUT /clusters/{id}/dedication` | `{org_id \| null, acknowledge_host_access?}` (`instance:servers`) → `ClusterDetail`. Dedicates the cluster and its node servers to one org (only its environments bind, only its Docker resources and builds land on the nodes; only its policy may loosen the host-escape rules there) or returns them to the pool; `409 reason: other_orgs_present` while another org's environments are bound or its work runs on a node, `server_dedicated_elsewhere`, `relaxed_workloads_present`, `builds_running`, `host_access_acknowledgement_required` (see "Dedication and the runtime policy"); `422 org_unknown`. Audited `cluster.dedicate`. |
 | `GET /k3s-versions` | `{versions, default}`: the pinned catalogue. |
 | `GET/PATCH/DELETE /clusters/{id}` | `ClusterDetail` (`cluster`, `nodes`, `active_operation`, `manages_nodes`). PATCH `{default_storage_class?, longhorn?, metallb_addresses?}` (installs follow as an `addons` operation). DELETE `{confirm: name}`: k3s → `202` uninstall; imported → `204` (forgotten, cluster untouched); `409 reason: cluster_in_use` while environments are bound. |
 | `PUT /clusters/{id}/kubeconfig` | Imported clusters: replace the credentials (checked like an import). |
@@ -1257,10 +1261,25 @@ or the operation itself.
 Imported clusters answer node changes with `409 reason: imported_cluster`.
 
 **Dedication and the runtime policy (both modes).** `PUT
-/servers/{id}/dedication` `{org_id | null}` (`instance:servers`, audited
-`server.dedicate`, `409 reason: other_orgs_present` while another org has
-resources on it) and its cluster twin set `dedicated_org_id` (on `Server`
-and `Cluster`). Placing a resource on a server dedicated to another org is
+/servers/{id}/dedication` `{org_id | null, acknowledge_host_access?}`
+(`instance:servers`, audited `server.dedicate`) and its cluster twin set
+`dedicated_org_id` (on `Server` and `Cluster`); a cluster's dedication is
+also its node servers' (a node's own changes only with the cluster's:
+`409 server_in_cluster`). `409` reasons: `other_orgs_present` (another
+org's resources, builds or bound environments on the target or its
+servers), `server_dedicated_elsewhere`, `relaxed_workloads_present`
+(workloads of the dedicated org that use host-level access run or are
+being deployed there; stop or move them), `builds_running`,
+`host_access_acknowledgement_required` (the dedicated org could use
+host-level access there: reprovision the host before sharing it, then
+send `acknowledge_host_access: true`; audited as
+`acknowledged_host_access`). Joining a server to a cluster (`POST
+/clusters`, `POST /clusters/{id}/nodes`) is `422` per node when the
+server is dedicated to another org (`server_dedicated_elsewhere`), is
+dedicated while the cluster is shared (`server_dedicated`), or runs
+another org's work while the cluster is dedicated
+(`other_orgs_present`); a new cluster whose servers are all dedicated to
+one org is dedicated to it. Placing a resource on a server dedicated to another org is
 `422 placement/server_id server_dedicated`; auto-placement and builder
 choice skip such servers. A deploy that needs a host-escape rule off
 (`block_privileged`, `block_host_network`, `block_host_path_mounts`,
@@ -1320,7 +1339,7 @@ All under `/api/v1`, tag `backups`, authenticated; every change is audited.
 | `GET /orgs/{org}/backups` | `backup:read` (filtered) | org-wide history (the sidebar page) |
 | `GET/DELETE /backups/{id}` | read / `backup:manage` | details: `policy_name` (the schedule's name), `method` (`archive`\|`snapshot`), `kubernetes` (`{cluster_id, namespace, claim, snapshot, snapshot_class, restore_size}`, Kubernetes mode), copies, artifacts with both SHA-256s, key holders, restore test; DELETE removes it from every destination, or deletes the VolumeSnapshot (`?confirm=<resource slug>`); `409` while a restore or restore test of it is queued or running, or while retention is deleting it |
 | `POST /backups/{id}/restore-test` | `backup:create` | restore into a throwaway container (Kubernetes mode: a pod in a throwaway namespace) now; `409` for snapshots and for a backup retention is removing |
-| `POST /backups/{id}/restore` | `backup:restore` on the target; for `other` and `new` also `backup:restore` on the backup's own resource (or environment once it was deleted) | `{mode: same\|new\|other, confirm?, target_resource_id?, new?: {environment_id, name, server_id?}, destination_id?, safety_backup?, confirm_no_safety_backup?, target_volume?}` → `202` restore. `safety_backup: false` for a volume or Redis/Valkey backup over live data needs `confirm_no_safety_backup: "no safety backup"` (`422` otherwise). `new`: a database of the same engine, or for volume backups a new `volume` resource with its own claim (Kubernetes environments only). Snapshots restore within their own environment (`422` `snapshot_other_namespace`). `409` while a backup or restore of the target is active (also: a backup is refused while a restore into its resource is). Copying a backup elsewhere discloses its data there, so a Viewer of production who administers staging cannot restore production data into staging. `409` while retention is removing the backup |
+| `POST /backups/{id}/restore` | `backup:restore` on the target; for `other` and `new` also `backup:restore` on the backup's own resource (or environment once it was deleted) | `{mode: same\|new\|other, confirm?, target_resource_id?, new?: {environment_id, name, server_id?}, destination_id?, safety_backup?, confirm_no_safety_backup?, target_volume?}` → `202` restore. `safety_backup: false` for a volume or Redis/Valkey backup over live data needs `confirm_no_safety_backup: "no safety backup"` (`422` otherwise). `new`: a database of the same engine, or for volume backups a new `volume` resource with its own claim (Kubernetes environments only). Snapshots restore within their own environment (`422` `snapshot_other_namespace`). `target_volume` (volume backups; default: the backed-up volume's name; a `volume` resource has only its own): exactly one of the target's own volumes, resolved and stored on the restore before anything runs (`422 target_volume volume_unknown` / `not_a_volume_backup`); the safety backup and the write both use it, and the `confirm` error names it. In Kubernetes environments its claim must carry the target's `kubeify.dev/resource-id` label (else the restore fails before its safety backup: "belongs to another resource"); in Docker mode the agent checks the volume's labels before it reads or writes. `409` while a backup or restore of the target is active (also: a backup is refused while a restore into its resource is). Copying a backup elsewhere discloses its data there, so a Viewer of production who administers staging cannot restore production data into staging. `409` while retention is removing the backup |
 | `POST /backups/{id}/cancel` | `backup:create` | cancel a queued or running backup → `202` backup (`cancelled` at once when queued; a running one stops on the agent); `409` when finished |
 | `POST /backup-restores/{id}/cancel` | `backup:restore` on the target | cancel a restore → `202` restore. Queued: `cancelled` at once. Running: stops only while it downloads and verifies; once it writes to the target it finishes, and the result says which. `409` when finished |
 | `GET /backups/{id}/restores`, `GET /resources/{id}/restores`, `GET /backup-restores/{id}` | `backup:read` | restore history and state: also `job_id` (progress: `GET /jobs/{id}`), `agent_command_id`, and `steps [{key: prepare\|safety_backup\|restore, title, state: pending\|running\|succeeded\|failed\|skipped\|cancelled}]` |
@@ -1830,12 +1849,19 @@ route them publicly; reach them over localhost or the mesh.
 `GET /api/v1/jobs/{id}` is always served (Phase 10): an authenticated
 caller reads a job's state and progress when they may read what it belongs
 to — a deployment or cron run (`resource:read`), a backup, restore test or
-restore (`backup:read` on the backup), a self-backup
-(`instance:settings`), a self-update run (`instance:update`), a host
-update run, cluster operation or registry garbage collection
-(`instance:servers`). Anything else, and jobs of nothing Kubeify knows,
-answer `404`. The `job_id` fields of backups, restores, self-backups and
-update runs point here.
+restore (`backup:read` on the backup), a backup retention run
+(`backup.prune`, `backup:read` on the policy's resource), a certificate
+order (`cert.issue`: `org:read` on the certificate's org, or
+`instance:settings` for an instance certificate — the same as
+`GET /certificates/{id}`), a self-backup (`instance:settings`), a
+self-update run (`instance:update`), a host update run, cluster operation
+or registry garbage collection (`instance:servers`). Internal kinds (mail,
+notification deliveries, GitHub webhooks, certificate delivery, teardown)
+and jobs of nothing Kubeify knows answer `404`. The `job_id` fields of
+backups, restores, self-backups and update runs point here. Cancelling is
+per operation (deployments, backups, restores, cron runs, cluster
+operations, update runs each have their own `cancel` route); the generic
+job cancel below is development-only.
 
 ## Development-only endpoints
 

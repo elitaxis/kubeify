@@ -1,6 +1,7 @@
 # Release pipeline for tags v<semver> (see docs/release.md).
 #
-#   prepare ─▶ binaries (x86_64, aarch64) ─▶ images (per arch, native runners)
+#   ci-passed ─┐
+#   prepare ───┴▶ binaries (x86_64, aarch64) ─▶ images (per arch, native runners)
 #                                             ─▶ publish-images (index, cosign sign, SBOM, provenance)
 #                                                  ─▶ release (manifest + minisign, SHA256SUMS,
 #                                                     cosign bundles, GitHub Release, channel tags)
@@ -34,6 +35,48 @@ env:
   CARGO_ZIGBUILD: cargo-zigbuild@0.24.1
 
 jobs:
+  # Nothing is built or published unless the CI workflow (ci.yml) passed for
+  # the tagged commit: a run that built that exact SHA (a push to main, a
+  # manual dispatch on the tag, or the weekly schedule; pull request runs
+  # test a merge commit, so they do not count) and completed with `success`.
+  # A run still in progress is waited for; a tag on a commit CI never ran on
+  # fails here (dispatch CI on the tag, then re-run this workflow).
+  ci-passed:
+    name: CI passed for the tagged commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for a successful CI run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 140 * 60 ))
+          while :; do
+            runs=$(gh api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
+              -f head_sha="$SHA" -f per_page=100 \
+              --jq '[.workflow_runs[] | select(.event != "pull_request")
+                     | {id, event, status, conclusion}]')
+            echo "CI runs of $SHA: $runs"
+            if jq -e 'any(.[]; .status == "completed" and .conclusion == "success")' <<<"$runs" >/dev/null; then
+              echo "CI passed for $SHA"
+              exit 0
+            fi
+            if ! jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null; then
+              echo "::error title=CI has not passed for the tagged commit::No successful CI run of $SHA (and none running). Run the CI workflow on the tag (workflow_dispatch), wait for it to pass, then re-run this release."
+              exit 1
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error title=CI did not finish::CI for $SHA is still running after 140 minutes."
+              exit 1
+            fi
+            sleep 60
+          done
+
   prepare:
     name: Validate tag and signing key
     runs-on: ubuntu-24.04
@@ -72,7 +115,7 @@ jobs:
 
   binaries:
     name: Binaries (${{ matrix.target }})
-    needs: prepare
+    needs: [ci-passed, prepare]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: true

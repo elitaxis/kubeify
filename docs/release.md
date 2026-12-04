@@ -31,6 +31,16 @@ release build starts from a clean runner.
 
 ## Pipeline
 
+0. **ci-passed**: nothing is built or published until the CI workflow
+   ([`ci.yml`](../.github/workflows/ci.yml)) has passed for the tagged commit.
+   The job asks the GitHub API (`GITHUB_TOKEN`, `actions: read`) for CI runs
+   of that exact SHA and needs one that completed with `success`: a push to
+   `main`, a manual dispatch on the tag, or the weekly schedule. Pull request
+   runs do not count (they test a merge commit). A run still in progress is
+   waited for (up to 140 minutes). A tag on a commit CI never ran on fails
+   here: run CI on the tag (*Actions → CI → Run workflow*, pick the tag),
+   wait for it to pass, then re-run the release. `binaries` (and so every
+   later job) needs `ci-passed`.
 1. **prepare**
    - `cargo xtask release-check` checks that the tag is semver and equals
      `[workspace.package].version`.

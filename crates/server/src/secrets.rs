@@ -337,6 +337,38 @@ struct DataKey {
     key: SecretBytes,
 }
 
+/// `NOTIFY` channel of cross-instance key eviction (payload: the org ID, or
+/// `instance`).
+pub const KEYS_CHANNEL: &str = "kubeify_keys";
+
+/// Tells every instance to drop `owner`'s cached data keys (delivered when
+/// the caller's transaction commits).
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn notify_eviction(
+    conn: &mut sqlx::PgConnection,
+    owner: KeyOwner,
+) -> Result<(), kubeify_db::DbError> {
+    let payload = owner
+        .org()
+        .map_or_else(|| "instance".to_owned(), |o| o.to_string());
+    kubeify_db::servers::notify(&mut *conn, KEYS_CHANNEL, &payload).await
+}
+
+/// The owner named by a [`KEYS_CHANNEL`] payload (`None`: unreadable, so
+/// the listener drops everything).
+fn parse_eviction(payload: &str) -> Option<KeyOwner> {
+    if payload == "instance" {
+        return Some(KeyOwner::Instance);
+    }
+    payload
+        .parse::<Uuid>()
+        .ok()
+        .map(|u| KeyOwner::Org(OrgId::from_uuid(u)))
+}
+
 /// Encrypts and decrypts secrets with per-owner data keys. Cheap to clone.
 #[derive(Clone)]
 pub struct Keyring {
@@ -348,6 +380,8 @@ struct KeyringInner {
     current: Option<Arc<dyn MasterKeyProvider>>,
     previous: Vec<Arc<dyn MasterKeyProvider>>,
     cache: Mutex<HashMap<DataKeyId, Arc<DataKey>>>,
+    /// The eviction listener is connected and listening.
+    listening: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for Keyring {
@@ -385,6 +419,7 @@ impl Keyring {
                 current,
                 previous,
                 cache: Mutex::new(HashMap::new()),
+                listening: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -638,9 +673,99 @@ impl Keyring {
         keys::lock_owner(&mut *conn, owner.org()).await?;
         let stored = self.create_key(conn, &master, owner).await?;
         // The cache holds unwrapped keys by ID and stays valid; drop the
-        // owner's entries anyway so nothing outlives the rotation in memory.
+        // owner's entries anyway so nothing outlives the rotation in memory
+        // (here, and on every other instance once the rotation commits).
+        notify_eviction(&mut *conn, owner).await?;
         self.forget_owner(owner);
         Ok(stored)
+    }
+
+    /// Drops every cached (unwrapped) data key: what the eviction listener
+    /// does when it (re)connects, since notifications sent while it was
+    /// not listening are lost.
+    pub fn forget_all(&self) {
+        if let Ok(mut c) = self.inner.cache.lock() {
+            c.clear();
+        }
+    }
+
+    fn set_listening(&self, on: bool) {
+        self.inner
+            .listening
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the cross-instance eviction listener is connected (tests and
+    /// diagnostics).
+    #[must_use]
+    pub fn eviction_listening(&self) -> bool {
+        self.inner
+            .listening
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of `owner`'s cached (unwrapped) data keys (tests and
+    /// diagnostics).
+    #[must_use]
+    pub fn cached_keys(&self, owner: KeyOwner) -> usize {
+        let org = owner.org();
+        self.inner
+            .cache
+            .lock()
+            .map_or(0, |c| c.values().filter(|k| k.owner == org).count())
+    }
+
+    /// Cross-instance eviction: listens on [`KEYS_CHANNEL`] and drops the
+    /// named owner's cached data keys (org deletion, data-key rotation on
+    /// any instance). On every (re)connect the whole cache is cleared first,
+    /// and on a lost connection too, because notifications sent meanwhile
+    /// are lost. Runs until `stop`.
+    pub async fn run_eviction_listener(self, stop: tokio_util::sync::CancellationToken) {
+        let mut backoff = std::time::Duration::from_millis(500);
+        loop {
+            let connected = async {
+                let mut l = sqlx::postgres::PgListener::connect_with(&self.inner.pool).await?;
+                l.listen(KEYS_CHANNEL).await?;
+                Ok::<_, sqlx::Error>(l)
+            };
+            let mut listener = tokio::select! {
+                () = stop.cancelled() => return,
+                r = connected => match r {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "keyring: cannot LISTEN for key evictions; retrying");
+                        self.forget_all();
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                        continue;
+                    }
+                },
+            };
+            backoff = std::time::Duration::from_millis(500);
+            // Anything evicted while not listening.
+            self.forget_all();
+            self.set_listening(true);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    n = listener.try_recv() => match n {
+                        Ok(Some(n)) => match parse_eviction(n.payload()) {
+                            Some(owner) => self.forget_owner(owner),
+                            None => self.forget_all(),
+                        },
+                        // Connection lost: notifications may be missed.
+                        Ok(None) | Err(_) => {
+                            self.set_listening(false);
+                            self.forget_all();
+                            break;
+                        }
+                    },
+                }
+            }
+        }
     }
 
     /// Evicts every cached (unwrapped) data key of `owner` from memory: on

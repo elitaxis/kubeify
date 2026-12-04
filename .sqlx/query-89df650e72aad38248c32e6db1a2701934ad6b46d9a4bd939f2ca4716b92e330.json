@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT host_access_org_id AS \"org: OrgId\", host_access_at FROM clusters WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "host_access_org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "host_access_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "host_access_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "89df650e72aad38248c32e6db1a2701934ad6b46d9a4bd939f2ca4716b92e330"
+}

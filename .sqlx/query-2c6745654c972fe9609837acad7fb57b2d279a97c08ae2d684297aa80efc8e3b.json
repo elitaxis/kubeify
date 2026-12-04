@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE servers s SET host_access_org_id = c.host_access_org_id,\n                host_access_at = c.host_access_at\n         FROM clusters c\n         WHERE c.id = $1 AND s.id = $2 AND c.host_access_at IS NOT NULL\n           AND (s.host_access_at IS NULL OR s.host_access_at > c.host_access_at)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c6745654c972fe9609837acad7fb57b2d279a97c08ae2d684297aa80efc8e3b"
+}

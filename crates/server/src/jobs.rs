@@ -158,12 +158,20 @@ pub const CLASSES: &[BuiltinClass] = &[
         kinds: &[
             "mail.send",
             "notify.deliver",
-            "backup.prune",
             "github.webhook",
             "github.deploy_later",
             "dev.demo",
         ],
         concurrency: 4,
+        per_key: None,
+    },
+    // Backup retention: a prune waits on an agent for each copy it
+    // deletes (serially, minutes when one is slow or offline), so it never
+    // holds the short control slots; a small class of its own.
+    BuiltinClass {
+        name: "retention",
+        kinds: &["backup.prune"],
+        concurrency: 2,
         per_key: None,
     },
     // Tenant workloads: at most 2 jobs per organization at once.
@@ -286,5 +294,30 @@ mod tests {
         listed.dedup();
         assert_eq!(n, listed.len(), "a kind is listed twice");
         assert_eq!(n, kinds.len(), "CLASSES lists a kind that no longer exists");
+    }
+
+    /// Kinds that can wait on an agent or a remote service for minutes
+    /// never take the short `control` slots (mail and notifications would
+    /// wait behind them): backup retention has a small class of its own.
+    #[test]
+    fn slow_kinds_stay_out_of_control() {
+        let class = |name: &str| CLASSES.iter().find(|c| c.name == name).unwrap();
+        let control = class("control");
+        for k in [
+            crate::backup::schedule::PruneJob::KIND,
+            crate::backup::run::BackupJob::KIND,
+            crate::certs::issue::IssueJob::KIND,
+            crate::deploy::job::DeployJob::KIND,
+        ] {
+            assert!(!control.kinds.contains(&k), "{k} is in the control class");
+        }
+        let retention = class("retention");
+        assert_eq!(retention.kinds, [crate::backup::schedule::PruneJob::KIND]);
+        assert!(retention.concurrency <= 2, "retention is a small class");
+        assert!(
+            default_classes()
+                .iter()
+                .any(|c| c.name == "retention" && c.kinds == ["backup.prune"])
+        );
     }
 }

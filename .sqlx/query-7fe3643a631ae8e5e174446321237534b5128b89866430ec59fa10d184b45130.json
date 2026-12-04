@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT org_id AS \"org_id!: OrgId\" FROM deployments\n           WHERE build_server_id = $1 AND state IN ('building', 'pushing')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id!: OrgId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployments",
+            "name": "org_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7fe3643a631ae8e5e174446321237534b5128b89866430ec59fa10d184b45130"
+}

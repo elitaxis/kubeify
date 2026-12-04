@@ -172,7 +172,8 @@ certificate renewals, mail and notifications behind them.
 
 | Class | Kinds | Slots per instance | Per-key cap (cluster-wide) |
 |---|---|---|---|
-| `control` | `mail.send`, `notify.deliver`, `backup.prune`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
+| `control` | `mail.send`, `notify.deliver`, `github.webhook`, `github.deploy_later`, `dev.demo` | 4 | — |
+| `retention` | `backup.prune` (waits on an agent for each copy it deletes, so never in `control`) | 2 | — |
 | `acme` | `cert.issue` | 3 | 1 per key: `acme:<owner>` (new orders, forced renewals), `acme-renew:<owner>` (scheduled renewals, priority 10) |
 | `workload` | `deploy.run` (builds run inside it), `resource.teardown`, `k8s.teardown`, `cron.run` | 4 | 2 per organization |
 | `backup` | `backup.run`, `backup.restore`, `backup.restore_test`, `self_backup.run` | 2 | 2 per organization |
@@ -181,7 +182,8 @@ certificate renewals, mail and notifications behind them.
 | `general` | any kind no class lists (none today; a unit test keeps the table complete) | `jobs.concurrency` (4) | — |
 
 - **Fairness keys.** Enqueuers of tenant work set `jobs.fairness_key`
-  (`org:<uuid>` for deploys, teardowns, cron runs, backups and restores;
+  (`org:<uuid>` for deploys, teardowns, cron runs, backups, restores and
+  restore tests, manual and automatic;
   `server:<uuid>` for certificate delivery). A class with a per-key cap
   claims with `claim_fair`: it counts the class's running jobs per key
   (index `jobs_running_fairness_idx`), skips due jobs whose key is at the
@@ -1865,6 +1867,25 @@ cluster; a cluster (like a server) may be **dedicated** to one org
 may loosen host-escape rules there (`deploy::policy::effective_detail`
 caps them on shared targets; `docs/security.md`).
 
+**Dedication on the hosts (n48).** A cluster's node servers carry its
+dedication in their own `servers.dedicated_org_id`, so Docker placement,
+build placement and the policy ceiling — which read the server's column —
+follow it without knowing about clusters. `deploy::dedication` keeps the
+two in step: dedicating a cluster sets its nodes (refused while a node is
+dedicated to another org or runs another org's resources or builds), a
+node's own dedication changes only with its cluster's, joining a node
+(`plan_nodes` → `node_dedication`, under the servers' row locks) needs a
+compatible server, and a new cluster takes its servers' one dedication.
+Changing or removing a dedication is refused while workloads of the
+dedicated org that use host-level access run or are being deployed there
+(current releases, saved specs and in-flight deployments, compose services
+included) or its builds run there. The first deploy checked against a
+dedication that lets the org loosen a host-escape rule records it on the
+target (`host_access_org_id`, `host_access_at`; a cluster's record goes to
+its nodes, and a node leaving the cluster inherits it) with a conditional
+update that also re-reads the dedication; changing that target then needs
+`acknowledge_host_access` (audited), which clears the record.
+
 ```text
  API ──▶ clusters / cluster_nodes / cluster_operations (one queued or running per cluster)
           └─ `cluster.operation` job (any instance, not retried: re-run resumes)
@@ -2403,10 +2424,39 @@ the volume in a helper (Redis: the RDB becomes the base of a fresh
 append-only file and `dump.rdb`, because `--appendonly yes` ignores a
 plain RDB) and starting them again.
 
+**One target volume (n48).** A volume restore resolves its target
+volume when it is requested — the given mount name, else the backed-up
+volume's; a `volume` resource's own; otherwise one of the target's own
+(not shared) volumes — and stores it on the restore row
+(`backup_restores.target_volume`). The typed confirmation names it, and
+the safety backup and the write both use that one value. In Kubernetes
+mode the claim (`<slug>-<volume>` can name another resource's claim) must
+carry the target's `kubeify.dev/resource-id` label: checked before the
+safety backup, again before the claim's workloads are scaled down, and by
+archive backups; in Docker mode the agent checks the volume's labels before
+it reads or writes.
+
+**Kubernetes restore steps (n48).** Every change to the cluster is
+preceded by a record of how to undo or finish it (`run_state.kubernetes`,
+written through `kube_run::Journal`): an archive restore records the
+workloads mounting the claim with their **original replica counts**, the
+helper pod and grant names, then scales down (`scaled`), creates the
+helper (`helper`) and the grant (`grant`), each step recorded when done.
+A CSI snapshot restore records the counts and the **replacement claim**
+(spec, labels, the snapshot as its source) before it scales down, then
+`scaled`, `claim_deleted`, `claim_created`. A re-run of the job resumes a
+CSI restore from its steps (it never reads the original claim, which the
+first attempt may have deleted) and re-prepares an archive restore with the
+recorded counts winning over what runs now (`kube::merge_plan`: never 0
+because the first attempt scaled down). The recorded cleanup — sweep,
+cancel, a failed attempt — creates the recorded claim when the original is
+gone, then scales back to the recorded counts; the restore then counts as
+succeeded (the target holds the restored data).
+
 **Restarts and crashes (n46).** Before it dispatches, the job records on
 the restore row what another instance needs (`run_state`: the server and,
 in Kubernetes mode, the cluster, namespace, helper pod, exec grant and the
-workloads it scaled to zero). A job released at a control-plane restart
+workloads it scaled to zero; see the steps above). A job released at a control-plane restart
 leaves the agent command running (a shutdown never cancels it) and runs
 again: when the row has a command — recorded, or found by the command's
 idempotency key `backup-restore:<restore>` — it never prepares again (no
@@ -3004,4 +3054,6 @@ Deliberate limits and open items are tracked in one place each:
 [`security.md` § Known residual risks](security.md#known-residual-risks)
 (security-relevant limits), [`decisions.md` § Current deviations](decisions.md#current-deviations)
 (where the build differs from the spec) and
-[`spec-coverage.md` § Gaps](spec-coverage.md#gaps) (spec items not done).
+[`spec-coverage.md`](spec-coverage.md) (every spec item's status; its
+[resolved gaps](spec-coverage.md#resolved-gaps-for-the-record) record the
+three that were closed or decided late).

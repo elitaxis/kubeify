@@ -416,6 +416,16 @@ pub struct JoinArgs {
     /// Enroll again even if this server already has an agent identity.
     #[arg(long)]
     pub force: bool,
+    /// Whether other organizations' apps or builds may run on this server.
+    /// `--shared` turns off the dashboard's host shell and privileged
+    /// workloads (privileged containers, host paths, the host network) in
+    /// the agent's `agent.toml`; `--shared=false` keeps them (one org, or
+    /// a server you will dedicate). Without it `kubeify join` asks (no
+    /// terminal, or `--yes`: not shared). The dashboard's join command
+    /// always passes it.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true,
+          default_missing_value = "true")]
+    pub shared: Option<bool>,
     /// Answer yes to confirmations (the firewall prompt). The firewall
     /// change is then confirmed automatically only when the SSH port of
     /// this session (or a consistent sshd detection) is allowed; otherwise
@@ -665,6 +675,13 @@ pub struct KmsArgs {
     /// certificate (a private CA).
     #[arg(long, value_name = "FILE")]
     pub vault_ca_file: Option<PathBuf>,
+
+    /// `vault-transit`: accept a plain `http://` `--vault-addr`.
+    /// Development only (a local OpenBao dev server): the Vault token and
+    /// the unwrapped master key then cross the network in cleartext.
+    /// Remembered until the address is https again.
+    #[arg(long)]
+    pub vault_allow_insecure_http: bool,
 }
 
 /// `kubeify uninstall`.
@@ -827,6 +844,18 @@ mod tests {
         assert!(
             Cli::try_parse_from(["kubeify", "join", "--token", "x", "--server", "10.0.0.1"])
                 .is_ok()
+        );
+        // The shared-server answer: absent (asked), `--shared`, `--shared=false`.
+        let shared = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Join(j) => j.shared,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shared(&["kubeify", "join"]), None);
+        assert_eq!(shared(&["kubeify", "join", "--shared"]), Some(true));
+        assert_eq!(shared(&["kubeify", "join", "--shared=false"]), Some(false));
+        assert_eq!(
+            shared(&["kubeify", "join", "--shared", "--server", "10.0.0.1"]),
+            Some(true)
         );
         // `admin reset` needs the account's email.
         assert!(Cli::try_parse_from(["kubeify", "admin", "reset"]).is_err());

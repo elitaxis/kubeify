@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Kubeify API",
-    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\n`GET /jobs/{id}` needs an authenticated caller allowed to read the object the job belongs to (a deployment, backup, restore, cron run, self-backup, update run or cluster operation). The other `jobs` routes and `dev` routes are served only when `server.dev_endpoints` is enabled, and need an instance admin.",
+    "description": "REST and WebSocket API of the Kubeify control plane.\n\nErrors are RFC 9457 `application/problem+json` documents with a stable `code` (see the `ErrorCode` schema), optional per-field `errors`, and the request's `request_id` (also returned in the `x-request-id` header).\n\nAuthentication: a browser session (`__Host-kubeify_session` cookie; unsafe requests must echo the CSRF cookie in `X-CSRF-Token`) or an API token (`Authorization: Bearer kbt_...`). Endpoints tagged `auth` are public (setup, sign-in, sign-up, recovery).\n\nEndpoints tagged `me`, `account`, `orgs`, `projects`, `members`, `audit`, `instance`, `servers`, `resources`, `deployments`, `variables` and `builds` require an authenticated caller (`401 unauthenticated` otherwise); every permission check goes through one policy function and fails with `403 permission_denied` naming the missing permission, or `404` when the caller may not know the object exists. Every mutation is recorded in the audit log.\n\n`GET /jobs/{id}` needs an authenticated caller allowed to read the object the job belongs to (a deployment, backup, restore, retention run, cron run, resource teardown, certificate order, self-backup, update run or cluster operation). The other `jobs` routes and `dev` routes are served only when `server.dev_endpoints` is enabled, and need an instance admin.",
     "contact": {
       "name": "The Kubeify Authors"
     },
@@ -1916,7 +1916,7 @@
         "tags": [
           "clusters"
         ],
-        "summary": "Dedicates a cluster to one org, or returns it to the shared pool\n(`instance:servers`). Only the dedicated org's environments bind to\nit, and only there may its runtime policy loosen the host-escape rules\n(privileged, host paths, host network): on a shared cluster any such\npod could take over the nodes and every org's namespaces. Refused (409,\n`reason: other_orgs_present`) while environments of another org are\nbound to it.",
+        "summary": "Dedicates a cluster to one org, or returns it to the shared pool\n(`instance:servers`). Only the dedicated org's environments bind to\nit, and only there may its runtime policy loosen the host-escape rules\n(privileged, host paths, host network): on a shared cluster any such\npod could take over the nodes and every org's namespaces. The\ncluster's node servers take the same dedication (Docker placement and\nbuilds on those hosts follow it). Refused (409) with a `reason`:\n`other_orgs_present` while environments of another org are bound to it\nor its node servers host another org's resources or builds;\n`server_dedicated_elsewhere` when a node server is dedicated to\nanother org; `relaxed_workloads_present` while workloads of the\ndedicated org that use host-level access run or are being deployed on\nthe cluster or its servers, `builds_running` while its builds run on\nthem (stop or move them first); `host_access_acknowledgement_required`\nwhen the dedicated org's workloads could use host-level access there at\nany time (confirm with `acknowledge_host_access` after reprovisioning\nthe nodes).",
         "operationId": "setClusterDedication",
         "parameters": [
           {
@@ -1962,7 +1962,7 @@
             }
           },
           "409": {
-            "description": "Another org's environments are bound to it.",
+            "description": "Another org uses the cluster or its servers, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10033,7 +10033,7 @@
         "tags": [
           "jobs"
         ],
-        "summary": "Fetches a job (progress of a deployment, backup, restore, restore test,\ncron run, self-backup, update run, cluster operation or registry\ngarbage collection), for callers allowed to read that object.",
+        "summary": "Fetches a job (progress of a deployment, backup, restore, restore test,\nbackup retention run, cron run, resource teardown, certificate order,\nself-backup, update run, cluster operation or registry garbage\ncollection), for callers allowed to read that object. Other kinds\n(mail, notification deliveries, webhooks, certificate delivery) are\ninternal: `404`.",
         "operationId": "getJob",
         "parameters": [
           {
@@ -20811,7 +20811,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Dedicates a server to one org, or returns it to the shared pool\n(`instance:servers`). On a dedicated server only that org's resources\nare placed and built, and its runtime policy may loosen the host-escape\nrules (privileged, host paths, host network, runtime sockets); on a\nshared server those rules always apply. Refused (409, `reason:\nother_orgs_present`) while resources of another org are placed on it.\nDedicating a control-plane host gives that org's admins the means to\ntake over the instance (they could run privileged containers next to\nthe control plane): do it only for an org whose admins are instance\nadmins.",
+        "summary": "Dedicates a server to one org, or returns it to the shared pool\n(`instance:servers`). On a dedicated server only that org's resources\nare placed and built, and its runtime policy may loosen the host-escape\nrules (privileged, host paths, host network, runtime sockets); on a\nshared server those rules always apply. Refused (409) with a `reason`:\n`other_orgs_present` while resources or builds of another org are on\nit; `server_in_cluster` for a node of a cluster (its dedication is the\ncluster's); `relaxed_workloads_present` while workloads of the\ndedicated org that use host-level access run or are being deployed\nthere, `builds_running` while its builds run there (stop or move them\nfirst); `host_access_acknowledgement_required` when the dedicated\norg's workloads could use host-level access there at any time (confirm\nwith `acknowledge_host_access` after reprovisioning the host).\nDedicating a control-plane host gives that org's admins the means to\ntake over the instance (they could run privileged containers next to\nthe control plane): do it only for an org whose admins are instance\nadmins.",
         "operationId": "setServerDedication",
         "parameters": [
           {
@@ -20857,7 +20857,7 @@
             }
           },
           "409": {
-            "description": "Another org has resources on the server.",
+            "description": "Another org uses the server, it is a cluster node, workloads or builds of the dedicated org run there, or host access needs acknowledging (`reason`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -26669,6 +26669,13 @@
             ],
             "description": "Name for the server (default: its host name)."
           },
+          "shared": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether other orgs' apps or builds may run on the server. `true`\nputs `--shared` in the join command: the agent then turns off the\ndashboard's host shell and privileged workloads in `agent.toml`.\nDefault: `true` when the instance has more than one org."
+          },
           "ttl_seconds": {
             "type": [
               "integer",
@@ -27013,7 +27020,8 @@
             "type": "object",
             "required": [
               "secret",
-              "command"
+              "command",
+              "shared"
             ],
             "properties": {
               "command": {
@@ -27023,6 +27031,10 @@
               "secret": {
                 "type": "string",
                 "description": "The token (`kbj1_...`). Shown once."
+              },
+              "shared": {
+                "type": "boolean",
+                "description": "Whether the command joins the server as shared between orgs\n(`--shared`)."
               }
             }
           }
@@ -27568,6 +27580,10 @@
         "type": "object",
         "description": "Dedicates a server or cluster to an org, or returns it to the shared\npool.",
         "properties": {
+          "acknowledge_host_access": {
+            "type": "boolean",
+            "description": "Confirms changing the dedication of a target where the dedicated\norg's workloads could use host-level access (privileged, host\nnetwork, host paths, runtime sockets): they may have changed the\nhost itself, which should be reprovisioned before it is shared.\nAudited. Without it such a change is refused (409, `reason:\nhost_access_acknowledgement_required`)."
+          },
           "org_id": {
             "type": [
               "string",
@@ -39081,7 +39097,7 @@
               "string",
               "null"
             ],
-            "description": "Volume backups into another resource: its mount name."
+            "description": "Volume backups: the target's volume (mount name) to overwrite\n(default: the backed-up volume's name; a `volume` resource has only\nits own). It must be one of the target's own volumes; the safety\nbackup and the write both use it. In Kubernetes environments its\nclaim must carry the target's ownership labels."
           }
         },
         "additionalProperties": false
@@ -44452,7 +44468,7 @@
     },
     {
       "name": "jobs",
-      "description": "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."
+      "description": "Durable background jobs. `GET /jobs/{id}` (progress of a backup, restore, certificate order, self-backup, update run, ...) is always served and authorized through the job's owning object; cancel and the event stream are development-only (`server.dev_endpoints`, instance admins)."
     },
     {
       "name": "dev",

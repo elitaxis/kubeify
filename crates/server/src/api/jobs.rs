@@ -269,8 +269,11 @@ fn not_found(id: JobId) -> ApiError {
 }
 
 /// Fetches a job (progress of a deployment, backup, restore, restore test,
-/// cron run, self-backup, update run, cluster operation or registry
-/// garbage collection), for callers allowed to read that object.
+/// backup retention run, cron run, resource teardown, certificate order,
+/// self-backup, update run, cluster operation or registry garbage
+/// collection), for callers allowed to read that object. Other kinds
+/// (mail, notification deliveries, webhooks, certificate delivery) are
+/// internal: `404`.
 #[utoipa::path(
     get,
     path = "/api/v1/jobs/{id}",
@@ -334,8 +337,23 @@ async fn authorize_job(state: &AppState, caller: &Caller, id: JobId) -> Result<(
         None => Err(not_found(id)),
     };
     match o.kind.as_str() {
-        "deployment" | "cron_run" => read(Permission::ResourceRead),
+        // A teardown (the resource was deleted, soft-deleted rows stay
+        // until purged): `resource:read` on it, like its deployments.
+        "deployment" | "cron_run" | "teardown" => read(Permission::ResourceRead),
         "backup" | "restore" => read(Permission::BackupRead),
+        // An ACME order: whoever may read the certificate (org members;
+        // instance certificates need instance settings).
+        "certificate" => match o.org_id {
+            Some(org) => caller.ensure_visible(
+                Permission::OrgRead,
+                &Target::Org {
+                    org_id: OrgId::from_uuid(org),
+                },
+                "job",
+                id,
+            ),
+            None => instance(InstancePermission::Settings),
+        },
         "self_backup" => instance(InstancePermission::Settings),
         "self_update" => instance(InstancePermission::Update),
         "host_update" | "cluster_operation" | "registry_gc" => {

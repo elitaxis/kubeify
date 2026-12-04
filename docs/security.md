@@ -5,7 +5,7 @@ describes the system as built through Phase 10 (the security review of the
 whole system included). Section titles name the phase that built each
 part. Everything Kubeify knowingly does not prevent is collected in
 [Known residual risks](#known-residual-risks) at the end. Decisions
-D1–D14 and the notes `n1`–`n40` refer to [`decisions.md`](decisions.md).
+D1–D14 and the notes `n1`–`n47` refer to [`decisions.md`](decisions.md).
 Report vulnerabilities privately to the maintainers, not in public issues.
 
 ## Threat model
@@ -759,7 +759,12 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
     installer stores them in `/etc/kubeify/secrets/server/vault-*` (0400,
     the server's uid). Tokens travel in a sensitive header and never appear
     in errors, logs, `check-config` output or audit metadata; errors carry
-    the operation, the HTTP status and Vault's own error strings. TLS uses
+    the operation, the HTTP status and Vault's own error strings. The
+    address must be `https://`: the token and the unwrapped master key
+    cross that connection. A plain `http://` address is refused unless
+    `secrets.vault_transit.allow_insecure_http = true` (installer:
+    `--vault-allow-insecure-http`), a development-only opt-in for a local
+    OpenBao dev server that logs a warning at every start. TLS uses
     the system roots plus an optional CA bundle (`ca_file`); redirects are
     not followed. Optional `X-Vault-Namespace`.
   - **Least privilege**: the policy needs only `update` on
@@ -791,16 +796,22 @@ data key ──XChaCha20-Poly1305──▶ ciphertext = 0x01 ‖ data-key id ‖
   `secrets.previous_master_key_files`, restart (all data keys are
   re-wrapped), then remove the old key.
 - **Crypto-shredding**: deleting an org deletes its data keys and evicts
-  them from the deleting instance's in-memory cache (other server
-  instances drop their copies on restart; cross-instance eviction is
-  Phase 10). Key rotation creates the new versions and its audit entry in
-  one transaction.
+  them from every instance's in-memory cache. The deleting transaction
+  sends `NOTIFY kubeify_keys, '<org id>'`; every control-plane instance
+  `LISTEN`s and drops that org's unwrapped keys when it commits. Data-key
+  rotation does the same for each rotated owner. An instance whose
+  listener connection drops clears its whole cache and clears it again
+  when it reconnects (notifications sent meanwhile are lost), so a missed
+  eviction costs only a reload from the database. Key rotation creates the
+  new versions and its audit entry in one transaction.
 - Decrypted values are `SecretString`/`SecretBytes`: zeroed on drop,
   `Debug` and `Serialize` print `[redacted]`.
 - **Without a master key** the server runs, but storing secrets (mail
   provider, sign-in providers, TOTP enrollment) answers `503` explaining
   the missing setting.
-- **Installer** (to be wired by the CLI): generate the key once with 32
+- **Installer** (`kubeify install`, `crates/cli/src/commands/install.rs`;
+  with `--master-key-provider vault-transit` there is no key file, see
+  External KMS above): generate the key once with 32
   bytes from the OS CSPRNG, write it base64-encoded to
   `/etc/kubeify/secrets/master.key` (mode `0400`, owned by the server
   container's user 65532), mount it read-only and set
@@ -1455,7 +1466,24 @@ cluster binds only its org's environments; dedicating is refused while
 another org uses the target. Single-org installs dedicate explicitly too
 (one click on the server or cluster page): automatic dedication would
 silently widen when a second org appears. Dedicating the control-plane
-host gives that org's admins the instance; the UI warns. **Paths under
+host gives that org's admins the instance; the UI warns.
+
+**Dedication is enforced on the physical hosts** (final council Sol #1,
+n48). The servers of a k3s cluster carry the cluster's dedication, so a
+cluster dedicated to an org also keeps every other org's Docker resources
+and builds off its nodes; a node's dedication changes only with its
+cluster's, a server dedicated to another org (or a shared one still running
+another org's work) cannot join a dedicated cluster, and a dedicated
+server cannot join a shared cluster. Changing or removing a dedication is
+refused while the dedicated org runs or deploys workloads that use
+host-level access there, or builds there. Once host-level access was
+possible there (the first deploy checked against the dedication with a
+host-escape rule turned off records it; a cluster's record reaches its
+nodes and stays with a node that leaves), the change also needs
+`acknowledge_host_access` (audited): that org may have changed the host
+itself (a cron job, a modified binary, data in host paths), which
+Kubeify cannot inspect. **Reprovision such a host before sharing it with
+other orgs.** **Paths under
 `/proc`, `/sys` and `/dev` are never mounted** (`host_path_forbidden`),
 whatever the policy or dedication: `/proc/1/root` is the host's whole
 filesystem. The agent re-checks every host mount itself before creating
@@ -2439,9 +2467,16 @@ leader renews the token with itself 30 days before it expires (a Role lets
 the account request tokens for itself only). Clusters provisioned with the
 long-lived Secret token move over on their next `reconfigure` (queued
 automatically): the first server hands over its admin kubeconfig sealed
-again, Kubeify mints a token with it and deletes the Secret. Residual: if
-the control plane stays down past the token's expiry, the next
-`reconfigure` restores access the same way. k3s's
+again, Kubeify mints a token with it and deletes the Secret. **Expired or
+rejected tokens** recover the same way: when the control plane stayed down
+past the token's expiry (so the leader could not renew it with itself), or
+the API server answers `401` to it (revoked, account recreated), the
+clusters leader queues a `reconfigure` even though the cluster then reports
+unreachable; it reconfigures a server node first, which hands over its
+admin kubeconfig sealed, and Kubeify mints and stores a new token (cluster
+event: why). A reconfigure that could not reissue the token fails and is
+retried every 10 minutes. Imported clusters replace their kubeconfig
+through the API (`PUT /clusters/{id}/kubeconfig`). k3s's
 own admin kubeconfig stays on the node (0600). Imported kubeconfigs are
 validated before use: inline material only (a token, or a client
 certificate and key; an optional CA bundle and TLS server name); exec
@@ -2602,7 +2637,9 @@ What protects a backup of a database or volume (`docs/architecture.md`,
 | Someone reads a destination (bucket, SFTP account, disk, the storing server) | Client-side encryption on the agent before upload: zstd, then XChaCha20-Poly1305 in 1 MiB frames under a per-artifact key derived (HKDF-SHA256) from a random per-backup content key (CEK). The destination only ever holds ciphertext and a manifest whose readable part is the backup ID, time and labels (org, project, environment, resource ID and slug, engine, version, database name, volume) |
 | The CEK leaks with the backup | It is never stored in clear: the manifest and the `backups` row hold it wrapped by the org's data key (`SecretContext::org(org, "backup.cek")`, bound to the backup ID, so a wrap copied to another backup does not open) and, when an instance recovery key is set, sealed to it (X25519, label `cek/<backup id>`). Agents receive the CEK only inside sealed commands; it is zeroed after use |
 | Tampering, truncation, swapped or replayed objects | Each frame's AEAD binds the backup ID, artifact name, frame index and a final-frame flag; the manifest is MAC'd (HMAC-SHA256 under a key derived from the CEK) over every field; the stored object's SHA-256 and the plaintext SHA-256 are in the manifest **and** in the control plane's row. A restore verifies all of it (and that the manifest is the one recorded at backup time) before it touches the target; a mismatch fails the restore and leaves the target unchanged |
-| A restore overwrites live data by mistake | `backup:restore` on the target, typing the target's slug, a safety backup of the target first (default on), audit entries for the request and the outcome |
+| A restore overwrites live data by mistake | `backup:restore` on the target, typing the target's slug, a safety backup of the target first (default on), audit entries for the request and the outcome. The target volume is resolved once, when the restore is requested (one of the target's own volumes, stored on the restore), and both the safety backup and the write use it (n48) |
+| A restore reads or overwrites another resource's volume with a colliding name | Docker volume names carry the resource ID and the agent checks the volume's `kubeify.resource` label before reading or writing. Kubernetes claim names are built from slug and mount name (`web` + `cache-data` = `web-cache` + `data`), so archive backups, the safety backup and the restore refuse a claim without the target's `kubeify.dev/resource-id` label, before anything changes (n48) |
+| A control-plane crash in the middle of a Kubernetes restore | The restore records its plan before the first change — the original replica counts, the helper and grant names, for CSI restores the replacement claim with its snapshot source — and each step when done (`scaled`, `helper`, `grant`, `claim_deleted`, `claim_created`). A re-run resumes from the steps (never reads replica counts of 0 from the first attempt, never reads a claim it deleted); the sweep's cleanup creates the recorded claim when the original is gone and scales back to the recorded counts (n48) |
 | A restore copies data where its readers should not see it | Restoring into **another** or a **new** resource needs `backup:restore` on the backup's own resource (its environment once the resource was deleted) as well as on the target: a Viewer of production who administers staging cannot copy production data into staging. In-place restores need it on the target, which is the source |
 | Retention deletes a backup that is being restored | Retention takes a backup out of service under its row lock before deleting its copies and skips backups with a queued or running restore or restore test; restores and restore tests are queued under the same lock and refused while a backup is being pruned. Retention counts copies per destination, so `partial` backups that reached one destination never push the last copies off another |
 | Destination credentials leak | S3 secret keys, SFTP passwords and private keys, mesh tokens: encrypted with the org's data key (instance key for instance-scope destinations), bound to the destination row; write-only in the API (the view shows `<field>_set`); omitted on update means "keep"; never logged. They reach agents only in sealed commands |
@@ -2808,7 +2845,11 @@ the event's scope (`resource:read`, approvers, pool readers, instance
 admins — `docs/architecture.md`, Notifications); a project member hears
 nothing about projects they can't see, and approval mail never goes to the
 requester. Security alerts about one's own account are always mailed by
-the sign-in flows and can't be turned off.
+the sign-in flows and can't be turned off. These checks run when the event
+is planned **and again before every delivery attempt** (retries too): a
+personal email whose recipient lost access in between, and a user's own
+security event for an org's channel when that user no longer administers
+the org, are marked `skipped` with the reason instead of being sent.
 
 **What an event carries to a channel.** A channel's receiver sees the
 event's title, detail and metadata, so routing a group to a channel
@@ -2949,10 +2990,20 @@ you apply on your installation.
 - **Shared servers.** On a server or cluster shared between orgs the
   host-escape rules (privileged, host network, host paths, runtime
   sockets) always apply, and dedication is explicit. The agent's own
-  switches `allow_host_shell` and `allow_privileged_workloads` default to
-  `true`. *Operator*: set both to `false` in
-  `/etc/kubeify-agent/agent.toml` on servers that run several orgs' work
+  switches `allow_host_shell` and `allow_privileged_workloads` are `false`
+  on servers joined as shared (the join question; the default once the
+  instance has more than one org) and `true` otherwise. *Operator*: answer
+  the join question truthfully, and set both to `false` in
+  `/etc/kubeify-agent/agent.toml` on servers joined earlier that run
+  several orgs' work
   ([`install.md`](install.md#servers-shared-between-organizations)).
+- **Returning a dedicated host to the pool.** Kubeify refuses while the
+  dedicated org's host-access workloads or builds run there and asks for
+  an acknowledgement once host access was possible, but it cannot undo
+  what such a workload did to the host, and per-org BuildKit state (layer
+  cache) of an org that built there stays until the daemon's least-recently
+  used eviction. *Operator*: reprovision the host before acknowledging
+  ([n48](decisions.md#n48)).
   Dedicating the control-plane host lets its org's admins take over the
   instance (the dashboard warns). ([n37](decisions.md#n37), [n38](decisions.md#n38))
 - **Shared build servers.** Each org has its own BuildKit daemon, state
@@ -3020,6 +3071,11 @@ you apply on your installation.
   and GCP KMS are not built. ([n44](decisions.md#n44))
 - **Whoever controls a resource reads its attached variable groups**
   (through its own variables or the running container). ([n7](decisions.md#n7))
+- **Crypto-shredding is as fast as the eviction notification.** Another
+  control-plane instance drops a deleted org's unwrapped data keys when it
+  receives the `kubeify_keys` notification, normally within milliseconds of
+  the commit; until then it could still decrypt ciphertext copied before
+  the deletion. Root on that host also reads the keys from memory. ([n47](decisions.md#n47))
 
 ### Releases, updates and recovery
 
@@ -3039,6 +3095,37 @@ you apply on your installation.
 - **Approved tag-based images** are resolved to a digest when the
   deployment starts, not when it was approved. *Operator*: turn on
   `require_pinned_digest` in protected environments. ([n10](decisions.md#n10))
+
+### Restores and updates ([n45](decisions.md#n45), [n46](decisions.md#n46))
+
+Accepted residuals of making restores and host updates survive restarts
+and crashes:
+
+- **Two sweeps during a leadership overlap** (an old leader not yet aware
+  it lost the lease) may both run one restore's recorded cleanup. The
+  steps are idempotent (scale back, delete the helper), so the effect is
+  doubled work, not damage.
+- **The relay's second look** 10 s past a command's deadline cannot rescue
+  a "write started" report that was lost entirely at the deadline, and a
+  steady frame stream postpones the deadline (the agent's own timeout
+  still ends the command).
+- A hard abort inside a Kubernetes restore's preparation no longer
+  leaves anything unrecorded: the plan (original replica counts, helper,
+  grant, a CSI restore's replacement claim) is recorded before the first
+  change and each step when done ([n48](decisions.md#n48)).
+- **A live `kubeify restore --force --reason` is not in the audit log**:
+  the log lives in the database that restore replaces. The override and its
+  reason are printed and written to the CLI log; `restore-fixup` records
+  only `self_backup.restored` afterwards.
+- No test has a second instance adopt a live Kubernetes restore.
+
+### Kubernetes networks
+
+- **Imported clusters whose pod and Service networks were not recorded**
+  (imports made before Kubeify recorded them at import) get namespace
+  egress policies without exclusions for those networks, so workloads
+  there can reach other namespaces' pods and Services by address.
+  Provisioned clusters and newer imports are not affected.
 
 ### Verified only partly
 

@@ -334,6 +334,26 @@ pub fn check_published(
     Ok(())
 }
 
+/// After a release was recorded: the published ports another resource of
+/// the cluster now publishes too (two deploys checked at the same time and
+/// both passed, `decisions.md` n38 (3)), one sentence each. One of the two
+/// `-public` Services cannot get the port and stays pending.
+#[must_use]
+pub fn lost_races(mine: &[(u16, String)], taken: &BTreeMap<(u16, String), String>) -> Vec<String> {
+    mine.iter()
+        .filter_map(|p| {
+            taken.get(p).map(|who| {
+                format!(
+                    "port {}/{} is also published on this cluster by {who}: two deploys published \
+                     it at the same time, so one of the two public Services cannot get it and \
+                     stays pending. Change or remove the port on one of them, then deploy again",
+                    p.0, p.1
+                )
+            })
+        })
+        .collect()
+}
+
 /// Field errors of a spec saved in a Kubernetes environment: published
 /// ports the cluster would refuse (checked again at deploy against the
 /// other resources' ports).
@@ -810,6 +830,17 @@ mod tests {
         // Same number, other protocol: fine.
         let udp: BTreeMap<_, _> = [((30432, "udp".to_owned()), "resource x".to_owned())].into();
         assert!(check_published(&spec, true, &udp).is_ok());
+        // A concurrent deploy published the same port after the check
+        // passed: the collision is named afterwards (GLM final F3).
+        let mine = published_of(&spec);
+        assert!(lost_races(&mine, &none).is_empty());
+        assert!(lost_races(&mine, &udp).is_empty());
+        let lost = lost_races(&mine, &taken);
+        assert_eq!(lost.len(), 1);
+        assert!(
+            lost[0].contains("port 30432/tcp is also published on this cluster by resource x"),
+            "{lost:?}"
+        );
         let high: kubeify_core::deploy::spec::ResourceSpec = serde_json::from_value(
             json!({"ports": [{"container_port": 9000, "publish": {"host_port": 9000}}]}),
         )

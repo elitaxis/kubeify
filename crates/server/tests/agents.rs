@@ -140,6 +140,59 @@ fn spawn_agent(
     (stop, task)
 }
 
+/// GLM final F1: the join command answers "will other orgs' work run on
+/// this server?" (default yes once the instance has a second org), and a
+/// shared server's agent.toml turns the host shell and privileged
+/// workloads off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_servers_join_hardened() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let control_ep = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &control_ep).await;
+    let api = Api::new(&s, Some(&owner));
+    let command = |body: Value| {
+        let api = api.clone();
+        async move {
+            let c = expect(&api.post("/api/v1/join-tokens", body).await, 201);
+            (
+                c["command"].as_str().unwrap().to_owned(),
+                c["shared"].clone(),
+                c["secret"].as_str().unwrap().to_owned(),
+            )
+        }
+    };
+    // One org: not shared unless asked.
+    let (c, shared, _) = command(json!({})).await;
+    assert!(c.ends_with(" --shared=false"), "{c}");
+    assert_eq!(shared, false);
+    let (c, _, _) = command(json!({"shared": true})).await;
+    assert!(c.ends_with(" --shared"), "{c}");
+    // A second org: shared by default.
+    expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    );
+    let (c, shared, token) = command(json!({})).await;
+    assert!(c.ends_with(" --shared"), "{c}");
+    assert_eq!(shared, true);
+    let (c, _, _) = command(json!({"shared": false})).await;
+    assert!(c.ends_with(" --shared=false"), "{c}");
+
+    // `kubeify-agent enroll --shared` writes both switches off.
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    kubeify_agent::enroll::enroll_with(&p, &token, None, &NoMesh, false, true)
+        .await
+        .unwrap();
+    let cfg = kubeify_agent::config::AgentConfig::load(&p).unwrap();
+    assert!(
+        !cfg.allow_host_shell && !cfg.allow_privileged_workloads,
+        "{cfg:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enroll_session_commands_renewal_and_revocation() {
     let db = TestDatabase::migrated().await.unwrap();

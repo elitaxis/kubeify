@@ -449,3 +449,81 @@ async fn deleted_org_keys_are_evicted_from_memory() {
         b"stay"
     );
 }
+
+/// Final council (DeepSeek F2): with several control-plane instances, an
+/// org deleted (or a data key rotated) on one instance is evicted from
+/// every other instance's in-memory keyring too (`kubeify_keys` NOTIFY,
+/// sent in the deleting transaction), not only from the deleting one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_keys_are_evicted_on_every_instance() {
+    async fn eventually(what: &str, f: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !f() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = first_owner(&db).await;
+    let key = common::master_key();
+    let s1 = common::start_with_key(&db, &key, &[]).await;
+    let s2 = common::start_with_key(&db, &key, &[]).await;
+    let a1 = Api::new(&s1, Some(&owner));
+    let mut orgs = Vec::new();
+    let mut slugs = Vec::new();
+    for name in ["Gone", "Rotated"] {
+        let o = expect(&a1.post("/api/v1/orgs", json!({"name": name})).await, 201);
+        orgs.push(kubeify_core::OrgId::from_uuid(
+            o["id"].as_str().unwrap().parse().unwrap(),
+        ));
+        slugs.push(o["slug"].as_str().unwrap().to_owned());
+    }
+    let (gone, rotated) = (orgs[0], orgs[1]);
+    let ring2 = s2.state().keyring.clone();
+    // The listener clears the cache when it connects: start after that.
+    eventually("instance 2's eviction listener", || {
+        ring2.eviction_listening()
+    })
+    .await;
+    let ctx = SecretContext::org(gone, "env");
+    let rctx = SecretContext::org(rotated, "env");
+    let ct = ring2.encrypt(&ctx, b"bye").await.unwrap();
+    let rct = ring2.encrypt(&rctx, b"stay").await.unwrap();
+    assert_eq!(ring2.cached_keys(KeyOwner::Org(gone)), 1);
+    assert_eq!(ring2.cached_keys(KeyOwner::Org(rotated)), 1);
+
+    // Rotation on instance 1: instance 2 drops that org's cached key only.
+    s1.state()
+        .keyring
+        .rotate_data_key(KeyOwner::Org(rotated))
+        .await
+        .unwrap();
+    eventually("instance 2 evicts the rotated org's key", || {
+        ring2.cached_keys(KeyOwner::Org(rotated)) == 0
+    })
+    .await;
+    assert_eq!(ring2.cached_keys(KeyOwner::Org(gone)), 1);
+    // Old versions still decrypt (reloaded from the database).
+    assert_eq!(ring2.decrypt(&rctx, &rct).await.unwrap().expose(), b"stay");
+
+    // Org deletion through instance 1's API: instance 2 forgets the key and
+    // can no longer decrypt (the rows are gone too).
+    let (st, body) = a1
+        .delete(
+            &format!("/api/v1/orgs/{gone}"),
+            Some(json!({"confirm": slugs[0]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    eventually("instance 2 evicts the deleted org's key", || {
+        ring2.cached_keys(KeyOwner::Org(gone)) == 0
+    })
+    .await;
+    assert!(matches!(
+        ring2.decrypt(&ctx, &ct).await,
+        Err(CryptoError::UnknownKey(_))
+    ));
+    s1.shutdown().await;
+    s2.shutdown().await;
+}

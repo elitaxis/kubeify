@@ -2019,3 +2019,230 @@ async fn prune_execution_records_its_result_after_the_request_is_cut() {
     .await;
     c.s.shutdown().await;
 }
+
+/// An app with two private volumes (Docker mode, on the test server).
+async fn volume_app(api: &Api, env: &str, slug: &str, server: &str, volumes: &[&str]) -> String {
+    let volumes: Vec<Value> = volumes
+        .iter()
+        .map(|v| json!({"name": v, "path": format!("/{v}")}))
+        .collect();
+    let r = expect(
+        &api.post(
+            &format!("/api/v1/environments/{env}/resources"),
+            json!({"name": slug, "slug": slug, "kind": "app",
+                   "placement": {"server_id": server},
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1"},
+                            "volumes": volumes}}),
+        )
+        .await,
+        201,
+    );
+    r["id"].as_str().unwrap().to_owned()
+}
+
+/// Final council (Sol #3): a restore resolves one target volume when it
+/// is requested — one of the target's own volumes — stores it on the
+/// restore, and backs up exactly the volume it overwrites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_backs_up_the_volume_it_overwrites() {
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Volumes").await;
+    let web = volume_app(&owner, &env, "web", &c.server_id, &["uploads", "cache"]).await;
+    let other = volume_app(&owner, &env, "other", &c.server_id, &["logs"]).await;
+    // A stored volume backup of web's `uploads`, with a copy on a local
+    // destination of the server (never opened: the safety backup fails).
+    let backup = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backups (id, org_id, project_id, environment_id, resource_id, resource_name,
+             trigger, source_kind, volume, status, dir, finished_at)
+         SELECT $1, org_id, project_id, environment_id, id, slug, 'manual', 'volume', 'uploads',
+                'succeeded', 'workloads/' || id || '/' || $1, now()
+         FROM resources WHERE id = $2",
+    )
+    .bind(backup)
+    .bind(web.parse::<Uuid>().unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let dest = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_destinations (id, org_id, name, kind, server_id, config_ciphertext)
+         VALUES ($1, $2, 'disk', 'local', $3, '\\x00'::bytea)",
+    )
+    .bind(dest)
+    .bind(c.org)
+    .bind(c.server_id.parse::<Uuid>().unwrap())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO backup_copies (backup_id, destination_id, status) VALUES ($1, $2, 'stored')",
+    )
+    .bind(backup)
+    .bind(dest)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/backups/{backup}/restore");
+    let field = |v: &Value| {
+        (
+            v["errors"][0]["field"].clone(),
+            v["errors"][0]["code"].clone(),
+        )
+    };
+
+    // Into another app: its own volumes only (the backup's `uploads` is
+    // not one of them), never a made-up one.
+    for body in [
+        json!({"mode": "other", "target_resource_id": other, "confirm": "other"}),
+        json!({"mode": "other", "target_resource_id": other, "confirm": "other",
+               "target_volume": "uploads"}),
+    ] {
+        let r = expect(&owner.post(&path, body).await, 422);
+        assert_eq!(
+            field(&r),
+            (json!("target_volume"), json!("volume_unknown")),
+            "{r}"
+        );
+        assert!(
+            r["errors"][0]["message"].as_str().unwrap().contains("logs"),
+            "{r}"
+        );
+    }
+    // The confirmation names the volume that is overwritten.
+    let r = expect(
+        &owner
+            .post(
+                &path,
+                json!({"mode": "same", "confirm": "nope", "target_volume": "cache"}),
+            )
+            .await,
+        422,
+    );
+    assert!(
+        r["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("volume cache"),
+        "{r}"
+    );
+    // A database dump has no target volume.
+    let db_backup = backup_row(&c.db, &web).await;
+    let r = expect(
+        &owner
+            .post(
+                &format!("/api/v1/backups/{db_backup}/restore"),
+                json!({"mode": "same", "confirm": "web", "target_volume": "cache"}),
+            )
+            .await,
+        422,
+    );
+    assert_eq!(
+        field(&r),
+        (json!("target_volume"), json!("not_a_volume_backup")),
+        "{r}"
+    );
+
+    // Over web's `cache` (not the backed-up `uploads`): recorded on the
+    // restore, and the safety backup reads `cache` too.
+    let r = expect(
+        &owner
+            .post(
+                &path,
+                json!({"mode": "same", "confirm": "web", "target_volume": "cache"}),
+            )
+            .await,
+        202,
+    );
+    let id: Uuid = r["id"].as_str().unwrap().parse().unwrap();
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT target_volume FROM backup_restores WHERE id = $1")
+            .bind(id)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded.as_deref(), Some("cache"));
+    wait_until("the safety backup", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM backups WHERE resource_id = $1 AND trigger = 'pre_restore'",
+        )
+        .bind(web.parse::<Uuid>().unwrap())
+        .fetch_one(&c.db.pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    let volumes: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT volume FROM backups WHERE resource_id = $1 AND trigger = 'pre_restore'",
+    )
+    .bind(web.parse::<Uuid>().unwrap())
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(volumes, vec![Some("cache".to_owned())]);
+}
+
+/// DeepSeek final F1: restore tests count against their org's share of
+/// the `backup` class like backups and restores — manual ones
+/// (`POST /backups/{id}/restore-test`) and the automatic one after a
+/// backup — so one org's tests cannot hold every slot while another
+/// org's backup waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_tests_queue_under_their_org() {
+    let c = Box::pin(setup()).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org_a = c.org;
+    let org_b: Uuid = expect(
+        &owner.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, env_a) = project(&owner, &org_a.to_string(), "Alpha").await;
+    let (_, env_b) = project(&owner, &org_b.to_string(), "Bravo").await;
+    // Interleaved: A, B, A, B, A.
+    let mut queued = Vec::new();
+    for (i, (org, env)) in [
+        (org_a, &env_a),
+        (org_b, &env_b),
+        (org_a, &env_a),
+        (org_b, &env_b),
+        (org_a, &env_a),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = database(&owner, env, &format!("rt{i}"), &c.server_id).await;
+        let b = backup_row(&c.db, &d).await;
+        if i == 4 {
+            // The automatic test after a backup.
+            kubeify_server::backup::restore::queue_restore_test(c.s.state(), b, org)
+                .await
+                .unwrap();
+        } else {
+            expect(
+                &owner
+                    .post(&format!("/api/v1/backups/{b}/restore-test"), json!({}))
+                    .await,
+                202,
+            );
+        }
+        queued.push((b, org));
+    }
+    for (b, org) in queued {
+        let keys: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT fairness_key FROM jobs
+             WHERE kind = 'backup.restore_test' AND payload->>'backup_id' = $1",
+        )
+        .bind(b.to_string())
+        .fetch_all(&c.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(keys, vec![Some(format!("org:{org}"))], "backup {b}");
+    }
+}

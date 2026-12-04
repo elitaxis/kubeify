@@ -28,7 +28,9 @@ Tick each item when done and note the result (and any issue filed).
   reproducible-build job runs, and check every job is green, including
   `installer-distros` on the arm64 runner.
 - [ ] **Cut the first release** ([`release.md` § Cutting a release](release.md#cutting-a-release)):
-  tag `v<version>`, then check the GitHub Release (binaries, `SHA256SUMS`,
+  tag `v<version>` on a commit whose CI passed (the release's `ci-passed`
+  job refuses to build otherwise; it has never run against the real
+  repository, so check it waits for and finds that run), then check the GitHub Release (binaries, `SHA256SUMS`,
   manifest and `.minisig`, cosign bundles), the multi-arch images on
   ghcr.io with signatures, SBOM and provenance, and the `channel` pointers.
   Verify a download as a user would ([`release.md` § Verifying a release](release.md#verifying-a-release-users)).
@@ -101,8 +103,5 @@ installs packages.
 
 ## Decisions waiting for you
 
-- [ ] The gaps in [`spec-coverage.md` § Gaps](spec-coverage.md#gaps):
-  Playwright runs against a real runtime,
-  installer tests on real VMs of every distribution.
 - [ ] The open items in [`decisions.md` § Current deviations](decisions.md#current-deviations),
   for example moving the bootstrap certificate to the internal CA (D8).

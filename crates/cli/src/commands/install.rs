@@ -574,7 +574,15 @@ fn unverified(settings: &Settings) -> Settings {
 }
 
 /// Built-in job classes of `kubeify-server` (`crates/server/src/jobs.rs`).
-const BUILTIN_JOB_CLASSES: [&str; 5] = ["control", "workload", "backup", "delivery", "maintenance"];
+const BUILTIN_JOB_CLASSES: [&str; 7] = [
+    "control",
+    "retention",
+    "workload",
+    "backup",
+    "acme",
+    "delivery",
+    "maintenance",
+];
 
 /// `--jobs-class` / `--jobs-class-kind`: given at all, a list replaces the
 /// recorded one (`default` alone clears it); otherwise the previous
@@ -600,7 +608,7 @@ fn resolve_jobs(
     for entry in &classes {
         let name = parse_jobs_class(entry).ok_or_else(|| {
             Error::Invalid(format!(
-                "--jobs-class: '{entry}' is not <class>=<slots>[/<per-key cap>] (class: lowercase                  letters, digits, _ or -, not 'general'; slots 1-256; cap 0-256), e.g. workload=8/3"
+                "--jobs-class: '{entry}' is not <class>=<slots>[/<per-key cap>] (class: lowercase letters, digits, _ or -, not 'general'; slots 1-256; cap 0-256), e.g. workload=8/3"
             ))
         })?;
         names.push(name);
@@ -622,7 +630,7 @@ fn resolve_jobs(
             })?;
         if !names.contains(&class) {
             return Err(Error::Invalid(format!(
-                "--jobs-class-kind: '{entry}': no class '{class}' (built-in: {}; define others                  with --jobs-class)",
+                "--jobs-class-kind: '{entry}': no class '{class}' (built-in: {}; define others with --jobs-class)",
                 BUILTIN_JOB_CLASSES.join(", ")
             )));
         }

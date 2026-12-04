@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE clusters SET host_access_org_id = NULL, host_access_at = NULL WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e913017c702a6d21c53e8b834cd9f48b1114211afa7a55a94fc04d7e80fcbd7d"
+}

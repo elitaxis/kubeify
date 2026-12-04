@@ -161,12 +161,32 @@ async fn host_escape_needs_a_dedicated_target() {
         .await,
         409,
     );
-    assert_eq!(taken["reason"], "other_orgs_present", "{taken}");
-    // Back to the pool: the ceiling applies again.
-    expect(
+    // Its privileged deploy is in flight there (final council Sol #1).
+    assert_eq!(taken["reason"], "relaxed_workloads_present", "{taken}");
+    // Back to the pool (final council Sol #1): org A's workloads could
+    // use host-level access there, so the change needs acknowledging once
+    // its deploys ended.
+    sqlx::query("UPDATE deployments SET state = 'failed' WHERE resource_id = $1")
+        .bind(rid.parse::<Uuid>().unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let ack = expect(
         &o.put(
             &format!("/api/v1/servers/{server}/dedication"),
             json!({"org_id": null}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(
+        ack["reason"], "host_access_acknowledgement_required",
+        "{ack}"
+    );
+    expect(
+        &o.put(
+            &format!("/api/v1/servers/{server}/dedication"),
+            json!({"org_id": null, "acknowledge_host_access": true}),
         )
         .await,
         200,
@@ -182,6 +202,351 @@ async fn host_escape_needs_a_dedicated_target() {
     );
     let again = expect(&o.post(&deploy, json!({})).await, 403);
     assert_eq!(again["rule"], "block_privileged", "{again}");
+}
+
+async fn node_server(db: &TestDatabase, name: &str, labels: Value) -> Uuid {
+    let id = insert_server(db, name).await;
+    sqlx::query("UPDATE servers SET arch = 'x86_64', labels = $2 WHERE id = $1")
+        .bind(id)
+        .bind(labels)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn join(db: &TestDatabase, cluster: ClusterId, server: Uuid, name: &str) {
+    sqlx::query(
+        "INSERT INTO cluster_nodes (id, cluster_id, server_id, name, role, state)
+         VALUES ($1, $2, $3, $4, 'server', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(cluster.as_uuid())
+    .bind(server)
+    .bind(name)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// A resource row with a current release running `spec` (Docker mode on
+/// `server`, or `None` for a Kubernetes environment).
+async fn running(
+    db: &TestDatabase,
+    api: &Http,
+    env: &str,
+    slug: &str,
+    server: Option<Uuid>,
+    spec: Value,
+) -> Uuid {
+    let plain = json!({"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1"}});
+    let mut body = json!({"name": slug, "slug": slug, "kind": "app", "spec": plain});
+    if let Some(s) = server {
+        body["placement"] = json!({"server_id": s});
+    }
+    let r = expect(
+        &api.post(&format!("/api/v1/environments/{env}/resources"), body)
+            .await,
+        201,
+    );
+    let rid: Uuid = r["id"].as_str().unwrap().parse().unwrap();
+    let (org, project, environment, placed): (Uuid, Uuid, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT org_id, project_id, environment_id, server_id FROM resources WHERE id = $1",
+    )
+    .bind(rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let host = match placed {
+        Some(s) => s,
+        None => insert_server(db, &format!("pin-{}", Uuid::now_v7().simple())).await,
+    };
+    let release = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO deployments (id, org_id, project_id, environment_id, resource_id, server_id,
+                                  number, trigger, state, config)
+         VALUES ($1, $2, $3, $4, $5, $6, 1, 'deploy', 'succeeded', $7)",
+    )
+    .bind(release)
+    .bind(org)
+    .bind(project)
+    .bind(environment)
+    .bind(rid)
+    .bind(host)
+    .bind(json!({"spec": spec}))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE resources SET current_deployment_id = $2 WHERE id = $1")
+        .bind(rid)
+        .bind(release)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    rid
+}
+
+/// Final council (Sol #1): dedication holds on the physical hosts. A
+/// cluster's dedication is its node servers' (Docker placement, builds,
+/// the policy ceiling); nodes join only compatible clusters; a dedication
+/// changes only without the dedicated org's host-access workloads or
+/// builds, and with an acknowledgement once host access was possible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedication_covers_the_hosts() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = common::start(&db, &[]).await;
+    let state = s.state();
+    let (owner, org_a) = common::first_owner(&db).await;
+    let o = Http::new(&s, Some(&owner));
+    let org_b: Uuid = expect(&o.post("/api/v1/orgs", json!({"name": "Bravo"})).await, 201)["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let builder = json!({kubeify_core::deploy::build::BUILDER_LABEL.0:
+                         kubeify_core::deploy::build::BUILDER_LABEL.1});
+    let node = node_server(&db, "node-1", builder.clone()).await;
+    let shared = node_server(&db, "shared-1", builder).await;
+    let cluster = cluster_row(&db, "dedicated-a").await;
+    join(&db, cluster, node, "node-1").await;
+    let dedicate = |path: String, body: Value| {
+        let o = o.clone();
+        async move { o.put(&path, body).await }
+    };
+    let cluster_ded = format!("/api/v1/clusters/{cluster}/dedication");
+    let node_ded = format!("/api/v1/servers/{node}/dedication");
+
+    // The cluster's dedication reaches its node server.
+    expect(
+        &dedicate(cluster_ded.clone(), json!({"org_id": org_a})).await,
+        200,
+    );
+    let v = expect(&o.get(&format!("/api/v1/servers/{node}")).await, 200);
+    assert_eq!(v["dedicated_org_id"], json!(org_a.to_string()), "{v}");
+    // ... and a node's own dedication follows the cluster's only.
+    for body in [json!({"org_id": org_b}), json!({"org_id": null})] {
+        let r = expect(&dedicate(node_ded.clone(), body).await, 409);
+        assert_eq!(r["reason"], "server_in_cluster", "{r}");
+    }
+
+    // Docker placement: org B never lands on the node.
+    let (_, env_b) = project(&o, &org_b.to_string(), "Other").await;
+    let image = json!({"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1"}});
+    let pinned = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env_b}/resources"),
+            json!({"name": "pinned", "slug": "pinned", "kind": "app",
+                   "placement": {"server_id": node}, "spec": image}),
+        )
+        .await,
+        422,
+    );
+    assert_eq!(pinned["errors"][0]["code"], "server_dedicated", "{pinned}");
+    let auto = expect(
+        &o.post(
+            &format!("/api/v1/environments/{env_b}/resources"),
+            json!({"name": "auto", "slug": "auto", "kind": "app", "spec": image}),
+        )
+        .await,
+        201,
+    );
+    assert_eq!(auto["server_id"], json!(shared.to_string()), "{auto}");
+
+    // Builds: org B's resource never builds on the node.
+    let auto_id: Uuid = auto["id"].as_str().unwrap().parse().unwrap();
+    let res =
+        kubeify_db::deploy::get_resource(&db.pool, kubeify_core::ResourceId::from_uuid(auto_id))
+            .await
+            .unwrap()
+            .unwrap();
+    let mut spec: kubeify_core::deploy::spec::ResourceSpec =
+        serde_json::from_value(image.clone()).unwrap();
+    spec.build.server_id = Some(node);
+    let chosen = kubeify_server::deploy::build::choose_builder(
+        state,
+        &res,
+        &spec,
+        kubeify_core::ServerId::from_uuid(shared),
+    )
+    .await;
+    assert!(chosen.is_err(), "{chosen:?}");
+    spec.build.server_id = None;
+    // The only other builder is the app's own server, not allowed here.
+    let any = kubeify_server::deploy::build::choose_builder(
+        state,
+        &res,
+        &spec,
+        kubeify_core::ServerId::from_uuid(Uuid::now_v7()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(any.as_uuid(), shared);
+
+    // Joining: a server dedicated to B, and a shared one running B's
+    // resource, cannot join A's cluster.
+    let b_server = node_server(&db, "b-only", json!({})).await;
+    expect(
+        &dedicate(
+            format!("/api/v1/servers/{b_server}/dedication"),
+            json!({"org_id": org_b}),
+        )
+        .await,
+        200,
+    );
+    for (server, code) in [
+        (b_server, "server_dedicated_elsewhere"),
+        (shared, "other_orgs_present"),
+    ] {
+        let r = expect(
+            &o.post(
+                &format!("/api/v1/clusters/{cluster}/nodes"),
+                json!({"nodes": [{"server_id": server, "role": "agent"}]}),
+            )
+            .await,
+            422,
+        );
+        assert_eq!(r["errors"][0]["code"], code, "{r}");
+    }
+
+    // Dedicating a cluster whose node hosts another org's resource, or is
+    // dedicated to another org: refused.
+    let busy = cluster_row(&db, "busy").await;
+    join(&db, busy, shared, "shared-1").await;
+    let r = expect(
+        &dedicate(
+            format!("/api/v1/clusters/{busy}/dedication"),
+            json!({"org_id": org_a}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(r["reason"], "other_orgs_present", "{r}");
+    let taken = cluster_row(&db, "taken").await;
+    join(&db, taken, b_server, "b-only").await;
+    let r = expect(
+        &dedicate(
+            format!("/api/v1/clusters/{taken}/dedication"),
+            json!({"org_id": org_a}),
+        )
+        .await,
+        409,
+    );
+    assert_eq!(r["reason"], "server_dedicated_elsewhere", "{r}");
+
+    // Changing a dedication: org A loosens the host-escape rules and runs
+    // a privileged workload on a server dedicated to it.
+    let policy = format!("/api/v1/orgs/{org_a}/runtime-policy");
+    let mut loose = expect(&o.get(&policy).await, 200);
+    loose["block_privileged"] = json!(false);
+    expect(&o.put(&policy, loose).await, 200);
+    let solo = node_server(&db, "solo", json!({})).await;
+    let solo_ded = format!("/api/v1/servers/{solo}/dedication");
+    expect(
+        &dedicate(solo_ded.clone(), json!({"org_id": org_a})).await,
+        200,
+    );
+    let (project_a, env_a) = project(&o, &org_a.to_string(), "Shop").await;
+    let privileged = json!({"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1"},
+                            "privileged": true});
+    let root = running(&db, &o, &env_a, "root", Some(solo), privileged.clone()).await;
+    // The deploy-time check against the dedication records host access.
+    let eff = kubeify_server::deploy::policy::effective_detail(
+        &db.pool,
+        kubeify_core::OrgId::from_uuid(org_a),
+        kubeify_core::ProjectId::from_uuid(project_a.parse().unwrap()),
+        kubeify_core::EnvironmentId::from_uuid(env_a.parse().unwrap()),
+        Some(kubeify_core::ServerId::from_uuid(solo)),
+    )
+    .await
+    .unwrap();
+    assert!(eff.capped.is_empty(), "{eff:?}");
+    let host_access = |id: Uuid| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT host_access_org_id FROM servers WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(host_access(solo).await, Some(org_a));
+    // Refused while it runs, to another org or back to the pool.
+    for body in [
+        json!({"org_id": org_b}),
+        json!({"org_id": null, "acknowledge_host_access": true}),
+    ] {
+        let r = expect(&dedicate(solo_ded.clone(), body).await, 409);
+        assert_eq!(r["reason"], "relaxed_workloads_present", "{r}");
+        assert!(r["detail"].as_str().unwrap().contains("root"), "{r}");
+    }
+    // Stopped: host access was possible, so it needs acknowledging.
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(root)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let r = expect(
+        &dedicate(solo_ded.clone(), json!({"org_id": null})).await,
+        409,
+    );
+    assert_eq!(r["reason"], "host_access_acknowledgement_required", "{r}");
+    expect(
+        &dedicate(
+            solo_ded.clone(),
+            json!({"org_id": null, "acknowledge_host_access": true}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(host_access(solo).await, None);
+    let audited: Value = sqlx::query_scalar(
+        "SELECT changes FROM audit_log WHERE action = 'server.dedicate' AND target_id = $1
+         ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .bind(solo.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited["acknowledged_host_access"]["after"], true,
+        "{audited}"
+    );
+    // An empty target that never granted host access changes freely.
+    let empty = node_server(&db, "empty", json!({})).await;
+    let empty_ded = format!("/api/v1/servers/{empty}/dedication");
+    expect(
+        &dedicate(empty_ded.clone(), json!({"org_id": org_a})).await,
+        200,
+    );
+    expect(
+        &dedicate(empty_ded.clone(), json!({"org_id": org_b})).await,
+        200,
+    );
+    expect(&dedicate(empty_ded, json!({"org_id": null})).await, 200);
+
+    // The cluster: A's privileged workload in an environment bound to it.
+    let (_, env_k) = project(&o, &org_a.to_string(), "Pods").await;
+    let runtime = format!("/api/v1/environments/{env_k}/runtime");
+    expect(&o.put(&runtime, json!({"cluster_id": cluster})).await, 200);
+    let pod = running(&db, &o, &env_k, "pod", None, privileged).await;
+    let r = expect(
+        &dedicate(cluster_ded.clone(), json!({"org_id": null})).await,
+        409,
+    );
+    assert_eq!(r["reason"], "relaxed_workloads_present", "{r}");
+    sqlx::query("UPDATE resources SET desired_state = 'stopped' WHERE id = $1")
+        .bind(pod)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // No deploy was checked against the cluster's dedication, so no host
+    // access was recorded: the change goes through, the node follows.
+    expect(&dedicate(cluster_ded, json!({"org_id": null})).await, 200);
+    let v = expect(&o.get(&format!("/api/v1/servers/{node}")).await, 200);
+    assert_eq!(v["dedicated_org_id"], Value::Null, "{v}");
 }
 
 async fn cluster_row(db: &TestDatabase, name: &str) -> ClusterId {

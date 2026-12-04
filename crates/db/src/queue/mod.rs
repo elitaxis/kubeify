@@ -59,6 +59,8 @@ const MAX_MESSAGE_LEN: usize = 4000;
 const MAX_FAIRNESS_KEY_LEN: usize = 128;
 /// How many due jobs of a class a fair claim looks at (in priority/due
 /// order) when it picks the next jobs round-robin across fairness keys.
+/// Jobs of keys already at their cap are left out before the window is
+/// cut, so one key's backlog cannot hide another key's eligible job.
 const FAIR_CLAIM_WINDOW: i64 = 2000;
 
 /// Lifecycle state of a job.
@@ -746,17 +748,23 @@ impl JobQueue {
         .execute(&mut *tx)
         .await?;
         let rows = sqlx::query!(
-            r#"WITH due AS (
-                   SELECT id, fairness_key, priority, run_at FROM jobs
-                   WHERE state = 'queued' AND run_at <= now() AND kind = ANY($1)
-                     AND cancel_requested_at IS NULL
-                   ORDER BY priority DESC, run_at, id
-                   LIMIT $5
-               ),
-               busy AS (
+            r#"WITH busy AS (
                    SELECT fairness_key, count(*) AS n FROM jobs
                    WHERE state = 'running' AND kind = ANY($1) AND fairness_key IS NOT NULL
                    GROUP BY fairness_key
+               ),
+               due AS (
+                   -- Keys already at their cap are excluded before the
+                   -- window is cut: thousands of one capped key's jobs must
+                   -- not fill it and hide another key's eligible job.
+                   SELECT q.id, q.fairness_key, q.priority, q.run_at FROM jobs q
+                   WHERE q.state = 'queued' AND q.run_at <= now() AND q.kind = ANY($1)
+                     AND q.cancel_requested_at IS NULL
+                     AND ($6::int8 IS NULL OR q.fairness_key IS NULL
+                          OR q.fairness_key NOT IN (
+                              SELECT b.fairness_key FROM busy b WHERE b.n >= $6::int8))
+                   ORDER BY q.priority DESC, q.run_at, q.id
+                   LIMIT $5
                ),
                ranked AS (
                    SELECT d.id, d.priority, d.run_at, d.fairness_key,
