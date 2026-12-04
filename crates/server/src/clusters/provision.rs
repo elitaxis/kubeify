@@ -12,9 +12,11 @@
 //!   to a one-time X25519 key held in this job's memory. Kubeify uses it
 //!   once to create its own service account (`kubeify-system/
 //!   kubeify-control-plane`, bound to the `kubeify-control-plane`
-//!   ClusterRole: [`control_plane_cluster_role`]) with a long-lived token,
-//!   stores a kubeconfig for that token (encrypted) and forgets the admin
-//!   one.
+//!   ClusterRole: [`control_plane_cluster_role`]), requests a short-lived
+//!   token for it (TokenRequest, [`TOKEN_LIFETIME`]; no token Secret in the
+//!   cluster), stores a kubeconfig for that token (encrypted) and forgets
+//!   the admin one. The clusters leader renews the token with itself before
+//!   it expires ([`rotate_credential`]).
 //! - **Network**: every node binds the API server, kubelet, etcd and flannel
 //!   to its mesh address (asked from the agent at install time).
 
@@ -168,6 +170,16 @@ enum Mode {
     Upgrade,
     /// Only the registry configuration and the HTTP-01 relay settings.
     Reconfigure,
+    /// [`Mode::Reconfigure`] on a server that also hands over the admin
+    /// kubeconfig (sealed, as at install): a legacy cluster's move to
+    /// short-lived tokens.
+    ReconfigureWithAdmin,
+}
+
+impl Mode {
+    fn reconfigure(self) -> bool {
+        matches!(self, Self::Reconfigure | Self::ReconfigureWithAdmin)
+    }
 }
 
 /// One node install's result.
@@ -276,8 +288,9 @@ async fn install_node(
         .await
         .map_err(|e| OpError(format!("the nodes' registry settings: {e}")))?;
     let (secret, public) = crate::clusters::addons::result_keypair()?;
-    let want_kubeconfig = matches!(join, Join::Init) && mode == Mode::Install;
-    let (server_token, agent_token) = if mode == Mode::Reconfigure {
+    let want_kubeconfig = (matches!(join, Join::Init) && mode == Mode::Install)
+        || (mode == Mode::ReconfigureWithAdmin && role == NodeRole::Server);
+    let (server_token, agent_token) = if mode.reconfigure() {
         // The node keeps its tokens.
         (String::new(), String::new())
     } else {
@@ -302,7 +315,7 @@ async fn install_node(
         },
         want_kubeconfig,
         upgrade: mode == Mode::Upgrade,
-        reconfigure: mode == Mode::Reconfigure,
+        reconfigure: mode.reconfigure(),
         ready_timeout: Some(crate::agents::commands::proto_duration(READY_TIMEOUT)),
     };
     let out = hub
@@ -355,10 +368,11 @@ async fn install_node(
 ///
 /// Still broad by necessity (documented in `security.md`): Secrets
 /// cluster-wide, CRDs, ClusterRoles and k3s HelmCharts (which the Helm
-/// controller installs with its own cluster-admin rights). What it no
-/// longer has: everything else (`*` on `*`), `escalate` and `bind` (it can
-/// only grant what it holds), and node proxy, certificates, tokens and
-/// admission webhooks.
+/// controller installs with its own cluster-admin rights), and service
+/// account tokens (its own, rotated; the per-run backup accounts'). What
+/// it does not have: everything else (`*` on `*`), `escalate`, `bind` and
+/// `impersonate` (it can only grant what it holds), node proxy,
+/// certificates and admission webhooks.
 #[must_use]
 pub fn control_plane_cluster_role() -> serde_json::Value {
     let all = [
@@ -386,6 +400,9 @@ pub fn control_plane_cluster_role() -> serde_json::Value {
             { "apiGroups": [""], "resources": ["pods/log", "pods/proxy"], "verbs": ["get"] },
             { "apiGroups": [""], "resources": ["pods/exec", "pods/attach"], "verbs": ["get", "create"] },
             { "apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"] },
+            // Short-lived tokens: Kubeify's own (rotation) and the per-run
+            // backup accounts' (Phase 7 grants).
+            { "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"] },
             { "apiGroups": [""], "resources": ["persistentvolumes", "events"], "verbs": read },
             { "apiGroups": ["apps"], "resources": ["deployments", "statefulsets"], "verbs": all },
             { "apiGroups": ["apps"], "resources": ["deployments/scale", "statefulsets/scale"],
@@ -414,8 +431,203 @@ pub fn control_plane_cluster_role() -> serde_json::Value {
     })
 }
 
-/// Creates Kubeify's service account with a long-lived token, waits for
-/// the token and stores a kubeconfig for it.
+/// Lifetime Kubeify asks for its own token (the API server may shorten
+/// it; the expiry it grants is recorded).
+pub const TOKEN_LIFETIME: Duration = Duration::from_secs(90 * 86_400);
+/// The clusters leader mints a new token when less than this is left.
+pub const TOKEN_RENEW_BEFORE: Duration = Duration::from_secs(30 * 86_400);
+/// The long-lived `service-account-token` Secret of clusters provisioned
+/// before TokenRequest credentials (removed by their next reconfigure).
+pub const LEGACY_TOKEN_SECRET: &str = "kubeify-control-plane-token";
+/// Role (and binding) that lets Kubeify's service account request tokens
+/// for itself only.
+pub const SELF_TOKEN_ROLE: &str = "kubeify-control-plane-token";
+
+/// Kubeify's identity in a cluster, applied with the admin credentials:
+/// the `kubeify-system` namespace, the service account, the scoped
+/// [`control_plane_cluster_role`] and its binding (`scoped`: false keeps
+/// a legacy cluster's binding, see `decisions.md`), and a Role allowing the
+/// account to request tokens for itself only (rotation). No
+/// `service-account-token` Secret exists afterwards: the ingress
+/// controller reads Secrets cluster-wide, and a long-lived admin token
+/// must not be among them.
+///
+/// # Errors
+///
+/// API errors.
+pub async fn install_identity(admin: &kube::Client, scoped: bool) -> Result<(), OpError> {
+    let pp = PatchParams::apply(core_cluster::FIELD_MANAGER).force();
+    let labels = json!({ core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE });
+    let ns: Api<Namespace> = Api::all(admin.clone());
+    ns.patch(
+        core_cluster::SYSTEM_NAMESPACE,
+        &pp,
+        &Patch::Apply(json!({
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": { "name": core_cluster::SYSTEM_NAMESPACE,
+                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE,
+                                      "pod-security.kubernetes.io/enforce": "privileged" } }
+        })),
+    )
+    .await?;
+    let sa: Api<ServiceAccount> = Api::namespaced(admin.clone(), core_cluster::SYSTEM_NAMESPACE);
+    sa.patch(
+        SERVICE_ACCOUNT,
+        &pp,
+        &Patch::Apply(json!({
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": { "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE,
+                          "labels": labels }
+        })),
+    )
+    .await?;
+    if scoped {
+        let cr: Api<k8s_openapi::api::rbac::v1::ClusterRole> = Api::all(admin.clone());
+        cr.patch(
+            SERVICE_ACCOUNT,
+            &pp,
+            &Patch::Apply(control_plane_cluster_role()),
+        )
+        .await?;
+        let crb: Api<ClusterRoleBinding> = Api::all(admin.clone());
+        crb.patch(
+            SERVICE_ACCOUNT,
+            &pp,
+            &Patch::Apply(json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+                "metadata": { "name": SERVICE_ACCOUNT, "labels": labels },
+                "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": SERVICE_ACCOUNT },
+                "subjects": [{ "kind": "ServiceAccount", "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE }]
+            })),
+        )
+        .await?;
+    }
+    let roles: Api<k8s_openapi::api::rbac::v1::Role> =
+        Api::namespaced(admin.clone(), core_cluster::SYSTEM_NAMESPACE);
+    roles
+        .patch(SELF_TOKEN_ROLE, &pp, &Patch::Apply(self_token_role()))
+        .await?;
+    let bindings: Api<k8s_openapi::api::rbac::v1::RoleBinding> =
+        Api::namespaced(admin.clone(), core_cluster::SYSTEM_NAMESPACE);
+    bindings
+        .patch(
+            SELF_TOKEN_ROLE,
+            &pp,
+            &Patch::Apply(json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+                "metadata": { "name": SELF_TOKEN_ROLE, "namespace": core_cluster::SYSTEM_NAMESPACE,
+                              "labels": labels },
+                "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": SELF_TOKEN_ROLE },
+                "subjects": [{ "kind": "ServiceAccount", "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE }]
+            })),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The Role of [`SELF_TOKEN_ROLE`]: `create` on its own
+/// `serviceaccounts/token`, nothing else.
+#[must_use]
+pub fn self_token_role() -> serde_json::Value {
+    json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+        "metadata": { "name": SELF_TOKEN_ROLE, "namespace": core_cluster::SYSTEM_NAMESPACE,
+                      "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } },
+        "rules": [{ "apiGroups": [""], "resources": ["serviceaccounts/token"],
+                    "resourceNames": [SERVICE_ACCOUNT], "verbs": ["create"] }]
+    })
+}
+
+/// Deletes the legacy long-lived token Secret (if any). Its token stops
+/// working with it.
+///
+/// # Errors
+///
+/// API errors other than "not found".
+pub async fn remove_legacy_token(client: &kube::Client) -> Result<bool, OpError> {
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
+    match secrets
+        .delete(LEGACY_TOKEN_SECRET, &kube::api::DeleteParams::default())
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(kube::Error::Api(e)) if e.code == 404 => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A short-lived token for Kubeify's service account (TokenRequest, no
+/// Secret), requested with `client` (the admin credentials, or the account
+/// itself when rotating). Returns the token and its expiry.
+///
+/// # Errors
+///
+/// API errors, or no token in the answer.
+pub async fn mint_token(
+    client: &kube::Client,
+) -> Result<(Zeroizing<String>, time::OffsetDateTime), OpError> {
+    use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestSpec};
+    let sa: Api<ServiceAccount> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
+    let req = TokenRequest {
+        spec: TokenRequestSpec {
+            audiences: Vec::new(),
+            expiration_seconds: i64::try_from(TOKEN_LIFETIME.as_secs()).ok(),
+            bound_object_ref: None,
+        },
+        ..TokenRequest::default()
+    };
+    let out = sa
+        .create_token_request(SERVICE_ACCOUNT, &kube::api::PostParams::default(), &req)
+        .await?;
+    let status = out
+        .status
+        .ok_or_else(|| OpError("the API server returned no token".into()))?;
+    if status.token.is_empty() {
+        return Err(OpError("the API server returned an empty token".into()));
+    }
+    let expires =
+        time::OffsetDateTime::from_unix_timestamp(status.expiration_timestamp.0.as_second())
+            .map_err(|_| OpError("the token's expiry is not a valid time".into()))?;
+    Ok((Zeroizing::new(status.token), expires))
+}
+
+/// A kubeconfig for Kubeify's token, proven to work, stored encrypted
+/// (credentials revision + 1).
+async fn store_token(
+    state: &crate::state::AppState,
+    cluster: ClusterId,
+    api_url: &str,
+    ca: Option<&str>,
+    token: &str,
+    expires: time::OffsetDateTime,
+) -> Result<(), OpError> {
+    let policy = kube_access::AddressPolicy::of(&state.config);
+    let kubeconfig = Zeroizing::new(kubeify_core::cluster::kubeconfig::normalize(
+        "kubeify",
+        api_url,
+        ca,
+        None,
+        Some(token),
+        None,
+    ));
+    let (sa_client, _) = kube_access::client_from_kubeconfig(&kubeconfig, None, &policy)
+        .await
+        .map_err(|e| OpError(format!("Kubeify's service account cannot connect: {e}")))?;
+    sa_client.apiserver_version().await?;
+    let sealed = state
+        .keyring
+        .encrypt(
+            &kube_access::kubeconfig_context(cluster),
+            kubeconfig.as_bytes(),
+        )
+        .await?;
+    db::set_token_kubeconfig(&state.pool, cluster, &sealed, api_url, expires).await?;
+    kube_access::invalidate(cluster);
+    Ok(())
+}
+
+/// Creates Kubeify's identity with the one-time admin kubeconfig, mints a
+/// short-lived token for it and stores a kubeconfig for that token.
 async fn bootstrap_credentials(
     run: &Run,
     admin_kubeconfig: &str,
@@ -430,109 +642,99 @@ async fn bootstrap_credentials(
             ))
         })?;
     let ca = ca_data_of(admin_kubeconfig)?;
-    let pp = PatchParams::apply(core_cluster::FIELD_MANAGER).force();
-    let ns: Api<Namespace> = Api::all(client.clone());
-    ns.patch(
-        core_cluster::SYSTEM_NAMESPACE,
-        &pp,
-        &Patch::Apply(json!({
-            "apiVersion": "v1", "kind": "Namespace",
-            "metadata": { "name": core_cluster::SYSTEM_NAMESPACE,
-                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE,
-                                      "pod-security.kubernetes.io/enforce": "privileged" } }
-        })),
-    )
-    .await?;
-    let sa: Api<ServiceAccount> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
-    sa.patch(
-        SERVICE_ACCOUNT,
-        &pp,
-        &Patch::Apply(json!({
-            "apiVersion": "v1", "kind": "ServiceAccount",
-            "metadata": { "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE,
-                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } }
-        })),
-    )
-    .await?;
-    let cr: Api<k8s_openapi::api::rbac::v1::ClusterRole> = Api::all(client.clone());
-    cr.patch(
-        SERVICE_ACCOUNT,
-        &pp,
-        &Patch::Apply(control_plane_cluster_role()),
-    )
-    .await?;
-    let crb: Api<ClusterRoleBinding> = Api::all(client.clone());
-    crb.patch(
-        SERVICE_ACCOUNT,
-        &pp,
-        &Patch::Apply(json!({
-            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
-            "metadata": { "name": SERVICE_ACCOUNT,
-                          "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } },
-            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": SERVICE_ACCOUNT },
-            "subjects": [{ "kind": "ServiceAccount", "name": SERVICE_ACCOUNT, "namespace": core_cluster::SYSTEM_NAMESPACE }]
-        })),
-    )
-    .await?;
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), core_cluster::SYSTEM_NAMESPACE);
-    let token_secret = format!("{SERVICE_ACCOUNT}-token");
-    secrets
-        .patch(
-            &token_secret,
-            &pp,
-            &Patch::Apply(json!({
-                "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
-                "metadata": { "name": token_secret, "namespace": core_cluster::SYSTEM_NAMESPACE,
-                              "annotations": { "kubernetes.io/service-account.name": SERVICE_ACCOUNT },
-                              "labels": { core_cluster::MANAGED_LABEL: core_cluster::MANAGED_VALUE } }
-            })),
-        )
-        .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let token = loop {
-        if let Some(t) = secrets
-            .get_opt(&token_secret)
-            .await?
-            .and_then(|s| s.data)
-            .and_then(|d| d.get("token").cloned())
-            && !t.0.is_empty()
-        {
-            break Zeroizing::new(
-                String::from_utf8(t.0).map_err(|_| OpError("token is not UTF-8".into()))?,
-            );
-        }
-        if tokio::time::Instant::now() > deadline {
-            return Err(OpError(
-                "the service account token was not issued within 60 s".into(),
-            ));
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
-    let kubeconfig = Zeroizing::new(kubeify_core::cluster::kubeconfig::normalize(
-        "kubeify",
+    install_identity(&client, true).await?;
+    let (token, expires) = mint_token(&client).await?;
+    store_token(
+        &run.state,
+        run.cluster,
         api_url,
         ca.as_deref(),
-        None,
-        Some(&token),
-        None,
-    ));
-    // Prove the new credentials work before storing them.
-    let (sa_client, _) = kube_access::client_from_kubeconfig(&kubeconfig, None, &policy)
-        .await
-        .map_err(|e| OpError(format!("Kubeify's service account cannot connect: {e}")))?;
-    sa_client.apiserver_version().await?;
-    let sealed = run
-        .state
-        .keyring
-        .encrypt(
-            &kube_access::kubeconfig_context(run.cluster),
-            kubeconfig.as_bytes(),
-        )
-        .await?;
-    db::set_kubeconfig(&run.state.pool, run.cluster, &sealed, api_url).await?;
-    kube_access::invalidate(run.cluster);
+        &token,
+        expires,
+    )
+    .await?;
     drop(validated);
     Ok(())
+}
+
+/// A legacy cluster (long-lived Secret token) moves to TokenRequest
+/// credentials with the admin kubeconfig its first server handed over on
+/// this reconfigure: the self-token Role, a minted token, the Secret
+/// deleted. Its role binding stays (`decisions.md`: no in-place RBAC
+/// downgrade).
+async fn migrate_credentials(
+    run: &Run,
+    admin_kubeconfig: &str,
+    api_url: &str,
+) -> Result<(), OpError> {
+    let policy = kube_access::AddressPolicy::of(&run.state.config);
+    let (client, validated) = kube_access::client_from_kubeconfig(admin_kubeconfig, None, &policy)
+        .await
+        .map_err(|e| OpError(format!("cannot use the cluster's admin credentials: {e}")))?;
+    let ca = ca_data_of(admin_kubeconfig)?;
+    // Clusters bound to the scoped role get its current rules; a legacy
+    // `cluster-admin` binding stays as it is.
+    let crb: Api<ClusterRoleBinding> = Api::all(client.clone());
+    let scoped = crb
+        .get_opt(SERVICE_ACCOUNT)
+        .await?
+        .is_some_and(|b| b.role_ref.kind == "ClusterRole" && b.role_ref.name == SERVICE_ACCOUNT);
+    install_identity(&client, scoped).await?;
+    let (token, expires) = mint_token(&client).await?;
+    store_token(
+        &run.state,
+        run.cluster,
+        api_url,
+        ca.as_deref(),
+        &token,
+        expires,
+    )
+    .await?;
+    let removed = remove_legacy_token(&client).await?;
+    drop(validated);
+    run.event(
+        None,
+        "info",
+        if removed {
+            "Kubeify now uses short-lived tokens; the long-lived token Secret was deleted"
+        } else {
+            "Kubeify now uses short-lived tokens"
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// Mints a new token with the current one (clusters leader, before it
+/// expires) and stores it.
+///
+/// # Errors
+///
+/// Access, API and storage failures.
+pub async fn rotate_credential(
+    state: &crate::state::AppState,
+    cluster: &db::Cluster,
+) -> Result<(), OpError> {
+    let client = kube_access::client(state, cluster.id).await?;
+    let creds = db::credentials(&state.pool, cluster.id)
+        .await?
+        .and_then(|c| c.kubeconfig)
+        .ok_or_else(|| OpError("the cluster has no credentials".into()))?;
+    let text = state
+        .keyring
+        .decrypt_str(&kube_access::kubeconfig_context(cluster.id), &creds)
+        .await?;
+    let ca = ca_data_of(text.expose())?;
+    let (token, expires) = mint_token(&client).await?;
+    store_token(
+        state,
+        cluster.id,
+        &cluster.api_url,
+        ca.as_deref(),
+        &token,
+        expires,
+    )
+    .await
 }
 
 fn ca_data_of(kubeconfig: &str) -> Result<Option<String>, OpError> {
@@ -932,6 +1134,9 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
         .collect();
     nodes.sort_by(|a, b| (a.role != "agent", &a.name).cmp(&(b.role != "agent", &b.name)));
     let total = nodes.len().max(1);
+    // A cluster still on the long-lived token Secret moves to short-lived
+    // tokens with the admin kubeconfig of its first server (once).
+    let mut migrate = cluster.credential_expires_at.is_none();
     for (i, rec) in nodes.iter().enumerate() {
         run.check_cancelled()?;
         let percent = u8::try_from(5 + 90 * i / total).unwrap_or(90);
@@ -941,17 +1146,18 @@ pub async fn reconfigure(run: &Run) -> Result<(), OpError> {
             &format!("Updating the registry settings of {}", rec.name),
         )
         .await;
-        let out = install_node(
-            run,
-            &cluster,
-            rec,
-            &secrets,
-            &join,
-            &version,
-            Mode::Reconfigure,
-        )
-        .await
-        .map_err(|e| OpError(format!("{}: {}", rec.name, e.0)))?;
+        let mode = if migrate && rec.role == "server" {
+            Mode::ReconfigureWithAdmin
+        } else {
+            Mode::Reconfigure
+        };
+        let out = install_node(run, &cluster, rec, &secrets, &join, &version, mode)
+            .await
+            .map_err(|e| OpError(format!("{}: {}", rec.name, e.0)))?;
+        if let Some(admin) = &out.admin_kubeconfig {
+            migrate = false;
+            migrate_credentials(run, admin, &cluster.api_url).await?;
+        }
         if out.out.changed
             && let Ok(client) = kube_access::client(&run.state, run.cluster).await
         {
@@ -1020,6 +1226,7 @@ mod tests {
             ("rbac.authorization.k8s.io", "clusterrolebindings", "create"),
             ("scheduling.k8s.io", "priorityclasses", "list"),
             ("authorization.k8s.io", "selfsubjectaccessreviews", "create"),
+            ("", "serviceaccounts/token", "create"),
         ] {
             assert!(allows(&role, g, r, v), "{v} {g}/{r}");
         }

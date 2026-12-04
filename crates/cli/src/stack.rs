@@ -46,6 +46,36 @@ pub const DEFAULT_PORT: u16 = 8443;
 /// networks Docker allocates; override with `--internal-subnet` if it
 /// clashes with a LAN route.
 pub const DEFAULT_INTERNAL_SUBNET: &str = "10.213.37.0/24";
+/// Default IPv4 subnets of the edge network, in order of preference (the
+/// first that does not overlap the internal network). Fixed, like the
+/// internal subnet, so the server's SSRF guard can refuse it: the edge
+/// network reaches Traefik's internal entry points and, through its
+/// gateway, the host's services.
+pub const DEFAULT_EDGE_SUBNETS: [&str; 4] = [
+    "10.213.38.0/24",
+    "10.213.39.0/24",
+    "10.213.36.0/24",
+    "10.214.38.0/24",
+];
+
+/// The default edge subnet for an internal subnet: the first of
+/// [`DEFAULT_EDGE_SUBNETS`] that does not overlap it.
+#[must_use]
+pub fn default_edge_subnet(internal: &str) -> String {
+    let internal: Option<ipnet::Ipv4Net> = internal.parse().ok();
+    DEFAULT_EDGE_SUBNETS
+        .iter()
+        .find(|c| {
+            let c: Option<ipnet::Ipv4Net> = c.parse().ok();
+            match (c, internal) {
+                (Some(c), Some(i)) => !c.contains(&i.network()) && !i.contains(&c.network()),
+                _ => true,
+            }
+        })
+        .copied()
+        .unwrap_or(DEFAULT_EDGE_SUBNETS[0])
+        .to_owned()
+}
 /// uid/gid of `postgres` in the Alpine Postgres image.
 pub const POSTGRES_UID: u32 = 70;
 /// uid/gid of the distroless `nonroot` user (server, web, traefik).
@@ -162,6 +192,8 @@ pub struct StackConfig {
     pub version: String,
     /// IPv4 CIDR of the internal network (the only trusted proxy range).
     pub internal_subnet: String,
+    /// IPv4 CIDR of the edge network (refused by the server's SSRF guard).
+    pub edge_subnet: String,
     /// Bundled or external database.
     pub database: DatabaseMode,
     /// Host port of Traefik's `websecure` entrypoint (agent join endpoint;
@@ -372,7 +404,13 @@ pub fn server_container(cfg: &StackConfig, image: &str) -> ContainerSpec {
         // The private mesh (D7). The overlay must not overlap the internal
         // network.
         format!("KUBEIFY_AGENT_MESH_PROVIDER={}", cfg.mesh.provider.as_str()),
-        format!("KUBEIFY_AGENT_MESH_AVOID_CIDRS={}", cfg.internal_subnet),
+        // The overlay must not overlap the stack's networks, and the SSRF
+        // guard refuses them (user-supplied hosts never reach Kubeify's own
+        // containers or, through a bridge gateway, the host).
+        format!(
+            "KUBEIFY_AGENT_MESH_AVOID_CIDRS={},{}",
+            cfg.internal_subnet, cfg.edge_subnet
+        ),
         format!(
             "{}={}",
             secrets::SETUP_TOKEN_HASH_ENV,
@@ -578,7 +616,7 @@ pub fn networks(cfg: &StackConfig) -> Vec<NetworkSpec> {
         NetworkSpec {
             name: n.edge_network(),
             internal: false,
-            subnet: None,
+            subnet: Some(cfg.edge_subnet.clone()),
             labels: object_labels(&cfg.prefix),
         },
     ]
@@ -635,6 +673,7 @@ pub(crate) mod tests {
             public_url: "https://203.0.113.7:8443".into(),
             version: "1.0.0".into(),
             internal_subnet: DEFAULT_INTERNAL_SUBNET.into(),
+            edge_subnet: DEFAULT_EDGE_SUBNETS[0].into(),
             database: DatabaseMode::Bundled,
             join_port: 443,
             join_address: "203.0.113.7:443".into(),
@@ -670,7 +709,8 @@ pub(crate) mod tests {
                 .contains(&"KUBEIFY_AGENT_MESH_CIDR=10.213.128.0/17".to_owned())
         );
         assert!(srv.env.contains(&format!(
-            "KUBEIFY_AGENT_MESH_AVOID_CIDRS={DEFAULT_INTERNAL_SUBNET}"
+            "KUBEIFY_AGENT_MESH_AVOID_CIDRS={DEFAULT_INTERNAL_SUBNET},{}",
+            DEFAULT_EDGE_SUBNETS[0]
         )));
         assert!(
             srv.env
@@ -858,7 +898,22 @@ pub(crate) mod tests {
         let s = build(&cfg, &images());
         let internal = s.networks.iter().find(|n| n.internal).unwrap();
         assert_eq!(internal.subnet.as_deref(), Some("10.99.0.0/24"));
-        assert!(s.networks.iter().all(|n| n.internal || n.subnet.is_none()));
+        // The edge network has a fixed subnet too, and the server's SSRF
+        // guard refuses both (Phase 10 security review B #4).
+        let edge = s.networks.iter().find(|n| !n.internal).unwrap();
+        assert_eq!(edge.subnet.as_deref(), Some(DEFAULT_EDGE_SUBNETS[0]));
+        let server_env = &s
+            .containers
+            .iter()
+            .find(|c| c.component == "server")
+            .unwrap()
+            .env;
+        assert!(server_env.contains(&format!(
+            "KUBEIFY_AGENT_MESH_AVOID_CIDRS=10.99.0.0/24,{}",
+            DEFAULT_EDGE_SUBNETS[0]
+        )));
+        assert_eq!(default_edge_subnet("10.213.38.0/24"), "10.213.39.0/24");
+        assert_eq!(default_edge_subnet("10.213.0.0/16"), "10.214.38.0/24");
         let server = s
             .containers
             .iter()

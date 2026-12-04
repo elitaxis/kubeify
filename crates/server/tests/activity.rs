@@ -124,15 +124,13 @@ async fn project_readers_see_activity_without_audit_access() {
 
     // A project viewer (Viewer has no `audit:read`).
     let pv = user(&db, "project-viewer@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": pv.id, "role_id": BuiltinRole::Viewer.id().to_string(),
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": pv.id, "role_id": BuiltinRole::Viewer.id().to_string(),
                    "project_id": pid}),
-        )
-        .await,
-        201,
-    );
+    )
+    .await;
     let v = Api::new(&s, Some(&pv));
     expect(&v.get(&format!("/api/v1/orgs/{org}/audit")).await, 403);
     let page = expect(
@@ -209,15 +207,13 @@ async fn project_readers_see_activity_without_audit_access() {
 
     // An environment-scoped viewer sees only that environment's events.
     let ev = user(&db, "env-viewer@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": ev.id, "role_id": BuiltinRole::Viewer.id().to_string(),
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": ev.id, "role_id": BuiltinRole::Viewer.id().to_string(),
                    "project_id": pid, "environment_id": staging}),
-        )
-        .await,
-        201,
-    );
+    )
+    .await;
     let e = Api::new(&s, Some(&ev));
     let page = expect(
         &e.get(&format!("/api/v1/projects/{pid}/activity")).await,
@@ -242,6 +238,123 @@ async fn project_readers_see_activity_without_audit_access() {
             .await,
         404,
     );
+    s.shutdown().await;
+}
+
+/// Environment readability is filtered in SQL: an environment-scoped
+/// reader whose events sit behind far more than ten pages of unreadable
+/// ones still gets them on the first page, and paging never ends while
+/// readable history remains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_history_never_truncates_the_feed() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = first_owner(&db).await;
+    let s = start(&db, &[]).await;
+    let o = Api::new(&s, Some(&owner));
+    let p = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Busy", "environments": ["production", "staging"]}),
+        )
+        .await,
+        201,
+    );
+    let org_s = org.to_string();
+    let pid = p["project"]["id"].as_str().unwrap().to_owned();
+    let prod = p["environments"][0]["id"].as_str().unwrap().to_owned();
+    let staging = p["environments"][1]["id"].as_str().unwrap().to_owned();
+    for n in 0..3 {
+        event(
+            &db,
+            &org_s,
+            &pid,
+            Some(&staging),
+            "deployment.deploy",
+            json!({"number": n}),
+        )
+        .await;
+    }
+    // 120 newer production events: 24 pages of 5 (the old scan gave up
+    // after 10 batches and returned an empty page with no cursor).
+    for n in 0..120 {
+        event(
+            &db,
+            &org_s,
+            &pid,
+            Some(&prod),
+            "deployment.deploy",
+            json!({"number": n}),
+        )
+        .await;
+    }
+    let ev = user(&db, "staging-only@example.com").await;
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": ev.id, "role_id": BuiltinRole::Viewer.id().to_string(),
+               "project_id": pid, "environment_id": staging}),
+    )
+    .await;
+    let e = Api::new(&s, Some(&ev));
+    let page = expect(
+        &e.get(&format!("/api/v1/projects/{pid}/activity?limit=5"))
+            .await,
+        200,
+    );
+    assert_eq!(
+        actions(&page),
+        [
+            "deployment.deploy",
+            "deployment.deploy",
+            "deployment.deploy",
+            "environment.create"
+        ],
+        "{page}"
+    );
+    assert!(page["next_cursor"].is_null(), "{page}");
+    // Limit 2: two full pages, then the rest.
+    let first = expect(
+        &e.get(&format!("/api/v1/projects/{pid}/activity?limit=2"))
+            .await,
+        200,
+    );
+    assert_eq!(actions(&first).len(), 2);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = expect(
+        &e.get(&format!(
+            "/api/v1/projects/{pid}/activity?limit=2&cursor={cursor}"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(
+        actions(&second),
+        ["deployment.deploy", "environment.create"],
+        "{second}"
+    );
+    assert!(second["next_cursor"].is_null(), "{second}");
+
+    // A project-wide reader pages through every event exactly once.
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let url = match &cursor {
+            Some(c) => format!("/api/v1/projects/{pid}/activity?limit=7&cursor={c}"),
+            None => format!("/api/v1/projects/{pid}/activity?limit=7"),
+        };
+        let page = expect(&o.get(&url).await, 200);
+        for i in page["items"].as_array().unwrap() {
+            assert!(seen.insert(i["id"].as_str().unwrap().to_owned()), "{i}");
+        }
+        pages += 1;
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    let deploys = 123;
+    assert!(seen.len() > deploys, "{} in {pages} pages", seen.len());
     s.shutdown().await;
 }
 
@@ -708,15 +821,13 @@ async fn later_phases_filters_and_access() {
     // An environment-scoped viewer (production): no project-wide events, no
     // certificates, nothing from staging — even when asking for it.
     let ev = user(&db, "prod-viewer@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": ev.id, "role_id": BuiltinRole::Viewer.id().to_string(),
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": ev.id, "role_id": BuiltinRole::Viewer.id().to_string(),
                    "project_id": pid, "environment_id": prod}),
-        )
-        .await,
-        201,
-    );
+    )
+    .await;
     let e = Api::new(&s, Some(&ev));
     let page = feed(&e, "").await;
     assert!(

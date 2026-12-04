@@ -258,40 +258,79 @@ pub async fn start(
     env: &Environment,
     req: Request,
 ) -> Result<Outcome, ApiError> {
-    if let Some(key) = &req.idempotency_key {
-        if let Some(existing) = db::deployment_by_key(&state.pool, resource.id, key).await? {
-            return Ok(Outcome::Queued {
-                deployment: Box::new(existing),
-                created: false,
-            });
+    let Some(key) = req.idempotency_key.clone() else {
+        return start_fresh(state, caller, resource, project, env, req).await;
+    };
+    if let Some(earlier) = replay(state, resource, &key, true).await? {
+        return Ok(earlier);
+    }
+    match start_fresh(state, caller, resource, project, env, req).await {
+        // Concurrent replays of the same key (e.g. of a request that
+        // ended): one inserts, the others hit the key's unique index (a
+        // conflict). They answer with the winner's outcome, as a replay
+        // after it would.
+        Err(e) if e.status() == http::StatusCode::CONFLICT => {
+            match replay(state, resource, &key, false).await? {
+                Some(earlier) => Ok(earlier),
+                None => Err(e),
+            }
         }
-        if let Some(id) =
-            kubeify_db::deploy_controls::request_by_key(&state.pool, resource.id, key).await?
-            && let Some(existing) =
-                kubeify_db::deploy_controls::get_request(&state.pool, id).await?
+        r => r,
+    }
+}
+
+/// The earlier outcome of an idempotency key: its deployment, or its live
+/// request (a dispatched one replays as its deployment). A rejected,
+/// expired, superseded, cancelled or failed request is not "awaiting
+/// approval": with `release`, its key is released so this is a fresh
+/// attempt.
+async fn replay(
+    state: &AppState,
+    resource: &Resource,
+    key: &str,
+    release: bool,
+) -> Result<Option<Outcome>, ApiError> {
+    if let Some(existing) = db::deployment_by_key(&state.pool, resource.id, key).await? {
+        return Ok(Some(Outcome::Queued {
+            deployment: Box::new(existing),
+            created: false,
+        }));
+    }
+    if let Some(id) =
+        kubeify_db::deploy_controls::request_by_key(&state.pool, resource.id, key).await?
+        && let Some(existing) = kubeify_db::deploy_controls::get_request(&state.pool, id).await?
+    {
+        if matches!(existing.state.as_str(), "pending" | "approved") {
+            return Ok(Some(Outcome::AwaitingApproval {
+                request: Box::new(existing),
+                created: false,
+            }));
+        }
+        if existing.state == "dispatched"
+            && let Some(d) = existing.deployment_id
+            && let Some(deployment) = db::get_deployment(&state.pool, d).await?
         {
-            // Only a live request is the earlier outcome; a dispatched one
-            // replays as its deployment. A rejected, expired, superseded,
-            // cancelled or failed one is not "awaiting approval": the key
-            // is released and this is a fresh attempt.
-            if matches!(existing.state.as_str(), "pending" | "approved") {
-                return Ok(Outcome::AwaitingApproval {
-                    request: Box::new(existing),
-                    created: false,
-                });
-            }
-            if existing.state == "dispatched"
-                && let Some(d) = existing.deployment_id
-                && let Some(deployment) = db::get_deployment(&state.pool, d).await?
-            {
-                return Ok(Outcome::Queued {
-                    deployment: Box::new(deployment),
-                    created: false,
-                });
-            }
+            return Ok(Some(Outcome::Queued {
+                deployment: Box::new(deployment),
+                created: false,
+            }));
+        }
+        if release {
             kubeify_db::deploy_controls::release_request_key(&state.pool, id).await?;
         }
     }
+    Ok(None)
+}
+
+/// [`start`] without the idempotency replay.
+async fn start_fresh(
+    state: &AppState,
+    caller: &Caller,
+    resource: &Resource,
+    project: &Project,
+    env: &Environment,
+    req: Request,
+) -> Result<Outcome, ApiError> {
     check_request(caller, resource, &req)?;
     if env.deleted_at.is_some() || resource.deleted_at.is_some() {
         return Err(conflict(
@@ -670,7 +709,9 @@ pub(crate) async fn insert_and_enqueue(
         .enqueue_in(
             &mut *conn,
             &DeployJob { deployment_id: id },
-            EnqueueOptions::new().idempotency_key(format!("deploy:{id}")),
+            EnqueueOptions::new()
+                .idempotency_key(format!("deploy:{id}"))
+                .fairness_key(crate::jobs::org_key(e.resource.org_id.as_uuid())),
         )
         .await?
         .id();

@@ -172,7 +172,7 @@ pub fn check_compat(labels: &Labels, binary: &Binary) -> Result<Compat> {
     let from: Version = labels.kubeify_version.parse().map_err(|e| {
         Error::Invalid(format!(
             "the backup names an invalid Kubeify version '{}': {e}",
-            labels.kubeify_version
+            shown(&labels.kubeify_version)
         ))
     })?;
     if from > binary.version {
@@ -343,7 +343,10 @@ pub async fn verify_objects(dest: &dyn Destination, c: &Candidate) -> Result<()>
 }
 
 /// Everything [`restore`] checks before it changes anything: signature,
-/// key, MAC, sealed payloads and every stored object.
+/// key, MAC, sealed payloads, every stored object — and the database dump
+/// end to end (decrypted, decompressed and its plaintext SHA-256 checked),
+/// so `--force` never removes an installation for a dump that cannot be
+/// read (DS R1 F8).
 pub async fn verify_candidate(
     dest: &dyn Destination,
     c: &Candidate,
@@ -351,6 +354,20 @@ pub async fn verify_candidate(
 ) -> Result<Unsealed> {
     let unsealed = unseal(c, key)?;
     verify_objects(dest, c).await?;
+    let dump = c
+        .manifest
+        .artifacts
+        .iter()
+        .find(|a| a.name == core_sb::ARTIFACT_POSTGRES)
+        .ok_or_else(|| Error::Invalid(format!("backup {}: it has no database dump", c.id())))?;
+    artifact::verify_artifact(dest, &c.dir, dump, c.id(), &unsealed.cek)
+        .await
+        .map_err(|e| {
+            Error::Invalid(format!(
+                "backup {}: the database dump does not decrypt and verify: {e}",
+                c.id()
+            ))
+        })?;
     Ok(unsealed)
 }
 
@@ -601,6 +618,8 @@ pub fn restored_state(
         extra_sans: Vec::new(),
         registry: o.registry.clone().or_else(|| install.registry.clone()),
         internal_subnet: install.internal_subnet.clone(),
+        // A new machine: the default edge subnet.
+        edge_subnet: None,
         download_url: o
             .download_url
             .clone()
@@ -779,7 +798,10 @@ fn existing_refusal(e: &Existing) -> Error {
     ))
 }
 
-/// Runs a restore (see the module docs).
+/// Runs a restore (see the module docs). While it reads a backup, the
+/// backup's directory carries a `restoring` marker (best effort: the
+/// destination may be read-only), so a still-running control plane's
+/// retention does not delete it underneath.
 pub async fn restore(
     host: &dyn Host,
     dest: &dyn Destination,
@@ -788,6 +810,26 @@ pub async fn restore(
     sink: &dyn DumpSink,
     opts: &Options,
     binary: &Binary,
+) -> Result<Report> {
+    let marked = std::sync::Mutex::new(None::<String>);
+    let r = restore_marked(host, dest, describe, key, sink, opts, binary, &marked).await;
+    let dir = marked.lock().ok().and_then(|mut g| g.take());
+    if let Some(dir) = dir {
+        let _ = artifact::unmark_restoring(dest, &dir).await;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn restore_marked(
+    host: &dyn Host,
+    dest: &dyn Destination,
+    describe: &str,
+    key: &RecoveryPrivateKey,
+    sink: &dyn DumpSink,
+    opts: &Options,
+    binary: &Binary,
+    marked: &std::sync::Mutex<Option<String>>,
 ) -> Result<Report> {
     let now = OffsetDateTime::now_utc();
     let marker = host.marker()?;
@@ -798,7 +840,7 @@ pub async fn restore(
         .map_err(|e| Error::Invalid(format!("cannot list backups on {describe}: {e}")))?;
     let (cands, skipped) = candidates(list);
     for (dir, why) in &skipped {
-        host.say(&format!("skipped {dir}: {why}"));
+        host.say(&format!("skipped {}: {}", shown(dir), shown(why)));
     }
     let unfinished = marker.as_ref().filter(|m| m.stage < Stage::Done);
     if let (Some(m), Some(b)) = (unfinished, opts.backup)
@@ -824,6 +866,11 @@ pub async fn restore(
     // 2./3. Choose and verify before anything changes.
     let (c, unsealed) = choose_verified(dest, &cands, wanted, key, &|l: &str| host.say(l)).await?;
     let id = c.id();
+    if artifact::mark_restoring(dest, &c.dir).await.is_ok()
+        && let Ok(mut g) = marked.lock()
+    {
+        *g = Some(c.dir.clone());
+    }
     host.say("manifest signature, recovery key and MAC verified");
     host.say("stored objects verified (SHA-256)");
     let resuming = marker.as_ref().filter(|m| m.backup_id == id);
@@ -857,13 +904,13 @@ pub async fn restore(
     let compat = check_compat(&c.labels, binary)?;
     host.say(&format!(
         "backup {id}: Kubeify {} (schema {}), taken {} on {}",
-        c.labels.kubeify_version,
+        shown(&c.labels.kubeify_version),
         c.labels.schema_version,
         c.created_at(),
         if c.labels.source_host.is_empty() {
-            "an unnamed host"
+            "an unnamed host".to_owned()
         } else {
-            &c.labels.source_host
+            shown(&c.labels.source_host)
         }
     ));
     // 4. Write what the installer needs.
@@ -993,22 +1040,44 @@ pub fn describe_candidates(c: &[Candidate]) -> String {
             c.id(),
             if i == 0 { " (latest)" } else { "" },
             c.created_at(),
-            c.labels.kubeify_version,
+            shown(&c.labels.kubeify_version),
             c.labels.schema_version,
             size.div_ceil(1024 * 1024),
             if c.labels.source_host.is_empty() {
-                "-"
+                "-".to_owned()
             } else {
-                &c.labels.source_host
+                shown(&c.labels.source_host)
             },
             if c.labels.recovery_key_id.is_empty() {
-                "-"
+                "-".to_owned()
             } else {
-                &c.labels.recovery_key_id
+                shown(&c.labels.recovery_key_id)
             },
         ));
     }
     s
+}
+
+/// A label from a destination (not authenticated before the signature
+/// check) for the terminal: control characters (ANSI/OSC escapes) are
+/// shown escaped and the length is bounded (DS R1 F11).
+#[must_use]
+pub fn shown(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= 120 {
+            out.push('…');
+            break;
+        }
+        if c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Manifest labels a self-backup writer uses (tests and the server agree

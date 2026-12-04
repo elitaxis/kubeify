@@ -545,6 +545,7 @@ pub async fn build(
             resource.org_id,
             resource.project_id,
             resource.environment_id,
+            resource.server_id,
         )
         .await?;
         match kubeify_core::deploy::compose::parse(

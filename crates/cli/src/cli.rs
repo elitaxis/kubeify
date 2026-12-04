@@ -113,6 +113,15 @@ pub struct UpdateArgs {
     /// requires a more recent self-backup.
     #[arg(long)]
     pub skip_backup_check: bool,
+    /// Replace this host although the control plane refuses (an update run
+    /// is in progress, another `kubeify update` holds the replacement
+    /// lease, or no other healthy control-plane instance would keep
+    /// serving). Needs --reason; recorded in the audit log.
+    #[arg(long, requires = "reason")]
+    pub force: bool,
+    /// Why --force is needed (audited).
+    #[arg(long, value_name = "TEXT", requires = "force")]
+    pub reason: Option<String>,
     /// Internal: the control plane's run ID.
     #[arg(long, hide = true)]
     pub run_id: Option<String>,

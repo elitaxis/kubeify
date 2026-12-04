@@ -20,7 +20,7 @@ use crate::kube_access::{self, AddressPolicy};
 use crate::state::AppState;
 
 /// Permissions Kubeify checks (`(label, group, resource, verb)`).
-pub const CAPABILITIES: [(&str, &str, &str, &str); 8] = [
+pub const CAPABILITIES: [(&str, &str, &str, &str); 9] = [
     ("nodes:list", "", "nodes", "list"),
     ("nodes:patch", "", "nodes", "patch"),
     ("namespaces:create", "", "namespaces", "create"),
@@ -39,7 +39,26 @@ pub const CAPABILITIES: [(&str, &str, &str, &str); 8] = [
         "clusterrolebindings",
         "create",
     ),
+    // Only cluster-admin-like credentials may impersonate: the credential
+    // scope shown on the cluster screen (Kubeify's scoped role never can).
+    ("users:impersonate", "", "users", "impersonate"),
 ];
+
+/// What Kubeify's credential for a cluster may do, from the self-check:
+/// `full` (cluster-admin, e.g. a cluster provisioned before the scoped
+/// role, or an imported admin kubeconfig), `scoped` (Kubeify's
+/// `kubeify-control-plane` role or similar) or `unknown` (not checked yet).
+#[must_use]
+pub fn credential_scope(capabilities: &serde_json::Value) -> &'static str {
+    match capabilities
+        .get("users:impersonate")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(true) => "full",
+        Some(false) => "scoped",
+        None => "unknown",
+    }
+}
 
 /// Runs while this instance leads.
 pub async fn run(state: AppState, leadership: kubeify_db::Leadership) {

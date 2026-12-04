@@ -69,8 +69,45 @@ impl From<DbError> for kubeify_core::Error {
             DbError::Sqlx(
                 sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
             ) => Self::Unavailable("database".to_owned()),
+            // SQLSTATE class 53, "insufficient resources" (Phase 10 chaos
+            // test: a full Postgres volume made every write a bare 500).
+            // The database recovers on its own once space is freed, so this
+            // is a 503 that says what to fix, not an internal error.
+            DbError::Sqlx(sqlx::Error::Database(db))
+                if db.code().is_some_and(|c| c.starts_with("53")) =>
+            {
+                Self::Unavailable(resource_message(db.code().as_deref().unwrap_or("")))
+            }
             DbError::Conflict(m) => Self::Conflict(m.clone()),
             _ => Self::internal(err),
         }
+    }
+}
+
+/// The public message for a SQLSTATE of class 53.
+fn resource_message(code: &str) -> String {
+    match code {
+        "53100" => {
+            "the database is out of disk space; writes fail until space is freed on its volume"
+                .to_owned()
+        }
+        "53200" => "the database is out of memory".to_owned(),
+        "53300" => "the database has no free connections".to_owned(),
+        _ => "the database is out of resources".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_messages() {
+        assert!(resource_message("53100").contains("out of disk space"));
+        assert!(resource_message("53300").contains("connections"));
+        assert_eq!(
+            resource_message("53400"),
+            "the database is out of resources"
+        );
     }
 }

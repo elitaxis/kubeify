@@ -39,7 +39,9 @@ export function destination(c: ChannelView): string | null {
 
 export function channelStatus(c: ChannelView): { tone: Tone; label: string } {
   if (!c.enabled) return c.disabled_reason ? { tone: "danger", label: "Off after repeated failures" } : { tone: "idle", label: "Off" }
-  if (c.consecutive_failures > 0) return { tone: "warning", label: `Failing, ${c.consecutive_failures} in a row` }
+  // Failure details come back only for notification managers; others see a neutral state.
+  const failures = c.consecutive_failures ?? 0
+  if (failures > 0) return { tone: "warning", label: `Failing, ${failures} in a row` }
   return { tone: "success", label: "On" }
 }
 

@@ -186,6 +186,9 @@ struct Cleanup {
     env: String,
     resources: Arc<std::sync::Mutex<Vec<String>>>,
     containers: Arc<std::sync::Mutex<Vec<String>>>,
+    // Fields drop in order: the janitor (stops the server, sweeps the org's
+    // Docker objects) runs before the serial lock is released.
+    _janitor: common::docker::Janitor,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -358,6 +361,8 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
     let serial = SERIAL.lock().await;
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
+    // Handed to the test in `Cleanup`: stops the server, then sweeps.
+    let janitor = common::docker::Janitor::org(org);
     let (enroll, ctl) = (free_port(), free_port());
     let s = common::start_with_key(
         &db,
@@ -380,6 +385,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         ],
     )
     .await;
+    janitor.stop_on_drop(s.shutdown_token());
     let api = Api::new(&s, Some(&owner));
     let a = agent(&api).await;
     let base = 43000 + (free_port() % 20) * 1000;
@@ -414,6 +420,7 @@ async fn setup() -> Option<(Ctx, Cleanup)> {
         env: env_id.clone(),
         resources: resources.clone(),
         containers: containers.clone(),
+        _janitor: janitor,
         _serial: serial,
     };
     Some((
@@ -964,7 +971,8 @@ async fn database_backups_restores_and_restore_tests() {
     let r = expect(
         &api.post(
             &format!("/api/v1/backups/{}/restore", backups[3]),
-            json!({"mode": "same", "confirm": format!("rd{suffix}"), "safety_backup": false}),
+            json!({"mode": "same", "confirm": format!("rd{suffix}"), "safety_backup": false,
+                   "confirm_no_safety_backup": "no safety backup"}),
         )
         .await,
         202,
@@ -1215,7 +1223,8 @@ async fn volume_backups_retention_and_missed_schedules() {
     let r = expect(
         &api.post(
             &format!("/api/v1/backups/{first}/restore"),
-            json!({"mode": "same", "confirm": format!("files{suffix}"), "safety_backup": false}),
+            json!({"mode": "same", "confirm": format!("files{suffix}"), "safety_backup": false,
+                   "confirm_no_safety_backup": "no safety backup"}),
         )
         .await,
         202,

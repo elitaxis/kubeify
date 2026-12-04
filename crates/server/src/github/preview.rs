@@ -813,10 +813,13 @@ async fn copy_resource(
 }
 
 /// Blanks the secret values copied into live previews whose template no
-/// longer allows them (previews turned off, or secret copying turned off),
-/// and unlinks the variable groups the copies used (leader housekeeping).
-/// Running containers keep their environment until the preview's next
-/// deploy. Returns how many previews changed.
+/// longer allows them (previews turned off, or secret copying turned off):
+/// secret variables and secret files (path kept, content emptied), and
+/// unlinks the variable groups the copies used (leader housekeeping).
+/// Running containers keep their environment and files until the
+/// preview's next deploy. Turning secret copying back on does not refill
+/// live previews (only previews created afterwards get secrets). Returns
+/// how many previews changed.
 pub async fn withdraw_secrets(state: &AppState) -> Result<usize, CoreError> {
     let mut n = 0;
     for p in gdb::previews_with_withdrawn_secrets(&state.pool).await? {
@@ -828,9 +831,32 @@ pub async fn withdraw_secrets(state: &AppState) -> Result<usize, CoreError> {
             continue;
         }
         let mut owners = vec![VarOwner::Environment(env)];
+        let mut files = 0;
         for r in ddb::list_resources(&mut *tx, env, false).await? {
             ddb::set_resource_groups(&mut tx, r.id, &[]).await?;
             owners.push(VarOwner::Resource(r.id));
+            // Secret files: the next deploy would decrypt and mount them.
+            for f in ddb::list_files(&mut *tx, r.id).await? {
+                if !f.secret {
+                    continue;
+                }
+                let empty = state
+                    .keyring
+                    .encrypt(&snapshot::file_context(p.org_id, r.id, &f.path), b"")
+                    .await
+                    .map_err(CoreError::from)?;
+                ddb::put_file(
+                    &mut tx,
+                    r.id,
+                    &ddb::StoredFile {
+                        path: f.path,
+                        secret: true,
+                        content: empty,
+                    },
+                )
+                .await?;
+                files += 1;
+            }
         }
         let mut blanked = 0;
         for owner in owners {
@@ -867,7 +893,7 @@ pub async fn withdraw_secrets(state: &AppState) -> Result<usize, CoreError> {
                     .in_environment(env),
             )
             .metadata(serde_json::json!({
-                "pull_request": p.pull_request, "variables": blanked,
+                "pull_request": p.pull_request, "variables": blanked, "files": files,
             })),
         )
         .await?;

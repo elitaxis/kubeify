@@ -780,7 +780,8 @@ async fn kubernetes_backups_end_to_end() {
     restore(
         &api,
         &rb_id,
-        json!({"mode": "same", "confirm": "cache", "safety_backup": false}),
+        json!({"mode": "same", "confirm": "cache", "safety_backup": false,
+                   "confirm_no_safety_backup": "no safety backup"}),
     )
     .await;
     // Scaled back to one replica, with the backed-up data.
@@ -865,7 +866,8 @@ async fn kubernetes_backups_end_to_end() {
     restore(
         &api,
         &vb_id,
-        json!({"mode": "same", "confirm": "files", "safety_backup": false}),
+        json!({"mode": "same", "confirm": "files", "safety_backup": false,
+                   "confirm_no_safety_backup": "no safety backup"}),
     )
     .await;
     let deps: Api<Deployment> = Api::namespaced(kube.clone(), &ns_prod);

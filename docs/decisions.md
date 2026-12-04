@@ -983,3 +983,247 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   (WCAG 2.5.8), standalone links grow their hit area without moving.
   (6) *Dialogs* are full-screen sheets below 768px. (7) *Sentence case*
   stays over the Vercel guideline's Title Case (owner's direction, 01-mono).
+- **2026-12-03, spec §2 / §10 / D4 / D5 (Phase 10 security review fixes,
+  auth and mesh)**: (1) *Joining an org needs consent.* Adding an existing
+  user (`POST /orgs/{org}/members`) creates an invite instead of a
+  membership; the person accepts under Account → Invitations (verified
+  email required) or with the emailed link, or declines. The same answer
+  is given whether or not an account exists. (2) *Self sign-up always
+  verifies the address*: `open` registration without a mail provider is
+  refused (`412 mail_not_configured`) like `email_domain`; an
+  instance-admin approval queue was considered and rejected as more moving
+  parts for the same guarantee. Accounts created by earlier releases
+  without verification keep working but cannot accept invites from the
+  account page until they verify. (3) *Invites follow their inviter's
+  rights*: acceptance re-runs the role-assignment check for the inviter,
+  and removing or downgrading a member revokes the pending invites they
+  could no longer grant. (4) *Subject security events* reach only orgs
+  where the person holds `member:manage` or `audit:read` (plus their own
+  email). (5) *`GET /jobs/{id}`* is always served, authorized through the
+  object that owns the job; the other job routes stay development-only
+  and need an instance admin. (6) *Build networks per org*
+  (`kubeify-build-<org>`, `kubeify-build-system` for org-less helpers);
+  the shared `kubeify-build` network goes once idle daemons move. (7) *The
+  stack's edge network has a fixed subnet* (`10.213.38.0/24` by default,
+  the existing one is kept on upgrade) and both stack subnets go into
+  `agent.mesh.avoid_cidrs`; the SSRF guard also refuses the control-plane
+  host's own addresses (reported by its agent with the host facts) and
+  NAT64 forms, honours the port of `host:port` allowlist entries and fails
+  closed. (8) *Agent switches* `allow_host_shell` and
+  `allow_privileged_workloads` in `agent.toml` default to `true` (the
+  installer does not know which servers will be shared; single-tenant
+  installs keep working unchanged) and are the documented hardening for
+  servers shared between orgs. (9) *Panel CSP* is set per request by the
+  web app's proxy (nonce; the pages render per request), HSTS only on the
+  panel domain (Traefik), never on the bootstrap port.
+- **2026-12-04, spec §4 / §7 / D11 (Phase 6 council round 1 fixes, with
+  Phase 10 security review B #1, #2, #5): dedication, isolation, Kubeify's
+  cluster credential.** Supersedes (7) "clusters belong to the pool" of the
+  clusters half's note where it differs, (8), (10), (11) and (13) of the
+  Phase 6 independent review fixes note.
+  (1) *Dedication, an instance ceiling for host-escape rules*: servers and
+  clusters get an optional `dedicated_org_id` (set with `instance:servers`).
+  Privileged, host network, host paths and runtime sockets may be turned
+  off by an org or project policy only for workloads on a target
+  dedicated to that org; on shared targets they always apply and the
+  deploy is refused saying so. A dedicated server takes only its org's
+  resources and builds, a dedicated cluster only its org's environments;
+  dedicating is refused while another org uses it. *Why explicit even for
+  single-org installs*: "one org ⇒ dedicated" would widen silently when a
+  second org is created; the instance admin dedicates in one step instead.
+  Dedicating the control-plane host is allowed with a warning (its org's
+  admins could take over the instance). Paths under `/proc`, `/sys`,
+  `/dev` are refused everywhere; the agent re-checks host mounts after
+  resolving links.
+  (2) *Egress* (no longer deferred): each namespace gets `kubeify-egress`
+  — own namespace, cluster DNS, and anywhere except the pod and Service
+  networks, Kubeify's mesh and cloud metadata. Still reachable: the
+  internet, the nodes' public and LAN addresses and other LAN machines;
+  a new pod's first seconds (kube-router programs it asynchronously).
+  Longhorn runs with its chart's NetworkPolicies. The host firewall drops
+  forwarded traffic from every container and pod bridge to metadata
+  addresses (Docker and k3s alike; Azure's `168.63.129.16` except DNS).
+  (3) *Published ports* come from each resource's deployed release (saved
+  specs never reach the nodes; ports the checks refuse are left out) and a
+  stopped resource keeps its ports (its `-public` Service keeps the node
+  port). Saves in Kubernetes environments refuse reserved, privileged and
+  (without a load balancer) out-of-range ports, and slugs ending in a
+  generated suffix (`-public`, `-blue`, `-green`, `-canary`, `-pull`,
+  `-env`, …); every apply refuses objects another resource of the
+  namespace owns. The publish race of two concurrent deploys stays
+  (noted, not fixed).
+  (4) *Override patches per release*: each track runs its own release's
+  main-workload patches (canary, stable, each color); other patches come
+  from the primary track's release; color- and canary-targeted patches
+  are stored as the main workload's. A switch waits for the new workload
+  again before it counts; a blue-green roll-back whose two-color layout
+  cannot be applied falls back to restoring the previous release alone.
+  Affinity patches may not require node-identity keys or name other
+  namespaces.
+  (5) *Kubeify's credential in provisioned clusters*: TokenRequest tokens
+  (90 days asked, renewed by the clusters leader 30 days before expiry with
+  a self-only Role), no `service-account-token` Secret. Legacy clusters
+  move over on their next reconfigure (queued automatically) with the
+  first server's admin kubeconfig, sealed as at install; their
+  `cluster-admin` binding stays (deviation kept), clusters on the scoped
+  role get its current rules then. The scoped role now includes
+  `serviceaccounts/token` (`create`): the Phase 7 per-run backup grant
+  needs it and failed without it (found by the new k3s test).
+  **Deviation**: Traefik keeps cluster-wide Secret read (it serves TLS and
+  basic-auth Secrets of every namespace).
+  (6) *Imported clusters keeping their own Traefik*: allowed only with its
+  namespace and ingress class and when the `traefik.io/v1alpha1`
+  IngressRoute/Middleware CRDs and a Traefik pod are there; otherwise the
+  import is refused (`ingress_not_compatible`). Reinstalling Kubeify's
+  components switches such a cluster to Kubeify's Traefik.
+  (7) *Leftovers*: a failed first release removes its objects (claims
+  stay); teardowns without a recorded release use the environment's
+  cluster; hard deletes write `k8s_purges` rows (triggers) that the k8s
+  leader works off (a resource's objects and claims; a purged
+  environment's namespace, only when labelled as that environment's).
+  (8) *HTTP-01 relay*: 6 connections per source, 24 per source network,
+  16 slots kept for sources holding fewer than two. (9) *Smaller fixes*:
+  admission plugins merge into existing `kube-apiserver-arg` lists; canary
+  error rates sum every routed port; drains re-check where pods can go on
+  every retry; events match by owner, not slug prefix; the YAML view and
+  validation use the cluster's high PriorityClasses; environment objects
+  are re-applied once per environment and reconciler pass; prefix-less
+  annotation and label keys naming a reserved owner are refused; the
+  claim browser is a documented root exception (`DAC_OVERRIDE` only).
+  (10) *Not done*: a two-node vps3 run (unchanged, finish note (6)).
+- **2026-12-04, spec §8 / §1 "Updates for Kubeify itself" / §9 (Phases 7–8
+  council round 1 fixes): where the fixes chose or deviate.**
+  (1) *Mesh store root*: the mesh backup store opens its namespaces under
+  the agent's state directory with the program-chosen-root constructor;
+  the user-input root rules (which refuse `/var/lib/kubeify-agent`) apply
+  to destinations an operator names, not to this directory.
+  (2) *Host maintenance without a baseline*: a run whose agent does not
+  answer the baseline health check fails before any change
+  (`baseline_unavailable`, "cannot verify; nothing was changed") instead
+  of verifying against an empty baseline. A resumed package step keeps the
+  original versions: the agent never overwrites a saved original of the
+  same run, reports changes against it, and the control plane keeps the
+  first changes it saw in the step's data.
+  (3) *Stale prune markers*: a prune refreshes `pruning_at` after every
+  copy; a marker older than one hour belongs to a prune that died. The
+  scheduler clears it (the backup is usable again, retention retries), and
+  a new prune of that backup takes it over. A fresh marker answers "in
+  progress" (`DELETE` → 409), never "already pruned". Archives left
+  without any stored copy (their destinations were deleted) are marked
+  pruned by retention. Restore tests and self-backups whose job died are
+  failed by the same sweeps.
+  (4) *One update per agent*: the agent takes an exclusive `flock` on its
+  self-update directory for a swap or rollback and refuses a swap while a
+  `pending` marker exists; the control plane claims a server's agent with
+  a conditional transition (`updating` rows are not taken over unless they
+  belong to the same run or are older than an hour) and refuses "Update
+  this agent" while an update run is active.
+  (5) *Agent outage tolerance*: when no control endpoint accepts a TCP
+  connection, a new agent past its confirmation deadline keeps running for
+  up to 30 more minutes (control-plane outage, not the binary's fault); it
+  records that in its marker, and the external systemd guard leaves a
+  binary alone whose watchdog wrote the marker within the last minute.
+  Agents without systemd need an external supervisor that restarts the
+  process (the watchdog exits for a rollback; nothing restarts it
+  otherwise).
+  (6) *Signed self-backups only*: the control plane checks the returned
+  manifest's signature against the current verify key; an unsigned or
+  wrongly signed backup (an agent built before signing) fails, its copies
+  are removed, and it never counts for the update preflight. The
+  control-plane agent must run at least `MIN_SIGNING_AGENT` (0.1.0; an
+  unknown version passes and the signature check decides).
+  (7) *Unmanaged upgrades* (`install.sh` / `kubeify install` with a newer
+  release) run contract migrations only on a single control-plane host
+  whose gate (the control plane's own `contract_blockers`, reported by
+  `update status`) is clear within two minutes; otherwise they stay
+  pending for the control plane or the next `kubeify update`.
+  (8) *Host replacement lease* (**deviation** from "a shared advisory
+  lock"): `kubeify update` holds no database connection across its stages,
+  so it takes a lease row (3 h, given back at the end) checked under a
+  transaction-level advisory lock; dashboard runs that replace
+  control-plane hosts (`update`, `rollback`) take the same lock and refuse
+  while the lease is held, and the lease is refused while such a run is
+  active or when replacing this host would leave a multi-host control
+  plane without another healthy instance. `--force --reason` skips the
+  guards (audited `self_update.cli_forced`); without the lease command
+  (older server, server down) only a single-host control plane goes ahead.
+  The `--run-id` host half of a dashboard run takes no lease.
+  (9) *Contract gate rows*: instance rows count while their heartbeat is
+  within 10 minutes (a stale but recent row still blocks); the host gate
+  and `update status` use the same rows. `healthy_elsewhere` subtracts the
+  target host's instance only while that host's agent is online
+  (instances do not record their host).
+  (10) *Backups next to restores*: starting a backup or a restore of a
+  resource checks for an active backup and restore under one advisory lock
+  per resource; a scheduled slot during a restore is recorded as missed.
+  (11) *Cancelling*: `POST /backups/{id}/cancel` and
+  `POST /backup-restores/{id}/cancel`. A restore stops only before it
+  writes to the target; once a write started it finishes (its result says
+  so) — the agent no longer drops a volume restore half-way. Restoring a
+  volume or Redis/Valkey backup over live data without a safety backup
+  needs the typed phrase `no safety backup`.
+  (12) *Smaller fixes*: restores need the recorded manifest MAC; DR
+  verifies the dump end to end before `--force`; DR marks the backup it
+  reads (`restoring`, best effort) and retention keeps a backup marked
+  within 6 h; manifest labels are shown escaped; plain `http://` S3
+  endpoints only to private addresses with private endpoints allowed; the
+  API replaces a recovery key only with `rotate: true`; `recovery-key
+  export` writes the private key before registering its public half; the
+  expand rule also flags `DROP INDEX`/`SCHEMA`/`SEQUENCE`/`POLICY`,
+  `CREATE OR REPLACE` functions/views/triggers, `ALTER COLUMN … SET
+  DEFAULT` and row security, and reviewed exceptions match the offending
+  action's start; prune execution records its result; the reboot plan is
+  a pool read like the run views; OS items carry no summary as `to`;
+  updates are announced again after a failed or rolled-back run; the
+  update plan names the canary batch.
+  (13) *Not done*: Kubernetes workloads scaled down by a restore whose
+  control plane died come back through the reconciler once the
+  stuck-restore sweep ends the restore (no recorded replica list);
+  expired restore-test namespaces are swept before the next restore test
+  on that cluster, not on a timer.
+- **2026-12-04, spec §6 / §10 / D8 / D12 (Phase 5 council round 1 fixes).**
+  (1) *One route never blocks a server's routing*: a route whose
+  environment network does not exist (placed, never deployed) is left
+  unattached and answers 503 with a per-route warning; the rest of the
+  document applies (before: the whole document failed and was rolled back,
+  for every tenant on the server). (2) *The installer Traefik's file is
+  part of the revision*: a write or stale-file removal that fails, or a
+  control-plane section with no installer Traefik found, fails the command
+  after the edge converged; the server records the error and retries
+  (before: recorded as applied and in sync). An agent ignoring an older
+  revision reports its real front-door state and the server does not
+  record such answers. (3) *ACME budget on the shared account*: every new
+  order (first issuance, automatic or manual, and forced orders) takes a
+  token from a per-org bucket (30 at once, 20/h; `certs.org_orders_*`)
+  under an advisory lock before the CA is contacted; scheduled renewals of
+  issued certificates never wait for it. "Renew now" is limited to once a
+  minute and three times a day per certificate in every state. Orders
+  defer (reason shown, no failure counted) instead of failing. `cert.issue`
+  moved to its own `acme` job class (3 slots, one per key; renewals have
+  their own key and priority). (4) *Panel on 443 when the edge owns 443*:
+  with `--join-port 0` or another join port the edge passes the control
+  plane's TLS names through to the installer Traefik (TCP, still
+  encrypted), with PROXY v2 where the installer trusts it (new installs and
+  repairs: the edge network's container addresses, never its gateway, from
+  which Docker's userland proxy forwards). Chosen over refusing a panel
+  domain in that setup: it keeps one panel URL on 443 everywhere. (5)
+  *Panel readiness proves identity, not DNS*: the check sends a one-time
+  probe only this installation's database can answer through
+  `/api/v1/ready`; DNS stays a hint (a CDN or load balancer in front is
+  legitimate). (6) *One instance-name check both ways*: org names exclude
+  the panel domain (and pending), the public base URL's host and every
+  wildcard base apex; the instance's panel domain and wildcard base refuse
+  names an org routes, covers or holds as a base; generated names skip the
+  instance's names; GLM F6's "org names already under a new base" are
+  returned as warnings, not refused (exact names win, generated names
+  avoid them). (7) *HTTP-01 path*: last-known-good control-plane mesh
+  addresses; with none ever, orders wait with "no HTTP-01 challenge path
+  from server …" instead of failing at the CA. (8) Generated and preview
+  domains keep their host name. (9) Compose service names in Traefik carry
+  a hash of the full route key. (10) DNS-01 records are persisted while
+  they exist and swept after a crash (30 min; given up after 7 days).
+  (11) `certificate.issue_failed` notification after three failed first
+  orders (once until issued); instance admins can forget the ACME account
+  (typed directory host, audited; the old account stays at the CA). (12)
+  DNS-01 propagation checks query name servers a zone owner chooses
+  (bounded, blind) — documented, not filtered.

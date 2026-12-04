@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE clusters SET kubeconfig = $2, api_url = $3, credential_expires_at = $4,\n            credentials_revision = credentials_revision + 1, updated_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ab2a0938500208ec14bfe2717369050069fdecbc602eddf0da06859f54c4908"
+}

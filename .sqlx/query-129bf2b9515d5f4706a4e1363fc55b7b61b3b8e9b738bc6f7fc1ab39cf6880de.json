@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT facts -> 'host_addresses' AS \"a\" FROM servers\n           WHERE is_control_plane AND removed_at IS NULL\n           ORDER BY created_at LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "a",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "129bf2b9515d5f4706a4e1363fc55b7b61b3b8e9b738bc6f7fc1ab39cf6880de"
+}

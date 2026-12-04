@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tokens, EXTRACT(EPOCH FROM (now() - updated_at))::float8 AS \"elapsed!\"\n           FROM acme_order_budget WHERE bucket = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tokens",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "acme_order_budget",
+            "name": "tokens"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "elapsed!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "9ff23c773cfb76ed19739d593375cc3c5138bee04f4a3a659a2d9929d587c67d"
+}

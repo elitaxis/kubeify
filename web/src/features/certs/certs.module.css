@@ -23,6 +23,13 @@
   gap: var(--space-2);
 }
 
+.account {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
 .note {
   margin: 0;
   color: var(--color-text-3);

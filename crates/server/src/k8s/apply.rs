@@ -224,6 +224,59 @@ pub async fn prune(
     Ok(deleted)
 }
 
+/// Rendered objects of `resource` whose names another resource of the
+/// namespace already owns (`Kind/name`): applying them would take that
+/// resource's object over (its selector, its routes). Objects rendered
+/// with another resource's labels (shared volume claims) are not checked.
+///
+/// # Errors
+///
+/// API errors.
+pub async fn foreign(
+    client: &kube::Client,
+    namespace: &str,
+    resource: uuid::Uuid,
+    objects: &[Object],
+) -> Result<Vec<String>, kube::Error> {
+    let own = resource.to_string();
+    let mine: Vec<&Object> = objects
+        .iter()
+        .filter(|o| o.kind.namespaced())
+        .filter(|o| {
+            o.body
+                .pointer("/metadata/labels")
+                .and_then(|l| l.get(super::labels::RESOURCE))
+                .and_then(Value::as_str)
+                == Some(own.as_str())
+        })
+        .collect();
+    let mut kinds: Vec<Kind> = mine.iter().map(|o| o.kind).collect();
+    kinds.sort_by_key(|k| k.as_str());
+    kinds.dedup();
+    let selector = format!("{key},{key}!={own}", key = super::labels::RESOURCE);
+    let mut out = Vec::new();
+    for kind in kinds {
+        let api = api_for(client, kind, Some(namespace));
+        let list = match api
+            .list_metadata(&ListParams::default().labels(&selector))
+            .await
+        {
+            Ok(l) => l,
+            Err(kube::Error::Api(e)) if e.code == 404 => continue,
+            Err(e) => return Err(e),
+        };
+        for o in list.items {
+            let Some(name) = o.metadata.name else {
+                continue;
+            };
+            if mine.iter().any(|m| m.kind == kind && m.name == name) {
+                out.push(format!("{}/{name}", kind.as_str()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Deletes every object of a resource (teardown); claims only with
 /// `volumes`.
 pub async fn remove_all(
@@ -426,9 +479,7 @@ pub async fn workload_progress(
     if observed < generation {
         return Ok(Progress::Waiting("waiting for the controller".into()));
     }
-    let total = i32::try_from(pods.len()).unwrap_or(i32::MAX);
-    if updated >= desired && available >= desired && ready >= desired && total <= desired.max(total)
-    {
+    if updated >= desired && available >= desired && ready >= desired {
         // Old pods of a rolling update may still terminate; they no longer
         // serve once the new ones are ready.
         return Ok(Progress::Ready);

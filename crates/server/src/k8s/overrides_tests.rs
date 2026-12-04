@@ -482,6 +482,18 @@ fn scheduling_escapes_are_refused() {
             {"matchExpressions": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists"}]}]}}}),
         json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
             {"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["cp-1"]}]}]}}}),
+        // DS F11: pinning by node identity, and pod affinity across
+        // namespaces.
+        json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["cp1"]}]}]}}}),
+        json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "kubeify.dev/server-id", "operator": "In", "values": ["x"]}]}]}}}),
+        json!({"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+            {"labelSelector": {"matchLabels": {"app": "db"}}, "topologyKey": "kubernetes.io/hostname",
+             "namespaces": ["other-tenant"]}]}}),
+        json!({"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 10, "podAffinityTerm": {"labelSelector": {}, "topologyKey": "kubernetes.io/hostname",
+             "namespaceSelector": {}}}]}}),
     ] {
         refused_with(
             json_patch(
@@ -628,6 +640,15 @@ fn reserved_labels_and_annotations() {
             json!({"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": "now"}}}}}),
             "annotation_reserved",
         ),
+        // Keys without a prefix that name a reserved owner (GLM F7).
+        (
+            json!({"metadata": {"annotations": {"traefik-ingress-class": "x"}}}),
+            "annotation_reserved",
+        ),
+        (
+            json!({"metadata": {"labels": {"kubeify-workload": "x"}}}),
+            "label_reserved",
+        ),
     ] {
         refused_with(merge("Deployment/web", p), code);
     }
@@ -702,4 +723,39 @@ fn diff_paths() {
     assert!(!matches("x/*/y", &["x".into(), "1".into()]));
     assert!(!matches("x/*", &["x".into(), "1".into(), "2".into()]));
     assert_eq!(pointer(&["a/b".into(), "c~d".into()]), "/a~1b/c~0d");
+}
+
+/// Plain keys without a prefix stay patchable.
+#[test]
+fn plain_keys_apply() {
+    let p = merge(
+        "Deployment/web",
+        json!({"metadata": {"annotations": {"team": "shop"}, "labels": {"tier": "web"}}}),
+    );
+    assert!(apply(&all(), &[p], &RuntimePolicy::default()).is_ok());
+}
+
+/// DS F11: what stays allowed — preferred affinity on a hostname, and pod
+/// anti-affinity within the namespace (spreading replicas).
+#[test]
+fn soft_and_same_namespace_affinity_is_allowed() {
+    for aff in [
+        json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 1, "preference": {"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["n1"]}]}}]}}),
+        json!({"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 50, "podAffinityTerm": {"labelSelector": {"matchLabels": {"kubeify.dev/workload": "web"}},
+             "topologyKey": "kubernetes.io/hostname"}}]}}),
+        json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["a"]}]}]}}}),
+    ] {
+        let p = json_patch(
+            "Deployment/web",
+            json!([{"op": "add", "path": "/spec/template/spec/affinity", "value": aff}]),
+        );
+        assert!(
+            apply(&all(), &[p], &RuntimePolicy::default()).is_ok(),
+            "{aff}"
+        );
+    }
 }

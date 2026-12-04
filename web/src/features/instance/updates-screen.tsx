@@ -333,7 +333,7 @@ function PlanView({ plan }: { plan: UpdatePlan }) {
             value:
               batches.length === 0
                 ? `${plan.agents.up_to_date} up to date`
-                : `${batches.reduce((n, b) => n + b.length, 0)} in ${batches.length} batches, ${plan.agents.up_to_date} up to date`,
+                : `${batches.reduce((n, b) => n + b.length, 0)} in ${batches.length} batches, ${plan.agents.up_to_date} up to date. The first batch is a single canary: if it fails, the rollout stops.`,
           },
         ]}
       />

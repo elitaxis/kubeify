@@ -399,7 +399,12 @@ impl Route53 {
         }
         let resp = req.send().await.map_err(network)?;
         let status = resp.status();
-        let text = resp.text().await.map_err(network)?;
+        // Bounded: a misbehaving endpoint cannot make Kubeify buffer
+        // without limit.
+        let bytes = crate::outbound::read_capped(resp, 4 * 1024 * 1024)
+            .await
+            .map_err(|e| DnsError::Network(e.to_string()))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if status.is_success() {
             return Ok(text);
         }

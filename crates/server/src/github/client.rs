@@ -79,6 +79,8 @@ impl GithubError {
 struct Guard {
     internal: Vec<String>,
     allowed: Vec<String>,
+    /// Whether `internal` was ever loaded (until then nothing is sent).
+    ready: bool,
 }
 
 fn guard() -> &'static RwLock<Guard> {
@@ -86,36 +88,53 @@ fn guard() -> &'static RwLock<Guard> {
     G.get_or_init(|| RwLock::new(Guard::default()))
 }
 
-/// Why an address may not be contacted (`None`: allowed).
-fn refused(host: &str, ip: IpAddr, g: &Guard) -> Option<&'static str> {
-    let allowlisted = g.allowed.iter().any(|e| {
-        let e = e.trim().to_ascii_lowercase();
-        let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-        e == h
-            || e.rsplit_once(':')
-                .is_some_and(|(eh, _)| eh.trim_matches(['[', ']']) == h)
-    });
-    match net::fixed_reason(ip) {
-        // Integration tests talk to an in-process mock on loopback.
-        Some(_) if cfg!(feature = "test-auth") && ip.is_loopback() => None,
-        Some(r) => Some(r),
-        None if allowlisted => None,
-        None => net::refused_reason(ip, &g.internal),
-    }
+/// The current guard (a poisoned lock still holds the last one written).
+fn current_guard() -> Guard {
+    guard()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
-/// DNS resolution that drops addresses Kubeify must not contact.
+/// Why an address may not be contacted as `host:port` (`None`: allowed).
+/// An allowlist entry `host:port` allows that port only.
+fn refused(host: &str, port: u16, ip: IpAddr, g: &Guard) -> Option<&'static str> {
+    // Integration tests talk to an in-process mock on loopback.
+    if cfg!(feature = "test-auth") && ip.is_loopback() {
+        return None;
+    }
+    if !g.ready {
+        return Some("unknown: Kubeify's private networks could not be loaded");
+    }
+    net::guarded_reason(host, port, ip, &g.internal, &g.allowed)
+}
+
+/// DNS resolution that drops addresses Kubeify must not contact. The
+/// shared client never allows Kubeify's private networks; an allowlisted
+/// `host:port` gets a client that does (the resolver does not see the
+/// port).
 #[derive(Debug, Default)]
-struct GuardedResolver;
+struct GuardedResolver {
+    allow_internal: bool,
+}
 
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let allow_internal = self.allow_internal;
         Box::pin(async move {
-            let g = guard().read().map(|g| g.clone()).unwrap_or_default();
+            let g = current_guard();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|a| refused(&host, a.ip(), &g).is_none())
+                .filter(|a| {
+                    let ip = a.ip();
+                    if cfg!(feature = "test-auth") && ip.is_loopback() {
+                        return true;
+                    }
+                    g.ready
+                        && net::fixed_reason(ip).is_none()
+                        && (allow_internal || net::refused_reason(ip, &g.internal).is_none())
+                })
                 .collect();
             if addrs.is_empty() {
                 return Err(format!(
@@ -128,48 +147,74 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
-fn http() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        reqwest::Client::builder()
-            // A proxy would resolve the host itself, past the guard.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(5))
-            .dns_resolver(Arc::new(GuardedResolver))
-            .user_agent(concat!("Kubeify/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "cannot build the GitHub HTTP client");
-                reqwest::Client::new()
-            })
+fn build_client(allow_internal: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        // A proxy would resolve the host itself, past the guard.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(5))
+        .dns_resolver(Arc::new(GuardedResolver { allow_internal }))
+        .user_agent(concat!("Kubeify/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.without_url().to_string())
+}
+
+/// The guarded client for `url` (fails closed: never an unguarded one).
+fn http_for(url: &url::Url, g: &Guard) -> Result<reqwest::Client, GithubError> {
+    static SHARED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let built = if net::host_allowed(host, port, &g.allowed) {
+        build_client(true)
+    } else {
+        SHARED.get_or_init(|| build_client(false)).clone()
+    };
+    built.map_err(|e| {
+        tracing::error!(error = %e, "cannot build the GitHub HTTP client");
+        GithubError::Other("the GitHub HTTP client could not be set up".into())
     })
 }
 
-/// Refreshes the SSRF guard from the current configuration.
-async fn refresh_guard(state: &AppState) {
-    let internal = crate::deploy::git::internal_networks(state)
-        .await
-        .unwrap_or_default();
-    if let Ok(mut g) = guard().write() {
-        g.internal = internal;
-        g.allowed
-            .clone_from(&state.config.deploy.allowed_internal_hosts);
+/// Refreshes the SSRF guard from the current configuration. When the
+/// private networks cannot be loaded the last good guard is kept; with
+/// none, requests are refused.
+async fn refresh_guard(state: &AppState) -> Result<Guard, GithubError> {
+    match crate::deploy::git::internal_networks(state).await {
+        Ok(internal) => {
+            let mut g = guard()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.internal = internal;
+            g.allowed
+                .clone_from(&state.config.deploy.allowed_internal_hosts);
+            g.ready = true;
+            Ok(g.clone())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot load Kubeify's private networks for the GitHub SSRF guard");
+            let g = current_guard();
+            if g.ready {
+                Ok(g)
+            } else {
+                Err(GithubError::Network(
+                    "Kubeify's private networks could not be loaded; try again".into(),
+                ))
+            }
+        }
     }
 }
 
 /// Checks an IP-literal host before sending (names go through the
 /// resolver).
-fn check_literal(url: &str) -> Result<(), GithubError> {
-    let u = url::Url::parse(url).map_err(|e| GithubError::Other(format!("bad URL: {e}")))?;
+fn check_literal(u: &url::Url, g: &Guard) -> Result<(), GithubError> {
     let ip = match u.host() {
         Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
         Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
         _ => return Ok(()),
     };
-    let g = guard().read().map(|g| g.clone()).unwrap_or_default();
-    match refused(&ip.to_string(), ip, &g) {
+    let port = u.port_or_known_default().unwrap_or(443);
+    match refused(&ip.to_string(), port, ip, g) {
         Some(r) => Err(GithubError::HostRefused(format!(
             "{ip} is {r}; Kubeify does not send requests there"
         ))),
@@ -187,10 +232,11 @@ async fn send(
     auth: Option<&str>,
     body: Option<&Value>,
 ) -> Result<Value, GithubError> {
-    refresh_guard(state).await;
-    check_literal(url)?;
-    let mut req = http()
-        .request(method, url)
+    let g = refresh_guard(state).await?;
+    let parsed = url::Url::parse(url).map_err(|e| GithubError::Other(format!("bad URL: {e}")))?;
+    check_literal(&parsed, &g)?;
+    let mut req = http_for(&parsed, &g)?
+        .request(method, parsed)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(a) = auth {
@@ -640,8 +686,22 @@ mod tests {
         let g = Guard {
             internal: vec!["10.210.0.0/16".into()],
             allowed: vec!["ghe.internal:443".into()],
+            ready: true,
         };
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let refused = |h: &str, ip: IpAddr, g: &Guard| super::refused(h, 443, ip, g);
+        // The allowlisted port only.
+        assert!(super::refused("ghe.internal", 8080, ip("10.210.3.4"), &g).is_some());
+        // Not loaded yet: nothing is contacted (outside loopback in tests).
+        let unloaded = Guard::default();
+        assert!(refused("x", ip("140.82.112.3"), &unloaded).is_some());
+        assert!(
+            check_literal(
+                &url::Url::parse("https://140.82.112.3/api/v3").unwrap(),
+                &unloaded
+            )
+            .is_err()
+        );
         assert!(refused("x", ip("169.254.169.254"), &g).is_some());
         assert!(refused("x", ip("10.210.3.4"), &g).is_some());
         assert!(refused("ghe.internal", ip("10.210.3.4"), &g).is_none());
@@ -685,8 +745,13 @@ mod tests {
         // A name, so the guarded resolver is in play. It refuses loopback
         // (outside `test-auth` builds), so the request must fail without
         // reaching anything; through a proxy it would reach the proxy.
-        let r = http()
-            .get(format!("http://localhost:{port}/api/v3"))
+        if let Ok(mut g) = guard().write() {
+            g.ready = true;
+        }
+        let url = url::Url::parse(&format!("http://localhost:{port}/api/v3")).unwrap();
+        let r = http_for(&url, &current_guard())
+            .unwrap()
+            .get(url)
             .send()
             .await;
         if cfg!(feature = "test-auth") {

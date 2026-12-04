@@ -28,6 +28,13 @@ fn parse_time(s: &str) -> Option<prost_types::Timestamp> {
     })
 }
 
+/// How many containers' usage is sampled at once. One non-streaming
+/// `docker stats` waits for a second CPU sample (about a second), so asking
+/// for every container one after another took ~20 s on a server with a
+/// dozen replicas (Phase 10 load test); in parallel it takes about one
+/// sample period.
+const USAGE_CONCURRENCY: usize = 16;
+
 async fn usage(docker: &Docker, name: &str) -> (f64, u64, u64) {
     let mut s = docker.stats(
         name,
@@ -88,6 +95,8 @@ pub async fn container_statuses_of(
     };
     let wanted: BTreeSet<&str> = resources.iter().map(String::as_str).collect();
     let mut out = Vec::new();
+    // (index in `out`, container name) of the running containers to sample.
+    let mut sample: Vec<(usize, String)> = Vec::new();
     for c in list {
         let labels = c.labels.clone().unwrap_or_default();
         let resource = labels
@@ -115,11 +124,9 @@ pub async fn container_statuses_of(
             .health
             .and_then(|h| h.status)
             .map_or_else(|| "none".to_owned(), |h| h.to_string());
-        let (cpu, mem, limit) = if include_usage && st.running == Some(true) {
-            usage(docker, &name).await
-        } else {
-            (0.0, 0, 0)
-        };
+        if include_usage && st.running == Some(true) {
+            sample.push((out.len(), name.clone()));
+        }
         out.push(pb::ContainerStatus {
             resource_id: resource,
             name,
@@ -136,9 +143,9 @@ pub async fn container_statuses_of(
             },
             restart_count: u32::try_from(ins.restart_count.unwrap_or(0)).unwrap_or(0),
             started_at: st.started_at.as_deref().and_then(parse_time),
-            cpu_percent: cpu,
-            memory_bytes: mem,
-            memory_limit_bytes: limit,
+            cpu_percent: 0.0,
+            memory_bytes: 0,
+            memory_limit_bytes: 0,
             image: c.image.clone().unwrap_or_default(),
             replica: labels
                 .get(naming::LABEL_REPLICA)
@@ -151,6 +158,18 @@ pub async fn container_statuses_of(
                 .cloned()
                 .unwrap_or_default(),
         });
+    }
+    let usages: Vec<(usize, (f64, u64, u64))> = futures::stream::iter(sample)
+        .map(|(i, name)| async move { (i, usage(docker, &name).await) })
+        .buffer_unordered(USAGE_CONCURRENCY)
+        .collect()
+        .await;
+    for (i, (cpu, mem, limit)) in usages {
+        if let Some(c) = out.get_mut(i) {
+            c.cpu_percent = cpu;
+            c.memory_bytes = mem;
+            c.memory_limit_bytes = limit;
+        }
     }
     out.sort_by(|a, b| {
         (&a.resource_id, a.replica, &a.name).cmp(&(&b.resource_id, b.replica, &b.name))

@@ -27,6 +27,31 @@ use crate::docker::RuntimeError;
 pub const ROLE_BACKUP: &str = "backup";
 /// Most stderr kept for error messages.
 const STDERR_CAP: usize = 4 * 1024;
+
+/// Below this much free space on the server's root filesystem, a failed
+/// dump says the disk is full: Docker then cannot even start the dump
+/// command (exit 126-128 with no output; Phase 10 chaos test), which
+/// otherwise reads as an unexplained exit status.
+const LOW_DISK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `"; the server's disk is full (N MiB free)"` when the root filesystem
+/// is nearly full, else nothing.
+pub(crate) fn low_disk_note(root: &std::path::Path) -> String {
+    let (total, avail) = crate::facts::disk(root);
+    disk_note(root, total, avail)
+}
+
+fn disk_note(root: &std::path::Path, total: u64, avail: u64) -> String {
+    if total > 0 && avail < LOW_DISK_BYTES {
+        format!(
+            "; the server's disk is full ({} MiB free on {})",
+            avail / (1024 * 1024),
+            root.display()
+        )
+    } else {
+        String::new()
+    }
+}
 /// Most stdout kept from a verification command.
 const OUTPUT_CAP: usize = 16 * 1024;
 
@@ -103,12 +128,13 @@ pub async fn exec_stdout(
             let msg = String::from_utf8_lossy(&stderr).trim().to_owned();
             let _ = tx
                 .send(Err(std::io::Error::other(format!(
-                    "the dump exited with status {code}{}",
+                    "the dump exited with status {code}{}{}",
                     if msg.is_empty() {
                         String::new()
                     } else {
                         format!(": {msg}")
-                    }
+                    },
+                    low_disk_note(std::path::Path::new("/"))
                 ))))
                 .await;
         }
@@ -488,4 +514,21 @@ pub async fn resolve_container(
                 "the resource has no running container on this server",
             )
         })
+}
+
+#[cfg(test)]
+mod disk_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_dump_names_a_full_disk() {
+        let root = std::path::Path::new("/");
+        assert_eq!(
+            disk_note(root, 4 << 30, 3 << 20),
+            "; the server's disk is full (3 MiB free on /)"
+        );
+        assert_eq!(disk_note(root, 4 << 30, 1 << 30), "");
+        // Unknown (statvfs failed): no claim.
+        assert_eq!(disk_note(root, 0, 0), "");
+    }
 }

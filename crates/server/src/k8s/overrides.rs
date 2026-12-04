@@ -409,9 +409,28 @@ const RESERVED_DOMAINS: [&str; 9] = [
     "metallb.io",
 ];
 
+/// Names a key without a prefix may not contain.
+const RESERVED_BARE: [&str; 8] = [
+    "kubeify",
+    "kubernetes",
+    "k8s",
+    "traefik",
+    "containo",
+    "cattle",
+    "k3s",
+    "metallb",
+];
+
 /// Why an annotation or label key is reserved (`None`: free to use).
 fn reserved_key(key: &str, label: bool) -> Option<String> {
-    let (prefix, _) = key.split_once('/')?;
+    let Some((prefix, _)) = key.split_once('/') else {
+        // A key without a prefix: refused when it names a reserved owner
+        // (a controller reading `traefik-…` or `kubeify-…` keys).
+        let bare = key.to_ascii_lowercase();
+        return RESERVED_BARE.iter().any(|n| bare.contains(n)).then(|| {
+            format!("{key} names a reserved owner; Kubeify, Kubernetes, Traefik, k3s and MetalLB keys cannot be patched")
+        });
+    };
     let prefix = prefix.to_ascii_lowercase();
     if label && prefix == "app.kubernetes.io" {
         return (key == super::labels::MANAGED_BY).then(|| format!("{key} is managed by Kubeify"));
@@ -451,12 +470,38 @@ fn check_tolerations(v: Option<&Value>) -> Option<String> {
 }
 
 /// Why an affinity is refused.
+/// Node labels that name one node: a required affinity on them pins pods
+/// to a host (e.g. a control-plane server), like `nodeName`.
+const NODE_IDENTITY_KEYS: [&str; 5] = [
+    "kubernetes.io/hostname",
+    "k3s.io/hostname",
+    "k3s.io/internal-ip",
+    "k3s.io/external-ip",
+    kubeify_core::cluster::SERVER_ID_LABEL,
+];
+
 fn check_affinity(v: Option<&Value>) -> Option<String> {
-    let na = v.and_then(|v| v.get("nodeAffinity"))?;
-    let mut terms: Vec<&Value> = Vec::new();
+    let v = v?;
+    if let Some(na) = v.get("nodeAffinity")
+        && let Some(why) = check_node_affinity(na)
+    {
+        return Some(why);
+    }
+    for kind in ["podAffinity", "podAntiAffinity"] {
+        if let Some(pa) = v.get(kind)
+            && let Some(why) = check_pod_affinity(kind, pa)
+        {
+            return Some(why);
+        }
+    }
+    None
+}
+
+fn check_node_affinity(na: &Value) -> Option<String> {
+    let mut terms: Vec<(&Value, bool)> = Vec::new();
     if let Some(r) = na.pointer("/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms")
     {
-        terms.extend(r.as_array().into_iter().flatten());
+        terms.extend(r.as_array().into_iter().flatten().map(|t| (t, true)));
     }
     for p in na
         .get("preferredDuringSchedulingIgnoredDuringExecution")
@@ -465,10 +510,10 @@ fn check_affinity(v: Option<&Value>) -> Option<String> {
         .flatten()
     {
         if let Some(t) = p.get("preference") {
-            terms.push(t);
+            terms.push((t, false));
         }
     }
-    for t in terms {
+    for (t, required) in terms {
         if t.get("matchFields")
             .is_some_and(|m| m.as_array().is_none_or(|a| !a.is_empty()))
         {
@@ -488,6 +533,45 @@ fn check_affinity(v: Option<&Value>) -> Option<String> {
                     "node affinity on {key} (control-plane placement) is not allowed"
                 ));
             }
+            if required && NODE_IDENTITY_KEYS.contains(&key) {
+                return Some(format!(
+                    "required node affinity on {key} pins pods to particular nodes and is not allowed (a preferred one is)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Pod (anti-)affinity terms may only look at pods of the namespace itself:
+/// `namespaces` or a `namespaceSelector` would probe or co-locate with other
+/// tenants' pods.
+fn check_pod_affinity(kind: &str, pa: &Value) -> Option<String> {
+    let mut terms: Vec<&Value> = Vec::new();
+    terms.extend(
+        pa.get("requiredDuringSchedulingIgnoredDuringExecution")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten(),
+    );
+    for p in pa
+        .get("preferredDuringSchedulingIgnoredDuringExecution")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = p.get("podAffinityTerm") {
+            terms.push(t);
+        }
+    }
+    for t in terms {
+        let named = t
+            .get("namespaces")
+            .is_some_and(|n| n.as_array().is_none_or(|a| !a.is_empty()));
+        if named || t.get("namespaceSelector").is_some_and(|s| !s.is_null()) {
+            return Some(format!(
+                "{kind} terms may only select pods of the resource's own namespace (no namespaces or namespaceSelector)"
+            ));
         }
     }
     None

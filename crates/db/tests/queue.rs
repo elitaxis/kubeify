@@ -811,7 +811,9 @@ async fn priority_and_run_at_order_claims_and_kinds_are_isolated() {
             &Work { n: 4 },
             EnqueueOptions::new()
                 .priority(100)
-                .delay(Duration::from_millis(800)),
+                // Not due until the others ran (made due below): a short
+                // real delay raced the worker's start-up under load.
+                .delay(Duration::from_secs(3600)),
         )
         .await
         .unwrap()
@@ -826,6 +828,21 @@ async fn priority_and_run_at_order_claims_and_kinds_are_isolated() {
     let mut cfg = fast_config("w");
     cfg.concurrency = 1;
     let worker = Worker::new(queue.clone(), registry, cfg).unwrap().spawn();
+    eventually(T, "the due jobs to run", || async {
+        (order.lock().unwrap().len() == 3).then_some(())
+    })
+    .await;
+    // The delayed job (highest priority) was not claimed before it was due.
+    assert_eq!(*order.lock().unwrap(), [2, 3, 1]);
+    assert_eq!(
+        queue.get(delayed).await.unwrap().unwrap().state,
+        JobState::Queued
+    );
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE id = $1")
+        .bind(delayed.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
     wait_for_state(&queue, delayed, JobState::Succeeded, T).await;
     worker.shutdown().await;
     assert_eq!(*order.lock().unwrap(), [2, 3, 1, 4]);

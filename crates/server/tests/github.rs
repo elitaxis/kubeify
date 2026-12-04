@@ -569,14 +569,12 @@ async fn webhooks_sources_and_push_deploys() {
     // Members without provider:manage cannot register apps or read
     // deliveries; the audit log records the registration.
     let viewer = common::user(&c.db, "viewer@example.com").await;
-    expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": viewer.id, "role_id": kubeify_core::authz::BuiltinRole::Viewer.id()}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": kubeify_core::authz::BuiltinRole::Viewer.id()}),
+    )
+    .await;
     let v_api = Api::new(&c.s, Some(&viewer));
     expect(
         &v_api
@@ -1634,7 +1632,11 @@ async fn preview_and_reporting_council_fixes() {
         &api.post(
             &format!("/api/v1/environments/{}/resources", c.env),
             json!({"name": "cache", "kind": "app", "placement": {"server_id": c.server_id},
-                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"}}}),
+                   "spec": {"source": {"type": "image", "image": "mirror.gcr.io/library/nginx:1.29-alpine"},
+                            "files": [{"path": "/etc/cache/key.pem", "secret": true},
+                                      {"path": "/etc/cache/plain.txt"}]},
+                   "files": [{"path": "/etc/cache/key.pem", "content": "file-s3cret-KEY"},
+                             {"path": "/etc/cache/plain.txt", "content": "plain"}]}),
         )
         .await,
         201,
@@ -1679,6 +1681,23 @@ async fn preview_and_reporting_council_fixes() {
         .unwrap()
         .to_owned();
     assert_eq!(secret_value(api, &copy, "TOKEN").await, "t0ken-value");
+    let file = |resource: String, path: &'static str| async move {
+        expect(
+            &api.post(
+                &format!("/api/v1/resources/{resource}/files/reveal"),
+                json!({"path": path}),
+            )
+            .await,
+            200,
+        )["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        file(copy.clone(), "/etc/cache/key.pem").await,
+        "file-s3cret-KEY"
+    );
 
     // F7: the copy's first deploy failed; the next update retries it (once
     // per head commit).
@@ -1722,6 +1741,43 @@ async fn preview_and_reporting_council_fixes() {
             .unwrap()
             .is_none()
     );
+    // N3: the holder extends its claim before calling GitHub; a stale
+    // holder (whose claim lapsed and was taken over) cannot.
+    let held = gdb::preview_comment_claim(&c.db.pool, pid)
+        .await
+        .unwrap()
+        .unwrap();
+    let renewed = gdb::refresh_preview_comment_claim(&c.db.pool, pid, held)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renewed >= held);
+    assert!(
+        gdb::refresh_preview_comment_claim(&c.db.pool, pid, held)
+            .await
+            .unwrap()
+            .is_none()
+            || renewed == held,
+        "the old claim value no longer refreshes"
+    );
+    sqlx::query(
+        "UPDATE github_previews SET comment_claimed_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(pid)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let lapsed = gdb::refresh_preview_comment_claim(&c.db.pool, pid, renewed)
+        .await
+        .unwrap();
+    assert!(lapsed.is_none(), "a lapsed claim is not extended");
+    assert!(
+        gdb::claim_preview_comment(&c.db.pool, pid)
+            .await
+            .unwrap()
+            .is_some(),
+        "another worker takes it over"
+    );
     gdb::release_preview_comment(&c.db.pool, pid).await.unwrap();
 
     // F2: secret copying turned off: housekeeping blanks the copied values
@@ -1738,6 +1794,32 @@ async fn preview_and_reporting_council_fixes() {
         .await
         .unwrap();
     assert_eq!(secret_value(api, &copy, "TOKEN").await, "");
+    // Copied secret files too (the next deploy would mount them): the
+    // path stays, the content is gone; plain files stay.
+    assert_eq!(file(copy.clone(), "/etc/cache/key.pem").await, "");
+    let copy_id = Uuid::parse_str(&copy).unwrap();
+    let paths: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT path, secret FROM resource_files WHERE resource_id = $1 ORDER BY path",
+    )
+    .bind(copy_id)
+    .fetch_all(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        paths,
+        [
+            ("/etc/cache/key.pem".to_owned(), true),
+            ("/etc/cache/plain.txt".to_owned(), false)
+        ]
+    );
+    let plain: Vec<u8> = sqlx::query_scalar(
+        "SELECT content FROM resource_files WHERE resource_id = $1 AND path = '/etc/cache/plain.txt'",
+    )
+    .bind(copy_id)
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(plain, b"plain");
     let (inc, state): (bool, String) =
         sqlx::query_as("SELECT secrets_included, state FROM github_previews WHERE id = $1")
             .bind(pid)
@@ -1753,8 +1835,19 @@ async fn preview_and_reporting_council_fixes() {
     .await
     .unwrap();
     assert_eq!(audited, 1);
-    // The template's own secret is untouched.
+    let meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'github.preview.secrets_withdrawn'",
+    )
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(meta["files"], 1, "{meta}");
+    // The template's own secrets are untouched.
     assert_eq!(secret_value(api, &cache_id, "TOKEN").await, "t0ken-value");
+    assert_eq!(
+        file(cache_id.clone(), "/etc/cache/key.pem").await,
+        "file-s3cret-KEY"
+    );
 
     // F4: a late note never brings a closed preview back.
     let (_, _, d) = hook

@@ -724,3 +724,109 @@ pub async fn control_plane_servers<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Ser
     .fetch_all(e)
     .await?)
 }
+
+/// Whether any org's wildcard base override is `base`.
+pub async fn any_org_with_base<'e>(e: impl PgExecutor<'e>, base: &str) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM org_routing_settings WHERE preview_base_domain = $1) AS "e!""#,
+        base,
+    )
+    .fetch_one(e)
+    .await?)
+}
+
+/// Org names (domain hosts and www aliases) exactly one label under
+/// `base` (custom domains), at most `limit`.
+pub async fn names_under<'e>(
+    e: impl PgExecutor<'e>,
+    base: &str,
+    limit: i64,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT d.hostname AS "name!" FROM domains d
+           WHERE d.kind = 'custom'
+             AND d.hostname NOT LIKE '*.%'
+             AND length(d.hostname) > length($1) + 1
+             AND right(d.hostname, length($1) + 1) = '.' || $1
+             AND strpos(left(d.hostname, length(d.hostname) - length($1) - 1), '.') = 0
+           GROUP BY d.hostname ORDER BY d.hostname LIMIT $2"#,
+        base,
+        limit,
+    )
+    .fetch_all(e)
+    .await?)
+}
+
+/// Stores a panel identity probe (expires after `ttl_secs`).
+pub async fn put_panel_probe<'e>(
+    e: impl PgExecutor<'e>,
+    nonce: &str,
+    answer: &str,
+    ttl_secs: i64,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO panel_probes (nonce, answer, expires_at)
+           VALUES ($1, $2, now() + make_interval(secs => $3::bigint::double precision))"#,
+        nonce,
+        answer,
+        ttl_secs,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The answer of a live probe.
+pub async fn panel_probe_answer<'e>(
+    e: impl PgExecutor<'e>,
+    nonce: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT answer FROM panel_probes WHERE nonce = $1 AND expires_at > now()",
+        nonce,
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Removes a probe (and every expired one).
+pub async fn delete_panel_probe<'e>(e: impl PgExecutor<'e>, nonce: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM panel_probes WHERE nonce = $1 OR expires_at <= now()",
+        nonce,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Remembers the mesh address of a control-plane host that worked.
+pub async fn set_mesh_last_good<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+    url: &str,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        r#"INSERT INTO acme_mesh_last_good (server_id, url) VALUES ($1, $2)
+           ON CONFLICT (server_id) DO UPDATE SET url = $2, updated_at = now()
+           WHERE acme_mesh_last_good.url <> $2"#,
+        server as ServerId,
+        url,
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The last mesh address of a control-plane host that worked.
+pub async fn mesh_last_good<'e>(
+    e: impl PgExecutor<'e>,
+    server: ServerId,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT url FROM acme_mesh_last_good WHERE server_id = $1",
+        server as ServerId,
+    )
+    .fetch_optional(e)
+    .await?)
+}

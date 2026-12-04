@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 
 use super::{DnsError, DnsProvider, TxtRecord, candidate_zones, configured_zone, http, network};
 
+/// Most bytes of one Cloudflare answer read.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
+
 /// The Cloudflare provider.
 pub struct Cloudflare {
     base: String,
@@ -64,7 +67,12 @@ impl Cloudflare {
     async fn call(&self, req: reqwest::RequestBuilder) -> Result<Value, DnsError> {
         let resp = authorize(req, &self.token).send().await.map_err(network)?;
         let status = resp.status();
-        let v: Value = resp.json().await.map_err(network)?;
+        let bytes = crate::outbound::read_capped(resp, MAX_ANSWER)
+            .await
+            .map_err(|e| DnsError::Network(e.to_string()))?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            DnsError::Network("Cloudflare answered something other than JSON".into())
+        })?;
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(DnsError::Auth(api_error(&v)));
         }

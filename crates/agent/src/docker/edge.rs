@@ -70,6 +70,9 @@ pub const NEXT_CONTAINER: &str = "kubeify-edge-next";
 pub const WEB_PORT: u16 = 80;
 /// See [`WEB_PORT`].
 pub const WEBSECURE_PORT: u16 = 443;
+/// The installer Traefik's `websecure` container port (it runs unprivileged)
+/// when its static configuration does not say otherwise.
+pub const CP_WEBSECURE_PORT: u16 = 8440;
 
 /// Serializes every change to the edge (rollouts of different resources,
 /// routing updates): each one reads and writes the shared state.
@@ -785,6 +788,49 @@ pub struct CpTraefik {
     pub prefix: String,
     /// Host ports it publishes.
     pub host_ports: BTreeSet<u16>,
+    /// Container name (reachable on `network`).
+    pub name: String,
+    /// Container port of its `websecure` entrypoint.
+    pub websecure_port: u16,
+    /// `websecure` accepts PROXY protocol from the edge network.
+    pub proxy_trusted: bool,
+}
+
+/// The installer Traefik's `websecure` container port and whether it trusts
+/// PROXY protocol there, from its static configuration (`traefik.yml`).
+#[must_use]
+pub fn parse_cp_static(text: &str) -> (u16, bool) {
+    let mut port = CP_WEBSECURE_PORT;
+    let mut proxy = false;
+    let mut inside = false;
+    for line in text.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if indent == 2 {
+            inside = t == "websecure:";
+            continue;
+        }
+        if indent < 2 {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some(a) = t.strip_prefix("address:") {
+            let a = a.trim().trim_matches('"');
+            if let Some(p) = a.rsplit(':').next().and_then(|p| p.parse().ok()) {
+                port = p;
+            }
+        }
+        if t.starts_with("proxyProtocol:") {
+            proxy = true;
+        }
+    }
+    (port, proxy)
 }
 
 /// Finds the installer's Traefik (labels `dev.kubeify.managed=true`,
@@ -865,12 +911,21 @@ pub async fn control_plane_traefik(docker: &Docker) -> Option<CpTraefik> {
         network = Some(n);
         break;
     }
+    let (websecure_port, proxy_trusted) = std::fs::read_to_string(config_dir.join("traefik.yml"))
+        .map_or((CP_WEBSECURE_PORT, false), |t| parse_cp_static(&t));
+    let name = info.name.as_deref().map_or_else(
+        || format!("{prefix}-traefik"),
+        |n| n.trim_start_matches('/').to_owned(),
+    );
     Some(CpTraefik {
         config_dir,
         network,
         subnet,
         prefix,
         host_ports,
+        name,
+        websecure_port,
+        proxy_trusted,
     })
 }
 
@@ -883,8 +938,16 @@ fn write_control_plane(
 ) -> Result<(), RuntimeError> {
     let path = cp.config_dir.join("dynamic").join(CP_ROUTING_FILE);
     let Some(section) = &routing.control_plane else {
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
+        // A stale file would keep serving the old panel domain (and, on a
+        // former front door, the passthrough to this edge).
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(RuntimeError::new(
+                "edge_failed",
+                format!("removing {}: {e}", path.display()),
+            )),
+        };
     };
     let edge = front_door.then(|| format!("{}:{WEBSECURE_PORT}", naming::EDGE_CONTAINER));
     let body = render::to_file(&render::control_plane(section, edge.as_deref()));
@@ -892,6 +955,31 @@ fn write_control_plane(
     // The installer's Traefik runs as uid 65532 (distroless nonroot).
     let _ = std::os::unix::fs::chown(&path, Some(65532), Some(65532));
     Ok(())
+}
+
+/// Brings the installer Traefik's routing file to `routing`. An error
+/// means the revision is not applied (the server records it and retries).
+fn apply_control_plane(
+    cp: Option<&CpTraefik>,
+    routing: &ServerRouting,
+    front_door: bool,
+) -> Result<(), RuntimeError> {
+    match (cp, &routing.control_plane) {
+        (Some(cp), _) => write_control_plane(cp, routing, front_door).map_err(|e| {
+            RuntimeError::new(
+                "control_plane_routing_failed",
+                format!(
+                    "the edge applied the routing, but the control-plane Traefik's routing file could not be updated: {}",
+                    e.message
+                ),
+            )
+        }),
+        (None, Some(_)) => Err(RuntimeError::new(
+            "control_plane_routing_failed",
+            "this server has a control-plane routing section (panel domain) but the installer's Traefik was not found; run `kubeify repair` on this host",
+        )),
+        (None, None) => Ok(()),
+    }
 }
 
 // --------------------------------------------------------- convergence
@@ -903,6 +991,8 @@ struct Desired {
     cp: Option<CpTraefik>,
     layout: Layout,
     local_acme: Option<String>,
+    /// Route networks that do not exist (set by [`converge`]).
+    missing_networks: BTreeSet<String>,
 }
 
 impl Desired {
@@ -945,6 +1035,7 @@ impl Desired {
             cp,
             layout,
             local_acme,
+            missing_networks: BTreeSet::new(),
         }
     }
 
@@ -982,16 +1073,32 @@ impl Desired {
             ));
         }
         if only.is_none() {
+            let mut routing = render::edge_routing(&self.routing, self.local_acme.as_deref());
+            if let Some(tcp) = self.control_plane_passthrough() {
+                routing["tcp"] = tcp;
+            }
             out.push((
                 ROUTING_FILE.to_owned(),
-                render::to_file(&render::edge_routing(
-                    &self.routing,
-                    self.local_acme.as_deref(),
-                ))
-                .into_bytes(),
+                render::to_file(&routing).into_bytes(),
             ));
         }
         out
+    }
+
+    /// On a control-plane host where the edge publishes `websecure` itself
+    /// (the installer's Traefik does not publish it), the control plane's
+    /// TLS names go through to the installer Traefik, which serves them.
+    fn control_plane_passthrough(&self) -> Option<Value> {
+        let cp = self.cp.as_ref().filter(|c| c.network.is_some())?;
+        let section = self.routing.control_plane.as_ref()?;
+        if !self.layout.http || self.layout.websecure.is_none() {
+            return None;
+        }
+        render::edge_control_plane_passthrough(
+            section,
+            &format!("{}:{}", cp.name, cp.websecure_port),
+            cp.proxy_trusted,
+        )
     }
 
     /// Networks the edge must be attached to.
@@ -1077,10 +1184,11 @@ async fn recreate(
     settings: &pb::EdgeSettings,
     d: &Desired,
     report: &dyn super::Report,
-) -> Result<(), RuntimeError> {
+) -> Result<BTreeSet<String>, RuntimeError> {
     super::stop_and_remove(docker, NEXT_CONTAINER, 0).await?;
     if !d.layout.needed() {
-        return super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await;
+        super::stop_and_remove(docker, naming::EDGE_CONTAINER, 5).await?;
+        return Ok(BTreeSet::new());
     }
     let ports = d.layout.host_ports();
     report.log(
@@ -1175,16 +1283,16 @@ async fn recreate(
                 &format!("[edge] certificates not installed yet: {}", e.message),
             );
         }
-        for n in d.networks() {
-            connect(docker, &n, NEXT_CONTAINER, None).await?;
-        }
-        Ok::<(), RuntimeError>(())
+        attach(docker, d, NEXT_CONTAINER).await
     }
     .await;
-    if let Err(e) = prepared {
-        let _ = super::stop_and_remove(docker, NEXT_CONTAINER, 0).await;
-        return Err(e);
-    }
+    let missing = match prepared {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = super::stop_and_remove(docker, NEXT_CONTAINER, 0).await;
+            return Err(e);
+        }
+    };
     // Swap: the old edge finishes in-flight requests while it stops.
     super::stop_and_remove(docker, naming::EDGE_CONTAINER, 3).await?;
     if let Err(e) = docker
@@ -1218,7 +1326,52 @@ async fn recreate(
             &format!("[edge] certificates not installed yet: {}", e.message),
         );
     }
-    Ok(())
+    Ok(missing)
+}
+
+/// Whether network `name` exists (`None`: Docker could not tell).
+async fn network_exists(docker: &Docker, name: &str) -> Option<bool> {
+    match docker
+        .inspect_network(
+            name,
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+    {
+        Ok(_) => Some(true),
+        Err(e) if super::docker_status(&e) == Some(404) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Attaches `container` to every network the edge needs and returns the
+/// ones that do not exist. A route's environment network is created by its
+/// first rollout: a resource placed here but never deployed has none yet.
+/// Its routes answer 503 until it deploys; that must not stop the rest of
+/// the server's routing (other tenants' domains) from applying.
+async fn attach(
+    docker: &Docker,
+    d: &Desired,
+    container: &str,
+) -> Result<BTreeSet<String>, RuntimeError> {
+    let mut missing = BTreeSet::new();
+    for n in d.networks() {
+        // Checked first: Docker accepts connecting a created (not yet
+        // started) container to a network that does not exist, and the
+        // start then fails.
+        if network_exists(docker, &n).await == Some(false) {
+            missing.insert(n);
+            continue;
+        }
+        if let Err(e) = connect(docker, &n, container, None).await {
+            if network_exists(docker, &n).await == Some(false) {
+                missing.insert(n);
+                continue;
+            }
+            return Err(e);
+        }
+    }
+    Ok(missing)
 }
 
 /// What a convergence changes.
@@ -1238,15 +1391,13 @@ async fn converge(
     change: &Change<'_>,
     report: &dyn super::Report,
 ) -> Result<Desired, RuntimeError> {
-    let d = Desired::load(docker, edge_dir, settings).await;
+    let mut d = Desired::load(docker, edge_dir, settings).await;
     let current = current_edge(docker).await;
     let up_to_date = current.as_ref().is_some_and(|(label, running, image)| {
         *running && *label == d.layout.label() && *image == settings.image
     });
     if up_to_date {
-        for n in d.networks() {
-            connect(docker, &n, naming::EDGE_CONTAINER, None).await?;
-        }
+        d.missing_networks = attach(docker, &d, naming::EDGE_CONTAINER).await?;
         let files = match change {
             Change::Key(k) => d.files(Some(k)),
             Change::Routing => d.files(None),
@@ -1284,7 +1435,7 @@ async fn converge(
                 ),
             ));
         }
-        recreate(docker, edge_dir, settings, &d, report).await?;
+        d.missing_networks = recreate(docker, edge_dir, settings, &d, report).await?;
         confirm_all(docker, &d, &Change::Routing, &d.files(None)).await?;
     }
     save_published(edge_dir, &d.layout.host_ports());
@@ -1533,9 +1684,14 @@ pub async fn apply_routing(
     let previous = load_routing(edge_dir);
     let mut warnings = Vec::new();
     if spec.revision < previous.revision {
+        // Report what is applied (the newer revision), not defaults: the
+        // server keeps the highest revision's status.
+        let front_door = current_edge(docker)
+            .await
+            .is_some_and(|(label, running, _)| running && label.contains("websecure=front"));
         return Ok(pb::EdgeRoutingStatus {
             applied_revision: previous.revision,
-            front_door: false,
+            front_door,
             warnings: vec!["an older routing revision was ignored".into()],
             published: published_host_ports(edge_dir)
                 .iter()
@@ -1559,20 +1715,18 @@ pub async fn apply_routing(
             return Err(e);
         }
     };
-    match (&d.cp, &spec.control_plane) {
-        (Some(cp), _) => {
-            if let Err(e) = write_control_plane(cp, &spec, d.front_door()) {
-                warnings.push(format!(
-                    "cannot write the control-plane Traefik's routing: {}",
-                    e.message
-                ));
-            }
+    // The installer Traefik's file carries the panel domain and, on a
+    // front-door host, all app HTTPS: when it cannot be written (or a stale
+    // one removed) the revision is not applied. The edge already serves the
+    // new routing; the server retries the whole (idempotent) command.
+    apply_control_plane(d.cp.as_ref(), &spec, d.front_door())?;
+    for r in &spec.routes {
+        if d.missing_networks.contains(&r.network) {
+            warnings.push(format!(
+                "{} waits for its environment network {}: it answers 503 until the environment is deployed on this server",
+                r.hostname, r.network
+            ));
         }
-        (None, Some(_)) => warnings.push(
-            "this server has a control-plane routing section but no installer Traefik was found"
-                .into(),
-        ),
-        (None, None) => {}
     }
     Ok(pb::EdgeRoutingStatus {
         applied_revision: spec.revision,
@@ -1948,5 +2102,136 @@ mod tests {
             crate::tls_store::EDGE_TLS_FILE
         );
         assert_eq!(stray_files(&present, &files), ["old-key.yml", "evil.toml"]);
+    }
+
+    fn cp_traefik(dir: &Path) -> CpTraefik {
+        CpTraefik {
+            config_dir: dir.to_path_buf(),
+            network: Some("kubeify-edge".into()),
+            subnet: Some("10.213.39.0/24".into()),
+            prefix: "kubeify".into(),
+            host_ports: BTreeSet::new(),
+            name: "kubeify-traefik".into(),
+            websecure_port: CP_WEBSECURE_PORT,
+            proxy_trusted: true,
+        }
+    }
+
+    fn panel_routing() -> ServerRouting {
+        ServerRouting {
+            control_plane: Some(kubeify_core::routing::ControlPlaneRouting {
+                panel_domain: Some("panel.example.com".into()),
+                ..Default::default()
+            }),
+            ..ServerRouting::default()
+        }
+    }
+
+    /// Council P5 R1 (DS H2, L8): a control-plane section that cannot be
+    /// written (no installer Traefik, an unwritable directory) or a stale
+    /// file that cannot be removed fails the command instead of reporting
+    /// the revision applied.
+    #[test]
+    fn control_plane_write_failures_are_errors() {
+        let routing = panel_routing();
+        let e = apply_control_plane(None, &routing, false).unwrap_err();
+        assert_eq!(e.code, "control_plane_routing_failed");
+        assert!(
+            e.message.contains("installer's Traefik was not found"),
+            "{}",
+            e.message
+        );
+        assert!(apply_control_plane(None, &ServerRouting::default(), false).is_ok());
+
+        // `dynamic` is a file: the routing file cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dynamic"), b"").unwrap();
+        let cp = cp_traefik(dir.path());
+        let e = apply_control_plane(Some(&cp), &routing, false).unwrap_err();
+        assert_eq!(e.code, "control_plane_routing_failed");
+
+        // Written, then removed when the section goes away.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dynamic")).unwrap();
+        let cp = cp_traefik(dir.path());
+        apply_control_plane(Some(&cp), &routing, false).unwrap();
+        let file = dir.path().join("dynamic").join(CP_ROUTING_FILE);
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("panel.example.com")
+        );
+        apply_control_plane(Some(&cp), &ServerRouting::default(), false).unwrap();
+        assert!(!file.exists());
+        // Already absent: fine.
+        apply_control_plane(Some(&cp), &ServerRouting::default(), false).unwrap();
+        // A removal that fails (here: a directory in its place) is an error.
+        std::fs::create_dir(&file).unwrap();
+        let e = apply_control_plane(Some(&cp), &ServerRouting::default(), false).unwrap_err();
+        assert_eq!(e.code, "control_plane_routing_failed");
+    }
+
+    #[test]
+    fn installer_static_config_is_read() {
+        let s = "entryPoints:\n  bootstrap:\n    address: \":8443\"\n  websecure:\n    address: \":8440\"\n    proxyProtocol:\n      trustedIPs: [\"10.213.39.2/31\"]\n  ping:\n    address: \":8082\"\n";
+        assert_eq!(parse_cp_static(s), (8440, true));
+        let s = "entryPoints:\n  websecure:\n    address: \":9440\"\n  mesh:\n    proxyProtocol:\n      trustedIPs: []\n";
+        assert_eq!(
+            parse_cp_static(s),
+            (9440, false),
+            "only websecure's settings count"
+        );
+        assert_eq!(parse_cp_static(""), (CP_WEBSECURE_PORT, false));
+    }
+
+    /// Council P5 R1 (DS M4): when the edge publishes 443 on a control-plane
+    /// host (the installer's Traefik does not), the panel domain is passed
+    /// through to the installer's Traefik; never on a front door.
+    #[test]
+    fn the_edge_passes_the_panel_through_when_it_owns_443() {
+        let dir = tempfile::tempdir().unwrap();
+        let desired = |websecure: Option<u16>, cp: Option<CpTraefik>| Desired {
+            routes: Vec::new(),
+            routing: panel_routing(),
+            cp,
+            layout: Layout {
+                raw: BTreeSet::new(),
+                http: true,
+                web: 80,
+                websecure,
+                trusted_proxy: None,
+            },
+            local_acme: None,
+            missing_networks: BTreeSet::new(),
+        };
+        let routing_file = |d: &Desired| -> Value {
+            let files = d.files(None);
+            let (_, body) = files.iter().find(|(n, _)| n == ROUTING_FILE).unwrap();
+            serde_json::from_slice(body).unwrap()
+        };
+        let owns = desired(Some(443), Some(cp_traefik(dir.path())));
+        let v = routing_file(&owns);
+        let r = &v["tcp"]["routers"][render::EDGE_CP_PASSTHROUGH];
+        assert_eq!(r["rule"], "HostSNI(`panel.example.com`)");
+        assert_eq!(
+            v["tcp"]["services"][render::EDGE_CP_PASSTHROUGH]["loadBalancer"]["servers"],
+            json!([{"address": "kubeify-traefik:8440"}])
+        );
+        // Its port-80 redirect is still there.
+        assert!(v["http"]["routers"].get("kubeify-panel-web").is_some());
+        // The objects are confirmed like the others.
+        let e = expected_objects(&owns.files(None));
+        assert!(
+            e.names[&("tcp".to_owned(), "routers".to_owned())]
+                .contains(&format!("{}@file", render::EDGE_CP_PASSTHROUGH))
+        );
+        // Front door (the installer's Traefik owns 443): nothing to pass.
+        assert!(
+            routing_file(&desired(None, Some(cp_traefik(dir.path()))))
+                .get("tcp")
+                .is_none()
+        );
+        // Not a control-plane host.
+        assert!(routing_file(&desired(Some(443), None)).get("tcp").is_none());
     }
 }

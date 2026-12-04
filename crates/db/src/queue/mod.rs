@@ -48,12 +48,18 @@ use uuid::Uuid;
 pub use backoff::Backoff;
 pub use events::{CHANNEL_AVAILABLE, CHANNEL_CANCEL, CHANNEL_EVENTS, JobEvent, JobEventListener};
 pub use handler::{CancelReason, FnHandler, Job, JobContext, JobError, JobHandler, JobRegistry};
-pub use worker::{Worker, WorkerConfig, WorkerHandle};
+pub use worker::{ClassSpec, GENERAL_CLASS, Worker, WorkerConfig, WorkerHandle};
 
 use crate::DbError;
+use crate::lock::LockKey;
 
 /// Maximum length of an error/progress message stored per job.
 const MAX_MESSAGE_LEN: usize = 4000;
+/// Maximum length of a fairness key (bytes; the column allows 128 chars).
+const MAX_FAIRNESS_KEY_LEN: usize = 128;
+/// How many due jobs of a class a fair claim looks at (in priority/due
+/// order) when it picks the next jobs round-robin across fairness keys.
+const FAIR_CLAIM_WINDOW: i64 = 2000;
 
 /// Lifecycle state of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,6 +213,11 @@ pub struct EnqueueOptions {
     pub run_at: Option<OffsetDateTime>,
     /// Overrides [`Job::MAX_ATTEMPTS`].
     pub max_attempts: Option<u32>,
+    /// Fairness key (e.g. `org:<uuid>`): a worker class with a per-key cap
+    /// ([`ClassSpec::per_key_limit`]) runs at most that many jobs with the
+    /// same key at once, across all instances, and claims round-robin
+    /// across keys. `None`: not limited.
+    pub fairness_key: Option<String>,
 }
 
 impl EnqueueOptions {
@@ -255,6 +266,13 @@ impl EnqueueOptions {
     #[must_use]
     pub fn max_attempts(mut self, n: u32) -> Self {
         self.max_attempts = Some(n);
+        self
+    }
+
+    /// Sets the fairness key (see [`Self::fairness_key`](field@Self::fairness_key)).
+    #[must_use]
+    pub fn fairness_key(mut self, key: impl Into<String>) -> Self {
+        self.fairness_key = Some(key.into());
         self
     }
 }
@@ -347,6 +365,15 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
+/// `s` cut to at most `max` bytes at a char boundary (no ellipsis).
+fn truncate_bytes(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -416,6 +443,11 @@ impl JobQueue {
         if kind.is_empty() {
             return Err(DbError::Config("job kind must not be empty".to_owned()));
         }
+        let fairness_key = opts
+            .fairness_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .map(|k| truncate_bytes(k, MAX_FAIRNESS_KEY_LEN));
         // Run in a savepoint so a failure doesn't poison the caller's tx.
         let mut tx = conn.begin().await?;
 
@@ -423,14 +455,15 @@ impl JobQueue {
             None => {
                 let id = JobId::generate();
                 sqlx::query!(
-                    r#"INSERT INTO jobs (id, kind, payload, priority, run_at, max_attempts)
-                       VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6)"#,
+                    r#"INSERT INTO jobs (id, kind, payload, priority, run_at, max_attempts, fairness_key)
+                       VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7)"#,
                     id as JobId,
                     kind,
                     payload,
                     opts.priority,
                     opts.run_at,
                     max_attempts,
+                    fairness_key,
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -456,8 +489,9 @@ impl JobQueue {
                 for _ in 0..3 {
                     let id = JobId::generate();
                     let inserted = sqlx::query_scalar!(
-                        r#"INSERT INTO jobs (id, kind, payload, priority, run_at, max_attempts, idempotency_key)
-                           VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7)
+                        r#"INSERT INTO jobs (id, kind, payload, priority, run_at, max_attempts, idempotency_key,
+                                             fairness_key)
+                           VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, $7, $8)
                            ON CONFLICT (kind, idempotency_key) WHERE idempotency_key IS NOT NULL
                            DO NOTHING
                            RETURNING id AS "id: JobId""#,
@@ -468,6 +502,7 @@ impl JobQueue {
                         opts.run_at,
                         max_attempts,
                         key,
+                        fairness_key,
                     )
                     .fetch_optional(&mut *tx)
                     .await?;
@@ -665,26 +700,155 @@ impl JobQueue {
         .await?;
         let mut jobs = Vec::with_capacity(rows.len());
         for r in rows {
-            let event = JobEvent::State {
-                job_id: r.id,
-                kind: r.kind.clone(),
-                state: JobState::Running,
-                attempt: r.attempts,
-                error: None,
-            };
-            if let Err(e) = events::notify(&self.pool, &event).await {
-                tracing::warn!(error = %e, "failed to publish job event");
-            }
-            jobs.push(ClaimedJob {
-                id: r.id,
-                kind: r.kind,
-                payload: r.payload,
-                attempts: r.attempts,
-                max_attempts: r.max_attempts,
-                lease_id: r.lease_id,
-            });
+            jobs.push(
+                self.claimed(
+                    r.id,
+                    r.kind,
+                    r.payload,
+                    r.attempts,
+                    r.max_attempts,
+                    r.lease_id,
+                )
+                .await,
+            );
         }
         Ok(jobs)
+    }
+
+    /// Claims up to `limit` due jobs of the given kinds, fairly across
+    /// fairness keys: at most `per_key` jobs with the same key run at once
+    /// (counted over `kinds` across every instance; jobs without a key are
+    /// not limited), and among jobs of equal priority the key with the
+    /// fewest running jobs goes first, so one key cannot take every slot
+    /// while others wait.
+    ///
+    /// Claims of one class are serialized cluster-wide with a transaction
+    /// advisory lock (`class_lock`), so concurrent claimers never both see
+    /// the same running count and exceed the cap. The lock is held only for
+    /// the claim statement itself.
+    pub(crate) async fn claim_fair(
+        &self,
+        kinds: &[String],
+        limit: usize,
+        worker: &str,
+        lease: Duration,
+        per_key: Option<u32>,
+        class_lock: LockKey,
+    ) -> Result<Vec<ClaimedJob>, DbError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let per_key = per_key.map(|n| i64::from(n.max(1)));
+        let mut tx = self.pool.begin().await?;
+        sqlx::query!(
+            "SELECT pg_advisory_xact_lock($1, $2)",
+            class_lock.namespace,
+            class_lock.id
+        )
+        .execute(&mut *tx)
+        .await?;
+        let rows = sqlx::query!(
+            r#"WITH due AS (
+                   SELECT id, fairness_key, priority, run_at FROM jobs
+                   WHERE state = 'queued' AND run_at <= now() AND kind = ANY($1)
+                     AND cancel_requested_at IS NULL
+                   ORDER BY priority DESC, run_at, id
+                   LIMIT $5
+               ),
+               busy AS (
+                   SELECT fairness_key, count(*) AS n FROM jobs
+                   WHERE state = 'running' AND kind = ANY($1) AND fairness_key IS NOT NULL
+                   GROUP BY fairness_key
+               ),
+               ranked AS (
+                   SELECT d.id, d.priority, d.run_at, d.fairness_key,
+                          COALESCE(b.n, 0)
+                            + row_number() OVER (PARTITION BY d.fairness_key
+                                                 ORDER BY d.priority DESC, d.run_at, d.id)
+                            AS slot
+                   FROM due d LEFT JOIN busy b ON b.fairness_key = d.fairness_key
+               ),
+               picked AS (
+                   SELECT id FROM ranked
+                   WHERE fairness_key IS NULL OR $6::int8 IS NULL OR slot <= $6::int8
+                   ORDER BY priority DESC,
+                            CASE WHEN fairness_key IS NULL THEN 1 ELSE slot END,
+                            run_at, id
+                   LIMIT $2
+               ),
+               next AS (
+                   SELECT j.id FROM jobs j JOIN picked p ON p.id = j.id
+                   WHERE j.state = 'queued' AND j.cancel_requested_at IS NULL
+                   FOR UPDATE OF j SKIP LOCKED
+               )
+               UPDATE jobs AS j
+               SET state = 'running',
+                   attempts = j.attempts + 1,
+                   lease_id = gen_random_uuid(),
+                   locked_by = $3,
+                   lease_expires_at = now() + make_interval(secs => $4),
+                   heartbeat_at = now(),
+                   started_at = COALESCE(j.started_at, now()),
+                   progress_percent = NULL,
+                   progress_message = NULL,
+                   updated_at = now()
+               FROM next
+               WHERE j.id = next.id
+               RETURNING j.id AS "id: JobId", j.kind, j.payload, j.attempts, j.max_attempts,
+                         j.lease_id AS "lease_id!""#,
+            kinds,
+            limit,
+            worker,
+            secs(lease),
+            FAIR_CLAIM_WINDOW,
+            per_key,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut jobs = Vec::with_capacity(rows.len());
+        for r in rows {
+            jobs.push(
+                self.claimed(
+                    r.id,
+                    r.kind,
+                    r.payload,
+                    r.attempts,
+                    r.max_attempts,
+                    r.lease_id,
+                )
+                .await,
+            );
+        }
+        Ok(jobs)
+    }
+
+    /// Publishes the `running` event of a freshly claimed job.
+    async fn claimed(
+        &self,
+        id: JobId,
+        kind: String,
+        payload: serde_json::Value,
+        attempts: i32,
+        max_attempts: i32,
+        lease_id: Uuid,
+    ) -> ClaimedJob {
+        let event = JobEvent::State {
+            job_id: id,
+            kind: kind.clone(),
+            state: JobState::Running,
+            attempt: attempts,
+            error: None,
+        };
+        if let Err(e) = events::notify(&self.pool, &event).await {
+            tracing::warn!(error = %e, "failed to publish job event");
+        }
+        ClaimedJob {
+            id,
+            kind,
+            payload,
+            attempts,
+            max_attempts,
+            lease_id,
+        }
     }
 
     /// Extends a lease. Returns `None` if the lease was lost, otherwise
@@ -812,7 +976,7 @@ impl JobQueue {
                    lease_expires_at = NULL,
                    updated_at = now()
                WHERE id = $1 AND lease_id = $2 AND state = 'running'
-               RETURNING attempts, state AS "state: JobState""#,
+               RETURNING attempts, state AS "state: JobState", fairness_key"#,
             job.id as JobId,
             job.lease_id,
             state.as_str(),
@@ -837,7 +1001,10 @@ impl JobQueue {
             error: error.map(|e| truncate(&e, 1000)),
         };
         events::notify(&mut *tx, &event).await?;
-        if state == JobState::Queued {
+        // A finished job with a fairness key frees a per-key slot: wake the
+        // workers (on every instance) so a job held back by the cap is
+        // claimed now rather than at the next poll.
+        if state == JobState::Queued || row.fairness_key.is_some() {
             sqlx::query!("SELECT pg_notify($1, $2)", CHANNEL_AVAILABLE, job.kind)
                 .execute(&mut *tx)
                 .await?;

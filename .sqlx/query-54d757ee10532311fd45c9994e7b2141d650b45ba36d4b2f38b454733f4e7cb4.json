@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.hostname AS \"name!\" FROM domains d\n           WHERE d.kind = 'custom'\n             AND d.hostname NOT LIKE '*.%'\n             AND length(d.hostname) > length($1) + 1\n             AND right(d.hostname, length($1) + 1) = '.' || $1\n             AND strpos(left(d.hostname, length(d.hostname) - length($1) - 1), '.') = 0\n           GROUP BY d.hostname ORDER BY d.hostname LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "domains",
+            "name": "hostname"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "54d757ee10532311fd45c9994e7b2141d650b45ba36d4b2f38b454733f4e7cb4"
+}

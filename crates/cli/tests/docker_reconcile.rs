@@ -161,6 +161,7 @@ async fn reconcile_real_stack_against_docker() {
         public_url: String::new(),
         version: "0.0.0-test".into(),
         internal_subnet: format!("10.214.{octet}.0/24"),
+        edge_subnet: format!("10.215.{octet}.0/24"),
         database: kubeify_cli::stack::DatabaseMode::Bundled,
         join_port: 0,
         join_address: "127.0.0.1:443".into(),
@@ -211,6 +212,7 @@ async fn scenario(engine: &Engine, cfg: &StackConfig, layout: &Layout) {
         time::OffsetDateTime::now_utc(),
         &kubeify_cli::commands::install::DatabaseSetting::Bundled,
         kubeify_cli::traefik::AgentRouting::Public,
+        None,
     )
     .unwrap();
     let opts = ApplyOptions {

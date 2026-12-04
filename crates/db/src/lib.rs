@@ -45,6 +45,7 @@ pub mod deploy_controls;
 pub mod error;
 pub mod github;
 pub mod hostmaint;
+pub mod job_owner;
 pub mod k8s;
 pub mod keys;
 pub mod leader;

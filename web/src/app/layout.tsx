@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next"
 import localFont from "next/font/local"
+import { headers } from "next/headers"
 import type { ReactNode } from "react"
 import { themeBootScript, themeColors } from "@/components/theme/color-scheme"
 import { ThemePreferences } from "@/components/theme/theme-preferences"
@@ -36,17 +37,20 @@ export const viewport: Viewport = {
   viewportFit: "cover",
 }
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  // The Content-Security-Policy nonce from src/proxy.ts (pages render per
+  // request so every response gets a fresh one).
+  const nonce = (await headers()).get("x-nonce") ?? undefined
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable}`} suppressHydrationWarning>
       <head>
         <meta name="color-scheme" content="light dark" />
         <meta name="theme-color" media="(prefers-color-scheme: light)" content={themeColors.light} />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content={themeColors.dark} />
-        <script dangerouslySetInnerHTML={{ __html: themeBootScript() }} />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeBootScript() }} />
       </head>
       <body>
-        <ThemePreferences>{children}</ThemePreferences>
+        <ThemePreferences nonce={nonce}>{children}</ThemePreferences>
       </body>
     </html>
   )

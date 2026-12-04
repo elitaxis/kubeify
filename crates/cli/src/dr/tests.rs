@@ -631,6 +631,87 @@ async fn force_removes_nothing_when_verification_fails() {
     assert!(host.existing.lock().unwrap().is_some());
 }
 
+/// DS R1 F8: an intact copy (stored checksums match) whose dump does not
+/// decrypt with the backup's key is refused before `--force` removes
+/// anything.
+#[tokio::test]
+async fn force_removes_nothing_when_the_dump_does_not_decrypt() {
+    let existing = Existing {
+        what: vec!["install state".into()],
+        prefix: "kubeify".into(),
+        host: "cp.example".into(),
+    };
+    let key = keys();
+    let dest = MemoryDestination::default();
+    let now = OffsetDateTime::now_utc();
+    let a = write_backup(&dest, &key, &labels("0.1.0", 10), &[4; 32], now).await;
+    let b = write_backup(
+        &dest,
+        &key,
+        &labels("0.1.0", 10),
+        &[4; 32],
+        now - time::Duration::hours(1),
+    )
+    .await;
+    let obj = |id: Uuid| {
+        format!(
+            "{}/{}.kbk",
+            core_sb::backup_dir(id),
+            core_sb::ARTIFACT_POSTGRES
+        )
+    };
+    // A's dump replaced with B's (sealed with B's key and ID); A's manifest
+    // re-MAC'd and re-signed so every stored checksum matches.
+    let other = dest.raw(&obj(b)).unwrap();
+    dest.set_raw(&obj(a), other.clone());
+    let dir = core_sb::backup_dir(a);
+    let mut m = artifact::read_manifest(&dest, &dir).await.unwrap();
+    let wrap = m
+        .key_wraps
+        .iter()
+        .find(|w| w.kind == KeyWrap::RECOVERY)
+        .unwrap()
+        .clone();
+    let cek = recovery::unwrap_cek(&key.rk, a, &wrap).unwrap();
+    {
+        let entry = m
+            .artifacts
+            .iter_mut()
+            .find(|e| e.name == core_sb::ARTIFACT_POSTGRES)
+            .unwrap();
+        entry.stored_size = other.len() as u64;
+        entry.stored_sha256 = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(&other))
+        };
+    }
+    m.signature = None;
+    m.seal(&cek).unwrap();
+    m.sign(&key.sk).unwrap();
+    dest.set_raw(
+        &format!("{dir}/{}", artifact::MANIFEST),
+        serde_json::to_vec(&m).unwrap(),
+    );
+    let (host, o) = forced_over(&existing);
+    let e = restore(
+        &host,
+        &dest,
+        "d",
+        &key,
+        &FakeDb::default(),
+        &Options {
+            backup: Some(a),
+            ..o
+        },
+        &binary("0.1.0", 10),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("does not decrypt"), "{e}");
+    assert!(host.steps().is_empty(), "{:?}", host.steps());
+    assert!(host.existing.lock().unwrap().is_some());
+}
+
 /// M3: a backup written by someone who knows only the recovery *public*
 /// key (valid ECIES wrap, valid MAC, valid sealed payloads) is refused.
 #[tokio::test]
@@ -1170,4 +1251,16 @@ fn marker_roundtrip() {
     assert_eq!(back.stage, Stage::DatabaseLoaded);
     assert!(Stage::Prepared < Stage::Done);
     assert!(unfinished_restore_message(&m).contains("kubeify restore"));
+}
+
+/// DS R1 F11: labels read from a destination are shown escaped.
+#[test]
+fn labels_are_shown_without_terminal_escapes() {
+    assert_eq!(shown("cp-1.example"), "cp-1.example");
+    let evil = "host\u{1b}]52;c;ZXZpbA==\u{7}\u{1b}[2J";
+    let s = shown(evil);
+    assert!(!s.chars().any(char::is_control), "{s:?}");
+    assert!(s.contains("\\u{1b}"), "{s:?}");
+    assert!(!shown("a\u{202e}b").contains('\u{202e}'));
+    assert!(shown(&"x".repeat(500)).chars().count() <= 121);
 }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO acme_mesh_last_good (server_id, url) VALUES ($1, $2)\n           ON CONFLICT (server_id) DO UPDATE SET url = $2, updated_at = now()\n           WHERE acme_mesh_last_good.url <> $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5358e4e231a1c0a05f20f690cf7ffef9a9fd42f93225d68fdd6609e7a975336f"
+}

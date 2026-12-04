@@ -84,6 +84,7 @@ pub async fn parse_compose(
         resource.org_id,
         resource.project_id,
         resource.environment_id,
+        resource.server_id,
     )
     .await?;
     Ok(compose::parse(
@@ -126,7 +127,10 @@ pub async fn choose_builder(
                 serde_json::from_value(s.labels.clone()).unwrap_or_default();
             BuilderCandidate {
                 id: s.id.as_uuid(),
-                ready: s.status == ServerStatus::Online && facts["docker"]["state"] == "running",
+                // A server dedicated to another org builds only for it.
+                ready: s.status == ServerStatus::Online
+                    && facts["docker"]["state"] == "running"
+                    && s.dedicated_org_id.is_none_or(|o| o == resource.org_id),
                 builder_label: labels.get(k).is_some_and(|x| x == v),
                 running_builds: u32::try_from(busy.get(&s.id).copied().unwrap_or(0))
                     .unwrap_or(u32::MAX),
@@ -1174,6 +1178,7 @@ pub async fn rollout_compose(
         resource.org_id,
         resource.project_id,
         resource.environment_id,
+        resource.server_id,
     )
     .await?;
     let edge = super::edge_settings(&state.config.deploy);

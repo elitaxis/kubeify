@@ -120,30 +120,29 @@ pub fn check_url(raw: &str, target: Target, official_only: bool) -> Result<Url, 
 /// What the guard needs to know.
 #[derive(Debug, Default, Clone)]
 pub struct Guard {
-    /// Kubeify's private networks (CIDRs).
+    /// Kubeify's private networks (CIDRs): the mesh, the control plane's
+    /// Docker networks, the control-plane host's own addresses.
     pub internal: Vec<String>,
-    /// `deploy.allowed_internal_hosts`.
+    /// `deploy.allowed_internal_hosts` (`host` or `host:port`).
     pub allowed: Vec<String>,
     /// Integration tests talk to mock receivers on loopback.
     pub allow_loopback: bool,
+    /// Whether `internal` was ever loaded. Until it is, nothing is sent
+    /// (the guard fails closed instead of forgetting Kubeify's networks).
+    pub ready: bool,
 }
 
-/// Why an address may not be contacted (`None`: allowed).
+/// Why an address may not be contacted as `host:port` (`None`: allowed).
+/// An allowlist entry `host:port` allows that port only.
 #[must_use]
-pub fn refused(host: &str, ip: IpAddr, g: &Guard) -> Option<&'static str> {
-    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    let allowlisted = g.allowed.iter().any(|e| {
-        let e = e.trim().to_ascii_lowercase();
-        e == h
-            || e.rsplit_once(':')
-                .is_some_and(|(eh, _)| eh.trim_matches(['[', ']']) == h)
-    });
-    match net::fixed_reason(ip) {
-        Some(_) if g.allow_loopback && ip.is_loopback() => None,
-        Some(r) => Some(r),
-        None if allowlisted => None,
-        None => net::refused_reason(ip, &g.internal),
+pub fn refused(host: &str, port: u16, ip: IpAddr, g: &Guard) -> Option<&'static str> {
+    if g.allow_loopback && ip.is_loopback() {
+        return None;
     }
+    if !g.ready {
+        return Some("unknown: Kubeify's private networks could not be loaded");
+    }
+    net::guarded_reason(host, port, ip, &g.internal, &g.allowed)
 }
 
 fn guard() -> &'static RwLock<Guard> {
@@ -151,35 +150,77 @@ fn guard() -> &'static RwLock<Guard> {
     G.get_or_init(|| RwLock::new(Guard::default()))
 }
 
+/// The current guard. A poisoned lock still holds the last guard written
+/// (never an empty one).
 fn current_guard() -> Guard {
-    guard().read().map(|g| g.clone()).unwrap_or_default()
+    guard()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Refreshes the guard from the configuration and the private networks.
-pub async fn refresh_guard(state: &AppState) {
-    let internal = crate::deploy::git::internal_networks(state)
-        .await
-        .unwrap_or_default();
-    if let Ok(mut g) = guard().write() {
-        g.internal = internal;
-        g.allowed
-            .clone_from(&state.config.deploy.allowed_internal_hosts);
-        g.allow_loopback = cfg!(feature = "test-auth");
+/// When the networks cannot be loaded the last good guard is kept; with
+/// none, sending is refused.
+///
+/// # Errors
+///
+/// A transient error when no guard could ever be loaded.
+pub async fn refresh_guard(state: &AppState) -> Result<Guard, SendError> {
+    match crate::deploy::git::internal_networks(state).await {
+        Ok(internal) => {
+            let mut g = guard()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.internal = internal;
+            g.allowed
+                .clone_from(&state.config.deploy.allowed_internal_hosts);
+            g.allow_loopback = cfg!(feature = "test-auth");
+            g.ready = true;
+            Ok(g.clone())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot load Kubeify's private networks for the notification SSRF guard");
+            let g = current_guard();
+            if g.ready {
+                Ok(g)
+            } else {
+                Err(SendError::transient(
+                    "Kubeify's private networks could not be loaded, so nothing is sent yet",
+                ))
+            }
+        }
     }
 }
 
-/// DNS resolution that drops addresses Kubeify must not contact.
+/// DNS resolution that drops addresses Kubeify must not contact. The
+/// shared client's resolver never allows Kubeify's private networks;
+/// requests to an allowlisted `host:port` use a client whose resolver does
+/// (the resolver does not see the port, so the decision is made per
+/// request).
 #[derive(Debug, Default)]
-struct GuardedResolver;
+struct GuardedResolver {
+    allow_internal: bool,
+}
 
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let allow_internal = self.allow_internal;
         Box::pin(async move {
             let g = current_guard();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|a| refused(&host, a.ip(), &g).is_none())
+                .filter(|a| {
+                    let ip = a.ip();
+                    if g.allow_loopback && ip.is_loopback() {
+                        return true;
+                    }
+                    if !g.ready || net::fixed_reason(ip).is_some() {
+                        return false;
+                    }
+                    allow_internal || net::refused_reason(ip, &g.internal).is_none()
+                })
                 .collect();
             if addrs.is_empty() {
                 return Err(format!(
@@ -192,22 +233,32 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
-fn client() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        reqwest::Client::builder()
-            // A proxy would resolve the host itself, past the guard.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(5))
-            .dns_resolver(Arc::new(GuardedResolver))
-            .user_agent(concat!("Kubeify-Notifications/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "cannot build the notification HTTP client");
-                reqwest::Client::new()
-            })
+fn build_client(allow_internal: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        // A proxy would resolve the host itself, past the guard.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(TIMEOUT)
+        .connect_timeout(Duration::from_secs(5))
+        .dns_resolver(Arc::new(GuardedResolver { allow_internal }))
+        .user_agent(concat!("Kubeify-Notifications/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.without_url().to_string())
+}
+
+/// The guarded client for `url` (fails closed: never an unguarded one).
+fn client_for(url: &Url, g: &Guard) -> Result<reqwest::Client, SendError> {
+    static SHARED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let built = if net::host_allowed(host, port, &g.allowed) {
+        build_client(true)
+    } else {
+        SHARED.get_or_init(|| build_client(false)).clone()
+    };
+    built.map_err(|e| {
+        tracing::error!(error = %e, "cannot build the notification HTTP client");
+        SendError::permanent("the notification HTTP client could not be set up")
     })
 }
 
@@ -250,13 +301,14 @@ fn summary(body: &str) -> String {
 
 /// Checks an IP-literal host before sending (names go through the
 /// resolver).
-fn check_literal(u: &Url) -> Result<(), SendError> {
+fn check_literal(u: &Url, g: &Guard) -> Result<(), SendError> {
     let ip = match u.host() {
         Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
         Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
         _ => return Ok(()),
     };
-    match refused(&ip.to_string(), ip, &current_guard()) {
+    let port = u.port_or_known_default().unwrap_or(443);
+    match refused(&ip.to_string(), port, ip, g) {
         Some(r) => Err(SendError::permanent(format!(
             "{ip} is {r}; Kubeify does not send notifications there"
         ))),
@@ -271,9 +323,9 @@ fn check_literal(u: &Url) -> Result<(), SendError> {
 ///
 /// A user-facing reason.
 pub async fn check_destination(state: &AppState, raw: &str) -> Result<(), String> {
-    refresh_guard(state).await;
+    let g = refresh_guard(state).await.map_err(|e| e.to_string())?;
     let u = Url::parse(raw).map_err(|_| "not a valid URL".to_owned())?;
-    check_literal(&u).map_err(|e| e.to_string())
+    check_literal(&u, &g).map_err(|e| e.to_string())
 }
 
 /// POSTs `body` (JSON) to `url` with `headers`; `Ok` on any 2xx.
@@ -287,9 +339,9 @@ pub async fn post_json(
     headers: &[(&str, String)],
     body: Vec<u8>,
 ) -> Result<(), SendError> {
-    refresh_guard(state).await;
-    check_literal(url)?;
-    let mut req = client()
+    let g = refresh_guard(state).await?;
+    check_literal(url, &g)?;
+    let mut req = client_for(url, &g)?
         .post(url.clone())
         .header("content-type", "application/json");
     for (k, v) in headers {
@@ -329,8 +381,8 @@ pub async fn post_json(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| Duration::from_secs(s.min(3600)));
-    let bytes = resp.bytes().await.unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BODY)]).into_owned();
+    let bytes = crate::outbound::read_prefix(resp, MAX_BODY).await;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let what = summary(&text);
     let message = if what.is_empty() {
         format!("the receiver answered {}", status.as_u16())
@@ -421,7 +473,9 @@ mod tests {
             internal: vec!["100.64.0.0/10".into(), "172.30.0.0/16".into()],
             allowed: vec!["mesh-hook.internal".into()],
             allow_loopback: false,
+            ready: true,
         };
+        let refused = |h: &str, ip: IpAddr, g: &Guard| super::refused(h, 443, ip, g);
         for ip in [
             "127.0.0.1",
             "::1",
@@ -451,6 +505,58 @@ mod tests {
         };
         assert!(refused("h", "127.0.0.1".parse().unwrap(), &t).is_none());
         assert!(refused("h", "169.254.169.254".parse().unwrap(), &t).is_some());
+    }
+
+    /// Phase 9 review: a `host:port` allowlist entry allows that port only.
+    #[test]
+    fn allowlisted_ports_only() {
+        let g = Guard {
+            internal: vec!["10.213.37.0/24".into()],
+            allowed: vec!["registry.internal:9000".into()],
+            allow_loopback: false,
+            ready: true,
+        };
+        let ip: IpAddr = "10.213.37.5".parse().unwrap();
+        assert!(refused("registry.internal", 9000, ip, &g).is_none());
+        assert!(refused("registry.internal", 2375, ip, &g).is_some());
+        assert!(refused("registry.internal", 6379, ip, &g).is_some());
+        // The per-request client choice follows the URL's port.
+        let ok = Url::parse("http://registry.internal:9000/hook").unwrap();
+        let bad = Url::parse("http://registry.internal:2375/hook").unwrap();
+        assert!(net::host_allowed(
+            ok.host_str().unwrap(),
+            ok.port_or_known_default().unwrap(),
+            &g.allowed
+        ));
+        assert!(!net::host_allowed(
+            bad.host_str().unwrap(),
+            bad.port_or_known_default().unwrap(),
+            &g.allowed
+        ));
+        // Literal hosts: same rule.
+        let g2 = Guard {
+            allowed: vec!["10.213.37.5:9000".into()],
+            ..g
+        };
+        assert!(check_literal(&Url::parse("http://10.213.37.5:9000/").unwrap(), &g2).is_ok());
+        assert!(check_literal(&Url::parse("http://10.213.37.5:6379/").unwrap(), &g2).is_err());
+        assert!(check_literal(&Url::parse("http://10.213.37.5/").unwrap(), &g2).is_err());
+    }
+
+    /// Phase 9 review: without Kubeify's private networks nothing is sent
+    /// (no empty list, no fallback).
+    #[test]
+    fn unloaded_guard_fails_closed() {
+        let g = Guard {
+            internal: Vec::new(),
+            allowed: Vec::new(),
+            allow_loopback: false,
+            ready: false,
+        };
+        for ip in ["93.184.216.34", "10.213.37.5"] {
+            assert!(refused("h", 443, ip.parse().unwrap(), &g).is_some(), "{ip}");
+        }
+        assert!(check_literal(&Url::parse("https://93.184.216.34/").unwrap(), &g).is_err());
     }
 
     /// Accepts connections on 127.0.0.1 and counts them, answering each
@@ -483,10 +589,13 @@ mod tests {
         };
         if let Ok(mut g) = guard().write() {
             g.allow_loopback = true;
+            g.ready = true;
         }
         // A name, so the guarded resolver (not a literal check) is in play.
-        let r = client()
-            .post(format!("http://localhost:{port}/hook"))
+        let url = Url::parse(&format!("http://localhost:{port}/hook")).unwrap();
+        let r = client_for(&url, &current_guard())
+            .unwrap()
+            .post(url)
             .body("{}")
             .send()
             .await

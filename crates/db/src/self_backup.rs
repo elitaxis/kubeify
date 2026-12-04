@@ -520,6 +520,24 @@ pub async fn active<'e>(e: impl PgExecutor<'e>) -> Result<Option<Uuid>, DbError>
     .await?)
 }
 
+/// Runs stuck in `queued`/`running` whose job ended without finishing
+/// them (the control plane died mid-run; the job is not retried) at least
+/// ten minutes ago. The delay leaves a restored control plane time to mark
+/// the backup it was restored from (its row was `running` in the dump and
+/// its job is dead-lettered when the restored control plane starts).
+pub async fn stuck<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT b.id FROM self_backups b
+         WHERE b.status IN ('queued', 'running') AND b.job_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = b.job_id
+                           AND (j.state IN ('queued', 'running')
+                                OR j.finished_at > now() - interval '10 minutes'))
+           AND b.created_at < now() - interval '1 minute'"
+    )
+    .fetch_all(e)
+    .await?)
+}
+
 /// Replaces a run's per-destination outcome (retention removed some
 /// copies).
 pub async fn set_outcome_destinations<'e>(
@@ -567,7 +585,8 @@ pub async fn cancel<'e>(e: impl PgExecutor<'e>, id: Uuid, why: &str) -> Result<b
 pub async fn mark_restored(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
         r#"UPDATE self_backups
-           SET status = CASE WHEN status IN ('queued', 'running') THEN 'succeeded' ELSE status END,
+           SET status = CASE WHEN status IN ('succeeded', 'partial') THEN status ELSE 'succeeded' END,
+               error = CASE WHEN status IN ('succeeded', 'partial') THEN error ELSE '' END,
                finished_at = COALESCE(finished_at, now()), restored_at = now()
            WHERE id = $1"#,
         id

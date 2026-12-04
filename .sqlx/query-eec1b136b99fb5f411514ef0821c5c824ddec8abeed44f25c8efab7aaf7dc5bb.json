@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE k8s_purges SET attempts = attempts + 1, last_error = $2 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eec1b136b99fb5f411514ef0821c5c824ddec8abeed44f25c8efab7aaf7dc5bb"
+}

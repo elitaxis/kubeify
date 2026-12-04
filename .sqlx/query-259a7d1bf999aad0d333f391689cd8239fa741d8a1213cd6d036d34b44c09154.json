@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO panel_probes (nonce, answer, expires_at)\n           VALUES ($1, $2, now() + make_interval(secs => $3::bigint::double precision))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "259a7d1bf999aad0d333f391689cd8239fa741d8a1213cd6d036d34b44c09154"
+}

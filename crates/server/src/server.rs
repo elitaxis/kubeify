@@ -205,6 +205,7 @@ impl Server {
                 .map_err(ServerError::Worker)?;
             let mut wc = WorkerConfig::new(format!("{}/{instance_id}", hostname()));
             wc.concurrency = config.jobs.concurrency;
+            wc.classes = config.jobs.classes.clone();
             wc.shutdown_grace = config.jobs.shutdown_grace;
             let worker = Worker::new(JobQueue::new(pool.clone()), registry, wc)
                 .map_err(ServerError::Worker)?;

@@ -378,16 +378,24 @@ pub struct SetRecoveryKeyRequest {
     /// `kubeify-rk1-…` (from `kubeify backup recovery-key export`, which
     /// sets it itself; this endpoint is for keys generated elsewhere).
     pub public_key: String,
+    /// Replace a recovery key that is already set (like `--rotate` of the
+    /// CLI). Backups taken before keep needing the old key; without it the
+    /// request is refused (`409`).
+    #[serde(default)]
+    pub rotate: bool,
 }
 
-/// Sets the recovery key (`instance:keys`). Backups taken before keep
-/// needing the key they were sealed to (their `recovery_key_id`).
+/// Sets the recovery key (`instance:keys`). Replacing one that is set
+/// needs `rotate: true` (audited with the previous key ID and how many
+/// stored backups stay sealed to it). Backups taken before keep needing
+/// the key they were sealed to (their `recovery_key_id`).
 #[utoipa::path(
     put, path = "/api/v1/instance/self-backup/recovery-key", tag = "backups", operation_id = "setSelfBackupRecoveryKey",
     request_body = SetRecoveryKeyRequest,
     responses(
         (status = 200, description = "Set.", body = SelfBackupSettingsView),
         (status = 403, description = "Not allowed (`instance:keys`).", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A recovery key is already set and `rotate` is not true.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Not a recovery public key.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -410,11 +418,29 @@ pub async fn set_recovery_key(
             return Err(CoreError::Conflict("invalid key".into()).into());
         }
     };
-    let previous = db::settings(&state.pool).await?.recovery_key_id;
     let key_id = key.key_id();
     let (enc, verify) = crate::selfbackup::admin::new_signing_key(&state.keyring, &key_id).await?;
     let verify_text = verify.to_string();
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let previous = db::lock_settings(&mut *m.conn()).await?.recovery_key_id;
+    if let Some(prev) = &previous
+        && *prev != key_id
+        && !req.rotate
+    {
+        return Err(CoreError::Conflict(format!(
+            "a recovery key is already set ({prev}); send `rotate: true` to replace it (backups \
+             taken before keep needing the old key)"
+        ))
+        .into());
+    }
+    let sealed_to_previous = match &previous {
+        Some(prev) => db::stored(&state.pool)
+            .await?
+            .iter()
+            .filter(|b| b.recovery_key_id == *prev)
+            .count(),
+        None => 0,
+    };
     db::set_recovery_key(
         &mut *m.conn(),
         &db::NewRecoveryKey {
@@ -433,6 +459,8 @@ pub async fn set_recovery_key(
         )
         .metadata(serde_json::json!({
             "previous_key_id": previous,
+            "rotated": previous.is_some(),
+            "backups_sealed_to_previous_key": sealed_to_previous,
             "manifest_verify_key_id": verify.key_id(),
             "via": "api",
         })),

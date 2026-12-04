@@ -149,6 +149,28 @@ pub fn fully_removed(
         .collect()
 }
 
+/// The images an agent reported gone after `requested` were removed.
+/// Agents from before the `removed_images` list report a count only: all
+/// of `requested` when it matches (the registry GC's fallback), nothing
+/// otherwise — releases stay available rather than be recorded retired.
+#[must_use]
+pub fn reported_removed(
+    requested: &BTreeSet<String>,
+    removed_images: Vec<String>,
+    removed_count: u32,
+) -> BTreeSet<String> {
+    if removed_images.is_empty()
+        && !requested.is_empty()
+        && usize::try_from(removed_count).ok() == Some(requested.len())
+    {
+        return requested.clone();
+    }
+    removed_images
+        .into_iter()
+        .filter(|i| requested.contains(i))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +268,28 @@ mod tests {
             vec![releases[1].id, releases[3].id]
         );
         assert!(fully_removed(&plan, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn old_agents_report_a_count_only() {
+        let req: BTreeSet<String> = ["a:1", "b:1"].iter().map(|s| (*s).to_owned()).collect();
+        // New agents: the list (filtered to what was asked).
+        assert_eq!(
+            reported_removed(&req, vec!["a:1".into(), "x:9".into()], 1),
+            ["a:1".to_owned()].into_iter().collect()
+        );
+        // Old agents: a matching count means all of them.
+        assert_eq!(reported_removed(&req, Vec::new(), 2), req);
+        // A count that does not match (an image in use): none.
+        assert!(reported_removed(&req, Vec::new(), 1).is_empty());
+        assert!(reported_removed(&BTreeSet::new(), Vec::new(), 0).is_empty());
+        let plan = vec![(
+            DeploymentId::generate(),
+            vec!["a:1".to_owned(), "b:1".to_owned()],
+        )];
+        assert_eq!(
+            fully_removed(&plan, &reported_removed(&req, Vec::new(), 2)).len(),
+            1
+        );
     }
 }

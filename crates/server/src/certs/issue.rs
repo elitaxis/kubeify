@@ -87,16 +87,39 @@ pub fn renew_at(
     at - time::Duration::try_from(jitter(id, cap)).unwrap_or(time::Duration::ZERO)
 }
 
-/// Queues issuance of `id`. `generation` (the row's `updated_at`, which
-/// every attempt changes) deduplicates repeated requests for the same
-/// state; a forced request always queues.
+/// First issuance keeps failing: notify after this many failures.
+pub const FIRST_ISSUE_ALERT_AFTER: i32 = 3;
+/// A certificate whose names have no HTTP-01 path waits this long.
+pub const BLOCKED_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// Fairness key and priority of an order: a scheduled renewal of an issued
+/// certificate runs ahead of new orders and has a key of its own, so one
+/// organization's slow new orders (DNS propagation) never hold back its or
+/// anyone's renewals. The `acme` job class runs one job per key at once.
+#[must_use]
+pub fn fairness(cert: &Certificate, force: bool) -> (String, i16) {
+    let owner = cert.org_id.map_or_else(
+        || "instance".to_owned(),
+        |o| crate::jobs::org_key(o.as_uuid()),
+    );
+    if cert.chain_pem.is_some() && !force {
+        (format!("acme-renew:{owner}"), 10)
+    } else {
+        (format!("acme:{owner}"), 0)
+    }
+}
+
+/// Queues issuance of `cert`. Its `updated_at` (which every attempt
+/// changes) deduplicates repeated requests for the same state; a forced
+/// request always queues.
 pub async fn enqueue(
     queue: &JobQueue,
     conn: &mut sqlx::PgConnection,
-    id: Uuid,
-    generation: OffsetDateTime,
+    cert: &Certificate,
     force: bool,
 ) -> Result<(), kubeify_db::DbError> {
+    let (id, generation) = (cert.id, cert.updated_at);
+    let (fairness_key, priority) = fairness(cert, force);
     let key = if force {
         format!(
             "cert.issue:{id}:force:{}",
@@ -112,13 +135,99 @@ pub async fn enqueue(
                 certificate_id: id,
                 force,
             },
-            EnqueueOptions {
-                idempotency_key: Some(key),
-                ..Default::default()
-            },
+            EnqueueOptions::new()
+                .idempotency_key(key)
+                .fairness_key(fairness_key)
+                .priority(priority),
         )
         .await
         .map(|_| ())
+}
+
+/// Why an order must wait before contacting the CA (and for how long):
+/// none of its HTTP-01 names has a challenge path, or its organization's
+/// order budget is used up (first issuance and forced orders; scheduled
+/// renewals of issued certificates never wait for it).
+async fn preflight(
+    state: &AppState,
+    cert: &Certificate,
+    renewal: bool,
+    force: bool,
+) -> Result<Option<(String, Duration)>, kubeify_db::DbError> {
+    if let Some(reason) = http01_blocked(state, cert).await? {
+        return Ok(Some((reason, BLOCKED_RETRY)));
+    }
+    let Some(org) = cert.org_id else {
+        return Ok(None);
+    };
+    if renewal && !force {
+        return Ok(None);
+    }
+    let c = &state.config.certs;
+    let mut conn = state.pool.acquire().await?;
+    let wait = db::take_order_token(
+        &mut conn,
+        &crate::jobs::org_key(org.as_uuid()),
+        f64::from(c.org_orders_per_hour),
+        f64::from(c.org_orders_burst),
+    )
+    .await?;
+    Ok(wait.map(|w| {
+        let mins = w.as_secs().div_ceil(60);
+        (
+            format!(
+                "waiting for this organization's certificate order budget ({} new orders per hour); the next order starts in about {mins} min",
+                c.org_orders_per_hour
+            ),
+            w,
+        )
+    }))
+}
+
+/// HTTP-01 names of `cert` that are routed, but only on servers without a
+/// challenge path (no control-plane mesh address): the CA could never
+/// reach them, so no order is placed (it would only burn the shared
+/// account's failed-validation budget).
+async fn http01_blocked(
+    state: &AppState,
+    cert: &Certificate,
+) -> Result<Option<String>, kubeify_db::DbError> {
+    if cert.challenge.as_deref() == Some("dns-01") {
+        return Ok(None);
+    }
+    let names: Vec<String> = cert
+        .domains
+        .iter()
+        .filter(|d| !d.starts_with("*."))
+        .cloned()
+        .collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let routed = db::routed_hosts_named(&state.pool, &names).await?;
+    let mut conn = state.pool.acquire().await?;
+    for name in &names {
+        let rows: Vec<_> = routed.iter().filter(|r| &r.hostname == name).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let mut reason = None;
+        let mut reachable = false;
+        for r in rows {
+            match crate::routing::http01_blocked(&mut conn, r.server_id).await {
+                Ok(None) => reachable = true,
+                Ok(Some(why)) => reason = Some(why),
+                Err(e) => {
+                    tracing::warn!(error = %e, "checking the HTTP-01 path");
+                    reachable = true;
+                }
+            }
+        }
+        if !reachable && let Some(why) = reason {
+            return Ok(Some(format!("{name}: {why}")));
+        }
+    }
+    Ok(None)
 }
 
 fn target(c: &Certificate) -> AuditTarget {
@@ -157,6 +266,19 @@ impl JobHandler for IssueHandler {
             return Ok(());
         }
         let renewal = cert.chain_pem.is_some();
+        if let Some(reason) = preflight(state, &cert, renewal, job.force)
+            .await
+            .map_err(|e| JobError::retryable(e.to_string()))?
+        {
+            let (message, wait) = reason;
+            let next = OffsetDateTime::now_utc()
+                + time::Duration::try_from(wait).unwrap_or(time::Duration::HOUR);
+            db::defer_issuance(&state.pool, cert.id, &message, next)
+                .await
+                .map_err(db_err)?;
+            tracing::info!(certificate = %cert.id, reason = %message, "certificate order deferred");
+            return Ok(());
+        }
         match acme::order(state, &cert, Some(&ctx)).await {
             Ok(issued) => {
                 let key_ct = state
@@ -264,6 +386,8 @@ impl JobHandler for IssueHandler {
                     .map_err(|e| JobError::retryable(e.to_string()))?;
                 if renewal {
                     super::alerts::on_renewal_failure(state, &cert, &message).await;
+                } else if cert.failures + 1 >= FIRST_ISSUE_ALERT_AFTER {
+                    super::alerts::on_first_issue_failing(state, &cert, &message, next).await;
                 }
                 Ok(())
             }

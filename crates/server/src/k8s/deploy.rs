@@ -217,11 +217,13 @@ impl Context {
         image: Option<&str>,
     ) -> Result<Self, CoreError> {
         let kind = resource.kind()?;
+        // The environment's cluster is the target (instance ceiling).
         let project_policy = crate::deploy::policy::effective(
             &state.pool,
             resource.org_id,
             resource.project_id,
             resource.environment_id,
+            None,
         )
         .await?;
         let policy = crate::deploy::policy::for_kind(project_policy, Some(kind));
@@ -371,8 +373,9 @@ impl Context {
         }
     }
 
-    /// Renders a layout and applies the primary release's override
-    /// patches; every object is checked against the runtime policy.
+    /// Renders a layout and applies each release's own override patches to
+    /// the workloads that run it ([`release_patches`]); every object is
+    /// checked against the runtime policy.
     pub fn render(
         &self,
         releases: &[&LoadedRelease],
@@ -391,10 +394,7 @@ impl Context {
             })
             .collect();
         let objects = render::resource(&self.input(tracks, layout));
-        let patches = releases
-            .first()
-            .map(|r| expand_overrides(&r.overrides, &self.resource.slug, &objects))
-            .unwrap_or_default();
+        let patches = release_patches(releases, layout, &self.resource.slug);
         let objects = overrides::apply(&objects, &patches, &self.policy).map_err(|errors| {
             errors
                 .iter()
@@ -436,9 +436,72 @@ impl Context {
     }
 }
 
+/// Refuses a rendered set whose names another resource of the namespace
+/// owns (DS F7: e.g. resource `web`'s published Service `web-public` and a
+/// resource whose slug is `web-public`).
+///
+/// # Errors
+///
+/// The sentence for the deployment log.
+pub async fn check_foreign(
+    client: &kube::Client,
+    ns: &str,
+    resource: Uuid,
+    objects: &[Object],
+) -> Result<(), String> {
+    let taken = apply::foreign(client, ns, resource, objects)
+        .await
+        .map_err(|e| format!("checking object names: {e}"))?;
+    if taken.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} already belong to another resource of the environment; rename this resource (or its cron jobs and volumes) so the generated names differ",
+            taken.join(", ")
+        ))
+    }
+}
+
+/// Workload names derived from a resource's slug (`<slug>-blue`, …).
+pub const TRACK_SUFFIXES: [&str; 3] = ["-blue", "-green", "-canary"];
+
+fn is_main_workload(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "StatefulSet")
+}
+
+/// Patch targets as stored: a workload (or canary Service) of one track —
+/// `Deployment/<slug>-blue`, `-green`, `-canary`, as the YAML view lists
+/// them during a blue-green or canary rollout — is the resource's main
+/// workload `Deployment/<slug>`, so the patch follows every track and
+/// survives a change of strategy.
+#[must_use]
+pub fn normalize_targets(patches: &[OverridePatch], slug: &str) -> Vec<OverridePatch> {
+    patches
+        .iter()
+        .map(|p| {
+            let Some((kind, name)) = p.target.split_once('/') else {
+                return p.clone();
+            };
+            let derived = TRACK_SUFFIXES
+                .iter()
+                .any(|sfx| name.strip_suffix(sfx) == Some(slug));
+            if derived && (is_main_workload(kind) || kind == "Service") {
+                OverridePatch {
+                    target: format!("{kind}/{slug}"),
+                    ..p.clone()
+                }
+            } else {
+                p.clone()
+            }
+        })
+        .collect()
+}
+
 /// Patches aimed at the resource's main workload (`Deployment/<slug>` or
-/// `StatefulSet/<slug>`) apply to every track's workload (blue, green,
-/// canary), so they survive color switches.
+/// `StatefulSet/<slug>`, after [`normalize_targets`]) apply to every
+/// workload of that kind in `objects` (blue, green, canary), so they
+/// survive color switches. Used to validate patches against the current
+/// layout.
 #[must_use]
 pub fn expand_overrides(
     patches: &[OverridePatch],
@@ -446,12 +509,9 @@ pub fn expand_overrides(
     objects: &[Object],
 ) -> Vec<OverridePatch> {
     let mut out = Vec::new();
-    for p in patches {
-        let main = ["Deployment", "StatefulSet"]
-            .iter()
-            .any(|k| p.target == format!("{k}/{slug}"));
-        if main && !objects.iter().any(|o| o.key() == p.target) {
-            let kind = p.target.split('/').next().unwrap_or_default();
+    for p in normalize_targets(patches, slug) {
+        let kind = p.target.split('/').next().unwrap_or_default();
+        if is_main_workload(kind) && p.target == format!("{kind}/{slug}") {
             for o in objects.iter().filter(|o| o.kind.as_str() == kind) {
                 out.push(OverridePatch {
                     target: o.key(),
@@ -459,7 +519,44 @@ pub fn expand_overrides(
                 });
             }
         } else {
-            out.push(p.clone());
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The patches of a layout: each release's main-workload patches apply to
+/// the workloads running that release (the canary gets the new release's,
+/// the stable track the current one's, each color its own release's);
+/// every other patch (Services, routes, autoscaler, claims, …) comes from
+/// the release of the primary track, whose spec rendered those objects.
+#[must_use]
+pub fn release_patches(
+    releases: &[&LoadedRelease],
+    layout: &Layout,
+    slug: &str,
+) -> Vec<OverridePatch> {
+    let primary = layout.tracks.first().map(|t| t.release);
+    let mut out = Vec::new();
+    for (i, r) in releases.iter().enumerate() {
+        let workloads: Vec<&str> = layout
+            .tracks
+            .iter()
+            .filter(|t| t.release == i)
+            .map(|t| t.workload.as_str())
+            .collect();
+        for p in normalize_targets(&r.overrides, slug) {
+            let kind = p.target.split('/').next().unwrap_or_default();
+            if is_main_workload(kind) && p.target == format!("{kind}/{slug}") {
+                for w in &workloads {
+                    out.push(OverridePatch {
+                        target: format!("{kind}/{w}"),
+                        ..p.clone()
+                    });
+                }
+            } else if Some(i) == primary {
+                out.push(p);
+            }
         }
     }
     out
@@ -684,6 +781,13 @@ impl Run<'_> {
                 Err(e) => return Err(format!("allowed sources: {e}")),
             }
         }
+        check_foreign(
+            &self.client,
+            self.ns(),
+            self.ctx.resource.id.as_uuid(),
+            &objects,
+        )
+        .await?;
         apply::apply_all(&self.client, &objects, false)
             .await
             .map_err(|(k, e)| format!("applying {k}: {e}"))?;
@@ -975,6 +1079,7 @@ async fn run_locked(
             return Ok(End::failed("port_conflict", m, true));
         }
     }
+    let first_release = recorded.is_none() && current.is_none();
     let out = match trigger {
         Trigger::Deploy | Trigger::Redeploy | Trigger::Rollback => {
             let Some(new) = new_release else {
@@ -997,6 +1102,34 @@ async fn run_locked(
             operate(&mut run, trigger, &cur, recorded.as_ref()).await
         }
     };
+    // A first release that failed (nothing recorded, nothing to roll back
+    // to) must not leave its objects behind: no row means neither the
+    // reconciler nor a teardown would ever find them, and a crash-looping
+    // workload would hold quota forever. Claims stay (they may hold data
+    // a retry reuses; the resource's teardown removes them).
+    if out.record.is_none()
+        && out.end.state != DeploymentState::Succeeded
+        && first_release
+        && trigger.creates_release()
+    {
+        match apply::remove_all(&run.client, &target.namespace, resource.id.as_uuid(), false).await
+        {
+            Ok(removed) if !removed.is_empty() => {
+                run.log(&format!(
+                    "the first release failed: removed its objects ({})",
+                    removed.join(", ")
+                ))
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                run.log(&format!(
+                    "the first release failed and its objects could not be removed ({e}); deleting the resource removes them"
+                ))
+                .await;
+            }
+        }
+    }
     if let Some(r) = &out.record {
         kubeify_db::k8s::put(
             &state.pool,
@@ -1286,12 +1419,15 @@ async fn roll_back_inner(
             restart_nonce: layout.restart_nonce.clone(),
         };
         if let Err(m) = restore.apply(&[now.release, prev], &both, false).await {
+            // The two-color layout itself cannot be applied: fall back to
+            // restoring the previous release alone (below).
             restore
-                .log(&format!("cannot bring the previous color back: {m}"))
+                .log(&format!(
+                    "cannot bring the previous color back next to {} ({m}); restoring the previous release alone",
+                    now.workload
+                ))
                 .await;
-            return false;
-        }
-        if let Progress::Failed(m) | Progress::Waiting(m) = restore.wait(&workload).await {
+        } else if let Progress::Failed(m) | Progress::Waiting(m) = restore.wait(&workload).await {
             restore
                 .log(&format!(
                     "the previous color is not ready ({m}); {} keeps serving",
@@ -1534,6 +1670,19 @@ async fn switch_to_inner(
             return failed("kubernetes_apply_failed", m, kept);
         }
     };
+    // The switch re-renders the new workload as the primary track: it must
+    // still be ready (a changed template would roll its pods) before the
+    // release counts as serving.
+    if let Progress::Failed(m) | Progress::Waiting(m) = run.wait(&new_name).await {
+        let now = ServingNow {
+            release: new,
+            workload: &new_name,
+            color: new_color,
+        };
+        let why = format!("{new_name} is not ready after the switch: {m}");
+        let kept = roll_back(run, current, recorded, replicas, &why, Some(now)).await;
+        return failed("rollout_failed", m, kept);
+    }
     run.log(&format!("traffic switched to {new_name}")).await;
     if let Err(m) = run.hook(new, "post").await {
         // Switch back to the old color (still at full size).
@@ -1600,8 +1749,12 @@ async fn canary_inner(
     let slug = run.ctx.resource.slug.clone();
     let stable = serving_workload(&slug, recorded);
     let canary_name = format!("{slug}-canary");
-    let port = new.spec.ports.first().map_or(80, |p| p.container_port);
-    let svc = super::metrics::traefik_service(run.ns(), &canary_name, port);
+    // Every port the routes target (each is its own Traefik service).
+    let mut ports: Vec<u16> = run.ctx.routes.iter().map(|r| r.target_port).collect();
+    if ports.is_empty() {
+        ports.push(new.spec.ports.first().map_or(80, |p| p.container_port));
+    }
+    let svc = super::metrics::traefik_services(run.ns(), &canary_name, &ports);
     let mut completed = 0;
     let mut metrics_noted = false;
     let nonce = recorded.and_then(|w| w.restart_nonce.clone());
@@ -1902,7 +2055,12 @@ pub async fn current_objects(
     if let Some(p) = patches {
         rel.overrides = p;
     }
-    let ctx = Context::load_boxed(state, resource, target, &rel.spec, Some(&rel.image)).await?;
+    let mut ctx = Context::load_boxed(state, resource, target, &rel.spec, Some(&rel.image)).await?;
+    // The cluster's own high PriorityClasses (as a deploy applies them): the
+    // YAML view, validation and the reconciler show the same quota.
+    if let Ok(client) = client(state, ctx.target.cluster.cluster_id).await {
+        ctx.priority_classes = apply::high_priority_classes(&client).await;
+    }
     let w = recorded.as_ref();
     let workload = serving_workload(&resource.slug, w);
     let color = w
@@ -2078,5 +2236,126 @@ mod tests {
         );
         let same = expand_overrides(&[p], "web", &[mk("web")]);
         assert_eq!(same[0].target, "Deployment/web");
+    }
+
+    fn rel(n: u8, patches: Vec<OverridePatch>) -> LoadedRelease {
+        LoadedRelease {
+            id: DeploymentId::from_uuid(Uuid::from_bytes([n; 16])),
+            spec: ResourceSpec::default(),
+            image: format!("img:{n}"),
+            bundle: SecretBundle::default(),
+            overrides: patches,
+        }
+    }
+
+    fn mem(target: &str, mi: u32) -> OverridePatch {
+        OverridePatch {
+            target: target.into(),
+            patch_type: overrides::PatchType::Merge,
+            patch: json!({"metadata": {"annotations": {"mem": mi.to_string()}}}),
+        }
+    }
+
+    fn targets(p: &[OverridePatch]) -> Vec<(String, Value)> {
+        let mut v: Vec<(String, Value)> = p
+            .iter()
+            .map(|p| {
+                (
+                    p.target.clone(),
+                    p.patch["metadata"]["annotations"]["mem"].clone(),
+                )
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// GLM F1 / DS F3: a canary runs the new release's patches, the stable
+    /// track the current release's; non-workload patches follow the
+    /// primary track.
+    #[test]
+    fn canary_tracks_get_their_own_release_patches() {
+        let cur = rel(1, vec![mem("Deployment/web", 256), mem("Service/web", 1)]);
+        let new = rel(2, vec![mem("Deployment/web", 512), mem("Service/web", 2)]);
+        let layout = Layout {
+            tracks: vec![
+                track("web".into(), 0, Some(2), None),
+                track("web-canary".into(), 1, Some(1), None),
+            ],
+            ..Layout::default()
+        };
+        let p = release_patches(&[&cur, &new], &layout, "web");
+        assert_eq!(
+            targets(&p),
+            vec![
+                ("Deployment/web".into(), json!("256")),
+                ("Deployment/web-canary".into(), json!("512")),
+                ("Service/web".into(), json!("1")),
+            ]
+        );
+    }
+
+    /// Blue-green with changed patches: each color keeps its release's
+    /// patches through the start, switch and roll-back layouts.
+    #[test]
+    fn blue_green_colors_keep_their_release_patches() {
+        let old = rel(1, vec![mem("Deployment/web", 256)]);
+        let new = rel(2, vec![mem("Deployment/web", 1024)]);
+        // Start: blue (old) serves, green (new) starts.
+        let start = Layout {
+            tracks: vec![
+                track("web-blue".into(), 0, Some(2), None),
+                track("web-green".into(), 1, Some(2), None),
+            ],
+            ..Layout::default()
+        };
+        let p = release_patches(&[&old, &new], &start, "web");
+        assert_eq!(
+            targets(&p),
+            vec![
+                ("Deployment/web-blue".into(), json!("256")),
+                ("Deployment/web-green".into(), json!("1024")),
+            ]
+        );
+        // Switch: green first; the template of green does not change.
+        let switch = Layout {
+            tracks: vec![
+                track("web-green".into(), 0, Some(2), None),
+                track("web-blue".into(), 1, Some(0), None),
+            ],
+            ..Layout::default()
+        };
+        let p2 = release_patches(&[&new, &old], &switch, "web");
+        assert_eq!(targets(&p), targets(&p2));
+    }
+
+    /// DS F6: a patch saved for a color (or the canary) is the main
+    /// workload's: it applies after a switch to rolling, where only
+    /// `Deployment/web` exists.
+    #[test]
+    fn color_targeted_patches_survive_a_strategy_change() {
+        let r = rel(
+            1,
+            vec![
+                mem("Deployment/web-blue", 300),
+                mem("Deployment/web-canary", 9),
+            ],
+        );
+        assert_eq!(
+            normalize_targets(&r.overrides, "web")
+                .iter()
+                .map(|p| p.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Deployment/web", "Deployment/web"]
+        );
+        let rolling = Layout {
+            tracks: vec![track("web".into(), 0, Some(1), None)],
+            ..Layout::default()
+        };
+        let p = release_patches(&[&r], &rolling, "web");
+        assert!(p.iter().all(|p| p.target == "Deployment/web"), "{p:?}");
+        // Another resource's names are left alone.
+        let other = normalize_targets(&[mem("Deployment/webx-blue", 1)], "web");
+        assert_eq!(other[0].target, "Deployment/webx-blue");
     }
 }

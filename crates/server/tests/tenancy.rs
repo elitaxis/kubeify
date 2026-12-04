@@ -377,18 +377,28 @@ async fn roles_scopes_and_escalation() {
         if let Some(p) = project {
             body["project_id"] = json!(p);
         }
-        expect(
-            &o.post(&format!("/api/v1/orgs/{org}/members"), body).await,
-            201,
-        );
+        common::add_member(&o, &format!("/api/v1/orgs/{org}/members"), body).await;
     }
-    // Duplicate grant at the same scope.
-    expect(
+    // Duplicate grant at the same scope: the invite goes out, accepting it
+    // conflicts.
+    let dup = expect(
         &o.post(
             &format!("/api/v1/orgs/{org}/members"),
             json!({"user_id": viewer.id, "role_id": role_id(BuiltinRole::Admin)}),
         )
         .await,
+        202,
+    );
+    expect(
+        &Api::new(&s, Some(&viewer))
+            .post(
+                &format!(
+                    "/api/v1/me/invites/{}/accept",
+                    dup["invite"]["id"].as_str().unwrap()
+                ),
+                json!({}),
+            )
+            .await,
         409,
     );
 
@@ -494,13 +504,26 @@ async fn roles_scopes_and_escalation() {
         403,
     );
     assert!(r["detail"].as_str().unwrap().contains("owner:manage"));
-    expect(
+    // Adding an existing user only invites them; they join by accepting.
+    let invited = expect(
         &a.post(
             &format!("/api/v1/orgs/{org}/members"),
             json!({"email": "OUTSIDER@example.com", "role_id": role_id(BuiltinRole::Deployer)}),
         )
         .await,
-        201,
+        202,
+    );
+    expect(&x.get(&format!("/api/v1/orgs/{org}")).await, 404);
+    expect(
+        &x.post(
+            &format!(
+                "/api/v1/me/invites/{}/accept",
+                invited["invite"]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await,
+        200,
     );
     expect(
         &a.delete(
@@ -661,14 +684,12 @@ async fn custom_roles_and_invites() {
 
     // Assign it and check effective permissions.
     let rm = user(&db, "rm@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": rm.id, "role_id": rid}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": rm.id, "role_id": rid}),
+    )
+    .await;
     let me = expect(
         &Api::new(&s, Some(&rm))
             .get(&format!("/api/v1/me/permissions?org_id={org}"))
@@ -739,16 +760,18 @@ async fn custom_roles_and_invites() {
             .starts_with("https://kubeify.test/invite#token=kbi_")
     );
     let listed = expect(&o.get(&format!("/api/v1/orgs/{org}/invites")).await, 200);
+    // The newest pending invite (adding `rm` above was accepted).
     assert_eq!(listed["items"][0]["status"], "pending");
     assert!(
         listed.to_string().find("kbi_").is_none(),
         "tokens are never listed"
     );
     // The token is stored only as its SHA-256.
-    let stored: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM invites")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT token_hash FROM invites WHERE email = 'New.Person@Example.com'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(
         stored,
         kubeify_server::tenancy::hash_invite_token(&token).to_vec()
@@ -896,14 +919,12 @@ async fn instance_settings_orgs_and_purge() {
         .await,
         201,
     );
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org2id}/members"),
-            json!({"user_id": normal.id, "role_id": r2["id"]}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org2id}/members"),
+        json!({"user_id": normal.id, "role_id": r2["id"]}),
+    )
+    .await;
     expect(
         &o.delete(
             &format!("/api/v1/orgs/{org2id}"),
@@ -1091,15 +1112,13 @@ async fn environment_scoped_members_can_navigate_to_their_environment() {
     let staging = p["environments"][1]["id"].as_str().unwrap().to_owned();
     let other_id = other["project"]["id"].as_str().unwrap().to_owned();
     let viewer = user(&db, "env-viewer@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": viewer.id, "role_id": role_id(BuiltinRole::Viewer),
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": role_id(BuiltinRole::Viewer),
                    "project_id": pid, "environment_id": staging}),
-        )
-        .await,
-        201,
-    );
+    )
+    .await;
     let v = Api::new(&s, Some(&viewer));
 
     // The org and the containing project are listed; other projects aren't.
@@ -1186,14 +1205,12 @@ async fn last_owner_rule_counts_active_owners() {
     let (owner, org) = first_owner(&db).await;
     let o = Api::new(&s, Some(&owner));
     let second = user(&db, "second-owner@example.com").await;
-    let m = expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": second.id, "role_id": role_id(BuiltinRole::Owner)}),
-        )
-        .await,
-        201,
-    );
+    let m = common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": second.id, "role_id": role_id(BuiltinRole::Owner)}),
+    )
+    .await;
     let second_membership = m["id"].as_str().unwrap().to_owned();
     tenancy::set_user_status(&db.pool, second.id, UserStatus::Disabled)
         .await
@@ -1246,14 +1263,12 @@ async fn revoking_an_invite_needs_the_roles_permissions() {
     let (owner, org) = first_owner(&db).await;
     let o = Api::new(&s, Some(&owner));
     let admin = user(&db, "admin@example.com").await;
-    expect(
-        &o.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": admin.id, "role_id": role_id(BuiltinRole::Admin)}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        &o,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": admin.id, "role_id": role_id(BuiltinRole::Admin)}),
+    )
+    .await;
     let invite = |email: &str, role: BuiltinRole| {
         let o = o.clone();
         let body = json!({"email": email, "role_id": role_id(role)});

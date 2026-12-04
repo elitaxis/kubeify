@@ -587,4 +587,27 @@
     align-items: center;
     min-height: var(--control-height);
   }
+
+  /* Checkboxes and radios likewise: their label toggles them, so the label is a 44 px row and the box sits
+     centred on its first line. */
+  .checkField {
+    column-gap: var(--space-2);
+  }
+
+  .checkLabel {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height);
+  }
+
+  .checkbox,
+  .radio {
+    width: 1.25rem;
+    height: 1.25rem;
+    margin-top: calc((var(--control-height) - 1.25rem) / 2);
+  }
+
+  .checkField .description {
+    margin-top: calc(var(--space-2) * -1);
+  }
 }

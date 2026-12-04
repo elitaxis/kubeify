@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use http::header;
 use kubeify_core::ErrorCode;
-use serde::Serialize;
-use utoipa::ToSchema;
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 
 use crate::build_info;
 use crate::error::{ApiError, Problem};
@@ -54,6 +54,18 @@ pub struct ReadyResponse {
     pub status: String,
     /// Individual checks.
     pub checks: ReadyChecks,
+    /// The answer to `probe` when this instance issued it (the panel domain
+    /// check proves the name reaches this installation, not merely some
+    /// server with a valid certificate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+}
+
+/// Readiness query.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ReadyQuery {
+    /// A panel-check nonce (hex) issued by this installation.
+    pub probe: Option<String>,
 }
 
 /// Build information.
@@ -94,12 +106,16 @@ pub async fn health() -> Json<HealthResponse> {
     path = "/api/v1/ready",
     tag = "system",
     operation_id = "ready",
+    params(ReadyQuery),
     responses(
         (status = 200, description = "Ready to serve traffic.", body = ReadyResponse),
         (status = 503, description = "Not ready. The `checks` extension member lists each check.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
-pub async fn ready(State(state): State<AppState>) -> Result<Json<ReadyResponse>, ApiError> {
+pub async fn ready(
+    State(state): State<AppState>,
+    Query(q): Query<ReadyQuery>,
+) -> Result<Json<ReadyResponse>, ApiError> {
     if state.is_draining() {
         return Err(not_ready(
             "The server is shutting down.",
@@ -144,9 +160,23 @@ pub async fn ready(State(state): State<AppState>) -> Result<Json<ReadyResponse>,
         migrations,
     };
     if checks.database == CheckStatus::Ok && checks.migrations == CheckStatus::Ok {
+        let probe = match q.probe.as_deref() {
+            Some(n) if (16..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                tokio::time::timeout(
+                    CHECK_TIMEOUT,
+                    kubeify_db::routing::panel_probe_answer(&state.pool, n),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            }
+            _ => None,
+        };
         Ok(Json(ReadyResponse {
             status: "ready".to_owned(),
             checks,
+            probe,
         }))
     } else {
         Err(not_ready("A readiness check is failing.", &checks))

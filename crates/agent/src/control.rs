@@ -155,7 +155,8 @@ pub async fn run(
     .with_k3s(crate::k3s::K3sHost::new(paths.state_dir.clone()).with_firewall(firewall.clone()))
     .with_backup(paths.clone())
     .with_hostmaint(crate::hostmaint::HostMaint::new(&paths.state_dir))
-    .with_selfupdate(crate::selfupdate::SelfUpdater::new(&paths));
+    .with_selfupdate(crate::selfupdate::SelfUpdater::new(&paths))
+    .with_restrictions(config.restrictions());
     // Per-org BuildKit daemons: stop idle ones, drop the least recently
     // used orgs' state beyond the cap (and the shared builder of earlier
     // releases).

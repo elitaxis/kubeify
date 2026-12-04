@@ -947,11 +947,57 @@ pub async fn list_backups(
     Ok(out)
 }
 
+/// Object a disaster recovery (`kubeify restore --from`) writes into the
+/// backup directory it reads, best effort: retention leaves the backup
+/// alone while it is fresh ([`RESTORING_FRESH`]).
+pub const RESTORING_MARKER: &str = "restoring";
+/// How long a [`RESTORING_MARKER`] holds a backup (a restore that died
+/// leaves one behind; after this it no longer counts).
+pub const RESTORING_FRESH: time::Duration = time::Duration::hours(6);
+
+/// Marks a backup as being read by a restore (best effort: a read-only
+/// destination cannot be marked).
+pub async fn mark_restoring(dest: &dyn Destination, dir: &str) -> Result<(), ArtifactError> {
+    if !valid_key(dir) {
+        return Err(ArtifactError::Invalid(format!("backup directory {dir}")));
+    }
+    let body = OffsetDateTime::now_utc().unix_timestamp().to_string();
+    dest.put(
+        &format!("{dir}/{RESTORING_MARKER}"),
+        Box::pin(std::io::Cursor::new(body.into_bytes())),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Removes the [`RESTORING_MARKER`] again.
+pub async fn unmark_restoring(dest: &dyn Destination, dir: &str) -> Result<(), ArtifactError> {
+    if !valid_key(dir) {
+        return Err(ArtifactError::Invalid(format!("backup directory {dir}")));
+    }
+    dest.delete(&format!("{dir}/{RESTORING_MARKER}")).await?;
+    Ok(())
+}
+
 /// Deletes a backup: the manifest first (so a half-deleted backup never
-/// looks complete), then everything else in its directory.
+/// looks complete), then everything else in its directory. Refused while a
+/// fresh [`RESTORING_MARKER`] says a restore reads it (a marker without a
+/// modification time does not count).
 pub async fn delete_backup(dest: &dyn Destination, dir: &str) -> Result<(), ArtifactError> {
     if !valid_key(dir) {
         return Err(ArtifactError::Invalid(format!("backup directory {dir}")));
+    }
+    let marker = format!("{dir}/{RESTORING_MARKER}");
+    let now = OffsetDateTime::now_utc();
+    if dest
+        .list(&format!("{dir}/"))
+        .await?
+        .iter()
+        .any(|o| o.key == marker && o.modified.is_some_and(|m| now - m < RESTORING_FRESH))
+    {
+        return Err(ArtifactError::Invalid(format!(
+            "a restore is reading backup {dir} (marked {RESTORING_MARKER}); it is kept for now"
+        )));
     }
     dest.delete(&format!("{dir}/{MANIFEST}")).await?;
     for o in dest.list(&format!("{dir}/")).await? {
@@ -964,6 +1010,38 @@ pub async fn delete_backup(dest: &dyn Destination, dir: &str) -> Result<(), Arti
 mod tests {
     use super::*;
     use crate::destination::MemoryDestination;
+
+    /// Council R1 (GLM low 5): retention keeps a backup a disaster
+    /// recovery is reading.
+    #[tokio::test]
+    async fn delete_keeps_a_backup_a_restore_reads() {
+        use crate::destination::local::{Local, LocalConfig};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dest");
+        std::fs::create_dir_all(&root).unwrap();
+        let d = Local::new(&LocalConfig {
+            path: root.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        let put = |k: &'static str| {
+            let d = d.clone();
+            async move {
+                d.put(k, Box::pin(std::io::Cursor::new(b"x".to_vec())))
+                    .await
+                    .unwrap();
+            }
+        };
+        put("self/b1/manifest.json").await;
+        put("self/b1/postgres.kbk").await;
+        mark_restoring(&d, "self/b1").await.unwrap();
+        let e = delete_backup(&d, "self/b1").await.unwrap_err();
+        assert!(e.to_string().contains("restore"), "{e}");
+        assert!(root.join("self/b1/manifest.json").exists());
+        unmark_restoring(&d, "self/b1").await.unwrap();
+        delete_backup(&d, "self/b1").await.unwrap();
+        assert!(!root.join("self/b1/manifest.json").exists());
+        assert!(!root.join("self/b1/postgres.kbk").exists());
+    }
 
     fn meta(id: Uuid) -> ManifestMeta {
         ManifestMeta {

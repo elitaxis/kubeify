@@ -118,6 +118,25 @@ pub struct ClusterView {
     pub ready_nodes: usize,
     /// Environments deploying here.
     pub environment_count: usize,
+    /// Org the cluster is dedicated to (`None`: shared by every org).
+    /// Only that org's environments bind to it, and only its workloads may
+    /// loosen host-escape rules (privileged, host paths, host network).
+    pub dedicated_org_id: Option<Uuid>,
+    /// What Kubeify's credential may do: `full` (cluster-admin: clusters
+    /// provisioned before the scoped role, or an admin kubeconfig given at
+    /// import), `scoped` or `unknown` (not checked yet).
+    pub credential_scope: String,
+    /// When Kubeify's short-lived credential expires (provisioned
+    /// clusters; rotated before then). `None`: imported, or a cluster that
+    /// still holds the long-lived token (replaced on its next reconfigure).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub credential_expires_at: Option<OffsetDateTime>,
+    /// Imported clusters that keep their own ingress controller: its
+    /// namespace (`None`: Kubeify's Traefik in `kubeify-system`).
+    pub ingress_namespace: Option<String>,
+    /// Imported clusters that keep their own ingress controller: its
+    /// ingress class.
+    pub ingress_class: Option<String>,
     /// Last health check.
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_checked_at: Option<OffsetDateTime>,
@@ -168,6 +187,11 @@ fn cluster_view(c: &Cluster, nodes: &[ClusterNode], envs: usize) -> ClusterView 
         node_count: nodes.len(),
         ready_nodes: ready,
         environment_count: envs,
+        dedicated_org_id: c.dedicated_org_id.map(|o| o.as_uuid()),
+        credential_scope: crate::clusters::health::credential_scope(&c.capabilities).to_owned(),
+        credential_expires_at: c.credential_expires_at,
+        ingress_namespace: c.ingress_namespace.clone(),
+        ingress_class: c.ingress_class.clone(),
         last_checked_at: c.last_checked_at,
         created_at: c.created_at,
     }
@@ -985,11 +1009,76 @@ pub async fn provision_cluster(
     ))
 }
 
+/// Dedicates a cluster to one org, or returns it to the shared pool
+/// (`instance:servers`). Only the dedicated org's environments bind to
+/// it, and only there may its runtime policy loosen the host-escape rules
+/// (privileged, host paths, host network): on a shared cluster any such
+/// pod could take over the nodes and every org's namespaces. Refused (409,
+/// `reason: other_orgs_present`) while environments of another org are
+/// bound to it.
+#[utoipa::path(
+    put, path = "/api/v1/clusters/{cluster_id}/dedication", tag = "clusters", operation_id = "setClusterDedication",
+    params(("cluster_id" = Uuid, Path, description = "Cluster ID.")),
+    request_body = super::servers::DedicationRequest,
+    responses(
+        (status = 200, description = "Updated.", body = ClusterDetail),
+        (status = 404, description = "Unknown cluster.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Another org's environments are bound to it.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Unknown org.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn set_cluster_dedication(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(cluster_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<super::servers::DedicationRequest>,
+) -> Result<Json<ClusterDetail>, ApiError> {
+    caller.authorize_instance(InstancePermission::Servers)?;
+    let org = super::servers::dedication_org(&state, req.org_id).await?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    let c = db::lock_cluster(m.conn(), ClusterId::from_uuid(cluster_id))
+        .await?
+        .filter(|c| c.deleted_at.is_none())
+        .ok_or_else(|| not_found(cluster_id))?;
+    if let Some(o) = org {
+        let others = db::orgs_on_cluster(&mut *m.conn(), c.id)
+            .await?
+            .into_iter()
+            .filter(|x| *x != o)
+            .count();
+        if others > 0 {
+            return Err(reason(
+                kubeify_core::ErrorCode::Conflict,
+                format!(
+                    "environments of {others} other org(s) are bound to {}; move them first",
+                    c.name
+                ),
+                "other_orgs_present",
+            ));
+        }
+    }
+    db::set_dedicated_org(&mut *m.conn(), c.id, org).await?;
+    m.commit(
+        AuditEntry::new(
+            "cluster.dedicate",
+            AuditTarget::instance("cluster", Some(c.id.to_string()), c.name.clone()),
+        )
+        .diff(
+            Some(&json!({"dedicated_org_id": c.dedicated_org_id})),
+            Some(&json!({"dedicated_org_id": org})),
+        ),
+    )
+    .await?;
+    let c = load(&state, cluster_id).await?;
+    Ok(Json(detail(&state, &c).await?))
+}
+
 // ----------------------------------------------------------------- import
 
 /// Import an existing cluster.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ImportClusterRequest)]
 pub struct ImportRequest {
     /// Name (lowercase letters, digits, `-`; at most 40).
     pub name: String,
@@ -1004,8 +1093,77 @@ pub struct ImportRequest {
     #[serde(default)]
     pub default_storage_class: Option<String>,
     /// Install Kubeify's Traefik as the ingress controller (default true).
+    /// `false` keeps the cluster's own Traefik: then `ingress_namespace`
+    /// and `ingress_class` are required, and the import is refused unless
+    /// a Traefik with Kubeify-compatible CRDs (`traefik.io/v1alpha1`
+    /// IngressRoutes and Middlewares) runs in that namespace.
     #[serde(default)]
     pub install_ingress: Option<bool>,
+    /// Namespace of the cluster's own Traefik (with `install_ingress:
+    /// false`): tenant NetworkPolicies admit its pods.
+    #[serde(default)]
+    pub ingress_namespace: Option<String>,
+    /// Ingress class the cluster's own Traefik serves (with
+    /// `install_ingress: false`): Kubeify's routes carry it as
+    /// `kubernetes.io/ingress.class`.
+    #[serde(default)]
+    pub ingress_class: Option<String>,
+}
+
+/// Why the cluster's own Traefik cannot serve Kubeify's routes (`None`:
+/// it can): the `traefik.io` IngressRoute and Middleware CRDs serve
+/// `v1alpha1`, and a Traefik pod (`app.kubernetes.io/name=traefik`) runs
+/// in `namespace`.
+async fn own_ingress_problem(client: &kube::Client, namespace: &str) -> Option<String> {
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+    let crds: kube::Api<CustomResourceDefinition> = kube::Api::all(client.clone());
+    for name in ["ingressroutes.traefik.io", "middlewares.traefik.io"] {
+        match crds.get_opt(name).await {
+            Ok(Some(c))
+                if c.spec
+                    .versions
+                    .iter()
+                    .any(|v| v.name == "v1alpha1" && v.served) => {}
+            Ok(Some(_)) => {
+                return Some(format!(
+                    "the cluster's {name} CRD does not serve traefik.io/v1alpha1, which Kubeify's routes use"
+                ));
+            }
+            Ok(None) => {
+                return Some(format!(
+                    "the cluster has no {name} CRD: Kubeify's routes need Traefik's Kubernetes CRD provider (traefik.io/v1alpha1)"
+                ));
+            }
+            Err(e) => return Some(format!("cannot read the cluster's CRDs: {e}")),
+        }
+    }
+    let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+        kube::Api::namespaced(client.clone(), namespace);
+    match pods
+        .list(&kube::api::ListParams::default().labels(crate::k8s::metrics::TRAEFIK_SELECTOR))
+        .await
+    {
+        Ok(l) if !l.items.is_empty() => None,
+        Ok(_) => Some(format!(
+            "no Traefik pod (app.kubernetes.io/name=traefik) runs in namespace {namespace}"
+        )),
+        Err(e) => Some(format!(
+            "cannot list the pods of namespace {namespace}: {e}"
+        )),
+    }
+}
+
+/// An ingress class name (a DNS subdomain, like Kubernetes' class names).
+fn valid_class(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= 253
+        && c.split('.').all(|p| {
+            !p.is_empty()
+                && !p.starts_with('-')
+                && !p.ends_with('-')
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// Validates an imported kubeconfig against the live cluster: reachable,
@@ -1015,6 +1173,7 @@ async fn probe_import(
     state: &AppState,
     kubeconfig: &str,
     context: Option<&str>,
+    own_ingress: Option<&str>,
 ) -> Result<(String, String, String, BTreeMap<String, bool>), ApiError> {
     let policy = AddressPolicy::of(&state.config);
     let (client, v) = kube_access::client_from_kubeconfig(kubeconfig, context, &policy)
@@ -1035,6 +1194,17 @@ async fn probe_import(
             "insufficient_permissions",
             "these credentials cannot list nodes; Kubeify needs at least that (cluster-admin is \
              recommended to deploy workloads)",
+        ));
+    }
+    if let Some(ns) = own_ingress
+        && let Some(why) = own_ingress_problem(&client, ns).await
+    {
+        return Err(ApiError::invalid_field(
+            "install_ingress",
+            "ingress_not_compatible",
+            format!(
+                "Kubeify cannot route through the cluster's own ingress controller: {why}; install Kubeify's Traefik instead (install_ingress: true)"
+            ),
         ));
     }
     if v.auth == AuthKind::ClientCertificate {
@@ -1073,6 +1243,28 @@ pub async fn import_cluster(
     let name = req.name.trim().to_owned();
     check_name(&mut fields, &name);
     check_storage_class(&mut fields, req.default_storage_class.as_deref());
+    let install_ingress = req.install_ingress.unwrap_or(true);
+    let own_ingress = if install_ingress {
+        None
+    } else {
+        let ns = req.ingress_namespace.as_deref().unwrap_or_default().trim();
+        let class = req.ingress_class.as_deref().unwrap_or_default().trim();
+        if !core_cluster::is_dns_label(ns) {
+            fields.push(
+                "ingress_namespace",
+                "required",
+                "the namespace of the cluster's own Traefik is required without Kubeify's ingress",
+            );
+        }
+        if !valid_class(class) {
+            fields.push(
+                "ingress_class",
+                "required",
+                "the ingress class of the cluster's own Traefik is required without Kubeify's ingress",
+            );
+        }
+        Some((ns.to_owned(), class.to_owned()))
+    };
     fields.finish()?;
     if db::name_taken(&state.pool, &name).await? {
         return Err(CoreError::AlreadyExists {
@@ -1081,15 +1273,19 @@ pub async fn import_cluster(
         }
         .into());
     }
-    let (normalized, server, version, caps) =
-        probe_import(&state, &req.kubeconfig, req.context.as_deref()).await?;
+    let (normalized, server, version, caps) = probe_import(
+        &state,
+        &req.kubeconfig,
+        req.context.as_deref(),
+        own_ingress.as_ref().map(|(ns, _)| ns.as_str()),
+    )
+    .await?;
     let id = ClusterId::generate();
     let sealed = state
         .keyring
         .encrypt(&kube_access::kubeconfig_context(id), normalized.as_bytes())
         .await
         .map_err(ApiError::internal)?;
-    let install_ingress = req.install_ingress.unwrap_or(true);
     let mut m = Mutation::begin(&state.pool, &caller).await?;
     let empty = json!([]);
     let mirrors = json!({});
@@ -1129,16 +1325,19 @@ pub async fn import_cluster(
     }
     let caps_json = serde_json::to_value(&caps).map_err(ApiError::internal)?;
     db::set_observed(&mut *m.conn(), id, Some(&version), &caps_json).await?;
-    if install_ingress {
-        queue_operation(&state, m.conn(), id, &OpRequest::Addons, caller.user_id()).await?;
-    } else {
+    if let Some((ns, class)) = &own_ingress {
+        db::set_ingress(&mut *m.conn(), id, Some(ns), Some(class)).await?;
         db::set_addons_state(
             &mut *m.conn(),
             id,
             "pending",
-            "Kubeify's ingress controller is not installed (import option)",
+            &format!(
+                "Kubeify's ingress controller is not installed: routes use the cluster's own Traefik (namespace {ns}, class {class})"
+            ),
         )
         .await?;
+    } else {
+        queue_operation(&state, m.conn(), id, &OpRequest::Addons, caller.user_id()).await?;
     }
     db::insert_event(
         &mut *m.conn(),
@@ -1155,7 +1354,9 @@ pub async fn import_cluster(
         )
         .diff(
             None::<&Value>,
-            Some(&json!({ "name": name, "api_url": server, "version": version, "install_ingress": install_ingress })),
+            Some(&json!({ "name": name, "api_url": server, "version": version, "install_ingress": install_ingress,
+                          "ingress_namespace": own_ingress.as_ref().map(|(ns, _)| ns),
+                          "ingress_class": own_ingress.as_ref().map(|(_, c)| c) })),
         ),
     )
     .await?;
@@ -1202,8 +1403,13 @@ pub async fn replace_kubeconfig(
         )
         .into());
     }
-    let (normalized, server, version, caps) =
-        probe_import(&state, &req.kubeconfig, req.context.as_deref()).await?;
+    let (normalized, server, version, caps) = probe_import(
+        &state,
+        &req.kubeconfig,
+        req.context.as_deref(),
+        c.ingress_namespace.as_deref(),
+    )
+    .await?;
     let sealed = state
         .keyring
         .encrypt(
@@ -2112,6 +2318,15 @@ pub async fn set_environment_runtime(
                     kubeify_core::ErrorCode::Conflict,
                     format!("cluster {} cannot run workloads yet ({})", c.name, c.status),
                     "cluster_not_ready",
+                ));
+            }
+            // A cluster dedicated to an org runs only that org's
+            // environments (its workloads may loosen host-escape rules).
+            if c.dedicated_org_id.is_some_and(|o| o != env.org_id) {
+                return Err(reason(
+                    kubeify_core::ErrorCode::Conflict,
+                    format!("cluster {} is dedicated to another org", c.name),
+                    "cluster_dedicated",
                 ));
             }
             let project = kubeify_db::tenancy::get_project(&mut *m.conn(), env.project_id)

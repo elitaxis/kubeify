@@ -516,3 +516,296 @@ async fn a_stale_routing_document_never_gets_a_newer_revision() {
     assert_eq!(rec.revision, 1);
     assert!(!rec.changed);
 }
+
+/// Council P5 R1 (DS M6, GLM F6): one instance-name check for domain
+/// writes and for the panel domain, the instance and org wildcard bases:
+/// the base apex, the public base URL's host, org wildcards and bases
+/// covering a name the instance takes.
+#[tokio::test]
+async fn instance_names_are_checked_both_ways() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+            ("KUBEIFY_SERVER_PUBLIC_BASE_URL", "https://ctl.pub.t3.net"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let org_a = org_a.to_string();
+    let org_b = expect(
+        &api.post("/api/v1/orgs", json!({"name": "Bravo"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ra = app(&api, &org_a, "alpha", server).await;
+    let rb = app(&api, &org_b, "bravo", server).await;
+    let put_settings = |body: Value| {
+        let api = &api;
+        async move {
+            let (st, v) = api.put("/api/v1/instance/routing", body).await;
+            (st.as_u16(), v)
+        }
+    };
+
+    // The instance base apex itself is not an org's name.
+    assert_eq!(
+        put_settings(json!({"preview_base_domain": "gen.t3.net"}))
+            .await
+            .0,
+        200
+    );
+    let (st, v) = add_domain(&api, &ra, "gen.t3.net").await;
+    assert_eq!(st, 409, "{v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("wildcard base"),
+        "{v}"
+    );
+
+    // The public base URL's host, and any wildcard covering it.
+    let (st, v) = add_domain(&api, &ra, "ctl.pub.t3.net").await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(add_domain(&api, &rb, "*.pub.t3.net").await.0, 409);
+
+    // An org wildcard base equal to, or one label under, the instance base,
+    // or covering the public host: refused.
+    for b in ["gen.t3.net", "acme.gen.t3.net", "pub.t3.net"] {
+        let (st, v) = api
+            .put(
+                &format!("/api/v1/orgs/{org_b}/routing"),
+                json!({"preview_base_domain": b}),
+            )
+            .await;
+        assert_eq!(st.as_u16(), 409, "{b}: {v}");
+    }
+
+    // The panel domain under an org's wildcard domain would be served by
+    // that org: refused (before, only exact names were checked).
+    assert_eq!(add_domain(&api, &ra, "*.wild.t3.net").await.0, 201);
+    let (st, v) = put_settings(json!({"panel_domain": "panel.wild.t3.net"})).await;
+    assert_eq!(st, 409, "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("wildcard"), "{v}");
+    // ...and the instance base where an org has the wildcard.
+    let (st, v) = put_settings(json!({"preview_base_domain": "wild.t3.net"})).await;
+    assert_eq!(st, 409, "{v}");
+    // ...or the base apex as an org's domain.
+    assert_eq!(add_domain(&api, &ra, "apex.t3.net").await.0, 201);
+    assert_eq!(
+        put_settings(json!({"preview_base_domain": "apex.t3.net"}))
+            .await
+            .0,
+        409
+    );
+    // The panel domain on, or one label under, an org's wildcard base.
+    expect(
+        &api.put(
+            &format!("/api/v1/orgs/{org_b}/routing"),
+            json!({"preview_base_domain": "bbase.t3.net"}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(
+        put_settings(json!({"panel_domain": "bbase.t3.net"}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        put_settings(json!({"panel_domain": "x.bbase.t3.net"}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        put_settings(json!({"preview_base_domain": "bbase.t3.net"}))
+            .await
+            .0,
+        409
+    );
+    // Nothing changed by the refused writes.
+    let v = expect(&api.get("/api/v1/instance/routing").await, 200);
+    assert_eq!(v["preview_base_domain"], "gen.t3.net");
+    assert_eq!(v["panel_domain"], Value::Null);
+
+    // GLM F6: org names already under a new base are listed.
+    assert_eq!(add_domain(&api, &rb, "shop.newbase.t3.net").await.0, 201);
+    let (st, v) = put_settings(json!({"preview_base_domain": "newbase.t3.net"})).await;
+    assert_eq!(st, 200, "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("shop.newbase.t3.net"), "{v}");
+    s.shutdown().await;
+}
+
+/// Council P5 R1 (GLM F4): generated and preview domains keep their name.
+#[tokio::test]
+async fn generated_domains_keep_their_hostname() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let server = add_server(&db, "edge-1").await;
+    let r = app(&api, &org.to_string(), "gen", server).await;
+    let (st, d) = add_domain(&api, &r, "web.gen-keep.net").await;
+    assert_eq!(st, 201, "{d}");
+    let id = d["id"].as_str().unwrap().to_owned();
+    for kind in ["generated", "preview"] {
+        sqlx::query("UPDATE domains SET kind = $1 WHERE id = $2::uuid")
+            .bind(kind)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (st, v) = api
+            .put(
+                &format!("/api/v1/domains/{id}"),
+                json!({"hostname": "other.gen-keep.net"}),
+            )
+            .await;
+        assert_eq!(st.as_u16(), 422, "{kind}: {v}");
+        assert_eq!(v["errors"][0]["code"], "generated_hostname", "{v}");
+        // Other options still change.
+        let v = expect(
+            &api.put(
+                &format!("/api/v1/domains/{id}"),
+                json!({"hostname": "web.gen-keep.net", "https_redirect": false}),
+            )
+            .await,
+            200,
+        );
+        assert_eq!(v["https_redirect"], false);
+    }
+    s.shutdown().await;
+}
+
+/// Council P5 R1 (GLM F1): `/api/v1/ready` answers a panel probe only with
+/// the answer this installation stored, so the panel check proves the name
+/// reaches this instance.
+#[tokio::test]
+async fn ready_answers_only_this_instances_probes() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = common::start(&db, &[]).await;
+    let api = Api::new(&s, None);
+    let nonce = "0123456789abcdef0123456789abcdef";
+    kubeify_db::routing::put_panel_probe(&db.pool, nonce, "the-answer", 60)
+        .await
+        .unwrap();
+    let v = expect(&api.get(&format!("/api/v1/ready?probe={nonce}")).await, 200);
+    assert_eq!(v["probe"], "the-answer");
+    for other in [
+        "ffffffffffffffffffffffffffffffff",
+        "short",
+        "not-hex-not-hex-not-hex-not-hex!",
+    ] {
+        let v = expect(&api.get(&format!("/api/v1/ready?probe={other}")).await, 200);
+        assert!(v.get("probe").is_none(), "{other}: {v}");
+    }
+    let v = expect(&api.get("/api/v1/ready").await, 200);
+    assert!(v.get("probe").is_none(), "{v}");
+    // Expired probes are not answered.
+    kubeify_db::routing::delete_panel_probe(&db.pool, nonce)
+        .await
+        .unwrap();
+    let v = expect(&api.get(&format!("/api/v1/ready?probe={nonce}")).await, 200);
+    assert!(v.get("probe").is_none(), "{v}");
+    s.shutdown().await;
+}
+
+/// Council P5 R1 (GLM F3): without a working control-plane mesh address
+/// the HTTP-01 upstreams keep the last address that worked; with none ever,
+/// orders for names routed only there wait with an explicit reason instead
+/// of failing at the CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http01_paths_fall_back_and_report_when_missing() {
+    use kubeify_server::routing::{acme_mesh_urls, http01_blocked};
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "300ms")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let cp = add_server(&db, "cp-1").await;
+    sqlx::query("UPDATE servers SET is_control_plane = TRUE WHERE id = $1")
+        .bind(cp.as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let edge = add_server(&db, "edge-1").await;
+    let mut conn = db.pool.acquire().await.unwrap();
+
+    // No mesh report ever: no path, and orders wait with the reason.
+    assert!(acme_mesh_urls(&mut conn).await.unwrap().is_empty());
+    let why = http01_blocked(&mut conn, edge).await.unwrap().unwrap();
+    assert!(
+        why.contains("no HTTP-01 challenge path from server edge-1"),
+        "{why}"
+    );
+    assert_eq!(http01_blocked(&mut conn, cp).await.unwrap(), None);
+    let mut tx = db.pool.begin().await.unwrap();
+    set_routed_hosts(
+        &mut tx,
+        edge,
+        EdgeTarget::Edge,
+        &[RoutedHost {
+            hostname: "blocked.t3.net".into(),
+            org_id: Some(OrgId::from_uuid(org)),
+            domain_id: None,
+        }],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        let v = expect(
+            &api.get(&format!(
+                "/api/v1/orgs/{org}/certificates/status?hostnames=blocked.t3.net"
+            ))
+            .await,
+            200,
+        );
+        if v.to_string().contains("no HTTP-01 challenge path") {
+            break v;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(status.to_string().contains("\"pending\""), "{status}");
+    // Never counted as a CA failure.
+    let failures: i32 = sqlx::query_scalar(
+        "SELECT failures FROM certificates WHERE 'blocked.t3.net' = ANY(domains)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(failures, 0);
+
+    // A working address is used and remembered...
+    kubeify_db::mesh::record_mesh_status(
+        &mut *conn,
+        cp,
+        &json!({"overlay_address": "10.77.0.1/16", "error": ""}),
+        1,
+    )
+    .await
+    .unwrap();
+    let up = acme_mesh_urls(&mut conn).await.unwrap();
+    assert_eq!(up.len(), 1);
+    assert!(up[0].starts_with("http://10.77.0.1:"), "{up:?}");
+    assert_eq!(http01_blocked(&mut conn, edge).await.unwrap(), None);
+    // ...and kept while the status shows no working address.
+    kubeify_db::mesh::record_mesh_status(
+        &mut *conn,
+        cp,
+        &json!({"overlay_address": "", "error": "handshake pending"}),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(acme_mesh_urls(&mut conn).await.unwrap(), up);
+    drop(conn);
+    s.shutdown().await;
+}

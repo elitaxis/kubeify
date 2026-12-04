@@ -59,7 +59,8 @@ pub struct AgentVersionView {
     /// Older than the target.
     pub update_available: bool,
     /// "Update this agent" is possible now (online, behind, the release's
-    /// signed manifest is known, no update running), else why not.
+    /// signed manifest is known, no update of it and no update run in
+    /// progress), else why not.
     pub can_update: bool,
     /// Why it cannot be updated now.
     pub blocked_reason: Option<String>,
@@ -86,6 +87,7 @@ fn view(
     update: Option<db::AgentUpdate>,
     target: &Version,
     release_known: bool,
+    run_active: bool,
 ) -> AgentVersionView {
     let current: Option<Version> = s.agent_version.parse().ok();
     let behind = current.as_ref().is_none_or(|c| c < target);
@@ -93,6 +95,12 @@ fn view(
     let updating = update.as_ref().is_some_and(|u| u.state == "updating");
     let blocked = if !behind {
         Some("the agent is up to date".to_owned())
+    } else if run_active {
+        Some(
+            "a Kubeify update run is in progress; it updates the agents itself (wait for it to \
+             finish)"
+                .to_owned(),
+        )
     } else if !online {
         Some("the agent is offline".to_owned())
     } else if updating {
@@ -130,6 +138,7 @@ async fn release_known(state: &AppState, target: &Version) -> bool {
 pub async fn list(state: &AppState) -> Result<Vec<AgentVersionView>, Error> {
     let target = current_version();
     let known = release_known(state, &target).await;
+    let run_active = db::active_run(&state.pool).await?.is_some();
     let updates = db::agent_updates(&state.pool).await?;
     let servers = servers_db::list_servers(&state.pool, false).await?;
     Ok(servers
@@ -139,7 +148,7 @@ pub async fn list(state: &AppState) -> Result<Vec<AgentVersionView>, Error> {
                 .iter()
                 .find(|u| u.server_id == s.id.as_uuid())
                 .cloned();
-            view(s, u, &target, known)
+            view(s, u, &target, known, run_active)
         })
         .collect())
 }
@@ -155,8 +164,9 @@ pub async fn get(state: &AppState, server: ServerId) -> Result<AgentVersionView,
         })?;
     let target = current_version();
     let known = release_known(state, &target).await;
+    let run_active = db::active_run(&state.pool).await?.is_some();
     let u = db::agent_update(&state.pool, server.as_uuid()).await?;
-    Ok(view(&s, u, &target, known))
+    Ok(view(&s, u, &target, known, run_active))
 }
 
 /// "Update this agent": starts the update in the background and returns
@@ -172,8 +182,16 @@ pub async fn start_update(
     }
     let (_, release) = discovery::verified_release(state, &v.target_version).await?;
     let download_url = source_url(state).await;
-    // Recorded before returning so the caller sees "updating" at once.
-    db::start_agent_update(
+    let s = servers_db::get_server(&state.pool, server)
+        .await?
+        .ok_or_else(|| Error::NotFound {
+            kind: "server",
+            id: server.to_string(),
+        })?;
+    // Recorded before returning so the caller sees "updating" at once; a
+    // conditional transition, so two updates never own this agent (the
+    // view above may be stale by now).
+    if !db::start_agent_update(
         &state.pool,
         server.as_uuid(),
         None,
@@ -181,10 +199,15 @@ pub async fn start_update(
         &release.version,
         by,
     )
-    .await?;
+    .await?
+    {
+        return Err(Error::PreconditionFailed(
+            "an update of this agent is running".into(),
+        ));
+    }
     let st = state.clone();
     tokio::spawn(async move {
-        if let Err(e) = run::update_agent(&st, server, None, &release, &download_url, by).await {
+        if let Err(e) = run::update_claimed_agent(&st, &s, None, &release, &download_url).await {
             tracing::warn!(server = %server, error = %e, "agent update failed");
         }
     });

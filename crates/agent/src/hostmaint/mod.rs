@@ -57,8 +57,15 @@ const START_WAIT: Duration = Duration::from_secs(180);
 /// Saved rollback packages of a run (`saved.json`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
-    /// name → (version, file).
+    /// name → (version, file): the first-seen (original) version only — a
+    /// resumed apply of the same run never replaces it with the version it
+    /// already installed.
     packages: BTreeMap<String, (String, PathBuf)>,
+    /// name → the version installed before this run first changed it
+    /// (also for packages whose files could not be saved), so a resumed
+    /// apply reports changes against the originals.
+    #[serde(default)]
+    originals: BTreeMap<String, String>,
 }
 
 /// Host maintenance on this agent.
@@ -302,10 +309,23 @@ impl HostMaint {
                 "saving",
                 "saving the installed versions for a rollback",
             );
-            let files = m.save(self.host.as_ref(), &dir, &before, &log).await;
+            for (name, v) in &before {
+                saved
+                    .originals
+                    .entry(name.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            // Only packages without a saved original (a resumed apply of
+            // this run keeps the first one).
+            let unsaved: BTreeMap<String, String> = before
+                .iter()
+                .filter(|(n, _)| !saved.packages.contains_key(*n))
+                .map(|(n, v)| (n.clone(), v.clone()))
+                .collect();
+            let files = m.save(self.host.as_ref(), &dir, &unsaved, &log).await;
             for (name, file) in files {
-                if let Some(v) = before.get(&name) {
-                    saved.packages.insert(name, (v.clone(), file));
+                if let Some(v) = unsaved.get(&name) {
+                    saved.packages.entry(name).or_insert((v.clone(), file));
                 }
             }
             if let Ok(json) = serde_json::to_vec_pretty(&saved) {
@@ -313,6 +333,22 @@ impl HostMaint {
                 let _ = std::fs::write(dir.join("saved.json"), json);
             }
         }
+        // Changes are reported against the run's original versions (a
+        // forward apply resumed after an interruption sees the new versions
+        // installed already).
+        let from_versions: BTreeMap<String, String> = if cmd.allow_downgrade {
+            before.clone()
+        } else {
+            before
+                .iter()
+                .map(|(n, v)| {
+                    (
+                        n.clone(),
+                        saved.originals.get(n).cloned().unwrap_or_else(|| v.clone()),
+                    )
+                })
+                .collect()
+        };
 
         // 2. Drain.
         let drain = !cmd.drain_resource_ids.is_empty();
@@ -380,7 +416,7 @@ impl HostMaint {
                     .await
             };
         let after = m.installed(self.host.as_ref(), &names).await;
-        result.changes = changes(&before, &after, &saved, self.host.as_ref());
+        result.changes = changes(&from_versions, &after, &saved, self.host.as_ref());
         let mut failure: Option<RuntimeError> = installed
             .err()
             .map(|e| RuntimeError::new("package_install_failed", e));
@@ -752,6 +788,9 @@ pub async fn execute(
             }
         }
         Kind::HostHealthCheck(c) => {
+            if let Some(e) = hm.host.injected_health_fault() {
+                return failed(RuntimeError::new("health_unavailable", e), None);
+            }
             let wait = c
                 .wait
                 .as_ref()

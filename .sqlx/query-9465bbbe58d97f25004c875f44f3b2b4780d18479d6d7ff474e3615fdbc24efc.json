@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT comment_claimed_until FROM github_previews\n           WHERE id = $1 AND comment_claimed_until > now()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "comment_claimed_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "github_previews",
+            "name": "comment_claimed_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9465bbbe58d97f25004c875f44f3b2b4780d18479d6d7ff474e3615fdbc24efc"
+}

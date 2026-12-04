@@ -380,6 +380,16 @@ pub async fn provider_for(
     cert: &Certificate,
     identifier: &str,
 ) -> Result<Arc<dyn DnsProvider>, IssueError> {
+    let row = provider_row_for(state, cert, identifier).await?;
+    build_provider(state, &row).await
+}
+
+/// The stored DNS provider that answers for a DNS-01 identifier.
+pub async fn provider_row_for(
+    state: &AppState,
+    cert: &Certificate,
+    identifier: &str,
+) -> Result<DnsRow, IssueError> {
     let fqdn = dns::challenge_name(identifier);
     // Instance providers answer for instance certificates, and for org
     // certificates only under the instance's wildcard base (generated and
@@ -413,7 +423,7 @@ pub async fn provider_for(
             })?
         }
     };
-    build_provider(state, &row).await
+    Ok(row)
 }
 
 /// Whether `identifier` (`name` or `*.name`) is the wildcard base `base`
@@ -493,11 +503,14 @@ fn cancelled(ctx: Option<&JobContext>) -> bool {
     ctx.is_some_and(JobContext::is_cancelled)
 }
 
-/// Cleans up what an order put in place (always called).
+/// Cleans up what an order put in place (always called). Each DNS-01
+/// record is also remembered in the database while it exists, so a record
+/// left behind by a process that died mid-order is removed later
+/// ([`sweep_dns_records`]).
 struct Cleanup<'a> {
     state: &'a AppState,
     cert_id: Uuid,
-    records: Vec<(Arc<dyn DnsProvider>, TxtRecord)>,
+    records: Vec<(Uuid, Arc<dyn DnsProvider>, TxtRecord)>,
 }
 
 impl Cleanup<'_> {
@@ -505,12 +518,66 @@ impl Cleanup<'_> {
         if let Err(e) = db::delete_http_challenges(&self.state.pool, self.cert_id).await {
             tracing::warn!(error = %e, "cannot remove HTTP-01 tokens");
         }
-        for (p, r) in self.records {
-            if let Err(e) = p.cleanup(&r).await {
-                tracing::warn!(error = %e, fqdn = %r.fqdn, "cannot remove a DNS-01 record");
+        for (id, p, r) in self.records {
+            match p.cleanup(&r).await {
+                Ok(()) => {
+                    if let Err(e) = db::delete_dns_record(&self.state.pool, id).await {
+                        tracing::warn!(error = %e, "cannot forget a removed DNS-01 record");
+                    }
+                }
+                // Kept in the table: the sweep retries it.
+                Err(e) => {
+                    tracing::warn!(error = %e, fqdn = %r.fqdn, "cannot remove a DNS-01 record");
+                }
             }
         }
     }
+}
+
+/// DNS-01 records older than this with no order running are leftovers.
+pub const DNS_RECORD_STALE: time::Duration = time::Duration::minutes(30);
+/// Leftover records are given up after this long (the provider keeps
+/// refusing; they are logged).
+pub const DNS_RECORD_GIVE_UP: time::Duration = time::Duration::days(7);
+
+/// Removes DNS-01 records left behind by orders that never cleaned up (the
+/// process died between creating a record and the order's end). Returns
+/// how many were removed.
+pub async fn sweep_dns_records(state: &AppState) -> Result<usize, kubeify_db::DbError> {
+    let now = OffsetDateTime::now_utc();
+    let mut removed = 0;
+    for row in db::claim_stale_dns_records(&state.pool, now - DNS_RECORD_STALE).await? {
+        let Ok(rec) = serde_json::from_value::<TxtRecord>(row.record.clone()) else {
+            db::delete_dns_record(&state.pool, row.id).await?;
+            continue;
+        };
+        let provider = match db::get_dns_provider(&state.pool, row.provider_id).await? {
+            Some(p) => build_provider(state, &p).await,
+            None => {
+                db::delete_dns_record(&state.pool, row.id).await?;
+                continue;
+            }
+        };
+        let result = match provider {
+            Ok(p) => p.cleanup(&rec).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match result {
+            Ok(()) => {
+                db::delete_dns_record(&state.pool, row.id).await?;
+                removed += 1;
+                tracing::info!(fqdn = %rec.fqdn, "removed a leftover DNS-01 record");
+            }
+            Err(e) if row.created_at < now - DNS_RECORD_GIVE_UP => {
+                db::delete_dns_record(&state.pool, row.id).await?;
+                tracing::warn!(fqdn = %rec.fqdn, error = %e, "giving up on a leftover DNS-01 record; remove it by hand");
+            }
+            Err(e) => {
+                tracing::warn!(fqdn = %rec.fqdn, error = %e, "cannot remove a leftover DNS-01 record yet");
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Runs one order for `cert` and returns the issued material.
@@ -605,11 +672,20 @@ async fn run_order(
                 )
                 .await?;
             } else {
-                let provider = provider_for(state, cert, &display).await?;
+                let row = provider_row_for(state, cert, &display).await?;
+                let provider = build_provider(state, &row).await?;
                 let fqdn = dns::challenge_name(&display);
                 let value = key_auth.dns_value();
                 let rec = provider.present(&fqdn, &value).await?;
-                cleanup.records.push((provider, rec));
+                let id = Uuid::now_v7();
+                // Remembered before anything else can fail (sweep).
+                let stored = serde_json::to_value(&rec).unwrap_or_default();
+                if let Err(e) =
+                    db::insert_dns_record(&state.pool, id, cert.id, row.id, &stored).await
+                {
+                    tracing::warn!(error = %e, fqdn = %rec.fqdn, "cannot remember a DNS-01 record");
+                }
+                cleanup.records.push((id, provider, rec));
                 dns_waits.push((fqdn, value));
             }
             // HTTP-01 is ready now; DNS-01 only after propagation (below).

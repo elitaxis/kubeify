@@ -47,14 +47,12 @@ fn chain(names: &[&str], from: i64, to: i64) -> (String, String) {
 }
 
 async fn member(api: &Api, org: &uuid::Uuid, user: uuid::Uuid, role: BuiltinRole) {
-    expect(
-        &api.post(
-            &format!("/api/v1/orgs/{org}/members"),
-            json!({"user_id": user, "role_id": role.id().to_string()}),
-        )
-        .await,
-        201,
-    );
+    common::add_member(
+        api,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user, "role_id": role.id().to_string()}),
+    )
+    .await;
 }
 
 fn contains_str(v: &Value, needle: &str) -> bool {
@@ -740,4 +738,367 @@ async fn a_hanging_ca_does_not_starve_the_pool() {
     }
     drop(held);
     s.shutdown().await;
+}
+
+async fn wait_not_issuing(db: &TestDatabase, ids: &[String]) {
+    wait_for("orders finished", Duration::from_secs(30), || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM certificates
+             WHERE id::text = ANY($1) AND (issue_state = 'issuing' OR last_error IS NULL)",
+        )
+        .bind(ids)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        n == 0
+    })
+    .await;
+}
+
+/// Council P5 R1 (DS M3, GLM F2): "renew now" on a first order that keeps
+/// failing (no material yet) has the cooldown too, and every certificate
+/// gets at most three forced orders a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_orders_have_a_cooldown_and_a_daily_cap() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let c = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/certificates"),
+            json!({"domains": ["renew.t3.net"]}),
+        )
+        .await,
+        201,
+    );
+    let id = c["certificate"]["id"].as_str().unwrap().to_owned();
+    wait_not_issuing(&db, std::slice::from_ref(&id)).await;
+    let renew = || {
+        let api = &api;
+        let id = &id;
+        async move {
+            let (st, v) = api
+                .post(&format!("/api/v1/certificates/{id}/renew"), json!({}))
+                .await;
+            (st.as_u16(), v)
+        }
+    };
+    let pool = db.pool.clone();
+    let age = |id: String| {
+        let pool = pool.clone();
+        async move {
+            // As if every earlier request and attempt was two minutes ago.
+            sqlx::query(
+            "UPDATE certificates SET updated_at = now() - interval '2 minutes' WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+            sqlx::query(
+            "UPDATE certificate_forced_renewals SET requested_at = requested_at - interval '2 minutes'
+             WHERE certificate_id = $1::uuid",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+            // So the next wait sees this attempt end.
+            sqlx::query("UPDATE certificates SET last_error = NULL WHERE id = $1::uuid")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    // The failed first order just happened: the cooldown applies even
+    // though there is no material.
+    let (st, v) = renew().await;
+    assert_eq!(st, 429, "{v}");
+    for i in 0..3 {
+        age(id.clone()).await;
+        let (st, v) = renew().await;
+        assert_eq!(st, 202, "forced order {i}: {v}");
+        // Straight away again: cooldown.
+        let (st, v) = renew().await;
+        assert_eq!(st, 429, "{v}");
+        wait_not_issuing(&db, std::slice::from_ref(&id)).await;
+    }
+    age(id.clone()).await;
+    let (st, v) = renew().await;
+    assert_eq!(st, 429, "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("3 times"), "{v}");
+    s.shutdown().await;
+}
+
+/// Council P5 R1 (DS M3): an organization's new orders take tokens from its
+/// budget before the CA is contacted; the rest wait with a reason (never a
+/// CA failure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_orders_wait_for_the_org_budget() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+            ("KUBEIFY_CERTS_ORG_ORDERS_BURST", "2"),
+            ("KUBEIFY_CERTS_ORG_ORDERS_PER_HOUR", "1"),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let c = expect(
+            &api.post(
+                &format!("/api/v1/orgs/{org}/certificates"),
+                json!({"domains": [format!("burst{i}.t3.net")]}),
+            )
+            .await,
+            201,
+        );
+        ids.push(c["certificate"]["id"].as_str().unwrap().to_owned());
+    }
+    wait_not_issuing(&db, &ids).await;
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT failures, last_error FROM certificates WHERE id::text = ANY($1) ORDER BY failures",
+    )
+    .bind(&ids)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let waiting = rows
+        .iter()
+        .filter(|(f, e)| *f == 0 && e.contains("order budget"))
+        .count();
+    let ordered = rows.iter().filter(|(f, _)| *f == 1).count();
+    assert_eq!((ordered, waiting), (2, 3), "{rows:?}");
+    // The jobs ran in the `acme` class with one job per org at once.
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT fairness_key FROM jobs WHERE kind = 'cert.issue'")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(keys, vec![format!("acme:org:{org}")]);
+    s.shutdown().await;
+}
+
+/// Council P5 R1 (DS L11): a first issuance that keeps failing notifies
+/// once; instance admins can make Kubeify forget the ACME account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_first_orders_notify_and_the_account_can_be_forgotten() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let s = common::start(&db, &[("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h")]).await;
+    let api = Api::new(&s, Some(&owner));
+    let c = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/certificates"),
+            json!({"domains": ["never.t3.net"]}),
+        )
+        .await,
+        201,
+    );
+    let id = c["certificate"]["id"].as_str().unwrap().to_owned();
+    wait_not_issuing(&db, std::slice::from_ref(&id)).await;
+    let events = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM notification_events WHERE kind = 'certificate.issue_failed'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(events().await, 0, "one failure does not notify");
+    for _ in 0..3 {
+        sqlx::query(
+            "UPDATE certificates SET updated_at = now() - interval '2 minutes' WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM certificate_forced_renewals")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE certificates SET last_error = NULL WHERE id = $1::uuid")
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        expect(
+            &api.post(&format!("/api/v1/certificates/{id}/renew"), json!({}))
+                .await,
+            202,
+        );
+        wait_not_issuing(&db, std::slice::from_ref(&id)).await;
+    }
+    let failures: i32 = sqlx::query_scalar("SELECT failures FROM certificates WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(failures, 4);
+    assert_eq!(events().await, 1, "notified once, not on every failure");
+
+    // Forget the ACME account (typed confirmation: the directory's host).
+    sqlx::query(
+        "INSERT INTO acme_accounts (id, directory_url, account_url, credentials)
+         VALUES (gen_random_uuid(), 'https://127.0.0.1:9/directory', 'https://ca/acct/1', '\\x00')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let member = common::user(&db, "member@example.com").await;
+    member_of(&api, &org, member.id.as_uuid()).await;
+    expect(
+        &Api::new(&s, Some(&member))
+            .post(
+                "/api/v1/instance/acme/account/forget",
+                json!({"confirm": "127.0.0.1"}),
+            )
+            .await,
+        403,
+    );
+    expect(
+        &api.post(
+            "/api/v1/instance/acme/account/forget",
+            json!({"confirm": "letsencrypt.org"}),
+        )
+        .await,
+        422,
+    );
+    let v = expect(
+        &api.post(
+            "/api/v1/instance/acme/account/forget",
+            json!({"confirm": "127.0.0.1"}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(v["account_url"], Value::Null);
+    expect(
+        &api.post(
+            "/api/v1/instance/acme/account/forget",
+            json!({"confirm": "127.0.0.1"}),
+        )
+        .await,
+        409,
+    );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'acme_account.forget'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+    s.shutdown().await;
+}
+
+async fn member_of(api: &Api, org: &uuid::Uuid, user: uuid::Uuid) {
+    member(api, org, user, BuiltinRole::Admin).await;
+}
+
+/// Council P5 R1 (DS L10): DNS-01 records an order left behind (the process
+/// died before cleaning up) are removed by the reconciler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leftover_dns01_records_are_swept() {
+    use axum::extract::Path as AxPath;
+    use axum::routing::delete;
+    let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let d = deleted.clone();
+    let cf = axum::Router::new().route(
+        "/zones/{zone}/dns_records/{id}",
+        delete(move |AxPath((zone, id)): AxPath<(String, String)>| {
+            let d = d.clone();
+            async move {
+                d.lock().unwrap().push(format!("{zone}/{id}"));
+                axum::Json(json!({"success": true, "result": {"id": id}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, cf).await.unwrap() });
+
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    // The test sweeps itself: hold the `certs` leadership so the server's
+    // reconciler does not run a pass in between.
+    let held = tokio_util::sync::CancellationToken::new();
+    let (mut leader, election) =
+        kubeify_db::LeaderElection::new(&db.pool, kubeify_server::certs::ROLE, "test")
+            .spawn(held.clone());
+    leader.acquired().await.unwrap();
+    let s = common::start(
+        &db,
+        &[
+            ("KUBEIFY_CERTS_RECONCILE_INTERVAL", "1h"),
+            (
+                "KUBEIFY_CERTS_CLOUDFLARE_API_URL",
+                &format!("http://{addr}"),
+            ),
+        ],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let p = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/dns-providers"),
+            json!({"name": "CF", "kind": "cloudflare", "zones": ["t3.net"],
+                   "credentials": {"api_token": "tok"}}),
+        )
+        .await,
+        201,
+    );
+    let provider = p["id"].as_str().unwrap().to_owned();
+    let insert = |age: &'static str, reference: &'static str| {
+        let pool = db.pool.clone();
+        let provider = provider.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO acme_dns_records (id, provider_id, record, created_at)
+                 VALUES (gen_random_uuid(), $1::uuid, $2, now() - $3::interval)",
+            )
+            .bind(&provider)
+            .bind(json!({"fqdn": "_acme-challenge.x.t3.net", "value": "v",
+                         "zone": "t3.net", "provider_ref": reference}))
+            .bind(age)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    insert("2 hours", "zone1/old").await;
+    insert("1 minute", "zone1/fresh").await;
+    let n = kubeify_server::certs::acme::sweep_dns_records(s.state())
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(*deleted.lock().unwrap(), vec!["zone1/old".to_owned()]);
+    let left: Vec<serde_json::Value> = sqlx::query_scalar("SELECT record FROM acme_dns_records")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        left[0]["provider_ref"], "zone1/fresh",
+        "a running order's record stays"
+    );
+    // A concurrent sweep never takes a claimed record.
+    sqlx::query(
+        "UPDATE acme_dns_records SET created_at = now() - interval '2 hours', claimed_at = now()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let n = kubeify_server::certs::acme::sweep_dns_records(s.state())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    s.shutdown().await;
+    held.cancel();
+    election.await.unwrap();
 }

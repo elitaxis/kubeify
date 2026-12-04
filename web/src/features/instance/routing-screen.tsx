@@ -169,7 +169,16 @@ function PanelDomain({ data, onPending }: { data: RoutingSettings; onPending: ()
           items={[
             { term: "DNS", value: <Status tone={dnsTone[check.dns.status] ?? "idle"} label={check.dns.status === "ok" ? "Points at the control plane" : "Not pointing at the control plane"} detail={check.dns.message} /> },
             { term: "Certificate", value: <Status tone={certTone[check.certificate] ?? "idle"} label={check.certificate === "valid" ? "Valid" : check.certificate} /> },
-            { term: "HTTPS", value: <Status tone={check.https_ok ? "success" : "warning"} label={check.https_ok ? `https://${check.panel_domain} answers` : "Not answering yet"} /> },
+            {
+              term: "HTTPS",
+              value: (
+                <Status
+                  tone={check.https_ok && check.instance_ok ? "success" : "warning"}
+                  label={!check.https_ok ? "Not answering yet" : check.instance_ok ? `https://${check.panel_domain} answers` : "Answers, but not from this Kubeify"}
+                  detail={check.https_ok && !check.instance_ok ? "Another server answers for this name. Check its DNS records, and any proxy or old record in front of it." : undefined}
+                />
+              ),
+            },
           ]}
         />
       ) : null}
@@ -236,12 +245,14 @@ function GeneratedNames({ data }: { data: RoutingSettings }) {
           event.preventDefault()
           setError(undefined)
           try {
-            await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
+            const next = await save({ preview_base_domain: base.trim(), sslip_enabled: sslip })
             notify.success("Saved generated names", { description: "Names already given out keep their host." })
+            for (const warning of next.warnings ?? []) notify.warning("Names already under this base", { description: warning })
           } catch (caught) {
             const byField = fieldErrors(caught)
-            setError(byField.preview_base_domain)
-            if (!byField.preview_base_domain) notify.error("Couldn’t save", { description: errorMessage(caught) })
+            const conflict = caught instanceof ApiError && caught.status === 409 ? errorMessage(caught) : undefined
+            setError(byField.preview_base_domain ?? conflict)
+            if (!byField.preview_base_domain && !conflict) notify.error("Couldn’t save", { description: errorMessage(caught) })
           }
         }}
       >

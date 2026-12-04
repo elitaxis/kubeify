@@ -224,22 +224,93 @@ pub async fn restarts(client: &kube::Client, ns: &str, resource: Uuid, workload:
         .unwrap_or(0)
 }
 
+/// The objects events of a resource may be about: the UIDs of its labelled
+/// objects (pods, workloads, ReplicaSets, jobs, claims, autoscaler) and the
+/// name prefixes of the pods its controllers create (`<replicaset>-…`,
+/// `<job>-…`, `<statefulset>-…`), so events of pods already gone still
+/// count. Matching by owner, not by slug prefix: resource `web` never shows
+/// `web-admin`'s events.
+#[derive(Debug, Default, Clone)]
+pub struct Owned {
+    /// UIDs.
+    pub uids: std::collections::BTreeSet<String>,
+    /// Pod name prefixes (with the trailing `-`).
+    pub pod_prefixes: Vec<String>,
+}
+
+impl Owned {
+    /// Whether an event is about one of these objects.
+    #[must_use]
+    pub fn matches(&self, e: &Event) -> bool {
+        let o = &e.involved_object;
+        if o.uid.as_deref().is_some_and(|u| self.uids.contains(u)) {
+            return true;
+        }
+        o.kind.as_deref() == Some("Pod")
+            && o.name
+                .as_deref()
+                .is_some_and(|n| self.pod_prefixes.iter().any(|p| n.starts_with(p.as_str())))
+    }
+}
+
+async fn owned(client: &kube::Client, ns: &str, resource: Uuid) -> Owned {
+    use super::render::Kind;
+    let sel = l::resource_selector(resource);
+    let mut out = Owned::default();
+    let rs = kube::discovery::ApiResource::erase::<k8s_openapi::api::apps::v1::ReplicaSet>(&());
+    let mut apis: Vec<(Api<kube::api::DynamicObject>, bool)> = vec![
+        (Api::namespaced_with(client.clone(), ns, &rs), true),
+        (super::apply::api_for(client, Kind::Job, Some(ns)), true),
+        (
+            super::apply::api_for(client, Kind::StatefulSet, Some(ns)),
+            true,
+        ),
+    ];
+    for k in [
+        Kind::Deployment,
+        Kind::CronJob,
+        Kind::PersistentVolumeClaim,
+        Kind::HorizontalPodAutoscaler,
+        Kind::Service,
+    ] {
+        apis.push((super::apply::api_for(client, k, Some(ns)), false));
+    }
+    let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
+    if let Ok(list) = pods
+        .list_metadata(&ListParams::default().labels(&sel))
+        .await
+    {
+        out.uids
+            .extend(list.items.into_iter().filter_map(|p| p.metadata.uid));
+    }
+    for (api, creates_pods) in apis {
+        let Ok(list) = api.list_metadata(&ListParams::default().labels(&sel)).await else {
+            continue;
+        };
+        for o in list.items {
+            if let Some(u) = o.metadata.uid {
+                out.uids.insert(u);
+            }
+            if creates_pods && let Some(n) = o.metadata.name {
+                out.pod_prefixes.push(format!("{n}-"));
+            }
+        }
+    }
+    out
+}
+
 /// Recent events about a resource's objects (pods, workloads, jobs),
 /// newest first, in the cluster's words.
-pub async fn events(client: &kube::Client, ns: &str, slug: &str, limit: usize) -> Vec<Value> {
+pub async fn events(client: &kube::Client, ns: &str, resource: Uuid, limit: usize) -> Vec<Value> {
     let api: Api<Event> = Api::namespaced(client.clone(), ns);
     let Ok(list) = api.list(&ListParams::default()).await else {
         return Vec::new();
     };
+    let owned = owned(client, ns, resource).await;
     let mut items: Vec<Event> = list
         .items
         .into_iter()
-        .filter(|e| {
-            e.involved_object
-                .name
-                .as_deref()
-                .is_some_and(|n| n == slug || n.starts_with(&format!("{slug}-")))
-        })
+        .filter(|e| owned.matches(e))
         .collect();
     let when = |e: &Event| {
         e.last_timestamp
@@ -314,7 +385,7 @@ pub async fn observe(
     nodes.sort();
     nodes.dedup();
     let pressure = node_pressure(client, &nodes).await;
-    let warnings: Vec<Value> = events(client, ns, &resource.slug, 20)
+    let warnings: Vec<Value> = events(client, ns, resource.id.as_uuid(), 20)
         .await
         .into_iter()
         .filter(|e| e["type"] == "Warning")
@@ -394,6 +465,29 @@ pub async fn record(
 
 #[cfg(test)]
 mod tests {
+
+    /// Events match by owner: `web`'s pods and ReplicaSets, never
+    /// `web-admin`'s (DS nit: slug prefixes).
+    #[test]
+    fn events_match_by_owner() {
+        let owned = Owned {
+            uids: ["uid-web-deploy".to_owned()].into_iter().collect(),
+            pod_prefixes: vec!["web-7d9c-".into()],
+        };
+        let ev = |kind: &str, name: &str, uid: &str| Event {
+            involved_object: k8s_openapi::api::core::v1::ObjectReference {
+                kind: Some(kind.into()),
+                name: Some(name.into()),
+                uid: Some(uid.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(owned.matches(&ev("Deployment", "web", "uid-web-deploy")));
+        assert!(owned.matches(&ev("Pod", "web-7d9c-abcde", "gone")));
+        assert!(!owned.matches(&ev("Pod", "web-admin-5f6-xyz", "other")));
+        assert!(!owned.matches(&ev("Deployment", "web-admin", "other")));
+    }
     use super::*;
     use k8s_openapi::api::core::v1::{
         ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus,

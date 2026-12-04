@@ -287,7 +287,8 @@ export interface paths {
         /**
          * Self sign-up, subject to the registration policy (public sign-up is
          *     disabled by default; a valid invite addressed to the email always
-         *     works). Never signs in and never reveals whether the email is already
+         *     works). Without an invite the address must be verified, so sign-up
+         *     needs a mail provider in every mode (`412 mail_not_configured`). Never signs in and never reveals whether the email is already
          *     registered: the answer is `202` with `status: verification_required`
          *     (a link was mailed; without an invite, when mail is configured) or
          *     `status: sign_in` (the account can be used now: sign in with
@@ -404,6 +405,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/backup-restores/{restore_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a restore (`backup:restore` on the target; audited). A queued
+         *     restore ends at once; a running one stops on the agent only while it
+         *     downloads and verifies — once it writes to the target it finishes (a
+         *     half-written target is worse), and its result says which happened.
+         */
+        post: operations["cancelBackupRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/backups/{backup_id}": {
         parameters: {
             query?: never;
@@ -421,6 +444,26 @@ export interface paths {
          *     pruned.
          */
         delete: operations["deleteBackup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backups/{backup_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels a queued or running backup (`backup:create`; audited). A
+         *     running backup stops on the agent and ends `cancelled`.
+         */
+        post: operations["cancelBackup"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -523,7 +566,9 @@ export interface paths {
         put?: never;
         /**
          * Renews an ACME certificate now (or retries a failed order), ignoring
-         *     the backoff. At most once a minute per certificate.
+         *     the backoff. At most once a minute and three times a day per
+         *     certificate; new orders also count against the organization's order
+         *     budget.
          */
         post: operations["renewCertificate"];
         delete?: never;
@@ -616,6 +661,31 @@ export interface paths {
         put?: never;
         /** Re-applies Kubeify's installs (`instance:servers`). */
         post: operations["reinstallClusterAddons"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster_id}/dedication": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Dedicates a cluster to one org, or returns it to the shared pool
+         *     (`instance:servers`). Only the dedicated org's environments bind to
+         *     it, and only there may its runtime policy loosen the host-escape rules
+         *     (privileged, host paths, host network): on a shared cluster any such
+         *     pod could take over the nodes and every org's namespaces. Refused (409,
+         *     `reason: other_orgs_present`) while environments of another org are
+         *     bound to it.
+         */
+        put: operations["setClusterDedication"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2031,6 +2101,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/instance/acme/account/forget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Forgets the instance's ACME account at the directory in force: the
+         *     next order registers a new account (new key, current contact address).
+         *     For a suspected key leak or a contact or terms problem. The old account
+         *     stays registered at the CA (Kubeify no longer holds its key). Typed
+         *     confirmation: the directory's host name.
+         */
+        post: operations["forgetAcmeAccount"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/audit": {
         parameters: {
             query?: never;
@@ -2483,8 +2576,10 @@ export interface paths {
         };
         get?: never;
         /**
-         * Sets the recovery key (`instance:keys`). Backups taken before keep
-         *     needing the key they were sealed to (their `recovery_key_id`).
+         * Sets the recovery key (`instance:keys`). Replacing one that is set
+         *     needs `rotate: true` (audited with the previous key ID and how many
+         *     stored backups stay sealed to it). Backups taken before keep needing
+         *     the key they were sealed to (their `recovery_key_id`).
          */
         put: operations["setSelfBackupRecoveryKey"];
         post?: never;
@@ -2812,7 +2907,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Fetches a job. */
+        /**
+         * Fetches a job (progress of a deployment, backup, restore, restore test,
+         *     cron run, self-backup, update run, cluster operation or registry
+         *     garbage collection), for callers allowed to read that object.
+         */
         get: operations["getJob"];
         put?: never;
         post?: never;
@@ -3017,6 +3116,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists pending invites addressed to the caller's primary email (an org
+         *     admin adding an existing user creates one; nobody joins an org without
+         *     accepting).
+         */
+        get: operations["listMyInvites"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/invites/accept": {
         parameters: {
             query?: never;
@@ -3028,6 +3148,47 @@ export interface paths {
         put?: never;
         /** Accepts an invite addressed to the caller's email. */
         post: operations["acceptInvite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/invites/{invite_id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accepts a pending invite addressed to the caller (needs a verified
+         *     email; the inviter must still be allowed to grant the role; a browser
+         *     session, not an API token).
+         */
+        post: operations["acceptMyInvite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/invites/{invite_id}/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Declines a pending invite addressed to the caller (its link stops
+         *     working too).
+         */
+        post: operations["declineMyInvite"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3881,9 +4042,12 @@ export interface paths {
         get: operations["listMembers"];
         put?: never;
         /**
-         * Grants a role to an existing user at org, project or environment scope
+         * Invites an existing user to a role at org, project or environment scope
          *     (`member:manage` there, holding every permission of the role; Owner
-         *     also needs `owner:manage`). Use invites for people without an account.
+         *     also needs `owner:manage`). Nobody is enrolled without consent: this
+         *     creates a pending invite the person accepts from their account page
+         *     (listed there; their email must be verified) or with the emailed link.
+         *     By email, the answer is the same whether or not an account exists.
          */
         post: operations["addMember"];
         delete?: never;
@@ -5460,6 +5624,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/servers/{server_id}/dedication": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Dedicates a server to one org, or returns it to the shared pool
+         *     (`instance:servers`). On a dedicated server only that org's resources
+         *     are placed and built, and its runtime policy may loosen the host-escape
+         *     rules (privileged, host paths, host network, runtime sockets); on a
+         *     shared server those rules always apply. Refused (409, `reason:
+         *     other_orgs_present`) while resources of another org are placed on it.
+         *     Dedicating a control-plane host gives that org's admins the means to
+         *     take over the instance (they could run privileged containers next to
+         *     the control plane): do it only for an org whose admins are instance
+         *     admins.
+         */
+        put: operations["setServerDedication"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/servers/{server_id}/disk": {
         parameters: {
             query?: never;
@@ -5775,7 +5967,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** What a reboot would do (`instance:servers`). */
+        /**
+         * What a reboot would do (read: `server:read` in any organization, like
+         *     every other read of the shared server pool).
+         */
         get: operations["planServerReboot"];
         put?: never;
         post?: never;
@@ -6133,6 +6328,21 @@ export interface components {
              */
             status: string;
         };
+        /** @description What accepting an invite granted. */
+        AcceptedMyInvite: {
+            /**
+             * Format: uuid
+             * @description The new membership.
+             */
+            membership_id: string;
+            /**
+             * Format: uuid
+             * @description Its org.
+             */
+            org_id: string;
+            /** @description `accepted`. */
+            status: string;
+        };
         /** @description The caller's account. */
         AccountView: {
             /**
@@ -6251,7 +6461,7 @@ export interface components {
             /** @description `resource`, `environment`, `project`, `variable`, ... */
             type: string;
         };
-        /** @description Give an existing user a role. */
+        /** @description Invite an existing user to a role (they accept from their account). */
         AddMemberRequest: {
             /** @description ...or by primary email. */
             email?: string | null;
@@ -6327,7 +6537,8 @@ export interface components {
             blocked_reason?: string | null;
             /**
              * @description "Update this agent" is possible now (online, behind, the release's
-             *     signed manifest is known, no update running), else why not.
+             *     signed manifest is known, no update of it and no update run in
+             *     progress), else why not.
              */
             can_update: boolean;
             /** @description Version the agent reports (empty before its first connection). */
@@ -7103,6 +7314,26 @@ export interface components {
              */
             created_at: string;
             /**
+             * Format: date-time
+             * @description When Kubeify's short-lived credential expires (provisioned
+             *     clusters; rotated before then). `None`: imported, or a cluster that
+             *     still holds the long-lived token (replaced on its next reconfigure).
+             */
+            credential_expires_at?: string | null;
+            /**
+             * @description What Kubeify's credential may do: `full` (cluster-admin: clusters
+             *     provisioned before the scoped role, or an admin kubeconfig given at
+             *     import), `scoped` or `unknown` (not checked yet).
+             */
+            credential_scope: string;
+            /**
+             * Format: uuid
+             * @description Org the cluster is dedicated to (`None`: shared by every org).
+             *     Only that org's environments bind to it, and only its workloads may
+             *     loosen host-escape rules (privileged, host paths, host network).
+             */
+            dedicated_org_id?: string | null;
+            /**
              * @description StorageClass for volumes that name none (`None`: the cluster's
              *     default).
              */
@@ -7116,6 +7347,16 @@ export interface components {
             id: string;
             /** @description Where the cluster's Traefik answers (its load balancer address). */
             ingress_address?: string | null;
+            /**
+             * @description Imported clusters that keep their own ingress controller: its
+             *     ingress class.
+             */
+            ingress_class?: string | null;
+            /**
+             * @description Imported clusters that keep their own ingress controller: its
+             *     namespace (`None`: Kubeify's Traefik in `kubeify-system`).
+             */
+            ingress_namespace?: string | null;
             /** @description k3s version new nodes get (k3s clusters). */
             k3s_version?: string | null;
             /** @description `k3s` (provisioned by Kubeify) or `imported`. */
@@ -8090,6 +8331,17 @@ export interface components {
         DecisionRequest: {
             /** @description Comment (required to reject; at most 1000 characters). */
             comment?: string;
+        };
+        /**
+         * @description Dedicates a server or cluster to an org, or returns it to the shared
+         *     pool.
+         */
+        DedicationRequest: {
+            /**
+             * Format: uuid
+             * @description The org (`null`: shared by every org).
+             */
+            org_id?: string | null;
         };
         /** @description Choose the default organization. */
         DefaultOrgRequest: {
@@ -10248,6 +10500,40 @@ export interface components {
             /** @description The app's webhook secret. */
             webhook_secret: string;
         };
+        /** @description Import an existing cluster. */
+        ImportClusterRequest: {
+            /** @description Context to use (default: `current-context`). */
+            context?: string | null;
+            /** @description StorageClass for volumes that name none. */
+            default_storage_class?: string | null;
+            /**
+             * @description Ingress class the cluster's own Traefik serves (with
+             *     `install_ingress: false`): Kubeify's routes carry it as
+             *     `kubernetes.io/ingress.class`.
+             */
+            ingress_class?: string | null;
+            /**
+             * @description Namespace of the cluster's own Traefik (with `install_ingress:
+             *     false`): tenant NetworkPolicies admit its pods.
+             */
+            ingress_namespace?: string | null;
+            /**
+             * @description Install Kubeify's Traefik as the ingress controller (default true).
+             *     `false` keeps the cluster's own Traefik: then `ingress_namespace`
+             *     and `ingress_class` are required, and the import is refused unless
+             *     a Traefik with Kubeify-compatible CRDs (`traefik.io/v1alpha1`
+             *     IngressRoutes and Middlewares) runs in that namespace.
+             */
+            install_ingress?: boolean | null;
+            /**
+             * @description Kubeconfig (YAML). Inline credentials only: a token or a client
+             *     certificate and key; no exec plugins, local files, proxies or
+             *     disabled TLS verification. Encrypted at rest, never returned.
+             */
+            kubeconfig: string;
+            /** @description Name (lowercase letters, digits, `-`; at most 40). */
+            name: string;
+        };
         /** @description Import a `.env` document. */
         ImportRequest: {
             /** @description Build-time flag for the imported variables. */
@@ -11408,6 +11694,67 @@ export interface components {
             /** @description The `mfa_token` from the first step. */
             mfa_token: string;
         };
+        /** @description A pending invite addressed to the signed-in user. */
+        MyInvite: {
+            /**
+             * Format: date-time
+             * @description Sent.
+             */
+            created_at: string;
+            /** @description Environment name (environment scope). */
+            environment_name?: string | null;
+            /**
+             * Format: date-time
+             * @description Expiry.
+             */
+            expires_at: string;
+            /**
+             * Format: uuid
+             * @description Invite ID.
+             */
+            id: string;
+            /** @description Who sent it (their email; null when that account is gone). */
+            invited_by?: string | null;
+            /** @description The org. */
+            org: components["schemas"]["MyInviteOrg"];
+            /** @description Project name (project and environment scopes). */
+            project_name?: string | null;
+            /** @description The role. */
+            role: components["schemas"]["MyInviteRole"];
+            /** @description Where the role is granted. */
+            scope: components["schemas"]["ScopeView"];
+        };
+        /** @description Pending invites addressed to the signed-in user. */
+        MyInviteList: {
+            /** @description Whether the user's email is verified (accepting here needs it). */
+            email_verified: boolean;
+            /** @description Newest first. */
+            items: components["schemas"]["MyInvite"][];
+        };
+        /** @description The org of a pending invite. */
+        MyInviteOrg: {
+            /**
+             * Format: uuid
+             * @description Org ID.
+             */
+            id: string;
+            /** @description Name. */
+            name: string;
+            /** @description Slug. */
+            slug: string;
+        };
+        /** @description The role a pending invite grants. */
+        MyInviteRole: {
+            /**
+             * Format: uuid
+             * @description Role ID.
+             */
+            id: string;
+            /** @description Key (`admin`, ...). */
+            key: string;
+            /** @description Name. */
+            name: string;
+        };
         /** @description The caller's effective permissions. */
         MyPermissions: {
             /**
@@ -11520,8 +11867,8 @@ export interface components {
         };
         /**
          * @description A notification channel. Where it sends (address, chat, host) and its
-         *     last error are shown only to people with `notification:manage`;
-         *     credentials never.
+         *     delivery health (failures, why it was turned off, last error) are shown
+         *     only to people with `notification:manage`; credentials never.
          */
         NotificationChannel: {
             /** @description Email: the address. */
@@ -11530,14 +11877,14 @@ export interface components {
             chat_id?: string | null;
             /**
              * Format: int32
-             * @description Failed deliveries in a row.
+             * @description Failed deliveries in a row (`notification:manage` only).
              */
-            consecutive_failures: number;
+            consecutive_failures?: number | null;
             /** @description Created (RFC 3339). */
             created_at: string;
             /** @description Whether credentials are stored. */
             credentials_set: boolean;
-            /** @description Why Kubeify turned it off. */
+            /** @description Why Kubeify turned it off (`notification:manage` only). */
             disabled_reason?: string | null;
             /** @description Whether it sends. */
             enabled: boolean;
@@ -11555,7 +11902,7 @@ export interface components {
             kind: components["schemas"]["NotificationChannelKind"];
             /** @description Last error (no secrets). */
             last_error?: string | null;
-            /** @description Last failed delivery (RFC 3339). */
+            /** @description Last failed delivery (RFC 3339; `notification:manage` only). */
             last_failure_at?: string | null;
             /** @description Last successful delivery (RFC 3339). */
             last_success_at?: string | null;
@@ -11683,7 +12030,7 @@ export interface components {
         NotificationDeliveryList: {
             /** @description Newest first. */
             deliveries: components["schemas"]["NotificationDelivery"][];
-            /** @description Pass as `before` for the next page. */
+            /** @description Pass as `before` for the next page (an opaque cursor). */
             next_before?: string | null;
         };
         /** @description A group for the API. */
@@ -11925,6 +12272,11 @@ export interface components {
              *     certificate.
              */
             https_ok: boolean;
+            /**
+             * @description That answer came from this installation (a one-time probe only its
+             *     database can answer), not from another server the name reaches.
+             */
+            instance_ok: boolean;
             /** @description What is missing, in plain words. */
             message: string;
             /** @description The panel domain. */
@@ -12920,6 +13272,12 @@ export interface components {
             /** @description Individual checks. */
             checks: components["schemas"]["ReadyChecks"];
             /**
+             * @description The answer to `probe` when this instance issued it (the panel domain
+             *     check proves the name reaches this installation, not merely some
+             *     server with a valid certificate).
+             */
+            probe?: string | null;
+            /**
              * @description Always `ready` on success.
              * @example ready
              */
@@ -13401,6 +13759,11 @@ export interface components {
             /** @description `same`/`other`: the target resource's name (slug), typed by the user. */
             confirm?: string | null;
             /**
+             * @description Without a safety backup, volume and Redis targets lose their current
+             *     data for good: type [`NO_SAFETY_BACKUP_PHRASE`] here to confirm.
+             */
+            confirm_no_safety_backup?: string | null;
+            /**
              * Format: uuid
              * @description Read from this destination (default: the best copy the target's
              *     server can read).
@@ -13767,6 +14130,12 @@ export interface components {
             sslip_enabled: boolean;
             /** @description DNS suffix of sslip.io-style names. */
             sslip_suffix: string;
+            /**
+             * @description Things to know about the saved settings (for example custom domains
+             *     of organizations already one label under a new wildcard base: they
+             *     keep their names, and generated names avoid them).
+             */
+            warnings?: string[];
         };
         /** @description The effective runtime policy for one workload. */
         RuntimePolicy: {
@@ -13879,7 +14248,8 @@ export interface components {
         SelfBackupProblem: {
             /**
              * @description Stable code: `no_recovery_key`, `invalid_recovery_key`,
-             *     `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`.
+             *     `no_signing_key`, `no_destination`, `no_master_key`, `agent_offline`,
+             *     `agent_too_old` (cannot sign self-backups).
              */
             code: string;
             /** @description What to do about it. */
@@ -14065,6 +14435,13 @@ export interface components {
              * @description Control-plane instance holding the connection.
              */
             connected_to?: string | null;
+            /**
+             * Format: uuid
+             * @description Org the server is dedicated to (`None`: shared by every org). Only
+             *     that org places resources and builds on it, and only its workloads
+             *     may loosen host-escape rules (privileged, host paths, host network).
+             */
+            dedicated_org_id?: string | null;
             /**
              * Format: date-time
              * @description Enrollment time.
@@ -14525,6 +14902,12 @@ export interface components {
              *     sets it itself; this endpoint is for keys generated elsewhere).
              */
             public_key: string;
+            /**
+             * @description Replace a recovery key that is already set (like `--rotate` of the
+             *     CLI). Backups taken before keep needing the old key; without it the
+             *     request is refused (`409`).
+             */
+            rotate?: boolean;
         };
         /** @description Create the first admin. */
         SetupRequest: {
@@ -15822,6 +16205,7 @@ export interface components {
 }
 export type SchemaAcceptInviteRequest = components['schemas']['AcceptInviteRequest'];
 export type SchemaAccepted = components['schemas']['Accepted'];
+export type SchemaAcceptedMyInvite = components['schemas']['AcceptedMyInvite'];
 export type SchemaAccountView = components['schemas']['AccountView'];
 export type SchemaAcmePreset = components['schemas']['AcmePreset'];
 export type SchemaAcmeSettingsView = components['schemas']['AcmeSettingsView'];
@@ -15929,6 +16313,7 @@ export type SchemaCustomMetric = components['schemas']['CustomMetric'];
 export type SchemaDatabaseList = components['schemas']['DatabaseList'];
 export type SchemaDatabaseView = components['schemas']['DatabaseView'];
 export type SchemaDecisionRequest = components['schemas']['DecisionRequest'];
+export type SchemaDedicationRequest = components['schemas']['DedicationRequest'];
 export type SchemaDefaultOrgRequest = components['schemas']['DefaultOrgRequest'];
 export type SchemaDeleteClusterRequest = components['schemas']['DeleteClusterRequest'];
 export type SchemaDeleteOrgRequest = components['schemas']['DeleteOrgRequest'];
@@ -16041,6 +16426,7 @@ export type SchemaIdentityView = components['schemas']['IdentityView'];
 export type SchemaIgnoreContractHostRequest = components['schemas']['IgnoreContractHostRequest'];
 export type SchemaIgnoredHostView = components['schemas']['IgnoredHostView'];
 export type SchemaImportAppRequest = components['schemas']['ImportAppRequest'];
+export type SchemaImportClusterRequest = components['schemas']['ImportClusterRequest'];
 export type SchemaImportRequest = components['schemas']['ImportRequest'];
 export type SchemaInstancePermissionInfo = components['schemas']['InstancePermissionInfo'];
 export type SchemaInstanceSettings = components['schemas']['InstanceSettings'];
@@ -16106,6 +16492,10 @@ export type SchemaMetricsView = components['schemas']['MetricsView'];
 export type SchemaMfaMethod = components['schemas']['MfaMethod'];
 export type SchemaMfaPasskeyRequest = components['schemas']['MfaPasskeyRequest'];
 export type SchemaMfaRequest = components['schemas']['MfaRequest'];
+export type SchemaMyInvite = components['schemas']['MyInvite'];
+export type SchemaMyInviteList = components['schemas']['MyInviteList'];
+export type SchemaMyInviteOrg = components['schemas']['MyInviteOrg'];
+export type SchemaMyInviteRole = components['schemas']['MyInviteRole'];
 export type SchemaMyPermissions = components['schemas']['MyPermissions'];
 export type SchemaNewTarget = components['schemas']['NewTarget'];
 export type SchemaNodeCondition = components['schemas']['NodeCondition'];
@@ -17171,6 +17561,38 @@ export interface operations {
             };
         };
     };
+    cancelBackupRestore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Restore ID */
+                restore_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled, or cancellation requested from the running restore. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreView"];
+                };
+            };
+            /** @description The restore already finished. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getBackup: {
         parameters: {
             query?: never;
@@ -17227,7 +17649,39 @@ export interface operations {
                     "application/json": components["schemas"]["BackupView"];
                 };
             };
-            /** @description The backup is still running. */
+            /** @description The backup is still running, in use by a restore, or being deleted. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                backup_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled, or cancellation requested from the running backup. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupView"];
+                };
+            };
+            /** @description The backup already finished. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17497,7 +17951,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Renewed less than a minute ago. */
+            /** @description Ordered less than a minute ago, or renewed three times in 24 hours. */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -17588,7 +18042,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ImportRequest"];
+                "application/json": components["schemas"]["ImportClusterRequest"];
             };
         };
         responses: {
@@ -17773,6 +18227,60 @@ export interface operations {
             };
             /** @description Busy. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setClusterDedication: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID. */
+                cluster_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DedicationRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterDetail"];
+                };
+            };
+            /** @description Unknown cluster. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another org's environments are bound to it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown org. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -21485,6 +21993,57 @@ export interface operations {
             };
         };
     };
+    forgetAcmeAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Forgotten; the next order registers a new account. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcmeSettingsView"];
+                };
+            };
+            /** @description Not an instance admin. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No account is registered at this directory. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Wrong confirmation. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listInstanceAudit: {
         parameters: {
             query?: {
@@ -22964,6 +23523,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            /** @description A recovery key is already set and `rotate` is not true. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Not a recovery public key. */
             422: {
                 headers: {
@@ -23877,7 +24445,16 @@ export interface operations {
                     "application/json": components["schemas"]["Job"];
                 };
             };
-            /** @description No such job. */
+            /** @description Not signed in. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such job (or no access to what it belongs to). */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -24359,6 +24936,26 @@ export interface operations {
             };
         };
     };
+    listMyInvites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pending invites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyInviteList"];
+                };
+            };
+        };
+    };
     acceptInvite: {
         parameters: {
             query?: never;
@@ -24410,12 +25007,122 @@ export interface operations {
             };
         };
     };
+    acceptMyInvite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Invite ID */
+                invite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcceptedMyInvite"];
+                };
+            };
+            /** @description An API token (`reason: session_required`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such invite for you. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description You already have a role there. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `reason`: `email_not_verified`, `invite_invalid` (expired, revoked or used) or `inviter_lacks_rights`. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    declineMyInvite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Invite ID */
+                invite_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Declined. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An API token (`reason: session_required`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such invite for you. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already accepted, revoked or expired (`reason: invite_invalid`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listMyNotificationDeliveries: {
         parameters: {
             query?: {
                 /** @description Page size (1–200, default 50). */
                 limit?: number;
-                /** @description `next_before` of the previous page. */
+                /**
+                 * @description `next_before` of the previous page (an RFC 3339 time is accepted
+                 *     too: deliveries created strictly before it).
+                 */
                 before?: string;
                 /** @description Only this status. */
                 status?: string;
@@ -25446,7 +26153,10 @@ export interface operations {
             query?: {
                 /** @description Page size (1–200, default 50). */
                 limit?: number;
-                /** @description `next_before` of the previous page. */
+                /**
+                 * @description `next_before` of the previous page (an RFC 3339 time is accepted
+                 *     too: deliveries created strictly before it).
+                 */
                 before?: string;
                 /** @description Only this status. */
                 status?: string;
@@ -26718,13 +27428,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Added. */
-            201: {
+            /** @description Invite sent; the person accepts it from their account. */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Membership"];
+                    "application/json": components["schemas"]["CreatedInvite"];
                 };
             };
             /** @description Not allowed to grant this role here. */
@@ -26736,7 +27446,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No such user. */
+            /** @description No such user (by `user_id`). */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -26745,8 +27455,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The user already has a role at this scope. */
-            409: {
+            /** @description Invalid input. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26847,7 +27557,10 @@ export interface operations {
             query?: {
                 /** @description Page size (1–200, default 50). */
                 limit?: number;
-                /** @description `next_before` of the previous page. */
+                /**
+                 * @description `next_before` of the previous page (an RFC 3339 time is accepted
+                 *     too: deliveries created strictly before it).
+                 */
                 before?: string;
                 /** @description Only this status. */
                 status?: string;
@@ -28066,7 +28779,10 @@ export interface operations {
     };
     ready: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description A panel-check nonce (hex) issued by this installation. */
+                probe?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -28360,7 +29076,7 @@ export interface operations {
                     "application/json": components["schemas"]["BackupView"];
                 };
             };
-            /** @description A backup is already running. */
+            /** @description A backup of the resource, or a restore into it, is already running. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -31503,6 +32219,60 @@ export interface operations {
             };
             /** @description The server's agent is not reachable. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setServerDedication: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID. */
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DedicationRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Unknown or removed server. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another org has resources on the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown org. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -91,6 +91,57 @@ pub struct Marker {
     /// Why it was rolled back.
     #[serde(default)]
     pub error: String,
+    /// The new binary runs but cannot reach the control plane (none of
+    /// its endpoints accepts a connection): it keeps running until this
+    /// unix time instead of being rolled back for an outage that is not
+    /// its fault ([`CONTROL_PLANE_GRACE`]).
+    #[serde(default)]
+    pub deferred_until: i64,
+    /// Last time the new binary's watchdog wrote this marker (its local
+    /// health signal for the external guard).
+    #[serde(default)]
+    pub alive_at: i64,
+}
+
+/// How much longer a new agent binary that runs but cannot reach any
+/// control endpoint (a control-plane outage, not the binary's fault) may
+/// wait before it is rolled back anyway.
+pub const CONTROL_PLANE_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// Whether a pending update past its deadline is rolled back now:
+/// immediately when the control plane is reachable (the new binary had
+/// its chance), else only after [`CONTROL_PLANE_GRACE`] more.
+#[must_use]
+pub fn roll_back_now(now: i64, deadline: i64, control_plane_reachable: bool) -> bool {
+    let grace = i64::try_from(CONTROL_PLANE_GRACE.as_secs()).unwrap_or(1800);
+    if control_plane_reachable {
+        now >= deadline
+    } else {
+        now >= deadline + grace
+    }
+}
+
+/// Whether any control endpoint accepts a TCP connection (5 s each).
+async fn control_plane_reachable(paths: &Paths) -> bool {
+    let Ok(cfg) = crate::config::AgentConfig::load(paths) else {
+        // No configuration: nothing to wait for.
+        return true;
+    };
+    let endpoints = cfg.endpoints();
+    if endpoints.is_empty() {
+        return true;
+    }
+    for ep in endpoints {
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(ep.as_str()),
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_marker(paths: &Paths) -> Option<Marker> {
@@ -173,6 +224,31 @@ fn arm_watchdog(paths: &Paths, stop: CancellationToken) {
             if now_unix() < m.deadline {
                 continue;
             }
+            // A control-plane outage is not this binary's fault: keep
+            // running (and tell the external guard so) for a while.
+            if !roll_back_now(
+                now_unix(),
+                m.deadline,
+                control_plane_reachable(&paths).await,
+            ) {
+                if m.deferred_until == 0 {
+                    tracing::warn!(
+                        "no control endpoint accepts connections; the new agent keeps running \
+                         (rolled back after {} more minutes without the control plane)",
+                        CONTROL_PLANE_GRACE.as_secs() / 60
+                    );
+                }
+                let grace = i64::try_from(CONTROL_PLANE_GRACE.as_secs()).unwrap_or(1800);
+                let _ = write_marker(
+                    &paths,
+                    &Marker {
+                        deferred_until: m.deadline + grace,
+                        alive_at: now_unix(),
+                        ..m
+                    },
+                );
+                continue;
+            }
             let error = format!(
                 "the new agent did not reach the control plane within {} s",
                 CONFIRM_WITHIN.as_secs()
@@ -229,6 +305,11 @@ pub fn guard(
         return Ok(GuardOutcome::Nothing);
     }
     if now_unix() < m.deadline {
+        return Ok(GuardOutcome::NotYet);
+    }
+    // The new binary runs (its watchdog wrote the marker moments ago) and
+    // only the control plane is unreachable: its own watchdog decides.
+    if m.alive_at >= now_unix() - 60 && now_unix() < m.deferred_until {
         return Ok(GuardOutcome::NotYet);
     }
     restore_previous(paths, binary)?;
@@ -715,9 +796,55 @@ impl SelfUpdater {
         })
     }
 
+    /// Serializes swaps and rollbacks on this host: an exclusive `flock`
+    /// on `<state dir>/self-update/lock`, held until the returned file is
+    /// dropped. A second update or rollback meanwhile is refused.
+    fn lock(&self) -> Result<std::fs::File, Failure> {
+        use std::os::unix::fs::OpenOptionsExt;
+        crate::config::ensure_private_dir(&dir(&self.paths))
+            .map_err(|e| fail("io", e.to_string()))?;
+        let path = dir(&self.paths).join("lock");
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| fail("io", format!("{}: {e}", path.display())))?;
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |_| {
+                fail(
+                    "busy",
+                    "another agent update or rollback is in progress on this host",
+                )
+            },
+        )?;
+        Ok(f)
+    }
+
     /// Keeps the running binary as the previous one, writes the pending
-    /// marker and swaps in `bin`.
+    /// marker and swaps in `bin`. Refused while another update is pending
+    /// (its new binary has not confirmed yet): keeping the on-disk binary
+    /// as "previous" then would keep the *new* one, and a failing update
+    /// could no longer roll back.
     fn swap(&self, bin: &[u8], to: &str) -> Result<(), Failure> {
+        let _lock = self.lock()?;
+        if let Some(m) = read_marker(&self.paths)
+            && m.state == "pending"
+        {
+            return Err(fail(
+                "busy",
+                format!(
+                    "the agent update from {} to {} has not confirmed yet (the new agent \
+                     confirms when it reaches the control plane, or the previous one comes back \
+                     within {} s); try again after that",
+                    m.from,
+                    m.to,
+                    CONFIRM_WITHIN.as_secs()
+                ),
+            ));
+        }
         let current = std::fs::read(&self.binary)
             .map_err(|e| fail("io", format!("{}: {e}", self.binary.display())))?;
         crate::config::ensure_private_dir(&dir(&self.paths))
@@ -734,6 +861,8 @@ impl SelfUpdater {
                     + i64::try_from(RESTART_DELAY.as_secs()).unwrap_or(3),
                 state: "pending".into(),
                 error: String::new(),
+                deferred_until: 0,
+                alive_at: 0,
             },
         )
         .map_err(|e| fail("io", e))?;
@@ -778,6 +907,7 @@ impl SelfUpdater {
 
     /// `SelfUpdateAgentRollback`.
     pub fn rollback(&self) -> Result<pb::SelfUpdateAgentResult, Failure> {
+        let _lock = self.lock()?;
         let prev = previous_path(&self.paths);
         if !prev.is_file() {
             return Err(fail(
@@ -935,6 +1065,75 @@ mod tests {
         assert!(read_marker(&p).is_none());
     }
 
+    /// Council R1 (GLM low 4): a control-plane outage does not roll a
+    /// running new agent back at once (fleet-wide); the external guard
+    /// leaves a new binary alone while its watchdog reports it alive.
+    #[test]
+    fn a_control_plane_outage_defers_the_rollback() {
+        let grace = i64::try_from(CONTROL_PLANE_GRACE.as_secs()).unwrap();
+        assert!(!roll_back_now(100, 200, true));
+        assert!(roll_back_now(200, 200, true));
+        assert!(!roll_back_now(200, 200, false));
+        assert!(!roll_back_now(200 + grace - 1, 200, false));
+        assert!(roll_back_now(200 + grace, 200, false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let bin = dir.path().join("bin/kubeify-agent");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"old").unwrap();
+        let u = SelfUpdater::with_layout(&p, bin.clone(), dir.path().join("kubeify"), false);
+        u.swap(b"new", "9.9.9").unwrap();
+        let restart = || Ok(());
+        // Past the deadline, but the new binary's watchdog deferred and
+        // wrote the marker just now: the guard waits.
+        let mut m = read_marker(&p).unwrap();
+        m.deadline = now_unix() - 10;
+        m.deferred_until = now_unix() + 600;
+        m.alive_at = now_unix();
+        write_marker(&p, &m).unwrap();
+        assert_eq!(guard(&p, &bin, &restart).unwrap(), GuardOutcome::NotYet);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new");
+        // The watchdog went silent (the binary died): the guard acts.
+        m.alive_at = now_unix() - 120;
+        write_marker(&p, &m).unwrap();
+        assert_eq!(guard(&p, &bin, &restart).unwrap(), GuardOutcome::RolledBack);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old");
+    }
+
+    /// Council R1 (GLM M4): a second update while the first is pending
+    /// (and a concurrent swap or rollback) is refused, so the kept previous
+    /// binary is never replaced by the new one.
+    #[test]
+    fn a_second_swap_while_pending_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let bin = dir.path().join("bin/kubeify-agent");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"old agent").unwrap();
+        let u = SelfUpdater::with_layout(&p, bin.clone(), dir.path().join("kubeify"), false);
+        u.swap(b"new agent", "9.9.9").unwrap();
+        let e = u.swap(b"newer agent", "9.9.10").unwrap_err();
+        assert_eq!(e.code, "busy", "{e:?}");
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new agent");
+        assert_eq!(std::fs::read(previous_path(&p)).unwrap(), b"old agent");
+        assert_eq!(read_marker(&p).unwrap().to, "9.9.9");
+
+        // While another process holds the lock, swap and rollback refuse.
+        let held = u.lock().unwrap();
+        let other = SelfUpdater::with_layout(&p, bin.clone(), dir.path().join("kubeify"), false);
+        assert_eq!(other.lock().unwrap_err().code, "busy");
+        assert_eq!(other.rollback().unwrap_err().code, "busy");
+        drop(held);
+        // The rollback restores the original (not the new) binary.
+        other.rollback().unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old agent");
+        assert!(read_marker(&p).is_none());
+        // Once nothing is pending, an update works again.
+        u.swap(b"newer agent", "9.9.10").unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"newer agent");
+    }
+
     /// M2: a new binary that exits at once never arms its own watchdog;
     /// the guard the old binary armed brings the previous binary back.
     #[test]
@@ -1026,6 +1225,8 @@ mod tests {
                 deadline: now_unix() + 600,
                 state: "pending".into(),
                 error: String::new(),
+                deferred_until: 0,
+                alive_at: 0,
             },
         )
         .unwrap();
@@ -1059,6 +1260,8 @@ mod tests {
                 deadline: now_unix() + 600,
                 state: "pending".into(),
                 error: String::new(),
+                deferred_until: 0,
+                alive_at: 0,
             },
         )
         .unwrap();
@@ -1076,6 +1279,8 @@ mod tests {
                 deadline: now_unix(),
                 state: "rolled_back".into(),
                 error: "did not connect".into(),
+                deferred_until: 0,
+                alive_at: 0,
             },
         )
         .unwrap();

@@ -1,37 +1,31 @@
 ---
-version: 1
+version: 2
 slug: "src-app"
 primary_target: "src/app"
-related_targets: ["src/components"]
+related_targets: ["src/components", "src/features"]
 ---
 
 # Surface brief: Kubeify dashboard (whole app shell + component kit)
 
 Scope: every authenticated dashboard screen, the shell, the component kit, the dev gallery. Mode: Operate.
 Audience/job: people running production on their own servers; check state, deploy/roll back, read logs, approve.
-Constraints: spec §12 IA (sidebar = Projects/Servers/Backups/Settings), one accent, single type scale, AA in both themes, UI SDK behaviors.
-Assumptions: delegated run, no live interview; direction taken from the roll unattended.
+Constraints: spec §12 IA (sidebar = Projects/Servers/Backups/Settings), one accent, single type scale, AA in both themes, ui-sdk behaviors, 44 px touch targets on phones.
+Authority: `docs/design.md` and the tokens in `src/styles/tokens.css`. This brief only summarises them; when they disagree, they win.
 
 ## Direction contract
 
-THESIS: Kubeify is the survey sheet of ground you own. The app reads like a precise topographic survey: cool map paper, green-black ink, hairline structure, and one overprint colour for change. It refuses the category default of a neutral grotesk on grey with a cobalt accent and an icon rail.
+Direction: option 01, "Swiss monochrome" (`docs/design-options/01-mono/`), chosen by the owner after rejecting a generic first shell and a themed "survey map" redesign as AI-generated. The earlier map/plum direction is retired; do not bring any of it back.
 
-OWN-WORLD: Paper #f4f5f0 on a woodland-tint rail; ink #18201c; revision-plum accent (the overprint colour surveyors use for revisions) marks action, location, focus and change in progress. Night sheet: green-black relief ground, orchid overprint. Atkinson Hyperlegible Next + Mono. Status as shape-coded survey symbols (disc, triangle, diamond, ring, half-disc). Contour-ring mark.
+THESIS: a carefully made professional tool. Modern, clean, organized: hierarchy from type scale and weight, a real grid, one left edge, appropriate density for operations work.
 
-STORY: The person sees what is running and what changed before anything else; every action has one home; destructive things need the name typed.
+OWN-WORLD: near-white page and a slightly sunken sidebar (inverted at night); ink (near-black, near-white at night) is the only accent and marks the one primary action per view, focus, the current tab and finished stages. Color means status only: a 6 px dot beside a plain sentence ("Running, 3 of 3 healthy"). Geist + Geist Mono; mono only for things people copy or compare (images, commits, IDs, addresses, paths, timestamps, logs). Tabular numbers. 8 px grid with a 4 px half-step; radius 4 for controls, 6 for frames.
 
-FIRST VIEWPORT: Tinted rail left (brand, four sections as text, current item cut from the same paper as the sheet it opens), paper sheet right with breadcrumb + palette trigger collar, page title and status line, then the work area (table, feed, or empty state with one primary action).
+STORY: the person sees what is running and what changed first; every action has one home; destructive things need the name typed.
 
-FORM: Topographic survey sheet (grounded list position 7). seed:5710358255e49b5b
+FIRST VIEWPORT: sidebar left (brand, the four sections as text, org and account), page right with breadcrumb and the command palette trigger, page title with status line and the view's single ink action, then the work area (table, feed, or an empty state with one action).
 
-FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+FORM: hairline rules and type weight do the structuring; only single objects are framed (an approval, a notice, a log, a terminal, a diff, a dialog). Shadows only for things that float.
 
-Signature move: survey symbology — every state is a shape-coded map symbol beside a plain-language label, identical in tables, nav counts, palette, feed and headers; usage meters use hypsometric tint bands.
+Avoid (the owner's rejection list, `docs/design-options/BRIEF.md`): forced metaphors or themes, signature flourishes that need explaining, decorative SVG, gradients, glows, glass, purple/violet/plum accents, filler copy and how-to lists, Title Case, emoji, a card around everything, heavy shadows, oversized type inside the app, low density pretending to be calm. Never reference or resemble Coolify.
 
-Raises (from declined challengers):
-- From the design annual plate section: one family carries display and caption alike; structure is built from 1px hairlines, never filled cards.
-- From the Saville catalog: every resource and deploy carries a stable short reference shown in mono the same way everywhere.
-- From the botanical folio: deploy stages render on one fixed-scale baseline strip so stages compare directly.
-- From the doujin catalog: dense whole-cell grids are allowed where a fleet needs scanning (workloads, servers).
-- From the variable-font specimen: hierarchy comes from type scale and weight, not containers.
-Challenger verdicts: transit diagram — competitive (audience), not adopted: four line colours break the one-accent rule; others declined.
+FINISH: review every screen against `docs/design.md`, the impeccable checks and the Vercel Web Interface Guidelines in both themes, at desktop and 375 px, before a checkpoint.

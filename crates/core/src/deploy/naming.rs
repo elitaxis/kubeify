@@ -95,8 +95,20 @@ pub fn buildkit_socket_volume(org: Uuid) -> String {
 pub fn build_cache_volume(resource: Uuid) -> String {
     format!("kubeify-build-cache-{}", resource.simple())
 }
-/// The bridge network of the BuildKit daemon and build containers.
-pub const BUILD_NETWORK: &str = "kubeify-build";
+/// The bridge network every org's BuildKit daemon shared in earlier
+/// releases (removed once nothing uses it).
+pub const LEGACY_BUILD_NETWORK: &str = "kubeify-build";
+/// The bridge network of build helpers that belong to no org and run no
+/// user code (Git lookups, build cache clean-up).
+pub const SYSTEM_BUILD_NETWORK: &str = "kubeify-build-system";
+
+/// The bridge network of one org's BuildKit daemon and build containers:
+/// `kubeify-build-<org>`. Orgs never share a layer-2 network, so a build
+/// step of one org can neither reach nor spoof (ARP) another org's builds.
+#[must_use]
+pub fn build_network(org: Uuid) -> String {
+    format!("kubeify-build-{}", org.simple())
+}
 /// The managed registry container.
 pub const REGISTRY_CONTAINER: &str = "kubeify-registry";
 /// The managed registry's storage.

@@ -1057,7 +1057,19 @@ pub async fn refresh_facts(
         )));
     };
     let view = HostFactsView::from(&f);
-    let json = serde_json::to_value(&view).map_err(|e| CommandError::Protocol(e.to_string()))?;
+    let mut json =
+        serde_json::to_value(&view).map_err(|e| CommandError::Protocol(e.to_string()))?;
+    // Kept with the facts for the SSRF guard (not part of the API view).
+    if let Some(obj) = json.as_object_mut() {
+        let addrs: Vec<String> = f
+            .host_addresses
+            .iter()
+            .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+            .take(256)
+            .map(|a| a.to_string())
+            .collect();
+        obj.insert("host_addresses".into(), serde_json::json!(addrs));
+    }
     db::set_facts(hub.pool(), handle.server_id, &json)
         .await
         .map_err(|e: DbError| CommandError::Db(e))?;

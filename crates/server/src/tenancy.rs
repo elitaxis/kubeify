@@ -4,10 +4,12 @@
 //! of soft-deleted rows and expired audit entries.
 
 use base64::Engine as _;
-use kubeify_core::authz::{BuiltinRole, Identity, Principal, Scope};
+use kubeify_core::authz::{
+    Actor, BuiltinRole, Identity, Principal, RoleRef, Scope, authorize_role_assignment,
+};
 use kubeify_core::validate::{DisplayName, Slug};
-use kubeify_core::{Error as CoreError, MembershipId, SecretString};
-use kubeify_db::tenancy::{self, Org, User};
+use kubeify_core::{Error as CoreError, InviteId, MembershipId, SecretString};
+use kubeify_db::tenancy::{self, Org, User, UserStatus};
 use kubeify_db::{DbError, PgPool};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -139,6 +141,90 @@ pub struct AcceptedInvite {
     pub role_id: kubeify_core::RoleId,
 }
 
+/// Why an invite cannot be accepted or declined.
+#[derive(Debug, thiserror::Error)]
+pub enum InviteError {
+    /// Database or other failure (also `not_found`, `already_exists`).
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    /// Refused with a stable reason (`412`, `reason` in the problem).
+    #[error("{message}")]
+    Refused {
+        /// `invite_invalid`, `invite_other_email`, `email_not_verified`,
+        /// `inviter_lacks_rights`.
+        reason: &'static str,
+        /// What to do.
+        message: String,
+    },
+}
+
+impl From<DbError> for InviteError {
+    fn from(e: DbError) -> Self {
+        Self::Core(e.into())
+    }
+}
+
+impl From<InviteError> for crate::error::ApiError {
+    fn from(e: InviteError) -> Self {
+        match e {
+            InviteError::Core(c) => c.into(),
+            InviteError::Refused { reason, message } => {
+                crate::auth::with_reason(CoreError::PreconditionFailed(message), reason)
+            }
+        }
+    }
+}
+
+fn refused(reason: &'static str, message: &str) -> InviteError {
+    InviteError::Refused {
+        reason,
+        message: message.to_owned(),
+    }
+}
+
+fn role_ref(role: &tenancy::Role) -> RoleRef {
+    match BuiltinRole::from_id(role.id) {
+        Some(b) if role.builtin => RoleRef::Builtin { role: b },
+        _ => RoleRef::Custom { id: role.id },
+    }
+}
+
+/// Whether whoever created `invite` may still grant its role at its scope
+/// (`member:manage` there and every permission of the role; Owner needs
+/// `owner:manage`): an invite never outlives its inviter's rights. Checked
+/// at acceptance, in the caller's transaction.
+pub async fn inviter_may_grant(
+    conn: &mut PgConnection,
+    invite: &tenancy::Invite,
+) -> Result<(), InviteError> {
+    let lacks = || {
+        refused(
+            "inviter_lacks_rights",
+            "The person who sent this invite can no longer grant this role. Ask an admin of the organization for a new invite.",
+        )
+    };
+    let Some(by) = invite.created_by else {
+        return Err(lacks());
+    };
+    let Some(inviter) = tenancy::get_user(&mut *conn, by).await? else {
+        return Err(lacks());
+    };
+    if inviter.status != UserStatus::Active {
+        return Err(lacks());
+    }
+    let Some(role) = tenancy::get_role(&mut *conn, invite.role_id).await? else {
+        return Err(lacks());
+    };
+    let grants = tenancy::load_grants(&mut *conn, by).await?;
+    let actor = Actor::new(
+        Identity::User { user_id: by },
+        inviter.instance_admin,
+        grants,
+    );
+    authorize_role_assignment(&actor, &invite.scope, &role_ref(&role), role.permissions)
+        .map_err(|_| lacks())
+}
+
 /// Accepts an invite for `user` (called by the authentication layer, after
 /// sign-in or sign-up, in its transaction). The invite must be pending and
 /// addressed to the user's primary email (case-insensitive).
@@ -147,7 +233,7 @@ pub async fn accept_invite(
     token: &str,
     user: &User,
     meta: &RequestMeta,
-) -> Result<AcceptedInvite, CoreError> {
+) -> Result<AcceptedInvite, InviteError> {
     accept_invite_by_hash(conn, &hash_invite_token(token), user, meta).await
 }
 
@@ -174,26 +260,112 @@ pub async fn accept_invite_by_hash(
     hash: &[u8],
     user: &User,
     meta: &RequestMeta,
-) -> Result<AcceptedInvite, CoreError> {
+) -> Result<AcceptedInvite, InviteError> {
     let invite = tenancy::lock_invite_by_token_hash(&mut *conn, hash)
         .await?
         .ok_or_else(|| CoreError::NotFound {
             kind: "invite",
             id: "token".to_owned(),
         })?;
-    if invite.accepted_at.is_some()
-        || invite.revoked_at.is_some()
-        || invite.expires_at <= OffsetDateTime::now_utc()
-    {
-        return Err(CoreError::PreconditionFailed(
-            "this invite is no longer valid".to_owned(),
+    accept_locked(conn, invite, user, meta, "link").await
+}
+
+/// Accepts a pending invite from the account page (no token): the invite
+/// must be addressed to the user's primary email, and that address must be
+/// verified (an unverified account could be someone squatting the address,
+/// so it is never granted a role this way).
+pub async fn accept_invite_by_id(
+    conn: &mut PgConnection,
+    id: InviteId,
+    user: &User,
+    meta: &RequestMeta,
+) -> Result<AcceptedInvite, InviteError> {
+    let invite = own_invite(conn, id, user).await?;
+    if user.email_verified_at.is_none() {
+        return Err(refused(
+            "email_not_verified",
+            "Verify your email address before accepting invites (Account → Email). The emailed invite link also works.",
         ));
+    }
+    accept_locked(conn, invite, user, meta, "account").await
+}
+
+/// Declines a pending invite addressed to the user (it can no longer be
+/// accepted, with the link either).
+pub async fn decline_invite(
+    conn: &mut PgConnection,
+    id: InviteId,
+    user: &User,
+    meta: &RequestMeta,
+) -> Result<(), InviteError> {
+    let invite = own_invite(conn, id, user).await?;
+    if !is_pending(&invite) {
+        return Err(refused("invite_invalid", "this invite is no longer valid"));
+    }
+    tenancy::revoke_invite(&mut *conn, invite.id, Some(user.id)).await?;
+    audit::record(
+        conn,
+        &user_principal(user),
+        &user.email,
+        meta,
+        AuditEntry::new("invite.decline", invite_target(&invite))
+            .metadata(json!({"role_id": invite.role_id, "user_id": user.id})),
+    )
+    .await?;
+    Ok(())
+}
+
+/// An invite by ID, if addressed to `user` (others: `404`, so IDs of other
+/// people's invites can't be probed).
+async fn own_invite(
+    conn: &mut PgConnection,
+    id: InviteId,
+    user: &User,
+) -> Result<tenancy::Invite, InviteError> {
+    match tenancy::lock_invite(&mut *conn, id).await? {
+        Some(i) if i.email.eq_ignore_ascii_case(user.email.trim()) => Ok(i),
+        _ => Err(CoreError::NotFound {
+            kind: "invite",
+            id: id.to_string(),
+        }
+        .into()),
+    }
+}
+
+fn is_pending(invite: &tenancy::Invite) -> bool {
+    invite.accepted_at.is_none()
+        && invite.revoked_at.is_none()
+        && invite.expires_at > OffsetDateTime::now_utc()
+}
+
+fn invite_target(invite: &tenancy::Invite) -> AuditTarget {
+    let mut target = AuditTarget::org(invite.scope.org_id(), "invite", invite.id, &invite.email);
+    if let Some(p) = invite.scope.project_id() {
+        target = target.in_project(p);
+    }
+    if let Some(e) = invite.scope.environment_id() {
+        target = target.in_environment(e);
+    }
+    target
+}
+
+async fn accept_locked(
+    conn: &mut PgConnection,
+    invite: tenancy::Invite,
+    user: &User,
+    meta: &RequestMeta,
+    via: &'static str,
+) -> Result<AcceptedInvite, InviteError> {
+    if !is_pending(&invite) {
+        return Err(refused("invite_invalid", "this invite is no longer valid"));
     }
     if !invite.email.eq_ignore_ascii_case(user.email.trim()) {
-        return Err(CoreError::PreconditionFailed(
-            "this invite was sent to a different email address".to_owned(),
+        return Err(refused(
+            "invite_other_email",
+            "this invite was sent to a different email address",
         ));
     }
+    inviter_may_grant(conn, &invite).await?;
     let membership = tenancy::create_membership(
         &mut *conn,
         user.id,
@@ -210,23 +382,16 @@ pub async fn accept_invite_by_hash(
         None => e.into(),
     })?;
     tenancy::mark_invite_accepted(&mut *conn, invite.id, user.id).await?;
-    let org = invite.scope.org_id();
-    let mut target = AuditTarget::org(org, "invite", invite.id, &invite.email);
-    if let Some(p) = invite.scope.project_id() {
-        target = target.in_project(p);
-    }
-    if let Some(e) = invite.scope.environment_id() {
-        target = target.in_environment(e);
-    }
     audit::record(
         conn,
         &user_principal(user),
         &user.email,
         meta,
-        AuditEntry::new("invite.accept", target).metadata(json!({
+        AuditEntry::new("invite.accept", invite_target(&invite)).metadata(json!({
             "membership_id": membership,
             "role_id": invite.role_id,
             "user_id": user.id,
+            "via": via,
         })),
     )
     .await?;
@@ -235,6 +400,43 @@ pub async fn accept_invite_by_hash(
         scope: invite.scope,
         role_id: invite.role_id,
     })
+}
+
+/// Revokes the pending invites `user` created in `org` that they could no
+/// longer grant (after their membership was removed or their role
+/// changed; call in the same transaction, after the change). Returns the
+/// revoked invites (for the audit log).
+pub async fn revoke_invites_beyond_rights(
+    conn: &mut PgConnection,
+    org: kubeify_core::OrgId,
+    user: kubeify_core::UserId,
+    by: Option<kubeify_core::UserId>,
+) -> Result<Vec<tenancy::Invite>, CoreError> {
+    let mut out = Vec::new();
+    for invite in tenancy::pending_invites_created_by(&mut *conn, org, user).await? {
+        match inviter_may_grant(conn, &invite).await {
+            Ok(()) => {}
+            Err(InviteError::Refused { .. }) => {
+                if tenancy::revoke_invite(&mut *conn, invite.id, by).await? {
+                    out.push(invite);
+                }
+            }
+            Err(InviteError::Core(e)) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Audit entries for invites revoked by [`revoke_invites_beyond_rights`].
+#[must_use]
+pub fn revoked_invite_entries(invites: &[tenancy::Invite]) -> Vec<AuditEntry> {
+    invites
+        .iter()
+        .map(|i| {
+            AuditEntry::new("invite.revoke", invite_target(i))
+                .metadata(json!({"reason": "inviter_rights_changed", "role_id": i.role_id}))
+        })
+        .collect()
 }
 
 /// What one purge pass removed.

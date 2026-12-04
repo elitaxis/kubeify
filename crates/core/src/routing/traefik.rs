@@ -37,6 +37,7 @@
 //! containing `{{` at all ([`has_template_action`]).
 
 use serde_json::{Map, Value, json};
+use sha2::Digest as _;
 
 use super::model::{AcmeTarget, ControlPlaneRouting, HttpRoute, ServerRouting, www_alias};
 
@@ -88,10 +89,20 @@ pub fn compact(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
-/// Service name of a route key's container port.
+/// Service name of a route key's container port. A resource's key is its
+/// UUID (dashes at fixed places, so [`compact`] keeps keys apart). Keys of
+/// compose services (`<resource>_<service>`) may differ only in `-`, `_`
+/// or `.` (`web-a`, `weba`, `web.a`), which [`compact`] drops: those carry
+/// a short hash of the full key so every key gets its own service.
 #[must_use]
 pub fn service_name(key: &str, port: u16) -> String {
-    format!("h-{}-{port}", compact(key))
+    let c = compact(key);
+    if !key.contains(['_', '.']) {
+        return format!("h-{c}-{port}");
+    }
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let tag: String = digest.iter().take(5).map(|b| format!("{b:02x}")).collect();
+    format!("h-{c}-{tag}-{port}")
 }
 
 fn escape_regex(s: &str) -> String {
@@ -305,8 +316,59 @@ pub fn http_services(key: &str, ports: &[u16], backends: &[String]) -> Map<Strin
     out
 }
 
+/// Router and service of the control-plane names on an edge that owns 443.
+pub const EDGE_CP_PASSTHROUGH: &str = "kubeify-control-plane-tls";
+
+/// TCP section of an edge on a control-plane host whose installer Traefik
+/// does not publish `websecure` (`--join-port 0` or another join port), so
+/// the edge publishes 443 itself: the control plane's TLS names (panel
+/// domain, pending panel domain, the public base URL's host) are passed
+/// through, still encrypted, to the installer Traefik's `websecure`
+/// entrypoint `upstream` on the stack network, which holds their routers
+/// and certificates. `proxy`: send PROXY protocol v2 so the installer
+/// Traefik (which trusts it from the stack's edge network) sees the client
+/// address. `None` when there is nothing to pass through.
+#[must_use]
+pub fn edge_control_plane_passthrough(
+    cp: &ControlPlaneRouting,
+    upstream: &str,
+    proxy: bool,
+) -> Option<Value> {
+    let mut names: Vec<&String> = cp
+        .panel_domain
+        .iter()
+        .chain(cp.panel_pending.iter())
+        .chain(cp.keep_sni.iter())
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return None;
+    }
+    let rule = names
+        .iter()
+        .map(|n| format!("HostSNI(`{n}`)"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let mut lb = json!({"servers": [{"address": upstream}]});
+    let mut tcp = json!({
+        "routers": {EDGE_CP_PASSTHROUGH: {"entryPoints": ["websecure"], "rule": rule,
+                                          "service": EDGE_CP_PASSTHROUGH,
+                                          "tls": {"passthrough": true}}},
+    });
+    if proxy {
+        lb["serversTransport"] = json!("kubeify-control-plane-proxy");
+        tcp["serversTransports"] =
+            json!({"kubeify-control-plane-proxy": {"proxyProtocol": {"version": 2}}});
+    }
+    tcp["services"] = json!({EDGE_CP_PASSTHROUGH: {"loadBalancer": lb}});
+    Some(tcp)
+}
+
 /// Router and service names of the control-plane Traefik file.
 pub const CP_APPS_ROUTER: &str = "kubeify-apps";
+/// The panel domain's `Strict-Transport-Security` middleware.
+pub const PANEL_HSTS: &str = "kubeify-panel-hsts";
 
 /// The control-plane Traefik's routing file (`kubeify-routing.yml`).
 /// `edge` is the edge's `websecure` address on the stack network
@@ -325,17 +387,25 @@ pub fn control_plane(cp: &ControlPlaneRouting, edge: Option<&str>) -> Value {
         ("kubeify-panel-next", &cp.panel_pending),
     ] {
         let Some(panel) = panel else { continue };
+        // HTTPS with a real domain (its own certificate): browsers are
+        // told to use HTTPS only (never on the bootstrap port and its
+        // self-signed certificate). No `includeSubDomains`: tenant apps
+        // may live below the panel's domain.
+        mw.insert(
+            PANEL_HSTS.into(),
+            json!({"headers": {"stsSeconds": 31_536_000}}),
+        );
         routers.insert(
             format!("{prefix}-api"),
             json!({"entryPoints": ["websecure"],
                    "rule": format!("{} && PathPrefix(`/api`)", host_rule(panel)),
-                   "priority": 200, "middlewares": ["kubeify-headers"],
+                   "priority": 200, "middlewares": ["kubeify-headers", PANEL_HSTS],
                    "service": "kubeify-server", "tls": {}}),
         );
         routers.insert(
             format!("{prefix}-web"),
             json!({"entryPoints": ["websecure"], "rule": host_rule(panel), "priority": 150,
-                   "middlewares": ["kubeify-headers"], "service": "kubeify-web", "tls": {}}),
+                   "middlewares": ["kubeify-headers", PANEL_HSTS], "service": "kubeify-web", "tls": {}}),
         );
     }
     if cp.bootstrap_disabled {
@@ -609,6 +679,24 @@ mod tests {
             c["http"]["routers"]["kubeify-panel-api"]["rule"],
             "Host(`panel.example.com`) && PathPrefix(`/api`)"
         );
+        // HSTS on the panel domain (real certificate), never on the
+        // bootstrap port (Phase 10 security review A #5).
+        for r in ["kubeify-panel-api", "kubeify-panel-web"] {
+            assert_eq!(
+                c["http"]["routers"][r]["middlewares"],
+                json!(["kubeify-headers", PANEL_HSTS]),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            c["http"]["middlewares"][PANEL_HSTS]["headers"]["stsSeconds"],
+            31_536_000
+        );
+        for (name, r) in c["http"]["routers"].as_object().unwrap() {
+            if r["entryPoints"].to_string().contains("bootstrap") {
+                assert!(!r["middlewares"].to_string().contains(PANEL_HSTS), "{name}");
+            }
+        }
         let closed = &c["http"]["routers"]["kubeify-bootstrap-closed"];
         assert_eq!(closed["entryPoints"], json!(["bootstrap"]));
         assert_eq!(closed["rule"], "PathPrefix(`/`) && !Path(`/api/v1/ready`)");
@@ -631,6 +719,7 @@ mod tests {
         let none = control_plane(&ControlPlaneRouting::default(), None);
         assert!(none.get("tcp").is_none());
         assert!(none["http"]["routers"].get("kubeify-panel-api").is_none());
+        assert!(none["http"]["middlewares"].get(PANEL_HSTS).is_none());
         assert!(
             none["http"]["routers"]
                 .get("kubeify-bootstrap-closed")
@@ -718,6 +807,63 @@ mod tests {
         assert_eq!(
             edge["http"]["routers"]["kubeify-panel-next-web"]["middlewares"],
             json!([HTTPS_REDIRECT])
+        );
+    }
+
+    #[test]
+    fn compose_service_names_never_collide() {
+        let names: Vec<String> = [
+            "0190-res_web-a",
+            "0190-res_weba",
+            "0190-res_web.a",
+            "0190-res_web_a",
+        ]
+        .iter()
+        .map(|k| service_name(k, 80))
+        .collect();
+        let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        // Stable, and a plain resource key keeps its historical name.
+        assert_eq!(service_name("0190-res_web-a", 80), names[0]);
+        assert_eq!(service_name("0190-res", 8080), "h-0190res-8080");
+        for n in &names {
+            assert!(n.starts_with("h-0190resweba-") && n.ends_with("-80"), "{n}");
+        }
+    }
+
+    #[test]
+    fn control_plane_names_pass_through_an_edge_that_owns_443() {
+        let cp = ControlPlaneRouting {
+            panel_domain: Some("panel.example.com".into()),
+            panel_pending: Some("next.example.com".into()),
+            bootstrap_disabled: false,
+            keep_sni: vec!["kubeify.example.com".into(), "panel.example.com".into()],
+        };
+        let t = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", true).unwrap();
+        let r = &t["routers"][EDGE_CP_PASSTHROUGH];
+        assert_eq!(
+            r["rule"],
+            "HostSNI(`kubeify.example.com`) || HostSNI(`next.example.com`) || HostSNI(`panel.example.com`)"
+        );
+        assert_eq!(r["entryPoints"], json!(["websecure"]));
+        assert_eq!(r["tls"]["passthrough"], true);
+        let lb = &t["services"][EDGE_CP_PASSTHROUGH]["loadBalancer"];
+        assert_eq!(lb["servers"], json!([{"address": "kubeify-traefik:443"}]));
+        assert_eq!(lb["serversTransport"], "kubeify-control-plane-proxy");
+        assert_eq!(
+            t["serversTransports"]["kubeify-control-plane-proxy"]["proxyProtocol"]["version"],
+            2
+        );
+        let plain = edge_control_plane_passthrough(&cp, "kubeify-traefik:443", false).unwrap();
+        assert!(plain.get("serversTransports").is_none());
+        assert!(
+            plain["services"][EDGE_CP_PASSTHROUGH]["loadBalancer"]
+                .get("serversTransport")
+                .is_none()
+        );
+        assert!(
+            edge_control_plane_passthrough(&ControlPlaneRouting::default(), "x:443", true)
+                .is_none()
         );
     }
 }

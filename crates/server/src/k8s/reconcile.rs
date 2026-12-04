@@ -45,10 +45,20 @@ pub struct PassResult {
     pub pruned: Vec<String>,
 }
 
-/// Reconciles one resource now.
+/// Reconciles one resource now (and its environment's objects).
 pub async fn reconcile_resource(
     state: &AppState,
     resource: &kubeify_db::deploy::Resource,
+) -> Result<PassResult, String> {
+    reconcile_one(state, resource, true).await
+}
+
+/// Reconciles one resource; `environment`: also re-apply the environment's
+/// objects (once per environment and pass is enough).
+async fn reconcile_one(
+    state: &AppState,
+    resource: &kubeify_db::deploy::Resource,
+    environment: bool,
 ) -> Result<PassResult, String> {
     let Some(target) = super::deploy::target(state, resource.environment_id)
         .await
@@ -63,7 +73,7 @@ pub async fn reconcile_resource(
         .await
         .map_err(|e| e.to_string())?;
     // Boxed: these futures are large (rendering inputs, certificates).
-    let (mut ctx, _, objects) = Box::pin(super::deploy::current_objects(
+    let (ctx, _, objects) = Box::pin(super::deploy::current_objects(
         state,
         resource,
         target.clone(),
@@ -71,11 +81,14 @@ pub async fn reconcile_resource(
     ))
     .await
     .map_err(|e| e.to_string())?;
-    ctx.priority_classes = apply::high_priority_classes(&client).await;
-    let env = ctx.environment_objects();
-    apply::apply_all(&client, &env, false)
-        .await
-        .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+    if environment {
+        let env = ctx.environment_objects();
+        apply::apply_all(&client, &env, false)
+            .await
+            .map_err(|(k, e)| format!("applying {k}: {e}"))?;
+    }
+    super::deploy::check_foreign(&client, &target.namespace, resource.id.as_uuid(), &objects)
+        .await?;
     let changed = apply::apply_all(&client, &objects, false)
         .await
         .map_err(|(k, e)| format!("applying {k}: {e}"))?;
@@ -133,10 +146,16 @@ pub async fn pass(state: &AppState) {
         {
             super::edge::cluster_pass(state, &c, &client).await;
         }
+        // Objects of purged resources and environments.
+        if let Ok(client) = super::deploy::client(state, c.cluster_id).await {
+            purge_pass(state, c.cluster_id, &client).await;
+        }
         let Ok(workloads) = kubeify_db::k8s::list_for_cluster(&state.pool, c.cluster_id).await
         else {
             continue;
         };
+        // Environment objects are applied once per environment and pass.
+        let mut environments_done = std::collections::BTreeSet::new();
         for w in workloads {
             let Ok(Some(r)) = kubeify_db::deploy::get_resource(&state.pool, w.resource_id).await
             else {
@@ -184,7 +203,8 @@ pub async fn pass(state: &AppState) {
                 lock.release().await;
                 continue;
             }
-            let result = Box::pin(reconcile_resource(state, &r)).await;
+            let first = environments_done.insert(r.environment_id.as_uuid());
+            let result = Box::pin(reconcile_one(state, &r, first)).await;
             lock.release().await;
             if let Err(e) = result {
                 tracing::warn!(resource = %r.id, error = %e, "k8s reconcile failed");
@@ -230,4 +250,120 @@ pub fn start(state: &AppState, stop: &CancellationToken) -> Vec<JoinHandle<()>> 
             move |leadership| run(s.clone(), leadership),
         )),
     ]
+}
+
+/// Attempts after which a purge that keeps failing is given up (logged).
+const PURGE_ATTEMPTS: i32 = 100;
+
+/// Removes what purged resources and environments left in a cluster
+/// (`k8s_purges`, written by the database when the rows are deleted): a
+/// resource's objects and claims, or an environment's whole namespace. A
+/// namespace is deleted only when it is Kubeify's and labelled with that
+/// environment.
+pub async fn purge_pass(state: &AppState, cluster: uuid::Uuid, client: &kube::Client) {
+    let Ok(purges) = kubeify_db::k8s::list_purges(&state.pool, cluster, 50).await else {
+        return;
+    };
+    for p in purges {
+        let outcome = purge_one(client, &p).await;
+        let done = match &outcome {
+            Ok(what) => {
+                if !what.is_empty() {
+                    tracing::info!(cluster = %cluster, namespace = %p.namespace, "{what}");
+                }
+                true
+            }
+            Err(e) if p.attempts + 1 >= PURGE_ATTEMPTS => {
+                tracing::warn!(cluster = %cluster, namespace = %p.namespace, error = %e,
+                    "giving up removing the objects of a purged resource or environment");
+                true
+            }
+            Err(e) => {
+                let _ = kubeify_db::k8s::fail_purge(&state.pool, p.id, e).await;
+                false
+            }
+        };
+        if done {
+            let _ = kubeify_db::k8s::finish_purge(&state.pool, p.id).await;
+        }
+    }
+}
+
+/// Whether a namespace may be removed for a purged environment: Kubeify
+/// manages it and it carries that environment's label.
+#[must_use]
+pub fn namespace_is_environments(
+    labels: Option<&std::collections::BTreeMap<String, String>>,
+    env: uuid::Uuid,
+) -> bool {
+    labels.is_some_and(|l| {
+        l.get(l::MANAGED_BY).map(String::as_str) == Some("kubeify")
+            && l.get(l::ENVIRONMENT) == Some(&env.to_string())
+    })
+}
+
+async fn purge_one(client: &kube::Client, p: &kubeify_db::k8s::Purge) -> Result<String, String> {
+    use k8s_openapi::api::core::v1::Namespace;
+    let ns_api: kube::Api<Namespace> = kube::Api::all(client.clone());
+    let Some(ns) = ns_api
+        .get_opt(&p.namespace)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(String::new());
+    };
+    if ns.metadata.deletion_timestamp.is_some() {
+        return Ok(String::new());
+    }
+    match p.resource_id {
+        Some(resource) => {
+            let removed = apply::remove_all(client, &p.namespace, resource, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(if removed.is_empty() {
+                String::new()
+            } else {
+                format!("purged resource {resource}: removed {}", removed.join(", "))
+            })
+        }
+        None => {
+            if !namespace_is_environments(ns.metadata.labels.as_ref(), p.environment_id) {
+                return Ok(format!(
+                    "namespace {} is not the purged environment's; left in place",
+                    p.namespace
+                ));
+            }
+            ns_api
+                .delete(&p.namespace, &kube::api::DeleteParams::background())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "purged environment {}: namespace {} deleted",
+                p.environment_id, p.namespace
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DS F12: only Kubeify's namespace of that very environment is
+    /// deleted.
+    #[test]
+    fn namespaces_are_deleted_only_for_their_environment() {
+        let env = uuid::Uuid::now_v7();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(l::MANAGED_BY.to_owned(), "kubeify".to_owned());
+        labels.insert(l::ENVIRONMENT.to_owned(), env.to_string());
+        assert!(namespace_is_environments(Some(&labels), env));
+        assert!(!namespace_is_environments(
+            Some(&labels),
+            uuid::Uuid::now_v7()
+        ));
+        labels.insert(l::MANAGED_BY.to_owned(), "someone".to_owned());
+        assert!(!namespace_is_environments(Some(&labels), env));
+        assert!(!namespace_is_environments(None, env));
+    }
 }

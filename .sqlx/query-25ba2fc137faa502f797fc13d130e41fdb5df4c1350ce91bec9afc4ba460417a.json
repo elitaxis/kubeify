@@ -1,0 +1,369 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, kind, status, status_message, k3s_version, kubernetes_version, api_url,\n                load_balancer, metallb_addresses, longhorn, default_storage_class, addons_state,\n                addons_message, cluster_cidr, service_cidr, registry_mirrors,\n                kubeconfig IS NOT NULL AS has_credentials,\n                credentials_revision, ca_hash, capabilities, last_checked_at, created_by,\n                created_at, updated_at, deleted_at, dedicated_org_id, ingress_namespace,\n                ingress_class, credential_expires_at\n         FROM clusters WHERE deleted_at IS NULL ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "status_message"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "k3s_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "k3s_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "kubernetes_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "kubernetes_version"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "api_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "api_url"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "load_balancer",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "load_balancer"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "metallb_addresses",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "metallb_addresses"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "longhorn",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "longhorn"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "default_storage_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "default_storage_class"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "addons_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "addons_state"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "addons_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "addons_message"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "cluster_cidr",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "cluster_cidr"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "service_cidr",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "service_cidr"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "registry_mirrors",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "registry_mirrors"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "has_credentials",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "credentials_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "credentials_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "ca_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "ca_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "capabilities",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "capabilities"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "last_checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "last_checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "deleted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "deleted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "dedicated_org_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "dedicated_org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "ingress_namespace",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "ingress_namespace"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "ingress_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "ingress_class"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "credential_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "clusters",
+            "name": "credential_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "25ba2fc137faa502f797fc13d130e41fdb5df4c1350ce91bec9afc4ba460417a"
+}

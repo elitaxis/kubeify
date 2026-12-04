@@ -18,6 +18,7 @@ import { Status } from "@/components/ui/status"
 import { notify } from "@/components/ui/toast"
 import { LoadError } from "@/features/shared/load-error"
 import { useServerAccess } from "@/features/servers/access"
+import { DedicationSection } from "@/features/servers/dedication"
 import { UpdatedAgo } from "@/features/servers/parts"
 import { api, ApiError } from "@/lib/api"
 import { errorMessage, fieldErrors } from "@/lib/api/messages"
@@ -269,6 +270,16 @@ export function ClusterView({
         <DataTable label="Nodes" columns={columns} rows={detail.nodes} rowKey={(n) => n.name} defaultSort={{ key: "name", direction: "ascending" }} empty="No nodes yet." />
       </Section>
 
+      <DedicationSection
+        key={cluster.dedicated_org_id ?? "shared"}
+        kind="cluster"
+        name={cluster.name}
+        path={`/clusters/${cluster.id}`}
+        orgId={cluster.dedicated_org_id}
+        canManage={canManage}
+        onSaved={() => invalidate((k) => k.startsWith(`/clusters/${cluster.id}`) || k === CLUSTERS_KEY)}
+      />
+
       {detail.manages_nodes ? (
         <Section
           id="version"
@@ -293,7 +304,11 @@ export function ClusterView({
           items={[
             {
               term: "Ingress",
-              value: (
+              value: cluster.ingress_namespace ? (
+                <span>
+                  The cluster’s own Traefik: namespace <span className="mono">{cluster.ingress_namespace}</span>, class <span className="mono">{cluster.ingress_class ?? "–"}</span>
+                </span>
+              ) : (
                 <Status
                   tone={cluster.addons_state === "installed" ? "success" : cluster.addons_state === "failed" ? "danger" : "pending"}
                   label={cluster.addons_state === "installed" ? "Traefik, installed" : cluster.addons_state === "failed" ? "Traefik, install failed" : "Traefik, not installed yet"}
@@ -317,6 +332,32 @@ export function ClusterView({
             },
             { term: "Default storage", value: cluster.default_storage_class ? <span className="mono">{cluster.default_storage_class}</span> : "The cluster’s default class" },
             { term: "API server", value: <span className="mono">{cluster.api_url || "–"}</span> },
+            {
+              term: "Kubeify’s access",
+              value: (
+                <Status
+                  tone={cluster.credential_scope === "scoped" ? "success" : cluster.credential_scope === "full" ? "warning" : "pending"}
+                  label={cluster.credential_scope === "scoped" ? "Scoped role" : cluster.credential_scope === "full" ? "cluster-admin" : "Not checked yet"}
+                  detail={
+                    cluster.credential_scope === "full"
+                      ? cluster.kind === "k3s"
+                        ? "Provisioned before Kubeify’s scoped role; provision the cluster again to narrow it."
+                        : "The imported kubeconfig can do anything in the cluster."
+                      : undefined
+                  }
+                />
+              ),
+            },
+            ...(cluster.kind === "k3s"
+              ? [
+                  {
+                    term: "Access token",
+                    value: cluster.credential_expires_at
+                      ? `Short-lived, renewed before ${new Date(cluster.credential_expires_at).toLocaleDateString()}`
+                      : "Long-lived; replaced by a short-lived token on the next reconfigure",
+                  },
+                ]
+              : []),
           ]}
         />
         {canManage ? (

@@ -384,7 +384,7 @@ pub async fn create_database(
     let server = if crate::k8s::deploy::target(&state, env.id).await?.is_some() {
         None
     } else {
-        Some(placement::pick(m.conn(), &req.placement, &spec).await?)
+        Some(placement::pick(m.conn(), env.org_id, &req.placement, &spec).await?)
     };
     let r = ddb::insert_resource(
         m.conn(),

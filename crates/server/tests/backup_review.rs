@@ -44,21 +44,20 @@ struct Ctx {
 }
 
 async fn setup() -> Ctx {
+    setup_with(&[]).await
+}
+
+async fn setup_with(extra: &[(&str, &str)]) -> Ctx {
     let db = TestDatabase::migrated().await.unwrap();
     let (owner, org) = common::first_owner(&db).await;
     let enroll = free_port();
-    let s = common::start_with_key(
-        &db,
-        &common::master_key(),
-        &[
-            (
-                "KUBEIFY_AGENT_ENROLL_LISTEN",
-                &format!("127.0.0.1:{enroll}"),
-            ),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", &format!("127.0.0.1:{enroll}")),
-        ],
-    )
-    .await;
+    let enroll_listen = format!("127.0.0.1:{enroll}");
+    let mut overrides = vec![
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll_listen.as_str()),
+        ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll_listen.as_str()),
+    ];
+    overrides.extend_from_slice(extra);
+    let s = common::start_with_key(&db, &common::master_key(), &overrides).await;
     let api = Api::new(&s, Some(&owner));
     let token = expect(&api.post("/api/v1/join-tokens", json!({})).await, 201)["secret"]
         .as_str()
@@ -107,15 +106,12 @@ async fn database(api: &Api, env: &str, slug: &str, server: &str) -> String {
 }
 
 async fn member(owner: &Api, org: &str, user: Uuid, role: BuiltinRole, project: &str) {
-    expect(
-        &owner
-            .post(
-                &format!("/api/v1/orgs/{org}/members"),
-                json!({"user_id": user, "role_id": role.id().to_string(), "project_id": project}),
-            )
-            .await,
-        201,
-    );
+    common::add_member(
+        owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": user, "role_id": role.id().to_string(), "project_id": project}),
+    )
+    .await;
 }
 
 /// A stored, successful backup of `resource` (no copies: never read).
@@ -231,15 +227,12 @@ async fn host_destinations_need_the_server_permission() {
     let owner = Api::new(&c.s, Some(&c.owner));
     let org = c.org.to_string();
     let org_admin_user = common::user(&c.db, "orgadmin@example.com").await;
-    expect(
-        &owner
-            .post(
-                &format!("/api/v1/orgs/{org}/members"),
-                json!({"user_id": org_admin_user.id, "role_id": BuiltinRole::Admin.id().to_string()}),
-            )
-            .await,
-        201,
-    );
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": org_admin_user.id, "role_id": BuiltinRole::Admin.id().to_string()}),
+    )
+    .await;
     let org_admin = Api::new(&c.s, Some(&org_admin_user));
     let body = |path: &str| {
         json!({"name": format!("local {path}"), "server_id": c.server_id,
@@ -269,8 +262,55 @@ async fn host_destinations_need_the_server_permission() {
         let (st, v) = owner.post(&url, body(bad)).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {v}");
     }
-    expect(&owner.post(&url, body("/srv/kubeify-backups")).await, 201);
+    let d = expect(&owner.post(&url, body("/srv/kubeify-backups")).await, 201);
+    let id = d["id"].as_str().unwrap();
+    let name = d["name"].as_str().unwrap();
+    // Testing (writes a probe object on the server) and deleting (drops
+    // the server's store namespace) need the server permission as well.
+    let (st, v) = org_admin
+        .post(&format!("/api/v1/backup-destinations/{id}/test"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "test: {v}");
+    let (st, v) = org_admin
+        .delete(
+            &format!(
+                "/api/v1/backup-destinations/{id}?confirm={}",
+                urlencoding(name)
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "delete: {v}");
+    // Still there; the instance admin may delete it.
+    expect(
+        &owner
+            .get(&format!("/api/v1/backup-destinations/{id}"))
+            .await,
+        200,
+    );
+    let (st, v) = owner
+        .delete(
+            &format!(
+                "/api/v1/backup-destinations/{id}?confirm={}",
+                urlencoding(name)
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
     c.s.shutdown().await;
+}
+
+fn urlencoding(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// M5: retention never deletes a backup a queued restore or restore test
@@ -278,7 +318,10 @@ async fn host_destinations_need_the_server_permission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pruning_skips_backups_in_use() {
     use kubeify_server::backup::schedule::{Pruned, prune_backup};
-    let c = setup().await;
+    // No job workers: the queued restore below must stay queued. With
+    // workers, this server could run (and finish) it before the delete,
+    // which then rightly answers 200 instead of 409 (flaky under load).
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
     let owner = Api::new(&c.s, Some(&c.owner));
     let org = c.org.to_string();
     let (_, env) = project(&owner, &org, "Prune").await;
@@ -340,6 +383,336 @@ async fn pruning_skips_backups_in_use() {
     c.s.shutdown().await;
 }
 
+/// Council R1 (GLM M3 / DS F5): a prune that died leaves a marker; a
+/// retried delete must not report success while nothing was deleted, and
+/// a stale marker is taken over or cleared so the backup is not wedged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashed_prune_does_not_wedge_the_backup() {
+    use kubeify_server::backup::schedule::{Pruned, prune_backup, tick};
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Crash").await;
+    let db_id = database(&owner, &env, "cdb", &c.server_id).await;
+    let state = c.s.state().clone();
+    let pruned_at = |id: Uuid| {
+        let pool = c.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(
+                "SELECT pruned_at FROM backups WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A fresh marker: a prune is in progress. Not "complete".
+    let busy = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET pruning_at = now() WHERE id = $1")
+        .bind(busy)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        prune_backup(&state, busy, None).await.unwrap(),
+        Pruned::InProgress
+    );
+    let (st, v) = owner
+        .delete(&format!("/api/v1/backups/{busy}?confirm=cdb"), None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(pruned_at(busy).await.is_none());
+
+    // A stale marker (the prune died): a new prune takes it over and
+    // finishes (no copies left: pruned).
+    let stale = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET pruning_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(stale)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        prune_backup(&state, stale, None).await.unwrap(),
+        Pruned::Complete
+    );
+    assert!(pruned_at(stale).await.is_some());
+
+    // The scheduler tick clears stale markers: the backup is usable again
+    // (restorable and seen by retention), not pruned.
+    let wedged = backup_row(&c.db, &db_id).await;
+    sqlx::query("UPDATE backups SET pruning_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(wedged)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    // A restore test whose job died (GLM low 6) no longer holds its backup.
+    let tested = backup_row(&c.db, &db_id).await;
+    sqlx::query(
+        "UPDATE backups SET restore_test_status = 'running',
+                restore_test_at = now() - interval '10 minutes' WHERE id = $1",
+    )
+    .bind(tested)
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    tick(&state).await.unwrap();
+    let st: Option<String> =
+        sqlx::query_scalar("SELECT restore_test_status FROM backups WHERE id = $1")
+            .bind(tested)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(st.as_deref(), Some("failed"));
+    assert_eq!(
+        prune_backup(&state, tested, None).await.unwrap(),
+        Pruned::Complete
+    );
+    let marker: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT pruning_at FROM backups WHERE id = $1")
+            .bind(wedged)
+            .fetch_one(&c.db.pool)
+            .await
+            .unwrap();
+    assert!(marker.is_none());
+    assert!(pruned_at(wedged).await.is_none());
+    let mut conn = c.db.pool.acquire().await.unwrap();
+    assert!(
+        kubeify_db::backups::lock_for_restore(&mut conn, wedged)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    c.s.shutdown().await;
+}
+
+/// Council R1 (DS F7): no backup starts while a restore into the same
+/// resource is queued or running (the reverse was already refused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_backup_next_to_a_restore() {
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Busy").await;
+    let db_id = database(&owner, &env, "bdb", &c.server_id).await;
+    let dest = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/backup-destinations"),
+                json!({"name": "disk", "server_id": c.server_id,
+                       "config": {"kind": "local", "path": "/srv/kubeify-backups"}}),
+            )
+            .await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = backup_row(&c.db, &db_id).await;
+    expect(
+        &owner
+            .post(
+                &format!("/api/v1/backups/{b}/restore"),
+                json!({"mode": "same", "confirm": "bdb", "safety_backup": false}),
+            )
+            .await,
+        202,
+    );
+    let (st, v) = owner
+        .post(
+            &format!("/api/v1/resources/{db_id}/backups"),
+            json!({"destination_ids": [dest]}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("restore"), "{v}");
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backups WHERE resource_id = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(db_id.parse::<Uuid>().unwrap())
+    .fetch_one(&c.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
+    c.s.shutdown().await;
+}
+
+/// Council R1 (GLM low 9 / DS F14): queued backups and restores can be
+/// cancelled through the API (permission-checked), and restoring a Redis
+/// or volume backup over live data without a safety backup needs a typed
+/// phrase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_routes_and_the_no_safety_backup_phrase() {
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Cancel").await;
+    let r = expect(
+        &owner
+            .post(
+                &format!("/api/v1/environments/{env}/databases"),
+                json!({"name": "rdb", "slug": "rdb", "engine": "redis",
+                       "placement": {"server_id": c.server_id}}),
+            )
+            .await,
+        201,
+    );
+    let rdb = r["id"].as_str().unwrap().to_owned();
+    let b = backup_row(&c.db, &rdb).await;
+    sqlx::query("UPDATE backups SET engine = 'redis' WHERE id = $1")
+        .bind(b)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let url = format!("/api/v1/backups/{b}/restore");
+    let (st, v) = owner
+        .post(
+            &url,
+            json!({"mode": "same", "confirm": "rdb", "safety_backup": false}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("confirm_no_safety_backup"), "{v}");
+    let restore = expect(
+        &owner
+            .post(
+                &url,
+                json!({"mode": "same", "confirm": "rdb", "safety_backup": false,
+                       "confirm_no_safety_backup": "no safety backup"}),
+            )
+            .await,
+        202,
+    );
+    let rid = restore["id"].as_str().unwrap();
+
+    // Someone who may only read backups cannot cancel it.
+    let viewer = common::user(&c.db, "viewer@example.com").await;
+    common::add_member(
+        &owner,
+        &format!("/api/v1/orgs/{org}/members"),
+        json!({"user_id": viewer.id, "role_id": BuiltinRole::Viewer.id().to_string()}),
+    )
+    .await;
+    let (st, v) = Api::new(&c.s, Some(&viewer))
+        .post(&format!("/api/v1/backup-restores/{rid}/cancel"), json!({}))
+        .await;
+    assert!(
+        st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND,
+        "{st}: {v}"
+    );
+    // The owner cancels the queued restore: it ends at once.
+    let v = expect(
+        &owner
+            .post(&format!("/api/v1/backup-restores/{rid}/cancel"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(v["status"], "cancelled", "{v}");
+    let (st, _) = owner
+        .post(&format!("/api/v1/backup-restores/{rid}/cancel"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // A queued backup is cancelled too.
+    let queued = backup_row(&c.db, &rdb).await;
+    sqlx::query("UPDATE backups SET status = 'queued', finished_at = NULL WHERE id = $1")
+        .bind(queued)
+        .execute(&c.db.pool)
+        .await
+        .unwrap();
+    let v = expect(
+        &owner
+            .post(&format!("/api/v1/backups/{queued}/cancel"), json!({}))
+            .await,
+        202,
+    );
+    assert_eq!(v["status"], "cancelled", "{v}");
+    c.s.shutdown().await;
+}
+
+/// Council R1 (GLM M4 / DS F9): one agent is never updated twice at once —
+/// the per-server "updating" state is a conditional transition, and
+/// "Update this agent" is refused while an update run is in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_updates_are_never_owned_twice() {
+    use kubeify_db::self_update::{finish_agent_update, start_agent_update};
+    let c = setup().await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let sid: Uuid = c.server_id.parse().unwrap();
+    let pool = &c.db.pool;
+    assert!(
+        start_agent_update(pool, sid, None, "0.0.1", "9.9.9", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !start_agent_update(pool, sid, None, "0.0.1", "9.9.9", None)
+            .await
+            .unwrap(),
+        "a second manual update"
+    );
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO self_update_runs (id, kind, from_version, to_version, state, trigger)
+         VALUES ($1, 'agents', '0.0.1', '9.9.9', 'running', 'manual')",
+    )
+    .bind(run)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        !start_agent_update(pool, sid, Some(run), "0.0.1", "9.9.9", None)
+            .await
+            .unwrap(),
+        "a run must not take over a manual update"
+    );
+    finish_agent_update(pool, sid, "succeeded", None)
+        .await
+        .unwrap();
+    assert!(
+        start_agent_update(pool, sid, Some(run), "0.0.1", "9.9.9", None)
+            .await
+            .unwrap()
+    );
+    // The same run re-entering after a control-plane restart may.
+    assert!(
+        start_agent_update(pool, sid, Some(run), "0.0.1", "9.9.9", None)
+            .await
+            .unwrap()
+    );
+    finish_agent_update(pool, sid, "succeeded", None)
+        .await
+        .unwrap();
+
+    // While the run is active, the agent view says why and the manual
+    // update is refused.
+    sqlx::query("UPDATE servers SET agent_version = '0.0.1' WHERE id = $1")
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+    let v = expect(
+        &owner
+            .get(&format!("/api/v1/servers/{sid}/agent-update"))
+            .await,
+        200,
+    );
+    assert_eq!(v["can_update"], false, "{v}");
+    assert!(
+        v["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("update run is in progress"),
+        "{v}"
+    );
+    let (st, v) = owner
+        .post(&format!("/api/v1/servers/{sid}/agent-update"), json!({}))
+        .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED, "{v}");
+    c.s.shutdown().await;
+}
+
 /// M6: contract migrations wait for every control-plane host (stale or
 /// offline ones too) unless an admin declares a host gone (audited).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,6 +749,32 @@ async fn contract_waits_for_every_control_plane_host() {
         .unwrap();
     let b = contract_blockers(&instances, &servers, &[], to);
     assert!(b.iter().any(|x| x.contains("old-cp")), "{b:?}");
+    // The gate's rows (shared with `update status`): a stale row still
+    // counts, one long past the grace period (no leader purged it) not.
+    sqlx::query(
+        "INSERT INTO control_plane_instances (id, hostname, version, heartbeat_at)
+         VALUES ($1, 'long-gone-cp', '0.0.1', now() - interval '20 minutes')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&c.db.pool)
+    .await
+    .unwrap();
+    let gate = kubeify_server::selfupdate::run::contract_instances(&c.db.pool)
+        .await
+        .unwrap();
+    assert!(gate.iter().any(|i| i.hostname == "old-cp"), "{gate:?}");
+    assert!(
+        !gate.iter().any(|i| i.hostname == "long-gone-cp"),
+        "{gate:?}"
+    );
+    let st = kubeify_server::selfupdate::admin::status(&c.db.pool)
+        .await
+        .unwrap();
+    assert!(
+        st.contract_blockers.iter().any(|x| x.contains("old-cp")),
+        "{:?}",
+        st.contract_blockers
+    );
     assert!(
         b.iter()
             .any(|x| x.contains(&c.server_id) && x.contains("0.0.1")),

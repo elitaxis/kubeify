@@ -78,6 +78,41 @@ pub struct ServerStatus {
     pub channel: String,
     /// The control plane ran the running release's contract migrations.
     pub contract_applied: bool,
+    /// Why the answering release's contract migrations must wait (the
+    /// control plane's own rule); `None` from a server that predates it.
+    pub contract_blockers: Option<Vec<String>>,
+    /// Control-plane hosts (`None`: an older server; count `agents`).
+    pub control_plane_hosts: Option<usize>,
+    /// The active update run, if any.
+    pub active_run: Option<String>,
+    /// Who holds the control-plane replacement lease.
+    pub replacement_lease: Option<String>,
+}
+
+impl ServerStatus {
+    pub(crate) fn hosts(&self) -> usize {
+        self.control_plane_hosts.unwrap_or(self.agents.len())
+    }
+}
+
+/// Whether contract migrations may run after a plain upgrade
+/// (`install.sh` / `kubeify install` with a newer release, not managed by
+/// `kubeify update`): only on a single-host control plane whose gate
+/// (the control plane's `contract_blockers`) is clear. With more hosts the
+/// control plane (or the next `kubeify update`) runs them once every host
+/// runs the release.
+pub(crate) fn unmanaged_contract_gate(s: &ServerStatus) -> std::result::Result<(), String> {
+    if s.hosts() > 1 {
+        return Err(format!(
+            "{} control-plane hosts: they run once every host runs this release",
+            s.hosts()
+        ));
+    }
+    match &s.contract_blockers {
+        None => Err("the control plane cannot report its contract gate".into()),
+        Some(b) if !b.is_empty() => Err(b.join("; ")),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A live instance.
@@ -102,7 +137,7 @@ pub struct AgentRow {
     pub online: bool,
 }
 
-async fn server_status(docker: &dyn DockerApi, prefix: &str) -> Result<ServerStatus> {
+pub(crate) async fn server_status(docker: &dyn DockerApi, prefix: &str) -> Result<ServerStatus> {
     let argv = [SERVER_BIN, "update", "status", "--json"].map(String::from);
     run_json(docker, prefix, &argv).await
 }
@@ -375,6 +410,13 @@ pub async fn run(cli: &Cli, args: &UpdateArgs) -> Result<ExitCode> {
         return Err(Error::Aborted("cancelled; nothing was changed".into()));
     }
     let _lock = Lock::take(&layout)?;
+    // One control-plane host replacement at a time, never during the
+    // control plane's own update run (whose host half passes --run-id).
+    let lease = if args.run_id.is_none() {
+        take_lease(&engine, &st.prefix, status.as_ref(), args).await?
+    } else {
+        None
+    };
     let mut p = Progress::new(
         args.status_file.clone(),
         args.run_id.as_deref().unwrap_or("cli"),
@@ -393,6 +435,18 @@ pub async fn run(cli: &Cli, args: &UpdateArgs) -> Result<ExitCode> {
         &mut p,
     )
     .await;
+    if let Some(holder) = &lease {
+        let argv = [
+            SERVER_BIN, "update", "lease", "release", "--holder", holder, "--json",
+        ]
+        .map(String::from);
+        if let Err(e) = run_json::<serde_json::Value>(&engine, &st.prefix, &argv).await {
+            ui::warn(&format!(
+                "could not give back the control-plane replacement lease ({e}); it expires by \
+                 itself"
+            ));
+        }
+    }
     match outcome {
         Ok(()) => {
             p.finish(
@@ -454,6 +508,78 @@ pub async fn run(cli: &Cli, args: &UpdateArgs) -> Result<ExitCode> {
             p.finish("failed", &msg, &target.version.to_string());
             Err(Error::Conflict(msg))
         }
+    }
+}
+
+/// `kubeify-server update lease acquire` answer.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LeaseReply {
+    acquired: bool,
+    reason: String,
+}
+
+/// Takes the control-plane replacement lease (`Some(holder)`), or decides
+/// that this update may go ahead without one (`None`).
+async fn take_lease(
+    engine: &crate::docker::Engine,
+    prefix: &str,
+    status: Option<&ServerStatus>,
+    args: &UpdateArgs,
+) -> Result<Option<String>> {
+    let holder = format!(
+        "cli:{}",
+        crate::host::hostname().unwrap_or_else(|| "unknown-host".into())
+    );
+    let mut argv: Vec<String> = [
+        SERVER_BIN, "update", "lease", "acquire", "--holder", &holder, "--json",
+    ]
+    .map(String::from)
+    .to_vec();
+    if args.force {
+        argv.push("--force".into());
+        argv.push("--reason".into());
+        argv.push(args.reason.clone().unwrap_or_default());
+    }
+    match run_json::<LeaseReply>(engine, prefix, &argv).await {
+        Ok(r) if r.acquired => {
+            if args.force {
+                ui::warn("replacing this host with --force (recorded in the audit log)");
+            }
+            Ok(Some(holder))
+        }
+        Ok(r) => Err(Error::Conflict(format!(
+            "{}; nothing was changed (override with --force --reason \"…\", audited)",
+            r.reason
+        ))),
+        Err(e) => lease_fallback(status, args.force, &e.to_string()).map(|()| None),
+    }
+}
+
+/// When the lease cannot be asked for (the server is down, or predates the
+/// lease): a single-host control plane goes ahead as before; a multi-host
+/// one only with --force.
+fn lease_fallback(status: Option<&ServerStatus>, force: bool, why: &str) -> Result<()> {
+    match status {
+        _ if force => {
+            ui::warn(&format!(
+                "cannot take the control-plane replacement lease ({why}); going ahead (--force)"
+            ));
+            Ok(())
+        }
+        None => {
+            ui::warn(&format!(
+                "the control plane cannot be asked ({why}); updating this host on its own"
+            ));
+            Ok(())
+        }
+        Some(s) if s.hosts() <= 1 => Ok(()),
+        Some(s) => Err(Error::Conflict(format!(
+            "cannot take the control-plane replacement lease ({why}) on a control plane with {} \
+             hosts: update from the dashboard (Settings → Updates), or pass --force --reason \
+             \"…\" (audited)",
+            s.hosts()
+        ))),
     }
 }
 
@@ -592,8 +718,13 @@ async fn update(
         );
         let argv = [SERVER_BIN, "migrate", "--phase", "contract"].map(String::from);
         let name = Names::new(&st.prefix).container("server");
+        // The control plane's own gate (same rows as its contract step);
+        // a server without it: the local rule over the reported rows.
         let blockers = match server_status(engine, &st.prefix).await {
-            Ok(s) => contract_blockers(&s, &x.to_string()),
+            Ok(s) => s
+                .contract_blockers
+                .clone()
+                .unwrap_or_else(|| contract_blockers(&s, &x.to_string())),
             Err(e) => vec![format!("the control plane cannot be asked ({e})")],
         };
         if !blockers.is_empty() {
@@ -1018,6 +1149,56 @@ mod tests {
         assert!(e.to_string().contains("--force"), "{e}");
         assert!(e.to_string().contains("no longer") || e.to_string().contains("cannot use"));
         assert!(rollback_gate(down(), true, &cur, &prev).is_ok());
+    }
+
+    /// Council R1 (DS F3): without the lease, only a single-host control
+    /// plane updates from the CLI (or --force).
+    #[test]
+    fn lease_fallback_allows_only_single_hosts() {
+        let one = two_hosts(&[("a", "1.0.0")], &[("host-a", "1.0.0", true)]);
+        assert!(lease_fallback(Some(&one), false, "x").is_ok());
+        let two = two_hosts(
+            &[("a", "1.0.0"), ("b", "1.0.0")],
+            &[("host-a", "1.0.0", true), ("host-b", "1.0.0", true)],
+        );
+        let e = lease_fallback(Some(&two), false, "unknown subcommand").unwrap_err();
+        assert!(e.to_string().contains("--force"), "{e}");
+        assert!(lease_fallback(Some(&two), true, "x").is_ok());
+        // The server is down: this host is repaired on its own.
+        assert!(lease_fallback(None, false, "down").is_ok());
+        // A newer server reports the host count itself.
+        let mut counted = one.clone();
+        counted.control_plane_hosts = Some(3);
+        assert!(lease_fallback(Some(&counted), false, "x").is_err());
+    }
+
+    /// Council R1 (DS F2): a plain upgrade runs contract migrations only on
+    /// a single host whose (server-side) gate is clear.
+    #[test]
+    fn unmanaged_contract_runs_only_on_a_clear_single_host() {
+        let mut one = two_hosts(&[("a", "1.1.0")], &[("host-a", "1.1.0", true)]);
+        assert!(
+            unmanaged_contract_gate(&one).is_err(),
+            "an older server without the gate"
+        );
+        one.contract_blockers = Some(Vec::new());
+        assert!(unmanaged_contract_gate(&one).is_ok());
+        one.contract_blockers = Some(vec!["instance x runs 1.0.0".into()]);
+        assert!(
+            unmanaged_contract_gate(&one)
+                .unwrap_err()
+                .contains("instance x")
+        );
+        let mut two = two_hosts(
+            &[("a", "1.1.0"), ("b", "1.1.0")],
+            &[("host-a", "1.1.0", true), ("host-b", "1.1.0", true)],
+        );
+        two.contract_blockers = Some(Vec::new());
+        assert!(
+            unmanaged_contract_gate(&two)
+                .unwrap_err()
+                .contains("2 control-plane hosts")
+        );
     }
 
     #[test]

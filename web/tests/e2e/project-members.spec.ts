@@ -83,7 +83,7 @@ test("a project-scoped Admin manages the project's members on its page", async (
   await invite.getByRole("textbox", { name: "Email" }).fill(`${unique("nia")}@larchwood.example`)
   await invite.getByRole("switch", { name: "Email the invite" }).click()
   await invite.getByRole("button", { name: "Create invite" }).click()
-  await expect(page.getByRole("dialog", { name: "Invite created" })).toBeVisible()
+  await expect(page.getByRole("dialog", { name: "Invite sent" })).toBeVisible()
   await page.getByRole("button", { name: "Done" }).click()
 
   // Org-wide settings stay out of reach. Members is open to every member (it's where they leave),

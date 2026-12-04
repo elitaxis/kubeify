@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE certificates SET issue_failure_alerted_at = now()\n           WHERE id = $1 AND chain_pem IS NULL AND issue_failure_alerted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d2bf95f2693509a25a074f7d764241f7d47e8b71c896f8464a5ede236bfe8e04"
+}

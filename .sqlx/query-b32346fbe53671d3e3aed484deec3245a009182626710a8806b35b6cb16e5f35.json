@@ -1,0 +1,93 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n                   SELECT id, fairness_key, priority, run_at FROM jobs\n                   WHERE state = 'queued' AND run_at <= now() AND kind = ANY($1)\n                     AND cancel_requested_at IS NULL\n                   ORDER BY priority DESC, run_at, id\n                   LIMIT $5\n               ),\n               busy AS (\n                   SELECT fairness_key, count(*) AS n FROM jobs\n                   WHERE state = 'running' AND kind = ANY($1) AND fairness_key IS NOT NULL\n                   GROUP BY fairness_key\n               ),\n               ranked AS (\n                   SELECT d.id, d.priority, d.run_at, d.fairness_key,\n                          COALESCE(b.n, 0)\n                            + row_number() OVER (PARTITION BY d.fairness_key\n                                                 ORDER BY d.priority DESC, d.run_at, d.id)\n                            AS slot\n                   FROM due d LEFT JOIN busy b ON b.fairness_key = d.fairness_key\n               ),\n               picked AS (\n                   SELECT id FROM ranked\n                   WHERE fairness_key IS NULL OR $6::int8 IS NULL OR slot <= $6::int8\n                   ORDER BY priority DESC,\n                            CASE WHEN fairness_key IS NULL THEN 1 ELSE slot END,\n                            run_at, id\n                   LIMIT $2\n               ),\n               next AS (\n                   SELECT j.id FROM jobs j JOIN picked p ON p.id = j.id\n                   WHERE j.state = 'queued' AND j.cancel_requested_at IS NULL\n                   FOR UPDATE OF j SKIP LOCKED\n               )\n               UPDATE jobs AS j\n               SET state = 'running',\n                   attempts = j.attempts + 1,\n                   lease_id = gen_random_uuid(),\n                   locked_by = $3,\n                   lease_expires_at = now() + make_interval(secs => $4),\n                   heartbeat_at = now(),\n                   started_at = COALESCE(j.started_at, now()),\n                   progress_percent = NULL,\n                   progress_message = NULL,\n                   updated_at = now()\n               FROM next\n               WHERE j.id = next.id\n               RETURNING j.id AS \"id: JobId\", j.kind, j.payload, j.attempts, j.max_attempts,\n                         j.lease_id AS \"lease_id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: JobId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lease_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "lease_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8",
+        "Text",
+        "Float8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "b32346fbe53671d3e3aed484deec3245a009182626710a8806b35b6cb16e5f35"
+}

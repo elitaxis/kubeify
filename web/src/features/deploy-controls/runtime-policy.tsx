@@ -72,6 +72,9 @@ function OrgPolicyForm({ data, path, canEdit }: { data: RuntimePolicy; path: str
       }}
     >
       {!canEdit ? <p className={styles.note}>Changing it needs settings:manage on the organization.</p> : null}
+      <p className={styles.note}>
+        Privileged containers, the host network, host paths and runtime sockets give root on the machine, so turning those rules off takes effect only on servers and clusters an instance admin dedicated to this organization. On shared ones they always apply. Paths under /proc, /sys and /dev are never mounted.
+      </p>
       <ul className={styles.policyList} aria-label="Rules">
         {policyRules.map((rule) => (
           <li key={rule.key} className={styles.policyRow}>

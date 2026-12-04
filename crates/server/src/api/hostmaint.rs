@@ -658,7 +658,8 @@ pub async fn cancel_run(
 
 // --------------------------------------------------------------- reboot
 
-/// What a reboot would do (`instance:servers`).
+/// What a reboot would do (read: `server:read` in any organization, like
+/// every other read of the shared server pool).
 #[utoipa::path(
     get, path = "/api/v1/servers/{server_id}/reboot/plan", tag = "maintenance", operation_id = "planServerReboot",
     params(("server_id" = Uuid, Path, description = "Server ID.")),
@@ -672,7 +673,7 @@ pub async fn reboot_plan(
     caller: Caller,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<RunPlanView>, ApiError> {
-    caller.authorize_instance(InstancePermission::Servers)?;
+    pool_read(&caller)?;
     let s = live_server(&state, server_id).await?;
     let m = membership(&state, s.id).await?;
     let plan = hostmaint::plan::reboot(&state, &s, &m).await?;
@@ -1322,6 +1323,27 @@ pub async fn execute_prune(
         &checked,
         caller.user_id().map(|u| u.as_uuid()),
     )
-    .await?;
-    Ok(Json(r))
+    .await;
+    // The request entry above is committed before the agent runs; the
+    // result (or the failure) is recorded too (GLM R1 low 10).
+    let result = match &r {
+        Ok(v) => AuditEntry::new("docker.prune.result", target(&s)).metadata(json!({
+            "plan_id": plan.id,
+            "removed": v.removed.len(),
+            "skipped": v.skipped.len(),
+            "reclaimed_bytes": v.reclaimed_bytes,
+        })),
+        Err(e) => AuditEntry::new("docker.prune.failed", target(&s)).metadata(json!({
+            "plan_id": plan.id,
+            "error": e.public_message(),
+        })),
+    };
+    if let Err(e) = Mutation::begin(&state.pool, &caller)
+        .await?
+        .commit(result)
+        .await
+    {
+        tracing::warn!(error = ?e, "cannot record the prune result");
+    }
+    Ok(Json(r?))
 }

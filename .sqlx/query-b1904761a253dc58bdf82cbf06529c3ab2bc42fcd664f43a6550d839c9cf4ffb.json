@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE acme_dns_records r SET claimed_at = now()\n           WHERE r.id IN (\n               SELECT s.id FROM acme_dns_records s\n               LEFT JOIN certificates c ON c.id = s.certificate_id\n               WHERE s.created_at < $1\n                 AND (s.claimed_at IS NULL OR s.claimed_at < now() - interval '10 minutes')\n                 AND (c.id IS NULL OR c.issue_state <> 'issuing'\n                      OR c.issue_started_at IS NULL OR c.issue_started_at > s.created_at)\n               ORDER BY s.created_at LIMIT 100\n               FOR UPDATE OF s SKIP LOCKED)\n           RETURNING r.id, r.certificate_id, r.provider_id, r.record, r.created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acme_dns_records",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "certificate_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acme_dns_records",
+            "name": "certificate_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "acme_dns_records",
+            "name": "provider_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "record",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "acme_dns_records",
+            "name": "record"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "acme_dns_records",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b1904761a253dc58bdf82cbf06529c3ab2bc42fcd664f43a6550d839c9cf4ffb"
+}

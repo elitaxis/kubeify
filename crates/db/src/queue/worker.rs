@@ -16,14 +16,65 @@ use tracing::Instrument;
 use super::handler::{CancelReason, ContextInner, JobContext, JobError, JobRegistry};
 use super::{Backoff, CHANNEL_AVAILABLE, CHANNEL_CANCEL, ClaimedJob, Finish, JobQueue};
 use crate::DbError;
+use crate::lock::LockKey;
+
+/// A concurrency class: a group of job kinds with its own slots.
+///
+/// Every class has its own slots, so busy kinds in one class can never take
+/// the capacity of another (short "control" jobs keep running while every
+/// deploy slot is busy with a slow server). Kinds that no class lists run in
+/// the worker's general class ([`WorkerConfig::concurrency`] slots).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSpec {
+    /// Class name (metrics, logs, the claim lock).
+    pub name: String,
+    /// Job kinds in this class. Kinds without a registered handler are
+    /// ignored.
+    pub kinds: Vec<String>,
+    /// Jobs of this class this worker runs at once.
+    pub concurrency: usize,
+    /// At most this many jobs of the class with the same fairness key
+    /// ([`super::EnqueueOptions::fairness_key`]) run at once **across every
+    /// worker** of the cluster, and claims go round-robin across keys.
+    /// `None`: no cap (plain priority/due order).
+    pub per_key_limit: Option<u32>,
+}
+
+impl ClassSpec {
+    /// A class with `concurrency` slots and no per-key cap.
+    #[must_use]
+    pub fn new(name: impl Into<String>, kinds: &[&str], concurrency: usize) -> Self {
+        Self {
+            name: name.into(),
+            kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+            concurrency,
+            per_key_limit: None,
+        }
+    }
+
+    /// Sets the per-key cap.
+    #[must_use]
+    pub fn per_key(mut self, limit: u32) -> Self {
+        self.per_key_limit = Some(limit);
+        self
+    }
+}
+
+/// Name of the class running kinds that no [`ClassSpec`] lists.
+pub const GENERAL_CLASS: &str = "general";
 
 /// Worker settings.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     /// Name recorded in `jobs.locked_by` (e.g. `"{hostname}/{instance-id}"`).
     pub name: String,
-    /// Maximum jobs run concurrently by this worker.
+    /// Slots of the general class: jobs of kinds that no entry of
+    /// [`Self::classes`] lists. With no classes, the worker's total
+    /// concurrency.
     pub concurrency: usize,
+    /// Concurrency classes (see [`ClassSpec`]). A kind may appear in at
+    /// most one class.
+    pub classes: Vec<ClassSpec>,
     /// Fallback polling interval when no notification arrives.
     pub poll_interval: Duration,
     /// Lease length; a job whose worker stops heartbeating for this long is
@@ -61,6 +112,7 @@ impl WorkerConfig {
         Self {
             name: name.into(),
             concurrency: 4,
+            classes: Vec::new(),
             poll_interval: Duration::from_secs(5),
             lease_duration: Duration::from_secs(60),
             heartbeat_interval: Duration::from_secs(15),
@@ -78,6 +130,41 @@ impl WorkerConfig {
         }
         if self.concurrency == 0 {
             return err("worker concurrency must be at least 1");
+        }
+        let mut seen_kinds = std::collections::HashSet::new();
+        let mut seen_names = std::collections::HashSet::new();
+        for c in &self.classes {
+            if c.name.is_empty() || c.name == GENERAL_CLASS {
+                return Err(DbError::Config(format!(
+                    "job class name '{}' is empty or reserved",
+                    c.name
+                )));
+            }
+            if !seen_names.insert(c.name.as_str()) {
+                return Err(DbError::Config(format!(
+                    "job class '{}' is defined twice",
+                    c.name
+                )));
+            }
+            if c.concurrency == 0 {
+                return Err(DbError::Config(format!(
+                    "job class '{}' needs a concurrency of at least 1",
+                    c.name
+                )));
+            }
+            if c.per_key_limit == Some(0) {
+                return Err(DbError::Config(format!(
+                    "job class '{}': the per-key limit must be at least 1",
+                    c.name
+                )));
+            }
+            for k in &c.kinds {
+                if !seen_kinds.insert(k.as_str()) {
+                    return Err(DbError::Config(format!(
+                        "job kind '{k}' is listed in more than one class"
+                    )));
+                }
+            }
         }
         if self.poll_interval.is_zero() || self.reap_interval.is_zero() {
             return err("poll and reap intervals must be positive");
@@ -144,6 +231,57 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One class as the worker runs it: its registered kinds and its slots.
+#[derive(Debug)]
+struct Lane {
+    name: String,
+    kinds: Vec<String>,
+    slots: Arc<Semaphore>,
+    per_key_limit: Option<u32>,
+    claim_lock: LockKey,
+}
+
+/// Splits the registered kinds into lanes: one per configured class that
+/// has at least one registered kind, plus the general lane for the rest.
+fn lanes(registered: &[String], config: &WorkerConfig) -> Vec<Lane> {
+    let mut out = Vec::new();
+    let mut classified = std::collections::HashSet::new();
+    for c in &config.classes {
+        let kinds: Vec<String> = c
+            .kinds
+            .iter()
+            .filter(|k| registered.contains(k))
+            .cloned()
+            .collect();
+        classified.extend(kinds.iter().cloned());
+        if kinds.is_empty() {
+            continue;
+        }
+        out.push(Lane {
+            claim_lock: LockKey::named(&format!("kubeify.jobs.claim.{}", c.name)),
+            name: c.name.clone(),
+            kinds,
+            slots: Arc::new(Semaphore::new(c.concurrency)),
+            per_key_limit: c.per_key_limit,
+        });
+    }
+    let rest: Vec<String> = registered
+        .iter()
+        .filter(|k| !classified.contains(*k))
+        .cloned()
+        .collect();
+    if !rest.is_empty() {
+        out.push(Lane {
+            claim_lock: LockKey::named("kubeify.jobs.claim.general"),
+            name: GENERAL_CLASS.to_owned(),
+            kinds: rest,
+            slots: Arc::new(Semaphore::new(config.concurrency)),
+            per_key_limit: None,
+        });
+    }
+    out
+}
+
 impl Worker {
     /// Creates a worker. Fails on invalid config or an empty registry.
     pub fn new(
@@ -171,9 +309,9 @@ impl Worker {
 
     async fn run(self, shutdown: CancellationToken) {
         let kinds = self.registry.kinds();
+        let lanes = lanes(&kinds, &self.config);
         let inflight: InFlight = Arc::default();
         let wake = Arc::new(Notify::new());
-        let sem = Arc::new(Semaphore::new(self.config.concurrency));
         let listener_stop = CancellationToken::new();
         let listening = CancellationToken::new();
         let mut listener = AbortOnDrop(tokio::spawn(listen(
@@ -188,7 +326,17 @@ impl Worker {
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut last_reap: Option<Instant> = None;
         let mut db_errors: u32 = 0;
-        tracing::info!(worker = %self.config.name, ?kinds, concurrency = self.config.concurrency, "job worker started");
+        for lane in &lanes {
+            tracing::info!(
+                worker = %self.config.name,
+                class = %lane.name,
+                kinds = ?lane.kinds,
+                concurrency = lane.slots.available_permits(),
+                per_key_limit = ?lane.per_key_limit,
+                "job worker class"
+            );
+        }
+        tracing::info!(worker = %self.config.name, classes = lanes.len(), "job worker started");
 
         // Don't claim before cancellation notifications can be received, so
         // a cancel issued right after a claim is never missed. If the
@@ -211,66 +359,95 @@ impl Worker {
                 }
             }
 
-            let free = sem.available_permits();
             let mut claimed_any = false;
-            if free > 0 {
+            let mut claim_failed = false;
+            for lane in &lanes {
+                let free = lane.slots.available_permits();
+                if free == 0 || shutdown.is_cancelled() {
+                    continue;
+                }
                 // Leases are measured from before the claim was sent, so the
                 // worker's lease clock never runs behind the database's.
                 let claim_started = TokioInstant::now();
-                match self
-                    .queue
-                    .claim(&kinds, free, &self.config.name, self.config.lease_duration)
-                    .await
-                {
-                    Ok(jobs) => {
-                        db_errors = 0;
-                        claimed_any = !jobs.is_empty();
-                        for job in jobs {
-                            let Ok(permit) = sem.clone().try_acquire_owned() else {
-                                // Cannot happen (we claimed at most `free`), but never drop a
-                                // claimed job: give it back.
-                                let _ = self.queue.finish(&job, Finish::Release).await;
-                                continue;
-                            };
-                            let ctx = Arc::new(ContextInner {
-                                id: job.id,
-                                kind: job.kind.clone(),
-                                attempt: u32::try_from(job.attempts).unwrap_or(0),
-                                max_attempts: u32::try_from(job.max_attempts).unwrap_or(1),
-                                lease_id: job.lease_id,
-                                token: CancellationToken::new(),
-                                reason: OnceLock::new(),
-                                queue: self.queue.clone(),
-                            });
-                            lock(&inflight).insert(job.id, ctx.clone());
-                            let exec = Execution {
-                                queue: self.queue.clone(),
-                                heartbeat_pool: heartbeat_pool.clone(),
-                                registry: self.registry.clone(),
-                                config: self.config.clone(),
-                                inflight: inflight.clone(),
-                                leased_at: claim_started,
-                            };
-                            let span = tracing::info_span!(
-                                "job",
-                                job_id = %job.id,
-                                kind = %job.kind,
-                                attempt = job.attempts
-                            );
-                            tasks.spawn(
-                                async move {
-                                    exec.run(job, ctx).await;
-                                    drop(permit);
-                                }
-                                .instrument(span),
-                            );
-                        }
+                let claimed = match lane.per_key_limit {
+                    Some(_) => {
+                        self.queue
+                            .claim_fair(
+                                &lane.kinds,
+                                free,
+                                &self.config.name,
+                                self.config.lease_duration,
+                                lane.per_key_limit,
+                                lane.claim_lock,
+                            )
+                            .await
                     }
+                    None => {
+                        self.queue
+                            .claim(
+                                &lane.kinds,
+                                free,
+                                &self.config.name,
+                                self.config.lease_duration,
+                            )
+                            .await
+                    }
+                };
+                let jobs = match claimed {
+                    Ok(jobs) => jobs,
                     Err(e) => {
-                        db_errors = db_errors.saturating_add(1);
-                        tracing::warn!(error = %e, "claiming jobs failed");
+                        claim_failed = true;
+                        tracing::warn!(class = %lane.name, error = %e, "claiming jobs failed");
+                        continue;
                     }
+                };
+                claimed_any |= !jobs.is_empty();
+                for job in jobs {
+                    let Ok(permit) = lane.slots.clone().try_acquire_owned() else {
+                        // Cannot happen (we claimed at most `free`), but never drop a
+                        // claimed job: give it back.
+                        let _ = self.queue.finish(&job, Finish::Release).await;
+                        continue;
+                    };
+                    let ctx = Arc::new(ContextInner {
+                        id: job.id,
+                        kind: job.kind.clone(),
+                        attempt: u32::try_from(job.attempts).unwrap_or(0),
+                        max_attempts: u32::try_from(job.max_attempts).unwrap_or(1),
+                        lease_id: job.lease_id,
+                        token: CancellationToken::new(),
+                        reason: OnceLock::new(),
+                        queue: self.queue.clone(),
+                    });
+                    lock(&inflight).insert(job.id, ctx.clone());
+                    let exec = Execution {
+                        queue: self.queue.clone(),
+                        heartbeat_pool: heartbeat_pool.clone(),
+                        registry: self.registry.clone(),
+                        config: self.config.clone(),
+                        inflight: inflight.clone(),
+                        leased_at: claim_started,
+                    };
+                    let span = tracing::info_span!(
+                        "job",
+                        job_id = %job.id,
+                        kind = %job.kind,
+                        class = %lane.name,
+                        attempt = job.attempts
+                    );
+                    tasks.spawn(
+                        async move {
+                            exec.run(job, ctx).await;
+                            drop(permit);
+                        }
+                        .instrument(span),
+                    );
                 }
+            }
+            if claim_failed {
+                db_errors = db_errors.saturating_add(1);
+            } else {
+                db_errors = 0;
             }
             if claimed_any {
                 continue;

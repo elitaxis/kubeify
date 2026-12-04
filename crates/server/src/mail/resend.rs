@@ -78,9 +78,8 @@ impl MailProvider for ResendProvider {
         }
         // Resend error bodies are `{"name": "...", "message": "..."}`; keep
         // only the message, bounded.
-        let detail = resp
-            .json::<serde_json::Value>()
-            .await
+        let body = crate::outbound::read_prefix(resp, 16 * 1024).await;
+        let detail = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
             .unwrap_or_default()

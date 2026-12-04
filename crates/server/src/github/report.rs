@@ -200,7 +200,10 @@ async fn comments(state: &AppState) -> Result<(), CoreError> {
         let Some(p) = gdb::claim_preview_comment(&state.pool, candidate.id).await? else {
             continue;
         };
-        let result = comment_once(state, &p).await;
+        let Some(held) = gdb::preview_comment_claim(&state.pool, p.id).await? else {
+            continue;
+        };
+        let result = comment_once(state, &p, held).await;
         if let Err(e) = result {
             // The claim lapses after two minutes: that is the retry delay.
             tracing::debug!(preview = %p.id, error = %e, "cannot post the preview comment");
@@ -209,7 +212,11 @@ async fn comments(state: &AppState) -> Result<(), CoreError> {
     Ok(())
 }
 
-async fn comment_once(state: &AppState, p: &gdb::Preview) -> Result<(), CoreError> {
+async fn comment_once(
+    state: &AppState,
+    p: &gdb::Preview,
+    held: time::OffsetDateTime,
+) -> Result<(), CoreError> {
     let template = tenancy::get_environment(&state.pool, p.template_environment_id)
         .await?
         .map_or_else(|| "?".to_owned(), |e| e.slug);
@@ -241,6 +248,16 @@ async fn comment_once(state: &AppState, p: &gdb::Preview) -> Result<(), CoreErro
         return Ok(());
     };
     let number = i64::from(p.pull_request);
+    // Slow GitHub answers (or a slow token exchange) can outlast the
+    // claim: extend it right before the call, and leave the preview alone
+    // when another worker took it over meanwhile.
+    if gdb::refresh_preview_comment_claim(&state.pool, p.id, held)
+        .await?
+        .is_none()
+    {
+        tracing::debug!(preview = %p.id, "preview comment claim lapsed; another worker has it");
+        return Ok(());
+    }
     let posted = match p.comment_id {
         Some(id) => {
             client::update_comment(state, &app, inst.installation_id, &p.repository, id, &body)

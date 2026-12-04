@@ -5,7 +5,7 @@
 //! server's keyring produced; this module never sees plaintext.
 
 use kubeify_core::cluster::{ClusterId, ClusterNodeId, ClusterOperationId};
-use kubeify_core::{EnvironmentId, ServerId, UserId};
+use kubeify_core::{EnvironmentId, OrgId, ServerId, UserId};
 use serde_json::Value;
 use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
@@ -68,6 +68,15 @@ pub struct Cluster {
     pub updated_at: OffsetDateTime,
     /// Deleted (soft).
     pub deleted_at: Option<OffsetDateTime>,
+    /// Org the cluster is dedicated to (`None`: the shared pool).
+    pub dedicated_org_id: Option<OrgId>,
+    /// Imported clusters keeping their own Traefik: its namespace.
+    pub ingress_namespace: Option<String>,
+    /// Imported clusters keeping their own Traefik: its ingress class.
+    pub ingress_class: Option<String>,
+    /// When Kubeify's TokenRequest credential expires (provisioned
+    /// clusters; `None`: imported, or the legacy long-lived token).
+    pub credential_expires_at: Option<OffsetDateTime>,
 }
 
 macro_rules! cluster_row {
@@ -99,6 +108,10 @@ macro_rules! cluster_row {
             created_at: $r.created_at,
             updated_at: $r.updated_at,
             deleted_at: $r.deleted_at,
+            dedicated_org_id: $r.dedicated_org_id.map(OrgId::from_uuid),
+            ingress_namespace: $r.ingress_namespace,
+            ingress_class: $r.ingress_class,
+            credential_expires_at: $r.credential_expires_at,
         }
     };
 }
@@ -193,7 +206,8 @@ pub async fn list_clusters<'e>(e: impl PgExecutor<'e>) -> Result<Vec<Cluster>, D
                 addons_message, cluster_cidr, service_cidr, registry_mirrors,
                 kubeconfig IS NOT NULL AS has_credentials,
                 credentials_revision, ca_hash, capabilities, last_checked_at, created_by,
-                created_at, updated_at, deleted_at
+                created_at, updated_at, deleted_at, dedicated_org_id, ingress_namespace,
+                ingress_class, credential_expires_at
          FROM clusters WHERE deleted_at IS NULL ORDER BY name"
     )
     .fetch_all(e)
@@ -212,7 +226,8 @@ pub async fn get_cluster<'e>(
                 addons_message, cluster_cidr, service_cidr, registry_mirrors,
                 kubeconfig IS NOT NULL AS has_credentials,
                 credentials_revision, ca_hash, capabilities, last_checked_at, created_by,
-                created_at, updated_at, deleted_at
+                created_at, updated_at, deleted_at, dedicated_org_id, ingress_namespace,
+                ingress_class, credential_expires_at
          FROM clusters WHERE id = $1",
         id as ClusterId
     )
@@ -232,7 +247,8 @@ pub async fn lock_cluster(
                 addons_message, cluster_cidr, service_cidr, registry_mirrors,
                 kubeconfig IS NOT NULL AS has_credentials,
                 credentials_revision, ca_hash, capabilities, last_checked_at, created_by,
-                created_at, updated_at, deleted_at
+                created_at, updated_at, deleted_at, dedicated_org_id, ingress_namespace,
+                ingress_class, credential_expires_at
          FROM clusters WHERE id = $1 FOR UPDATE",
         id as ClusterId
     )
@@ -272,6 +288,93 @@ pub async fn credentials<'e>(
         server_token: r.server_token,
         agent_token: r.agent_token,
     }))
+}
+
+/// Replaces a provisioned cluster's kubeconfig with one for a TokenRequest
+/// token that expires at `expires_at` (revision + 1).
+pub async fn set_token_kubeconfig<'e>(
+    e: impl PgExecutor<'e>,
+    id: ClusterId,
+    kubeconfig: &[u8],
+    api_url: &str,
+    expires_at: OffsetDateTime,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE clusters SET kubeconfig = $2, api_url = $3, credential_expires_at = $4,
+            credentials_revision = credentials_revision + 1, updated_at = now()
+         WHERE id = $1",
+        id as ClusterId,
+        kubeconfig,
+        api_url,
+        expires_at
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Dedicates a cluster to an org (`None`: back to the shared pool).
+pub async fn set_dedicated_org<'e>(
+    e: impl PgExecutor<'e>,
+    id: ClusterId,
+    org: Option<OrgId>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE clusters SET dedicated_org_id = $2, updated_at = now() WHERE id = $1",
+        id as ClusterId,
+        org.map(|o| o.as_uuid())
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// The ingress controller of an imported cluster that keeps its own.
+pub async fn set_ingress<'e>(
+    e: impl PgExecutor<'e>,
+    id: ClusterId,
+    namespace: Option<&str>,
+    class: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE clusters SET ingress_namespace = $2, ingress_class = $3, updated_at = now()
+         WHERE id = $1",
+        id as ClusterId,
+        namespace,
+        class
+    )
+    .execute(e)
+    .await?;
+    Ok(())
+}
+
+/// Orgs with live environments bound to a cluster.
+pub async fn orgs_on_cluster<'e>(
+    e: impl PgExecutor<'e>,
+    cluster: ClusterId,
+) -> Result<Vec<OrgId>, DbError> {
+    let rows = sqlx::query_scalar!(
+        r#"SELECT DISTINCT org_id AS "org_id!: OrgId" FROM environments
+           WHERE cluster_id = $1 AND deleted_at IS NULL"#,
+        cluster as ClusterId
+    )
+    .fetch_all(e)
+    .await?;
+    Ok(rows)
+}
+
+/// The org a cluster is dedicated to (`None`: shared, or no such cluster).
+pub async fn dedicated_org<'e>(
+    e: impl PgExecutor<'e>,
+    cluster: ClusterId,
+) -> Result<Option<OrgId>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT dedicated_org_id AS "org: OrgId" FROM clusters WHERE id = $1"#,
+        cluster as ClusterId
+    )
+    .fetch_optional(e)
+    .await?
+    .flatten())
 }
 
 /// Replaces the kubeconfig (revision + 1).
@@ -438,7 +541,8 @@ pub async fn mark_deleted<'e>(e: impl PgExecutor<'e>, id: ClusterId) -> Result<(
     // TLS names forgotten in the same statement.
     sqlx::query!(
         "WITH creds AS (DELETE FROM cluster_registry_credentials WHERE cluster_id = $1),
-              hosts AS (DELETE FROM tls_cluster_routed_hosts WHERE cluster_id = $1)
+              hosts AS (DELETE FROM tls_cluster_routed_hosts WHERE cluster_id = $1),
+              purges AS (DELETE FROM k8s_purges WHERE cluster_id = $1)
          UPDATE clusters SET deleted_at = now(), kubeconfig = NULL, server_token = NULL,
             agent_token = NULL, credentials_revision = credentials_revision + 1,
             status = 'deleting', updated_at = now()

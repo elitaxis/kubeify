@@ -81,6 +81,9 @@ fn run_pg_tool(args: &[&str], stdin: Option<Vec<u8>>) -> Vec<u8> {
 struct LocalPipeline {
     db_url: String,
     dir: std::path::PathBuf,
+    /// Behaves like an agent built before self-backups were signed: it
+    /// ignores the signing key.
+    unsigned: bool,
 }
 
 impl LocalPipeline {
@@ -124,7 +127,9 @@ impl Pipeline for LocalPipeline {
         for (name, sealed) in &plan.recovery_sealed {
             w.insert_recovery_sealed(name, sealed);
         }
-        w.set_signer(plan.signing_key.clone());
+        if !self.unsigned {
+            w.set_signer(plan.signing_key.clone());
+        }
         w.write_artifact(
             core_sb::ARTIFACT_POSTGRES,
             core_sb::CONTENT_TYPE_PG_DUMP,
@@ -146,6 +151,7 @@ impl Pipeline for LocalPipeline {
                 .collect(),
             plaintext_size: report.manifest.plaintext_size(),
             stored_size: report.manifest.stored_size(),
+            manifest: Some(report.manifest.clone()),
         })
     }
 
@@ -297,6 +303,35 @@ async fn settings_api_validates_and_refuses() {
             .starts_with("kubeify-sv1-"),
         "{v}"
     );
+    // DS R1 F10: replacing it needs `rotate: true` (like the CLI's
+    // --rotate); setting the same key again is harmless.
+    let k2 = RecoveryPrivateKey::generate().unwrap();
+    let p = expect(
+        &api.put(
+            "/api/v1/instance/self-backup/recovery-key",
+            json!({"public_key": k2.public().to_string()}),
+        )
+        .await,
+        409,
+    );
+    assert!(p["detail"].as_str().unwrap().contains("rotate"), "{p}");
+    let v = expect(
+        &api.put(
+            "/api/v1/instance/self-backup/recovery-key",
+            json!({"public_key": k2.public().to_string(), "rotate": true}),
+        )
+        .await,
+        200,
+    );
+    assert_eq!(v["recovery_key"]["key_id"], k2.public().key_id());
+    let rotated: serde_json::Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_log WHERE action = 'self_backup.recovery_key_set'
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rotated["previous_key_id"], k.public().key_id(), "{rotated}");
     // No destination yet: run-now is refused with the reason.
     let p = expect(
         &api.post("/api/v1/instance/self-backups", json!({})).await,
@@ -379,9 +414,40 @@ async fn backup_wipe_restore_round_trip() {
         200,
     );
     let dir = tempfile::tempdir().unwrap();
+
+    // DS F1: an agent that ignores the signing key writes an unsigned
+    // backup. It must fail (and be removed), never count as a success.
+    selfbackup::set_test_pipeline(Some(Arc::new(LocalPipeline {
+        db_url: db.url.clone(),
+        dir: dir.path().join("backups"),
+        unsigned: true,
+    })));
+    let created = expect(
+        &api.post("/api/v1/instance/self-backups", json!({})).await,
+        202,
+    );
+    let unsigned_id = created["id"].as_str().unwrap().to_owned();
+    let done = wait_finished(&api, &unsigned_id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"].as_str().unwrap().contains("not signed"),
+        "{done}"
+    );
+    let v = expect(&api.get("/api/v1/instance/self-backup").await, 200);
+    assert!(v["last_success_at"].is_null(), "{v}");
+    assert!(
+        !dir.path()
+            .join("backups")
+            .join(core_sb::backup_dir(unsigned_id.parse().unwrap()))
+            .join(artifact::MANIFEST)
+            .exists(),
+        "the unsigned backup's copy was removed"
+    );
+
     let pipeline = Arc::new(LocalPipeline {
         db_url: db.url.clone(),
         dir: dir.path().join("backups"),
+        unsigned: false,
     });
     selfbackup::set_test_pipeline(Some(pipeline.clone()));
 
@@ -622,6 +688,84 @@ async fn scheduler_records_missed_slots_and_queues_due_ones() {
             .await
             .unwrap();
     assert_eq!(n, 1);
+    s.shutdown().await;
+}
+
+/// Council R1 (DS F6): a run whose job died is failed instead of blocking
+/// every later backup, and a scheduled slot never overlaps a running one.
+#[tokio::test]
+async fn stuck_runs_are_failed_and_slots_never_overlap() {
+    use kubeify_db::self_backup as sdb;
+    let db = TestDatabase::migrated().await.unwrap();
+    let s = start_with_key(
+        &db,
+        &common::master_key(),
+        &[("KUBEIFY_JOBS_ENABLED", "false")],
+    )
+    .await;
+    let state = s.state().clone();
+    let new_row = |status: &'static str| sdb::NewSelfBackup {
+        id: Uuid::now_v7(),
+        status,
+        trigger: "manual",
+        scheduled_for: None,
+        requested_by: None,
+        missed_count: 0,
+        error: "",
+    };
+    // Running, but its job is gone (the control plane died mid-run).
+    let stuck = new_row("running");
+    sdb::insert(&db.pool, &stuck).await.unwrap();
+    sqlx::query(
+        "UPDATE self_backups SET job_id = $2, created_at = now() - interval '5 minutes'
+         WHERE id = $1",
+    )
+    .bind(stuck.id)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        selfbackup::tick(&state, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let r = sdb::get(&db.pool, stuck.id).await.unwrap().unwrap();
+    assert_eq!(r.status, "failed");
+    assert!(r.error.contains("interrupted"), "{}", r.error);
+    assert!(sdb::active(&db.pool).await.unwrap().is_none());
+
+    // A live run (its job still queued) and a due slot: the slot is
+    // recorded as missed, not queued next to it.
+    let live = new_row("queued");
+    sdb::insert(&db.pool, &live).await.unwrap();
+    sqlx::query(
+        "UPDATE self_backup_settings SET enabled = TRUE, schedule = '* * * * *',
+             next_run_at = now() - interval '10 seconds'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        selfbackup::tick(&state, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rows = sdb::list(&db.pool, 10, None).await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.status == "missed" && r.error.contains("still running")),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| matches!(r.status.as_str(), "queued" | "running"))
+            .count(),
+        1,
+        "{rows:?}"
+    );
     s.shutdown().await;
 }
 

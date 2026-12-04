@@ -723,7 +723,15 @@ pub struct AgentUpdate {
     pub finished_at: Option<OffsetDateTime>,
 }
 
-/// Records the start of an agent update (replaces the previous record).
+/// An `updating` agent record older than this belongs to an update whose
+/// control plane died mid-way; a new update may take it over.
+pub const STALE_AGENT_UPDATE_SECS: i64 = 3600;
+
+/// Claims a server's agent for an update (replaces the previous record).
+/// A conditional transition: false while another update of that agent is
+/// `updating` (unless it is the same run re-entering after a restart, or
+/// the record is older than [`STALE_AGENT_UPDATE_SECS`]), so two updates
+/// never own one agent.
 pub async fn start_agent_update<'e>(
     e: impl PgExecutor<'e>,
     server: Uuid,
@@ -731,24 +739,28 @@ pub async fn start_agent_update<'e>(
     from: &str,
     to: &str,
     by: Option<Uuid>,
-) -> Result<(), DbError> {
-    sqlx::query!(
+) -> Result<bool, DbError> {
+    let r = sqlx::query!(
         r#"INSERT INTO agent_updates (server_id, run_id, from_version, to_version, state,
                                       requested_by)
            VALUES ($1, $2, $3, $4, 'updating', $5)
            ON CONFLICT (server_id) DO UPDATE
                SET run_id = EXCLUDED.run_id, from_version = EXCLUDED.from_version,
                    to_version = EXCLUDED.to_version, state = 'updating', error = NULL,
-                   requested_by = EXCLUDED.requested_by, started_at = now(), finished_at = NULL"#,
+                   requested_by = EXCLUDED.requested_by, started_at = now(), finished_at = NULL
+               WHERE agent_updates.state <> 'updating'
+                  OR ($2::uuid IS NOT NULL AND agent_updates.run_id = $2)
+                  OR agent_updates.started_at < now() - make_interval(secs => $6)"#,
         server,
         run,
         from,
         to,
-        by
+        by,
+        STALE_AGENT_UPDATE_SECS as f64
     )
     .execute(e)
     .await?;
-    Ok(())
+    Ok(r.rows_affected() == 1)
 }
 
 /// Finishes an agent update.
@@ -826,4 +838,89 @@ pub async fn live_instances<'e>(
     )
     .fetch_all(e)
     .await?)
+}
+
+// ------------------------------------------- control-plane host replacement
+
+/// Advisory lock key (transaction level) under which the replacement lease
+/// and update runs are checked against each other.
+pub const REPLACEMENT_LOCK_KEY: i64 = 0x6b75_6265_6366_7031; // "kubecfp1"
+
+/// The holder of the replacement lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementLease {
+    /// Who holds it (`cli:<host>`).
+    pub holder: String,
+    /// Taken with `--force` (guards skipped, audited).
+    pub forced: bool,
+    /// Why it was forced.
+    pub reason: Option<String>,
+    /// Taken.
+    pub acquired_at: OffsetDateTime,
+    /// Free after this.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Serializes lease and run checks (in `conn`'s transaction).
+pub async fn lock_replacement(conn: &mut PgConnection) -> Result<(), DbError> {
+    sqlx::query!("SELECT pg_advisory_xact_lock($1)", REPLACEMENT_LOCK_KEY)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The unexpired replacement lease, if any.
+pub async fn replacement_lease<'e>(
+    e: impl PgExecutor<'e>,
+) -> Result<Option<ReplacementLease>, DbError> {
+    Ok(sqlx::query_as!(
+        ReplacementLease,
+        "SELECT holder, forced, reason, acquired_at, expires_at
+         FROM control_plane_replacement_lease WHERE expires_at > now()"
+    )
+    .fetch_optional(e)
+    .await?)
+}
+
+/// Takes (or renews, for the same holder) the replacement lease for
+/// `ttl_secs`. Call after [`lock_replacement`]. False when another holder
+/// has an unexpired lease (unless `force`).
+pub async fn take_replacement_lease(
+    conn: &mut PgConnection,
+    holder: &str,
+    ttl_secs: i64,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<bool, DbError> {
+    let r = sqlx::query!(
+        "INSERT INTO control_plane_replacement_lease (holder, forced, reason, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+         ON CONFLICT (singleton) DO UPDATE
+           SET holder = EXCLUDED.holder, forced = EXCLUDED.forced, reason = EXCLUDED.reason,
+               acquired_at = now(), expires_at = EXCLUDED.expires_at
+           WHERE control_plane_replacement_lease.expires_at <= now()
+              OR control_plane_replacement_lease.holder = EXCLUDED.holder
+              OR $2",
+        holder,
+        force,
+        reason,
+        ttl_secs as f64
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Gives the lease back (only `holder`'s).
+pub async fn release_replacement_lease<'e>(
+    e: impl PgExecutor<'e>,
+    holder: &str,
+) -> Result<bool, DbError> {
+    let r = sqlx::query!(
+        "DELETE FROM control_plane_replacement_lease WHERE holder = $1",
+        holder
+    )
+    .execute(e)
+    .await?;
+    Ok(r.rows_affected() == 1)
 }

@@ -238,11 +238,24 @@ pub async fn source_spec(
     })
 }
 
-/// Networks user-supplied Git and registry hosts must not resolve to: the
-/// mesh overlay (and a tailnet's ranges) and the control plane's internal
-/// Docker network (`agent.mesh.avoid_cidrs`, set by the installer).
+/// Networks user-supplied hosts (Git, registries, webhooks, GitHub
+/// Enterprise, RFC 2136 servers) must not resolve to: the mesh overlay
+/// (and a tailnet's ranges), the control plane's Docker networks (internal
+/// and edge: `agent.mesh.avoid_cidrs`, set by the installer) and the
+/// control-plane host's own interface addresses (its public and LAN
+/// addresses and every Docker bridge gateway, as its agent reports them):
+/// the host firewall accepts traffic from its Docker bridges, so the
+/// server would reach services there the internet cannot.
+///
+/// Callers must fail closed on an error (never fall back to an empty
+/// list).
 pub async fn internal_networks(state: &AppState) -> Result<Vec<String>, CoreError> {
     let mut out: Vec<String> = Vec::new();
+    for a in kubeify_db::servers::control_plane_host_addresses(&state.pool).await? {
+        if let Ok(ip) = a.parse::<std::net::IpAddr>() {
+            out.push(kubeify_core::validate::net::host_cidr(ip));
+        }
+    }
     if let Some(cidr) = kubeify_db::mesh::settings(&state.pool)
         .await?
         .and_then(|m| m.overlay_cidr)

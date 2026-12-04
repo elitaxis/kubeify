@@ -181,10 +181,7 @@ async fn member(api: &Api, org: &str, user: Uuid, role: BuiltinRole, project: Op
     if let Some(p) = project {
         body["project_id"] = json!(p);
     }
-    expect(
-        &api.post(&format!("/api/v1/orgs/{org}/members"), body).await,
-        201,
-    );
+    common::add_member(api, &format!("/api/v1/orgs/{org}/members"), body).await;
 }
 
 async fn insert_server(db: &TestDatabase, name: &str, status: &str) -> Uuid {
@@ -573,7 +570,8 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
         s.state(),
         "backup.failed",
         &backup,
-        json!({"error": "destination unreachable", "password": "never-sent"}),
+        json!({"error": "destination 7f3c: unreachable: s3.internal.corp:9000/backups-prod connect failed",
+               "password": "never-sent"}),
     )
     .await
     .unwrap();
@@ -784,6 +782,21 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
         .unwrap()
         .json();
     assert_eq!(backup_hook["project_id"], project_a.as_str());
+    // The raw error (hosts, buckets) stays on the backup's page: the
+    // message carries the Activity feed's code instead.
+    assert_eq!(backup_hook["data"]["error_code"], "destination_unreachable");
+    assert!(
+        backup_hook["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not be reached"),
+        "{backup_hook}"
+    );
+    assert!(
+        !backup_hook.to_string().contains("internal.corp"),
+        "{backup_hook}"
+    );
+    assert!(!contents.iter().any(|c| c.contains("internal.corp")));
     assert_eq!(
         backup_hook["url"],
         format!("https://kubeify.test/backups/{backup_id}")
@@ -808,6 +821,8 @@ async fn every_source_reaches_the_right_channels_exactly_once() {
         mails
             .iter()
             .filter(|m| m.to.iter().any(|t| t.contains(addr)))
+            // Joining the org was an (emailed) invite, not a notification.
+            .filter(|m| !m.data.contains("invited you to join"))
             .map(|m| m.data.clone())
             .collect()
     };
@@ -1107,5 +1122,388 @@ async fn channels_api_tests_and_turns_off_failing_channels() {
         200,
     );
     assert_eq!(rules["rules"], json!([]));
+    s.shutdown().await;
+}
+
+/// Phase 10 security review A #2: a user's own security events reach only
+/// the orgs they administer (`member:manage` or `audit:read`), never an
+/// org that enrolled them (or that they joined as a viewer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn security_events_reach_only_orgs_the_subject_administers() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org_a) = common::first_owner(&db).await;
+    let org_a = org_a.to_string();
+    let (rx, base) = Receiver::start(0).await;
+    let s = start(&db, &format!("{base}/telegram"), &[]).await;
+    let o = Api::new(&s, Some(&owner));
+
+    // The victim administers tenant A.
+    let victim = common::user(&db, "victim@tenant-a.example").await;
+    member(&o, &org_a, victim.id.as_uuid(), BuiltinRole::Admin, None).await;
+    // Tenant B (another org admin's): it "adds" the victim, who accepts
+    // only as a viewer.
+    let org_b = expect(
+        &o.post("/api/v1/orgs", json!({"name": "Tenant B"})).await,
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let invited = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org_b}/members"),
+            json!({"email": "victim@tenant-a.example", "role_id": BuiltinRole::Viewer.id().to_string()}),
+        )
+        .await,
+        202,
+    );
+    // Not a member until they accept.
+    let v = Api::new(&s, Some(&victim));
+    let orgs = expect(&v.get("/api/v1/orgs").await, 200);
+    assert_eq!(orgs["items"].as_array().unwrap().len(), 1, "{orgs}");
+    expect(
+        &v.post(
+            &format!(
+                "/api/v1/me/invites/{}/accept",
+                invited["invite"]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await,
+        200,
+    );
+    for (org, path) in [(&org_a, "/hook/a"), (&org_b, "/hook/b")] {
+        let hook = channel(
+            &o,
+            org,
+            "webhook",
+            "Security sink",
+            json!({"url": format!("{base}{path}")}),
+        )
+        .await;
+        expect(
+            &o.put(
+                &format!("/api/v1/orgs/{org}/notification-rules"),
+                json!({"rules": [{"channel_id": hook["channel"]["id"], "events": ["security.*"]}]}),
+            )
+            .await,
+            200,
+        );
+    }
+
+    // Repeated failed sign-ins on the victim's account.
+    let hash = s
+        .state()
+        .auth
+        .hasher
+        .hash(&SecretString::new("correct horse battery"))
+        .await
+        .unwrap();
+    kubeify_db::auth::set_password_hash(&db.pool, victim.id, &hash)
+        .await
+        .unwrap();
+    let anon = common::auth::Browser::new(s.local_addr());
+    for _ in 0..3 {
+        let r = anon
+            .post(
+                "/api/v1/auth/login",
+                json!({"email": victim.email, "password": "wrong password here"}),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 401, "{:?}", r.body);
+    }
+    settle(&db).await;
+    let a = kinds_of_webhook(&rx.ok_hits("/hook/a"));
+    assert_eq!(count(&a, "security.brute_force"), 1, "{a:?}");
+    let b = rx.hits("/hook/b");
+    assert!(b.is_empty(), "tenant B received {:?}", kinds_of_webhook(&b));
+    s.shutdown().await;
+}
+
+/// Council round 1 (Phase 9): the delivery log pages through deliveries
+/// that share a timestamp; a failed delivery does not reset the repeat
+/// counter; channel rate limits hold under concurrent workers; one
+/// person's email burst is held back and summed up in their next email;
+/// instance-wide events load only the people who can hold the audience's
+/// permission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivery_paging_rate_limits_and_email_bursts() {
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let org = org.to_string();
+    let (rx, base) = Receiver::start(0).await;
+    let smtp = MockSmtp::start().await;
+    let s = start(
+        &db,
+        &format!("{base}/telegram"),
+        &[("KUBEIFY_NOTIFICATIONS_EMAIL_PER_MINUTE", "2")],
+    )
+    .await;
+    let o = Api::new(&s, Some(&owner));
+    configure_mail(&o, &smtp).await;
+    let id = |v: &Value| v["channel"]["id"].as_str().unwrap().to_owned();
+
+    // --- One event, seven channels: every delivery shares created_at. ----
+    let mut hooks = Vec::new();
+    for i in 0..7 {
+        let c = channel(
+            &o,
+            &org,
+            "webhook",
+            &format!("Hook {i}"),
+            json!({"url": format!("{base}/ok/{i}")}),
+        )
+        .await;
+        hooks.push(json!({"channel_id": id(&c), "events": ["update.available"]}));
+    }
+    expect(
+        &o.put(
+            &format!("/api/v1/orgs/{org}/notification-rules"),
+            json!({ "rules": hooks }),
+        )
+        .await,
+        200,
+    );
+    kubeify_server::hostmaint::events::record(
+        s.state(),
+        "update.available",
+        Uuid::now_v7(),
+        "node-u",
+        json!({"items": [{}], "security_updates": 0}),
+    )
+    .await;
+    settle(&db).await;
+    let mut seen = HashSet::new();
+    let mut events = HashSet::new();
+    let mut before: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let url = match &before {
+            Some(b) => format!("/api/v1/orgs/{org}/notification-deliveries?limit=3&before={b}"),
+            None => format!("/api/v1/orgs/{org}/notification-deliveries?limit=3"),
+        };
+        let page = expect(&o.get(&url).await, 200);
+        for d in page["deliveries"].as_array().unwrap() {
+            assert!(seen.insert(d["id"].as_str().unwrap().to_owned()), "{d}");
+            events.insert(d["event_id"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        match page["next_before"].as_str() {
+            Some(b) => before = Some(b.to_owned()),
+            None => break,
+        }
+        assert!(pages < 10);
+    }
+    assert_eq!(seen.len(), 7, "every delivery of the event, once");
+    assert_eq!(events.len(), 1);
+    assert_eq!(pages, 3);
+    // A bare RFC 3339 time still works as `before`; garbage does not.
+    let all = expect(
+        &o.get(&format!(
+            "/api/v1/orgs/{org}/notification-deliveries?before=2999-01-01T00:00:00Z"
+        ))
+        .await,
+        200,
+    );
+    assert_eq!(all["deliveries"].as_array().unwrap().len(), 7);
+    expect(
+        &o.get(&format!(
+            "/api/v1/orgs/{org}/notification-deliveries?before=nope"
+        ))
+        .await,
+        422,
+    );
+
+    // --- A failed delivery does not reset the repeat counter. -------------
+    let broken = channel(
+        &o,
+        &org,
+        "webhook",
+        "Broken",
+        json!({"url": format!("{base}/broken/1")}),
+    )
+    .await;
+    expect(
+        &o.put(
+            &format!("/api/v1/orgs/{org}/notification-rules"),
+            json!({"rules": [{"channel_id": id(&broken), "events": ["disk.low"]}]}),
+        )
+        .await,
+        200,
+    );
+    let flappy = Uuid::now_v7();
+    for _ in 0..2 {
+        kubeify_server::hostmaint::events::record(
+            s.state(),
+            "disk.low",
+            flappy,
+            "node-f",
+            json!({"free_percent": 1.0, "threshold_percent": 10}),
+        )
+        .await;
+        settle(&db).await;
+    }
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT status, coalesced FROM notification_deliveries WHERE channel_id = $1
+         ORDER BY created_at, id",
+    )
+    .bind(id(&broken).parse::<Uuid>().unwrap())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [("failed".to_owned(), 0), ("failed".to_owned(), 1)],
+        "the second message still reports the first, undelivered one"
+    );
+
+    // --- Rate limits under 8 concurrent workers. ---------------------------
+    let burst = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/notification-channels"),
+            json!({"kind": "webhook", "name": "Burst", "rate_limit_per_minute": 3,
+                   "settings": {"url": format!("{base}/burst/1")}}),
+        )
+        .await,
+        201,
+    );
+    expect(
+        &o.put(
+            &format!("/api/v1/orgs/{org}/notification-rules"),
+            json!({"rules": [{"channel_id": id(&burst), "events": ["disk.low"]}]}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        &o.put(
+            "/api/v1/me/notifications",
+            json!({"email_events": ["disk.low"]}),
+        )
+        .await,
+        200,
+    );
+    for i in 0..10 {
+        kubeify_server::hostmaint::events::record(
+            s.state(),
+            "disk.low",
+            Uuid::now_v7(),
+            &format!("node-b{i}"),
+            json!({"free_percent": 1.0, "threshold_percent": 10}),
+        )
+        .await;
+    }
+    let burst_id = id(&burst).parse::<Uuid>().unwrap();
+    let owner_id = owner.id.as_uuid();
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT count(*) FILTER (WHERE channel_id = $1 AND status = 'sent'),
+                    count(*) FILTER (WHERE channel_id = $1 AND status = 'pending'),
+                    count(*) FILTER (WHERE user_id = $2 AND status = 'sent'),
+                    count(*) FILTER (WHERE user_id = $2 AND status = 'suppressed'
+                                     AND last_error = $3)
+             FROM notification_deliveries",
+        )
+        .bind(burst_id)
+        .bind(owner_id)
+        .bind(kubeify_db::notify::EMAIL_HELD_NOTE)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    wait_for("the burst to be sent or held", || async {
+        let (sent, pending, mails, held) = counts().await;
+        sent == 3 && pending == 7 && mails == 2 && held == 8
+    })
+    .await;
+    // Nothing more goes out within the minute.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(counts().await, (3, 7, 2, 8));
+    assert_eq!(rx.hits("/burst/").len(), 3, "at most 3 per minute");
+    assert_eq!(smtp.wait_for(2).await.len(), 2);
+
+    // A minute later, the next email says how many were held back.
+    sqlx::query(
+        "UPDATE notification_deliveries SET reserved_at = reserved_at - interval '2 minutes'
+         WHERE user_id IS NOT NULL",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kubeify_server::hostmaint::events::record(
+        s.state(),
+        "disk.low",
+        Uuid::now_v7(),
+        "node-late",
+        json!({"free_percent": 1.0, "threshold_percent": 10}),
+    )
+    .await;
+    let mails = smtp.wait_for(3).await;
+    let last = mails
+        .iter()
+        .map(|m| m.data.replace("=\r\n", "").replace("=\n", ""))
+        .find(|d| d.contains("node-late"))
+        .unwrap();
+    assert!(
+        last.contains("8 other notification emails were held back"),
+        "{last}"
+    );
+
+    // --- Instance-wide events load only possible recipients. ---------------
+    use kubeify_db::notify::{PersonalReach, personal_candidates};
+    let org_viewer = common::user(&db, "org-viewer@example.com").await;
+    member(&o, &org, org_viewer.id.as_uuid(), BuiltinRole::Viewer, None).await;
+    let p = expect(
+        &o.post(
+            &format!("/api/v1/orgs/{org}/projects"),
+            json!({"name": "Shop"}),
+        )
+        .await,
+        201,
+    );
+    let pid = p["project"]["id"].as_str().unwrap().to_owned();
+    let project_viewer = common::user(&db, "project-viewer@example.com").await;
+    member(
+        &o,
+        &org,
+        project_viewer.id.as_uuid(),
+        BuiltinRole::Viewer,
+        Some(&pid),
+    )
+    .await;
+    let _outsider = common::user(&db, "outsider@example.com").await;
+    let ids = |reach| {
+        let pool = db.pool.clone();
+        async move {
+            personal_candidates(&pool, reach)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| c.user_id)
+                .collect::<HashSet<_>>()
+        }
+    };
+    let owner_admin: bool = sqlx::query_scalar("SELECT instance_admin FROM users WHERE id = $1")
+        .bind(owner_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(owner_admin);
+    assert_eq!(
+        ids(PersonalReach::InstanceAdmins).await,
+        HashSet::from([owner_id])
+    );
+    assert_eq!(
+        ids(PersonalReach::PoolReaders).await,
+        HashSet::from([owner_id, org_viewer.id.as_uuid()])
+    );
+    assert_eq!(
+        ids(PersonalReach::Members(org.parse().unwrap())).await,
+        HashSet::from([
+            owner_id,
+            org_viewer.id.as_uuid(),
+            project_viewer.id.as_uuid()
+        ])
+    );
     s.shutdown().await;
 }

@@ -451,10 +451,13 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
                     port.to_string(),
                 );
             }
-            return ensure_build_network(&docker).await;
+            // Each org builds on its own network.
+            let org = uuid::Uuid::parse_str(&b.org_id).ok();
+            return ensure_build_network(&docker, org).await;
         }
-        // Git lookups run in a helper container on the build network too.
-        Kind::GitResolve(_) => return ensure_build_network(&docker).await,
+        // Git lookups run in a helper container on the system build
+        // network (no org, no user code).
+        Kind::GitResolve(_) => return ensure_build_network(&docker, None).await,
         _ => None,
     };
     let Some(w) = workload.filter(|w| !w.host_network && !w.network.is_empty()) else {
@@ -474,19 +477,25 @@ pub async fn prepare_networks(rt: &Runtime, kind: &pb::command::Kind) -> bool {
     ok
 }
 
-/// Ensures Kubeify's system build network exists (labelled, so the host
-/// firewall treats it as the build network).
-async fn ensure_build_network(docker: &Docker) -> bool {
-    let labels = HashMap::from([
+/// Ensures a build network exists: the org's own (`kubeify-build-<org>`)
+/// or, for helpers of no org, the system build network. Labelled, so the
+/// host firewall treats every one of them as a build network.
+async fn ensure_build_network(docker: &Docker, org: Option<uuid::Uuid>) -> bool {
+    let mut labels = HashMap::from([
         (naming::LABEL_MANAGED.to_owned(), "true".to_owned()),
         (
             naming::LABEL_ROLE.to_owned(),
             naming::ROLE_BUILDKIT.to_owned(),
         ),
     ]);
-    ensure_network(docker, naming::BUILD_NETWORK, labels)
-        .await
-        .is_ok()
+    let name = match org {
+        Some(o) => {
+            labels.insert(naming::LABEL_BUILD_ORG.to_owned(), o.to_string());
+            naming::build_network(o)
+        }
+        None => naming::SYSTEM_BUILD_NETWORK.to_owned(),
+    };
+    ensure_network(docker, &name, labels).await.is_ok()
 }
 
 /// Ensures a user-defined bridge network exists.

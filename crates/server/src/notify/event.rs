@@ -216,6 +216,14 @@ pub const CATALOGUE: &[KindInfo] = &[
         Audience::Org,
     ),
     kind(
+        "certificate.issue_failed",
+        "certificate",
+        "Certificate not issued",
+        "A routed name still has no certificate: its first order failed three times in a row.",
+        Severity::Error,
+        Audience::Org,
+    ),
+    kind(
         "server.offline",
         "server",
         "Server offline",
@@ -681,5 +689,95 @@ mod tests {
         assert!(!e.metadata.to_string().contains("hunter2"));
         let long = Event::new("deploy.failed", "x".repeat(1000));
         assert_eq!(long.title.chars().count(), MAX_TITLE);
+    }
+
+    /// The string literal right after `at` (whitespace skipped), if any.
+    fn literal_at(text: &str, at: usize) -> Option<&str> {
+        let rest = text[at..].trim_start();
+        let rest = rest.strip_prefix('"')?;
+        rest.find('"').map(|end| &rest[..end])
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Every kind a source can emit is in the catalogue (a typo would
+    /// otherwise only trip a `debug_assert!` at run time and route
+    /// nowhere): the literal kinds passed to `Event::new` and
+    /// `sources::security` anywhere in the server, and the kinds the
+    /// sources pick in `match`es (`("backup.failed", title)`). Calls with
+    /// a kind variable are only allowed in `sources.rs`, whose literals are
+    /// all checked.
+    #[test]
+    fn every_emitted_kind_is_in_the_catalogue() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let mut checked = 0;
+        let mut unknown = Vec::new();
+        let mut variable_calls = Vec::new();
+        for file in &files {
+            let full = std::fs::read_to_string(file).unwrap();
+            // Production code only (tests build events of their own).
+            let text = full.split("#[cfg(test)]").next().unwrap_or_default();
+            let name = file.strip_prefix(&src).unwrap().display().to_string();
+            for call in ["Event::new(", "sources::security("] {
+                for (at, _) in text.match_indices(call) {
+                    match literal_at(text, at + call.len()) {
+                        Some(kind) => {
+                            checked += 1;
+                            if info(kind).is_none() {
+                                unknown.push(format!("{name}: {kind}"));
+                            }
+                        }
+                        None => variable_calls.push(name.clone()),
+                    }
+                }
+            }
+            if name.ends_with("notify/sources.rs") {
+                // `("kind", title)` tuples and `security("kind", ...)`.
+                for (at, _) in text.match_indices('(') {
+                    let Some(lit) = literal_at(text, at + 1) else {
+                        continue;
+                    };
+                    let after = text[at + 1..].trim_start()[lit.len() + 2..].trim_start();
+                    let looks_like_kind = lit.split_once('.').is_some_and(|(g, k)| {
+                        !g.is_empty()
+                            && !k.is_empty()
+                            && lit
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
+                    });
+                    if looks_like_kind && after.starts_with(',') {
+                        checked += 1;
+                        if info(lit).is_none() {
+                            unknown.push(format!("{name}: {lit}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "kinds missing from CATALOGUE: {unknown:?}"
+        );
+        assert!(
+            checked >= 20,
+            "only {checked} kinds found: is the scan broken?"
+        );
+        assert!(
+            variable_calls
+                .iter()
+                .all(|f| f.ends_with("notify/sources.rs")),
+            "Event::new with a non-literal kind outside notify/sources.rs: {variable_calls:?}"
+        );
     }
 }

@@ -13,9 +13,14 @@ function syncThemeColorMeta(choice: string) {
   }
 }
 
-export function ThemePreferences({ children }: { children: ReactNode }) {
+// `nonce`: the Content-Security-Policy nonce for the inline script that applies saved preferences before hydration.
+export function ThemePreferences({ children, nonce }: { children: ReactNode; nonce?: string }) {
   useEffect(() => colorScheme.subscribe(({ value }) => syncThemeColorMeta(value)), [])
   // Marks the page interactive, so tests and tooling never act on server HTML before React owns it.
   useEffect(() => document.documentElement.setAttribute("data-hydrated", ""), [])
-  return <Preferences preferences={[colorScheme]}>{children}</Preferences>
+  return (
+    <Preferences preferences={[colorScheme]} nonce={nonce}>
+      {children}
+    </Preferences>
+  )
 }

@@ -37,6 +37,9 @@ pub struct SimState {
     pub reboots: u32,
     /// Current boot ID.
     pub boot_id: String,
+    /// Health checks fail with this message (the agent "does not answer").
+    #[serde(default)]
+    pub fail_health: Option<String>,
 }
 
 /// A simulated host.
@@ -405,6 +408,11 @@ impl Host for SimHost {
             return Some(format!("{}\n", s.boot_id));
         }
         s.files.get(path).cloned()
+    }
+
+    fn injected_health_fault(&self) -> Option<String> {
+        self.load();
+        self.state.lock().ok()?.fail_health.clone()
     }
 
     fn exists(&self, path: &Path) -> bool {

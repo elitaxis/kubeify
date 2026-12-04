@@ -755,9 +755,18 @@ async fn check_provider_target(
     }
     let settings = cdns::rfc2136::Settings::from_spec(spec)
         .map_err(|(f, m)| ApiError::invalid_field(f, "provider_invalid", m))?;
+    // Fails closed: without Kubeify's private networks (the mesh, the
+    // control plane's Docker networks and host addresses) nothing is
+    // allowed.
     let internal = crate::deploy::git::internal_networks(state)
         .await
-        .unwrap_or_default();
+        .map_err(|e| {
+            tracing::warn!(error = %e, "cannot load Kubeify's private networks for the RFC 2136 check");
+            ApiError::new(
+                ErrorCode::Unavailable,
+                "Kubeify's private networks could not be loaded to check the DNS server; try again",
+            )
+        })?;
     if let Some(why) = kubeify_core::validate::net::refused_reason(settings.server.ip(), &internal)
     {
         return Err(ApiError::invalid_field(
@@ -938,6 +947,61 @@ pub async fn put_acme_settings(
     Ok(Json(settings_view(&state).await?))
 }
 
+/// Forgets the instance's ACME account at the directory in force: the
+/// next order registers a new account (new key, current contact address).
+/// For a suspected key leak or a contact or terms problem. The old account
+/// stays registered at the CA (Kubeify no longer holds its key). Typed
+/// confirmation: the directory's host name.
+#[utoipa::path(
+    post, path = "/api/v1/instance/acme/account/forget", tag = "certificates", operation_id = "forgetAcmeAccount",
+    request_body = ConfirmRequest,
+    responses(
+        (status = 200, description = "Forgotten; the next order registers a new account.", body = AcmeSettingsView),
+        (status = 403, description = "Not an instance admin.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "No account is registered at this directory.", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "Wrong confirmation.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn forget_acme_account(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(req): ApiJson<ConfirmRequest>,
+) -> Result<Json<AcmeSettingsView>, ApiError> {
+    caller.authorize_instance(InstancePermission::Settings)?;
+    let eff = acme::effective(&state).await.map_err(CoreError::internal)?;
+    let host = url::Url::parse(&eff.directory_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| eff.directory_url.clone());
+    check_confirm(&req.confirm, &host)?;
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // The same lock registration takes: never races a registration.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('kubeify.acme_account'))")
+        .execute(&mut *m.conn())
+        .await
+        .map_err(kubeify_db::DbError::from)?;
+    let Some(account) = db::get_acme_account(&mut *m.conn(), &eff.directory_url).await? else {
+        return Err(
+            CoreError::Conflict("no ACME account is registered at this directory".into()).into(),
+        );
+    };
+    db::delete_acme_account(&mut *m.conn(), &eff.directory_url).await?;
+    m.commit(
+        AuditEntry::new(
+            "acme_account.forget",
+            AuditTarget::instance("acme_account", Some(account.id.to_string()), "ACME account"),
+        )
+        .metadata(json!({
+            "directory_url": eff.directory_url,
+            "account_url": account.account_url,
+            "contact_email": account.contact_email,
+        })),
+    )
+    .await?;
+    tracing::warn!(directory = %eff.directory_url, "the ACME account was forgotten; the next order registers a new one");
+    Ok(Json(settings_view(&state).await?))
+}
+
 // ========================================================= certificates
 
 async fn list_certs(state: &AppState, owner: Owner) -> Result<CertificateList, ApiError> {
@@ -1065,7 +1129,7 @@ async fn create_acme(
         },
     )
     .await?;
-    issue::enqueue(&state.queue, m.conn(), c.id, c.updated_at, true).await?;
+    issue::enqueue(&state.queue, m.conn(), &c, true).await?;
     m.commit(
         AuditEntry::new(
             "certificate.create",
@@ -1377,8 +1441,13 @@ pub async fn delete_certificate(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// "Renew now" / "retry now" requests per certificate per 24 hours.
+pub const FORCED_PER_DAY: i64 = 3;
+
 /// Renews an ACME certificate now (or retries a failed order), ignoring
-/// the backoff. At most once a minute per certificate.
+/// the backoff. At most once a minute and three times a day per
+/// certificate; new orders also count against the organization's order
+/// budget.
 #[utoipa::path(
     post, path = "/api/v1/certificates/{id}/renew", tag = "certificates", operation_id = "renewCertificate",
     params(("id" = Uuid, Path, description = "Certificate ID")),
@@ -1386,7 +1455,7 @@ pub async fn delete_certificate(
         (status = 202, description = "Queued.", body = CertificateView),
         (status = 404, description = "No such certificate (or no access).", body = Problem, content_type = "application/problem+json"),
         (status = 409, description = "Not an ACME certificate, or an order is running.", body = Problem, content_type = "application/problem+json"),
-        (status = 429, description = "Renewed less than a minute ago.", body = Problem, content_type = "application/problem+json"),
+        (status = 429, description = "Ordered less than a minute ago, or renewed three times in 24 hours.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn renew_certificate(
@@ -1406,19 +1475,36 @@ pub async fn renew_certificate(
     if c.issue_state == "issuing" {
         return Err(CoreError::Conflict("an order for this certificate is running".into()).into());
     }
+    // Every forced order (a renewal, or a retry of a first issuance that
+    // has no material yet) goes to the instance's shared ACME account: at
+    // most one a minute, and FORCED_PER_DAY a day, per certificate (Let's
+    // Encrypt allows five duplicate certificates a week). New orders also
+    // take tokens from the organization's order budget (`cert.issue`).
     let now = OffsetDateTime::now_utc();
+    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Serializes concurrent requests for this certificate.
+    let _ = db::lock_certificate(&mut *m.conn(), id).await?;
+    let (recent, last) =
+        db::forced_renewals_since(&mut *m.conn(), id, now - time::Duration::days(1)).await?;
     if c.updated_at > now - time::Duration::minutes(1)
-        && c.chain_pem.is_some()
-        && c.issue_state == "idle"
+        || last.is_some_and(|t| t > now - time::Duration::minutes(1))
     {
         return Err(ApiError::new(
             ErrorCode::RateLimited,
-            "renewed less than a minute ago; try again shortly",
+            "this certificate was ordered or changed less than a minute ago; try again shortly",
         ));
     }
-    let mut m = Mutation::begin(&state.pool, &caller).await?;
+    if recent >= FORCED_PER_DAY {
+        return Err(ApiError::new(
+            ErrorCode::RateLimited,
+            format!(
+                "\"Renew now\" was used {FORCED_PER_DAY} times for this certificate in the last 24 hours; it renews (or retries) on its own schedule"
+            ),
+        ));
+    }
+    db::record_forced_renewal(&mut *m.conn(), id).await?;
     db::make_due(&mut *m.conn(), id).await?;
-    issue::enqueue(&state.queue, m.conn(), id, c.updated_at, true).await?;
+    issue::enqueue(&state.queue, m.conn(), &c, true).await?;
     m.commit(AuditEntry::new(
         "certificate.renew_request",
         audit_target(owner, "certificate", id, &c.name),

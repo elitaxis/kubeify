@@ -30,6 +30,9 @@ pub struct Message {
     pub url: Option<String>,
     /// Similar events held back before this one.
     pub coalesced: i32,
+    /// Other personal emails held back by the email rate limits since the
+    /// person's last email (personal emails only).
+    pub held_emails: i64,
 }
 
 impl Message {
@@ -53,6 +56,19 @@ impl Message {
             detail: ev.detail.clone(),
             url: absolute_link(base, ev.link.as_deref()),
             coalesced,
+            held_emails: 0,
+        }
+    }
+
+    fn held_emails_line(&self) -> Option<String> {
+        match self.held_emails {
+            n if n <= 0 => None,
+            1 => Some(
+                "1 other notification email was held back (too many in a minute); your delivery log lists it.".to_owned(),
+            ),
+            n => Some(format!(
+                "{n} other notification emails were held back (too many in a minute); your delivery log lists them."
+            )),
         }
     }
 
@@ -208,25 +224,71 @@ pub fn discord(m: &Message) -> Value {
     })
 }
 
-/// Telegram `sendMessage` body (MarkdownV2, 4096 characters at most).
+/// Telegram's limit on a message's text.
+const TELEGRAM_MAX: usize = 4096;
+/// Kept free below it.
+const TELEGRAM_MARGIN: usize = 96;
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// [`telegram_escape`] of `s`, cut (between escape sequences, with `…`) so
+/// the result is at most `budget` UTF-16 units.
+fn telegram_escape_within(s: &str, budget: usize) -> String {
+    let full = telegram_escape(s);
+    if utf16_len(&full) <= budget {
+        return full;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    let limit = budget.saturating_sub(1);
+    for c in no_controls(s).chars() {
+        let mut piece = String::new();
+        if "_*[]()~`>#+-=|{}.!\\".contains(c) {
+            piece.push('\\');
+        }
+        piece.push(c);
+        let n = utf16_len(&piece);
+        if used + n > limit {
+            break;
+        }
+        used += n;
+        out.push_str(&piece);
+    }
+    out.push('…');
+    out
+}
+
+/// Telegram `sendMessage` body (MarkdownV2). Escaping can double the text,
+/// so the escaped message is cut to fit Telegram's 4096 characters (with
+/// a margin): the detail gives way first, then the title.
 #[must_use]
 pub fn telegram(m: &Message, chat_id: &str) -> Value {
-    let mut text = format!(
-        "*{}* · {}\n{}",
-        telegram_escape(&m.label),
-        telegram_escape(severity_word(m.severity)),
-        telegram_escape(&m.title)
-    );
-    if let Some(d) = &m.detail {
-        text.push('\n');
-        text.push_str(&telegram_escape(&truncate(d, 2500)));
-    }
+    let mut tail = String::new();
     if let Some(h) = m.held_back() {
-        text.push_str(&format!("\n_{}_", telegram_escape(&h)));
+        tail.push_str(&format!("\n_{}_", telegram_escape(&h)));
     }
     if let Some(u) = &m.url {
-        text.push_str(&format!("\n[Open in Kubeify]({})", telegram_url(u)));
+        tail.push_str(&format!("\n[Open in Kubeify]({})", telegram_url(u)));
     }
+    let budget = TELEGRAM_MAX - TELEGRAM_MARGIN;
+    let head = format!(
+        "*{}* · {}\n",
+        telegram_escape(&m.label),
+        telegram_escape(severity_word(m.severity)),
+    );
+    let room = budget.saturating_sub(utf16_len(&head) + utf16_len(&tail));
+    let title = telegram_escape_within(&m.title, room);
+    let mut text = format!("{head}{title}");
+    if let Some(d) = &m.detail {
+        let room = room.saturating_sub(utf16_len(&title) + 1);
+        if room > 1 {
+            text.push('\n');
+            text.push_str(&telegram_escape_within(&truncate(d, 2500), room));
+        }
+    }
+    text.push_str(&tail);
     json!({
         "chat_id": chat_id,
         "text": text,
@@ -261,7 +323,7 @@ pub fn email(m: &Message) -> RenderedMail {
             escape_html(d)
         ));
     }
-    if let Some(h) = m.held_back() {
+    for h in [m.held_back(), m.held_emails_line()].into_iter().flatten() {
         text.push_str(&format!("\n{h}\n"));
         html.push_str(&format!(
             "<p style=\"margin:0 0 12px;color:#555\">{}</p>",
@@ -331,6 +393,7 @@ mod tests {
             detail: detail.map(str::to_owned),
             url: Some("https://kubeify.example/resources/1/deployments".into()),
             coalesced: 0,
+            held_emails: 0,
         }
     }
 
@@ -409,5 +472,59 @@ mod tests {
                 .contains("3 similar notifications")
         );
         assert!(email(&m).text.contains("3 similar notifications"));
+    }
+
+    #[test]
+    fn held_back_emails_are_summed_up() {
+        let mut m = msg("deploy failed", None);
+        assert!(!email(&m).text.contains("held back"));
+        m.held_emails = 4;
+        let r = email(&m);
+        assert!(
+            r.text
+                .contains("4 other notification emails were held back")
+        );
+        assert!(
+            r.html
+                .contains("4 other notification emails were held back")
+        );
+        // Not a channel concept.
+        assert!(!slack(&m)["text"].as_str().unwrap().contains("held back"));
+    }
+
+    /// Escaping doubles a detail of reserved characters; the final text
+    /// still fits Telegram's limit, ends cleanly (no dangling backslash)
+    /// and keeps the link.
+    #[test]
+    fn telegram_text_fits_after_escaping() {
+        for (title, detail) in [
+            ("t".to_owned(), ".".repeat(2000)),
+            ("_".repeat(300), "-!.()[]".repeat(400)),
+            ("x".to_owned(), "😀.".repeat(1500)),
+        ] {
+            let mut m = msg(&title, Some(&detail));
+            m.coalesced = 2;
+            let v = telegram(&m, "1");
+            let t = v["text"].as_str().unwrap();
+            assert!(
+                utf16_len(t) <= TELEGRAM_MAX - TELEGRAM_MARGIN,
+                "{}",
+                utf16_len(t)
+            );
+            assert!(
+                t.ends_with("[Open in Kubeify](https://kubeify.example/resources/1/deployments)")
+            );
+            assert!(t.contains("2 similar notifications"));
+            // Every reserved character is still escaped (an odd run of
+            // backslashes would be a cut escape).
+            let body = t.split("\n").nth(2).unwrap_or("");
+            assert!(body.ends_with('…'), "{body}");
+            let before = body.trim_end_matches('…');
+            let trailing = before.len() - before.trim_end_matches('\\').len();
+            assert_eq!(trailing % 2, 0, "{before}");
+        }
+        // Short text is untouched.
+        let v = telegram(&msg("ok", Some("a.b")), "1");
+        assert!(v["text"].as_str().unwrap().contains("ok\na\\.b"));
     }
 }

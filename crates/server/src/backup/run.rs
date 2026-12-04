@@ -461,7 +461,9 @@ pub async fn queue_backup(
         .enqueue_in(
             &mut *conn,
             &BackupJob { backup_id: b.id },
-            EnqueueOptions::new().idempotency_key(format!("backup-run:{}", b.id)),
+            EnqueueOptions::new()
+                .idempotency_key(format!("backup-run:{}", b.id))
+                .fairness_key(crate::jobs::org_key(r.org_id.as_uuid())),
         )
         .await?;
     db::set_backup_job(&mut *conn, b.id, job.id().as_uuid()).await?;

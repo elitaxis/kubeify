@@ -745,6 +745,7 @@ pub async fn delete_destination(
     ApiQuery(q): ApiQuery<ConfirmQuery>,
 ) -> Result<StatusCode, ApiError> {
     let d = load_destination(&state, &caller, id, true).await?;
+    authorize_host_destination(&caller, d.org_id, &d.kind)?;
     super::common::check_confirm(q.confirm.as_deref().unwrap_or(""), &d.name)?;
     let (policies, stored) = db::destination_usage(&state.pool, id).await?;
     let mut m = Mutation::begin(&state.pool, &caller).await?;
@@ -777,6 +778,7 @@ pub async fn test_destination(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<destinations::TestOutcome>, ApiError> {
     let d = load_destination(&state, &caller, id, true).await?;
+    authorize_host_destination(&caller, d.org_id, &d.kind)?;
     let out = destinations::test(&state, &d).await?;
     Mutation::begin(&state.pool, &caller)
         .await?
@@ -1982,12 +1984,6 @@ async fn start_backup(
     r: &Resource,
     nb: &run::NewBackup,
 ) -> Result<Backup, ApiError> {
-    if !db::active_backups(&state.pool, r.id.as_uuid())
-        .await?
-        .is_empty()
-    {
-        return Err(conflict("a backup of this resource is already running"));
-    }
     if nb.destinations.is_empty() && nb.method != "snapshot" {
         return Err(ApiError::invalid_field(
             "destination_ids",
@@ -1996,6 +1992,23 @@ async fn start_backup(
         ));
     }
     let mut m = Mutation::begin(&state.pool, caller).await?;
+    // Under the resource's backup lock (restores take it too): never next
+    // to another backup or a restore of the same resource (DS F7).
+    db::lock_resource_backups(m.conn(), r.id.as_uuid()).await?;
+    if !db::active_backups(m.conn(), r.id.as_uuid())
+        .await?
+        .is_empty()
+    {
+        return Err(conflict("a backup of this resource is already running"));
+    }
+    if !db::active_restores(m.conn(), r.id.as_uuid())
+        .await?
+        .is_empty()
+    {
+        return Err(conflict(
+            "a restore into this resource is queued or running; back it up after it finished",
+        ));
+    }
     let b = run::queue_backup(state, m.conn(), r, nb).await?;
     m.commit(
         AuditEntry::new("backup.create", resource_audit(r)).metadata(json!({
@@ -2014,7 +2027,7 @@ async fn start_backup(
     request_body = CreateBackupRequest,
     responses(
         (status = 202, description = "Queued.", body = BackupView),
-        (status = 409, description = "A backup is already running.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A backup of the resource, or a restore into it, is already running.", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid source or destinations.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
@@ -2080,7 +2093,7 @@ pub async fn get_backup(
     params(("backup_id" = Uuid, Path, description = "Backup ID"), ConfirmQuery),
     responses(
         (status = 200, description = "Deleted (or partly: see copies).", body = BackupView),
-        (status = 409, description = "The backup is still running.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "The backup is still running, in use by a restore, or being deleted.", body = Problem, content_type = "application/problem+json"),
     ),
 )]
 pub async fn delete_backup(
@@ -2099,6 +2112,11 @@ pub async fn delete_backup(
             return Err(conflict(
                 "a restore or restore test of this backup is queued or running; delete it \
                  after that finished",
+            ));
+        }
+        schedule::Pruned::InProgress => {
+            return Err(conflict(
+                "this backup is being deleted by retention; try again when that finished",
             ));
         }
         p => p == schedule::Pruned::Complete,
@@ -2221,10 +2239,18 @@ pub struct RestoreRequest {
     /// Back the target up first (default true; `same`/`other` only).
     #[serde(default)]
     pub safety_backup: Option<bool>,
+    /// Without a safety backup, volume and Redis targets lose their current
+    /// data for good: type [`NO_SAFETY_BACKUP_PHRASE`] here to confirm.
+    #[serde(default)]
+    pub confirm_no_safety_backup: Option<String>,
     /// Volume backups into another resource: its mount name.
     #[serde(default)]
     pub target_volume: Option<String>,
 }
+
+/// Typed to restore a volume or Redis backup over live data without a
+/// safety backup (`confirm_no_safety_backup`).
+pub const NO_SAFETY_BACKUP_PHRASE: &str = "no safety backup";
 
 /// A restore.
 #[derive(Debug, Serialize, ToSchema)]
@@ -2480,15 +2506,25 @@ pub async fn restore_backup(
     if !matches!(req.mode, RestoreMode::New) {
         caller.authorize(Permission::BackupRestore, &resource_target(&target))?;
         super::common::check_confirm(req.confirm.as_deref().unwrap_or(""), &target.slug)?;
-    }
-    if !db::active_restores(&state.pool, target.id.as_uuid())
-        .await?
-        .is_empty()
-        || !db::active_backups(&state.pool, target.id.as_uuid())
-            .await?
-            .is_empty()
-    {
-        return Err(conflict("a backup or restore of the target is running"));
+        // A volume or Redis restore replaces the data in place: without a
+        // safety backup nothing can bring it back (GLM R1 low 9).
+        let unrecoverable =
+            b.source_kind == "volume" || matches!(b.engine.as_deref(), Some("redis" | "valkey"));
+        if req.safety_backup == Some(false)
+            && unrecoverable
+            && req.confirm_no_safety_backup.as_deref().map(str::trim)
+                != Some(NO_SAFETY_BACKUP_PHRASE)
+        {
+            return Err(ApiError::invalid_field(
+                "confirm_no_safety_backup",
+                "required",
+                format!(
+                    "without a safety backup the current data of {} cannot be recovered; type \
+                     '{NO_SAFETY_BACKUP_PHRASE}' to confirm",
+                    target.slug
+                ),
+            ));
+        }
     }
     let r = Restore {
         id: Uuid::now_v7(),
@@ -2519,6 +2555,17 @@ pub async fn restore_backup(
         target_volume: req.target_volume.clone(),
     };
     let mut m = Mutation::begin(&state.pool, &caller).await?;
+    // Under the target's backup lock (backups take it too, DS F7).
+    db::lock_resource_backups(m.conn(), target.id.as_uuid()).await?;
+    if !db::active_restores(m.conn(), target.id.as_uuid())
+        .await?
+        .is_empty()
+        || !db::active_backups(m.conn(), target.id.as_uuid())
+            .await?
+            .is_empty()
+    {
+        return Err(conflict("a backup or restore of the target is running"));
+    }
     // Under the backup row's lock (retention takes it too): never queue a
     // restore of a backup that is being pruned.
     if !db::lock_for_restore(m.conn(), b.id).await? {
@@ -2702,6 +2749,126 @@ pub async fn get_restore(
         .await
         .map_err(|_| not_found("restore", id))?;
     Ok(Json(restore_view(r)))
+}
+
+/// Cancels a queued or running backup (`backup:create`; audited). A
+/// running backup stops on the agent and ends `cancelled`.
+#[utoipa::path(
+    post, path = "/api/v1/backups/{backup_id}/cancel", tag = "backups", operation_id = "cancelBackup",
+    params(("backup_id" = Uuid, Path, description = "Backup ID")),
+    responses(
+        (status = 202, description = "Cancelled, or cancellation requested from the running backup.", body = BackupView),
+        (status = 409, description = "The backup already finished.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn cancel_backup(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<(StatusCode, Json<BackupView>), ApiError> {
+    let b = load_backup(&state, &caller, id, Permission::BackupCreate).await?;
+    if !matches!(b.status.as_str(), "queued" | "running") {
+        return Err(conflict("the backup already finished"));
+    }
+    let outcome = match b.job_id {
+        Some(job) => Some(
+            state
+                .queue
+                .cancel(
+                    kubeify_core::JobId::from_uuid(job),
+                    Some("cancelled via API"),
+                )
+                .await?,
+        ),
+        None => None,
+    };
+    // Never picked up (or its job is gone): finish it here.
+    if !matches!(outcome, Some(kubeify_db::queue::CancelOutcome::Requested)) {
+        let _ = run::finish(&state, &b, Err("cancelled".into())).await;
+    }
+    Mutation::begin(&state.pool, &caller)
+        .await?
+        .commit(
+            AuditEntry::new("backup.cancel", crate::backup::events::backup_target(&b))
+                .metadata(json!({ "backup_id": id })),
+        )
+        .await?;
+    let b = db::get_backup(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("backup", id))?;
+    Ok((StatusCode::ACCEPTED, Json(backup_view(&state, b).await?)))
+}
+
+/// Cancels a restore (`backup:restore` on the target; audited). A queued
+/// restore ends at once; a running one stops on the agent only while it
+/// downloads and verifies — once it writes to the target it finishes (a
+/// half-written target is worse), and its result says which happened.
+#[utoipa::path(
+    post, path = "/api/v1/backup-restores/{restore_id}/cancel", tag = "backups", operation_id = "cancelBackupRestore",
+    params(("restore_id" = Uuid, Path, description = "Restore ID")),
+    responses(
+        (status = 202, description = "Cancelled, or cancellation requested from the running restore.", body = RestoreView),
+        (status = 409, description = "The restore already finished.", body = Problem, content_type = "application/problem+json"),
+    ),
+)]
+pub async fn cancel_restore(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<(StatusCode, Json<RestoreView>), ApiError> {
+    let r = db::get_restore(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("restore", id))?;
+    let b = load_backup(&state, &caller, r.backup_id, Permission::BackupRead)
+        .await
+        .map_err(|_| not_found("restore", id))?;
+    let target = match r.target_resource_id {
+        Some(t) => kubeify_db::deploy::get_resource(&state.pool, ResourceId::from_uuid(t)).await?,
+        None => None,
+    };
+    match &target {
+        Some(t) => caller.authorize(Permission::BackupRestore, &resource_target(t))?,
+        None => caller.authorize(Permission::BackupRestore, &backup_authz_target(&b))?,
+    }
+    if !matches!(r.status.as_str(), "queued" | "running") {
+        return Err(conflict("the restore already finished"));
+    }
+    let outcome = match r.job_id {
+        Some(job) => Some(
+            state
+                .queue
+                .cancel(
+                    kubeify_core::JobId::from_uuid(job),
+                    Some("cancelled via API"),
+                )
+                .await?,
+        ),
+        None => None,
+    };
+    if !matches!(outcome, Some(kubeify_db::queue::CancelOutcome::Requested)) {
+        db::finish_restore(
+            &state.pool,
+            id,
+            "cancelled",
+            Some("cancelled before it started"),
+        )
+        .await?;
+    }
+    let audit_target = match &target {
+        Some(t) => resource_audit(t),
+        None => crate::backup::events::backup_target(&b),
+    };
+    Mutation::begin(&state.pool, &caller)
+        .await?
+        .commit(
+            AuditEntry::new("restore.cancel", audit_target)
+                .metadata(json!({ "restore_id": id, "backup_id": b.id })),
+        )
+        .await?;
+    let r = db::get_restore(&state.pool, id)
+        .await?
+        .ok_or_else(|| not_found("restore", id))?;
+    Ok((StatusCode::ACCEPTED, Json(restore_view(r))))
 }
 
 #[cfg(test)]

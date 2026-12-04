@@ -8,6 +8,7 @@
 )]
 
 pub mod auth;
+pub mod docker;
 pub mod smtp;
 
 use std::collections::BTreeMap;
@@ -138,6 +139,16 @@ impl Api {
         }
     }
 
+    /// The same server, acting as another user.
+    #[allow(dead_code)]
+    pub fn with_user_id(&self, user: &str) -> Self {
+        Self {
+            base: self.base.clone(),
+            user: Some(user.to_owned()),
+            http: self.http.clone(),
+        }
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
@@ -196,4 +207,29 @@ impl Api {
 pub fn expect(got: &(StatusCode, Value), want: u16) -> Value {
     assert_eq!(got.0.as_u16(), want, "unexpected status; body: {}", got.1);
     got.1.clone()
+}
+
+/// Gives a user a role the way the product does: `admin` invites them
+/// (`POST {members}` = `/api/v1/orgs/{org}/members`, `body` with
+/// `user_id`, `role_id` and an optional scope) and they accept from their
+/// account. Returns `{"id": <membership id>}`.
+#[allow(dead_code)]
+pub async fn add_member(admin: &Api, members: &str, body: Value) -> Value {
+    let user = body["user_id"]
+        .as_str()
+        .map(str::to_owned)
+        .expect("add_member needs user_id");
+    let invited = expect(&admin.post(members, body).await, 202);
+    let id = invited["invite"]["id"].as_str().unwrap().to_owned();
+    let accepted = expect(
+        &admin
+            .with_user_id(&user)
+            .post(
+                &format!("/api/v1/me/invites/{id}/accept"),
+                serde_json::json!({}),
+            )
+            .await,
+        200,
+    );
+    serde_json::json!({"id": accepted["membership_id"]})
 }

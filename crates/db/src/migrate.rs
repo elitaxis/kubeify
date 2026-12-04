@@ -392,28 +392,56 @@ mod tests {
     }
 
     /// Why an expand migration statement is not safe for the previous
-    /// release still running against the database (`None`: it is).
+    /// release still running against the database (empty: it is), each
+    /// with the offending part: the statement itself, or one action of an
+    /// `ALTER TABLE` (a reviewed exception covers exactly that part).
     /// `created`: tables this migration creates (anything on them is new).
-    fn unsafe_reason(code: &str, created: &BTreeSet<String>) -> Option<&'static str> {
+    fn unsafe_reasons(code: &str, created: &BTreeSet<String>) -> Vec<(&'static str, String)> {
+        let whole = |why: &'static str| vec![(why, code.to_owned())];
         let starts = |p: &str| code.starts_with(p);
         if starts("drop table")
             || starts("drop type")
             || starts("drop view")
             || starts("drop materialized view")
+            || starts("drop schema")
+            || starts("drop sequence")
             || starts("truncate")
         {
-            return Some("drops or empties an object the previous release uses");
+            return whole("drops or empties an object the previous release uses");
+        }
+        if starts("drop index") {
+            return whole(
+                "drops an index the previous release may rely on (a unique index behind its \
+                 ON CONFLICT)",
+            );
+        }
+        if starts("drop policy") || starts("alter policy") {
+            return whole("changes row security the previous release relies on");
         }
         if starts("drop function") || starts("drop procedure") || starts("drop trigger") {
-            return Some("drops a function or trigger the previous release relies on");
+            return whole("drops a function or trigger the previous release relies on");
+        }
+        if starts("create or replace function")
+            || starts("create or replace procedure")
+            || starts("create or replace view")
+            || starts("create or replace trigger")
+        {
+            return whole(
+                "replaces a function, view or trigger the previous release may use (create a \
+                 new one under a new name instead)",
+            );
         }
         if starts("do ") || code == "do" {
-            return Some("a DO block can change anything; review it and mark it");
+            return whole("a DO block can change anything; review it and mark it");
         }
         if starts("update ") || starts("delete ") {
-            return Some("rewrites data the previous release reads");
+            return whole("rewrites data the previous release reads");
         }
-        if starts("create unique index") {
+        unsafe_alter(code, created)
+    }
+
+    fn unsafe_alter(code: &str, created: &BTreeSet<String>) -> Vec<(&'static str, String)> {
+        if code.starts_with("create unique index") {
             let table = code
                 .split_once(" on ")
                 .map(|(_, r)| r.strip_prefix("only ").unwrap_or(r))
@@ -421,58 +449,78 @@ mod tests {
                 .map(strip_name)
                 .unwrap_or_default();
             if !created.contains(&table) {
-                return Some(
+                return vec![(
                     "a unique index on an existing table can reject the previous release's writes",
-                );
+                    code.to_owned(),
+                )];
             }
-            return None;
+            return Vec::new();
         }
-        let (table, list) = alter_table(code)?;
+        let Some((table, list)) = alter_table(code) else {
+            return Vec::new();
+        };
         if created.contains(&table) {
-            return None;
+            return Vec::new();
         }
-        for a in actions(&list) {
-            let a = format!(" {a} ");
-            if a.contains(" drop column ")
+        let mut out = Vec::new();
+        for action in actions(&list) {
+            let a = format!(" {action} ");
+            let t = a.trim_start();
+            let why = if a.contains(" drop column ")
                 || a.contains(" rename ")
                 || a.contains(" set not null")
                 || a.contains(" type ")
                 || a.contains(" drop constraint ")
             {
-                return Some("drops, renames or retypes something the previous release uses");
-            }
-            if a.contains(" drop default") {
-                return Some("drops a default the previous release's inserts rely on");
-            }
-            if a.trim_start().starts_with("add constraint")
-                || a.trim_start().starts_with("add check")
-                || a.trim_start().starts_with("add unique")
-                || a.trim_start().starts_with("add primary key")
-                || a.trim_start().starts_with("add foreign key")
-                || a.trim_start().starts_with("add exclude")
+                Some("drops, renames or retypes something the previous release uses")
+            } else if a.contains(" drop default") {
+                Some("drops a default the previous release's inserts rely on")
+            } else if t.starts_with("alter column ") && a.contains(" set default ") {
+                Some("changes a default the previous release's inserts rely on")
+            } else if t.starts_with("add constraint")
+                || t.starts_with("add check")
+                || t.starts_with("add unique")
+                || t.starts_with("add primary key")
+                || t.starts_with("add foreign key")
+                || t.starts_with("add exclude")
             {
-                return Some(
+                Some(
                     "a new constraint on an existing table can reject the previous release's writes",
-                );
-            }
-            if a.trim_start().starts_with("add ")
+                )
+            } else if t.starts_with("add ")
                 && a.contains(" not null")
                 && !a.contains(" is not null")
                 && !a.contains(" default ")
                 && !a.contains(" generated ")
             {
-                return Some(
-                    "a NOT NULL column without a default breaks the previous release's inserts",
-                );
+                Some("a NOT NULL column without a default breaks the previous release's inserts")
+            } else if t.starts_with("enable row level security")
+                || t.starts_with("force row level security")
+            {
+                Some("row security can hide rows from the previous release")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                out.push((why, action.trim().to_owned()));
             }
         }
-        None
+        out
     }
 
     /// Statements an expand migration must not contain without the contract
     /// marker or a `-- kubeify:expand-safe: <reason>` comment (reason
-    /// required): `(statement, why)`.
+    /// required).
     fn destructive_statements(sql: &str) -> Vec<String> {
+        destructive_parts(sql)
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect()
+    }
+
+    /// [`destructive_statements`] with the offending part of each (what a
+    /// [`REVIEWED`] entry must match exactly at its start).
+    fn destructive_parts(sql: &str) -> Vec<(String, String)> {
         let stmts = statements(sql);
         let created: BTreeSet<String> = stmts
             .iter()
@@ -482,27 +530,30 @@ mod tests {
                 r.split([' ', '(']).next().map(strip_name)
             })
             .collect();
-        stmts
-            .iter()
-            .filter_map(|s| {
-                let why = unsafe_reason(&s.code, &created)?;
+        let mut out = Vec::new();
+        for s in &stmts {
+            for (why, part) in unsafe_reasons(&s.code, &created) {
                 match &s.allow {
-                    Some(r) if r.len() >= 10 => None,
-                    Some(_) => Some(format!(
-                        "{} ({why}; the expand-safe comment needs a reason)",
-                        s.code
+                    Some(r) if r.len() >= 10 => {}
+                    Some(_) => out.push((
+                        part,
+                        format!("{} ({why}; the expand-safe comment needs a reason)", s.code),
                     )),
-                    None => Some(format!("{} ({why})", s.code)),
+                    None => out.push((part, format!("{} ({why})", s.code))),
                 }
-            })
-            .collect()
+            }
+        }
+        out
     }
 
     /// Statements of migrations written before the stricter rules that
-    /// were reviewed as safe for the previous release: `(file, part of the
-    /// statement, why)`. Listed here instead of an expand-safe comment in
-    /// the file so applied migrations keep their checksums; new migrations
-    /// use the comment.
+    /// were reviewed as safe for the previous release: `(file, start of
+    /// the offending part, why)`. The entry covers only an offending part
+    /// (one statement, or one `ALTER TABLE` action) that *starts* with it —
+    /// another destructive action in the same statement or file is still
+    /// reported. Listed here instead of an expand-safe comment in the file
+    /// so applied migrations keep their checksums; new migrations use the
+    /// comment.
     const REVIEWED: &[(&str, &str, &str)] = &[
         (
             "20270130090000_kubernetes_backups.sql",
@@ -517,6 +568,13 @@ mod tests {
              always pass",
         ),
     ];
+
+    /// Whether `part` of `file` is a reviewed exception.
+    fn reviewed(file: &str, part: &str) -> bool {
+        REVIEWED
+            .iter()
+            .any(|(f, start, _)| *f == file && part.starts_with(start))
+    }
 
     #[test]
     fn every_migration_has_a_valid_phase_and_expand_ones_are_backward_compatible() {
@@ -536,13 +594,10 @@ mod tests {
             if version < PHASE_RULE_SINCE {
                 continue;
             }
-            let bad: Vec<String> = destructive_statements(&sql)
+            let bad: Vec<String> = destructive_parts(&sql)
                 .into_iter()
-                .filter(|stmt| {
-                    !REVIEWED
-                        .iter()
-                        .any(|(file, needle, _)| *file == name && stmt.contains(needle))
-                })
+                .filter(|(part, _)| !reviewed(&name, part))
+                .map(|(_, msg)| msg)
                 .collect();
             assert!(
                 bad.is_empty(),
@@ -581,9 +636,28 @@ mod tests {
         assert!(
             destructive_statements("ALTER TABLE a ADD COLUMN b text; -- DROP TABLE a").is_empty()
         );
-        assert!(
-            destructive_statements("CREATE TABLE a (b int); DROP INDEX IF EXISTS x;").is_empty()
-        );
+        // Council R1 (DS F15): the added statement families.
+        for bad in [
+            "CREATE TABLE a (b int); DROP INDEX IF EXISTS x;",
+            "DROP SCHEMA s CASCADE;",
+            "DROP POLICY p ON a;",
+            "CREATE OR REPLACE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;",
+            "ALTER TABLE a ALTER COLUMN c SET DEFAULT 5;",
+        ] {
+            assert_eq!(destructive_statements(bad).len(), 1, "{bad}");
+        }
+        // A reviewed part covers exactly that action, not another one in
+        // the same statement that happens to contain its text.
+        let sql = "ALTER TABLE backups ADD CONSTRAINT backups_snapshot_volume_check CHECK (x), \
+                   DROP COLUMN backups_snapshot_volume_check_old;";
+        let parts = destructive_parts(sql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let left: Vec<_> = parts
+            .iter()
+            .filter(|(p, _)| !reviewed("20270130090000_kubernetes_backups.sql", p))
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].0.starts_with("drop column"), "{left:?}");
         // M7: the newer rules.
         for bad in [
             "ALTER TABLE a ADD COLUMN c int NOT NULL;",

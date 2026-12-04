@@ -213,12 +213,25 @@ async fn export_key(
     let key = RecoveryPrivateKey::generate()
         .map_err(|e| Error::Invalid(format!("cannot generate the recovery key: {e}")))?;
     let public = key.public();
-    // Create the file first (so an unwritable path fails before anything
-    // is registered); the key text needs the verify key the server
-    // generates, so it is written after the registration.
+    // The private key is written (or shown) BEFORE its public half is
+    // registered (DS R1 F13): if this process dies after the registration,
+    // the operator still holds the key every new backup is sealed to. The
+    // verify key the server generates is added afterwards.
+    let first = key.to_secret_string();
     let file = match out {
-        Some(path) => Some(create_new_private(path)?),
-        None => None,
+        Some(path) => {
+            let mut f = create_new_private(path)?;
+            if let Err(e) = write_line(&mut f, first.as_bytes()) {
+                let _ = std::fs::remove_file(path);
+                return Err(Error::io(path, e));
+            }
+            Some(f)
+        }
+        None => {
+            ui::out("\nRecovery key (shown once; the line that completes it follows):\n");
+            ui::secret_out(&format!("  {}\n", first.as_str()));
+            None
+        }
     };
     let mut a = vec![
         "backup".to_owned(),
@@ -235,6 +248,8 @@ async fn export_key(
         Err(e) => {
             if let Some(path) = out {
                 let _ = std::fs::remove_file(path);
+            } else {
+                ui::warn("nothing was registered: discard the key shown above");
             }
             return Err(e);
         }
@@ -247,27 +262,33 @@ async fn export_key(
                 .into(),
         )
         })?;
+    let verify_line = verify.to_string();
     let key = key.with_verify_key(verify);
     let secret = key.to_secret_string();
     match (out, file) {
-        (Some(path), Some(f)) => match write_private(f, secret.as_bytes()) {
+        (Some(path), Some(mut f)) => match replace_private(path, secret.as_bytes())
+            .or_else(|_| write_line(&mut f, verify_line.as_bytes()))
+        {
             Ok(()) => ui::out(&format!(
                 "\nWrote the recovery key ({}) to {} (mode 0600). Move it off this server now.",
                 set.key_id,
                 path.display()
             )),
             Err(e) => {
-                // Registered already: never lose the only copy.
+                // The private key is in the file; the verify key is not.
                 ui::warn(&format!(
-                    "cannot write {}: {e}; the recovery key is shown below instead",
+                    "cannot add the verify key to {}: {e}; add this line to it:",
                     path.display()
                 ));
-                ui::out(&format!("\nRecovery key {} (shown once):\n", set.key_id));
-                ui::secret_out(&format!("  {}\n", secret.as_str()));
+                ui::out(&format!("  {verify_line}\n"));
             }
         },
         _ => {
-            ui::out(&format!("\nRecovery key {} (shown once):\n", set.key_id));
+            ui::out(&format!(
+                "\nRecovery key {} registered. Keep this single line instead of the one above \
+                 (it also holds the verify key restores check backups with):\n",
+                set.key_id
+            ));
             ui::secret_out(&format!("  {}\n", secret.as_str()));
         }
     }
@@ -293,7 +314,21 @@ fn create_new_private(path: &Path) -> Result<std::fs::File> {
         .map_err(|e| Error::io(path, e))
 }
 
-fn write_private(mut f: std::fs::File, data: &[u8]) -> std::io::Result<()> {
+/// Replaces `path` atomically with `data` (a new 0600 file renamed over
+/// it): the file holds either the old or the new text, never a mix.
+fn replace_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("kubeify-new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = create_new_private(&tmp).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let r = write_line(&mut f, data).and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Appends a line and makes it durable.
+fn write_line(f: &mut std::fs::File, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)
         .and_then(|()| f.write_all(b"\n"))
         .and_then(|()| f.sync_all())
@@ -357,7 +392,11 @@ mod tests {
     fn private_key_files_are_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("rk");
-        write_private(create_new_private(&p).unwrap(), b"KUBEIFY-RECOVERY-2-x").unwrap();
+        write_line(
+            &mut create_new_private(&p).unwrap(),
+            b"KUBEIFY-RECOVERY-2-x",
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -365,5 +404,37 @@ mod tests {
         );
         assert!(create_new_private(&p).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"KUBEIFY-RECOVERY-2-x\n");
+    }
+
+    /// DS R1 F13: the private key line is written before the public half
+    /// is registered, the verify key line after; the file reads back as
+    /// one recovery key.
+    #[test]
+    fn the_key_file_is_written_in_two_durable_steps() {
+        use kubeify_backup::recovery::{ManifestSigningKey, RecoveryPrivateKey};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rk");
+        let key = RecoveryPrivateKey::generate().unwrap();
+        let mut f = create_new_private(&p).unwrap();
+        write_line(&mut f, key.to_secret_string().as_bytes()).unwrap();
+        // Registration could die here: the file already holds the key.
+        let text = std::fs::read_to_string(&p).unwrap();
+        let alone = RecoveryPrivateKey::parse_text(&text).unwrap();
+        assert_eq!(alone.public(), key.public());
+        let verify = ManifestSigningKey::generate().unwrap().verify_key();
+        write_line(&mut f, verify.to_string().as_bytes()).unwrap();
+        let both = RecoveryPrivateKey::parse_text(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(both.public(), key.public());
+        assert_eq!(both.verify_key(), Some(&verify));
+        // After the registration the file becomes the single final line.
+        let fin = key.with_verify_key(verify);
+        replace_private(&p, fin.to_secret_string().as_bytes()).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("KUBEIFY-RECOVERY-2-") && text.lines().count() == 1);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

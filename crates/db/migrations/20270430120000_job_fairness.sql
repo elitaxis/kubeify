@@ -1,0 +1,13 @@
+-- Job fairness (Phase 10): a per-job fairness key.
+--
+-- Workers group job kinds into concurrency classes (docs/architecture.md,
+-- "Job concurrency classes"). A class may cap how many of its jobs with the
+-- same key run at once across all instances (e.g. one organization's
+-- deploys), and claims round-robin across keys. Jobs without a key (older
+-- rows, kinds that are not tenant-scoped) are never held back by it.
+--
+-- Expand-only and catalog-only: a nullable column without a default or a
+-- constraint (no table rewrite or scan on the hot `jobs` table; the queue
+-- caps keys at 128 bytes). Older binaries ignore the column. Its index is
+-- built concurrently by the next migration.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS fairness_key TEXT;

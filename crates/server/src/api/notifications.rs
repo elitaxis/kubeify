@@ -66,8 +66,8 @@ fn invalid(field: &str, code: &str, message: impl Into<String>) -> ApiError {
 // ------------------------------------------------------------------ views
 
 /// A notification channel. Where it sends (address, chat, host) and its
-/// last error are shown only to people with `notification:manage`;
-/// credentials never.
+/// delivery health (failures, why it was turned off, last error) are shown
+/// only to people with `notification:manage`; credentials never.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[schema(as = NotificationChannel)]
 pub struct ChannelView {
@@ -81,7 +81,7 @@ pub struct ChannelView {
     pub name: String,
     /// Whether it sends.
     pub enabled: bool,
-    /// Why Kubeify turned it off.
+    /// Why Kubeify turned it off (`notification:manage` only).
     pub disabled_reason: Option<String>,
     /// Email: the address.
     pub address: Option<String>,
@@ -94,11 +94,11 @@ pub struct ChannelView {
     pub credentials_set: bool,
     /// Most messages per minute.
     pub rate_limit_per_minute: i32,
-    /// Failed deliveries in a row.
-    pub consecutive_failures: i32,
+    /// Failed deliveries in a row (`notification:manage` only).
+    pub consecutive_failures: Option<i32>,
     /// Last successful delivery (RFC 3339).
     pub last_success_at: Option<String>,
-    /// Last failed delivery (RFC 3339).
+    /// Last failed delivery (RFC 3339; `notification:manage` only).
     pub last_failure_at: Option<String>,
     /// Last error (no secrets).
     pub last_error: Option<String>,
@@ -119,15 +119,15 @@ fn channel_view(c: &Channel, detail: bool) -> ChannelView {
         kind: ChannelKind::parse(&c.kind).unwrap_or(ChannelKind::Webhook),
         name: c.name.clone(),
         enabled: c.enabled,
-        disabled_reason: c.disabled_reason.clone(),
+        disabled_reason: detail.then(|| c.disabled_reason.clone()).flatten(),
         address: detail.then(|| config_str(c, "address")).flatten(),
         chat_id: detail.then(|| config_str(c, "chat_id")).flatten(),
         host: detail.then(|| config_str(c, "host")).flatten(),
         credentials_set: c.secret.is_some(),
         rate_limit_per_minute: c.rate_limit_per_minute,
-        consecutive_failures: c.consecutive_failures,
+        consecutive_failures: detail.then_some(c.consecutive_failures),
         last_success_at: c.last_success_at.map(rfc3339),
-        last_failure_at: c.last_failure_at.map(rfc3339),
+        last_failure_at: detail.then(|| c.last_failure_at.map(rfc3339)).flatten(),
         last_error: if detail { c.last_error.clone() } else { None },
         created_at: rfc3339(c.created_at),
         updated_at: rfc3339(c.updated_at),
@@ -1103,7 +1103,7 @@ pub struct DeliveryView {
 pub struct DeliveryList {
     /// Newest first.
     pub deliveries: Vec<DeliveryView>,
-    /// Pass as `before` for the next page.
+    /// Pass as `before` for the next page (an opaque cursor).
     pub next_before: Option<String>,
 }
 
@@ -1113,7 +1113,8 @@ pub struct DeliveryList {
 pub struct DeliveryQuery {
     /// Page size (1–200, default 50).
     pub limit: Option<i64>,
-    /// `next_before` of the previous page.
+    /// `next_before` of the previous page (an RFC 3339 time is accepted
+    /// too: deliveries created strictly before it).
     pub before: Option<String>,
     /// Only this status.
     pub status: Option<String>,
@@ -1129,13 +1130,15 @@ async fn deliveries(
         return Err(invalid("limit", "out_of_range", "between 1 and 200"));
     }
     if let Some(b) = &q.before {
-        f.before = Some(OffsetDateTime::parse(b, &Rfc3339).map_err(|_| {
+        let (at, id) = decode_delivery_cursor(b).ok_or_else(|| {
             invalid(
                 "before",
                 "invalid_cursor",
                 "use next_before from the previous page",
             )
-        })?);
+        })?;
+        f.before = Some(at);
+        f.before_id = id;
     }
     if let Some(s) = &q.status {
         if !["pending", "sent", "failed", "suppressed", "skipped"].contains(&s.as_str()) {
@@ -1148,8 +1151,13 @@ async fn deliveries(
         f.status = Some(s.clone());
     }
     let rows = db::list_deliveries(&state.pool, &f, limit).await?;
+    // `(created_at, id)`: one event's deliveries share their creation
+    // time, so a time alone would skip the rest of them.
     let next_before = (rows.len() == usize::try_from(limit).unwrap_or(0))
-        .then(|| rows.last().map(|r| rfc3339(r.created_at)))
+        .then(|| {
+            rows.last()
+                .map(|r| encode_delivery_cursor(r.created_at, r.id))
+        })
         .flatten();
     Ok(DeliveryList {
         deliveries: rows
@@ -1174,6 +1182,30 @@ async fn deliveries(
             .collect(),
         next_before,
     })
+}
+
+fn encode_delivery_cursor(at: OffsetDateTime, id: Uuid) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!("{}:{id}", at.unix_timestamp_nanos()))
+}
+
+/// A `next_before` cursor, or a bare RFC 3339 time (no ID).
+fn decode_delivery_cursor(s: &str) -> Option<(OffsetDateTime, Option<Uuid>)> {
+    use base64::Engine as _;
+    let s = s.trim();
+    if let Ok(at) = OffsetDateTime::parse(s, &Rfc3339) {
+        return Some((at, None));
+    }
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    let (nanos, id) = text.split_once(':')?;
+    Some((
+        OffsetDateTime::from_unix_timestamp_nanos(nanos.parse().ok()?).ok()?,
+        Some(id.parse().ok()?),
+    ))
 }
 
 /// The delivery log of an org's channels (`notification:manage`).

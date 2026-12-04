@@ -50,8 +50,12 @@ every migration says which half it belongs to:
   the new release: the self-update run's "Contract migrations" step (in the
   new binary, after the health checks), `kubeify update` on a single host
   (after its checks; not with `--no-contract`), a plain `kubeify install`
-  upgrade (at the end), or `kubeify-server migrate --phase contract` by
-  hand. They are the **point of no return**: the previous release can no
+  upgrade on a single control-plane host (at the end), or `kubeify-server
+  migrate --phase contract` by hand. All of them use one gate (the
+  control plane's `contract_blockers`, also reported by `kubeify-server
+  update status`): a control-plane host's agent or an instance row on
+  another release blocks; instance rows whose heartbeat is older than
+  10 minutes no longer count (a stopped instance whose row nobody purged). They are the **point of no return**: the previous release can no
   longer run against the database, so `kubeify rollback` and the
   dashboard's rollback are refused afterwards.
 
@@ -95,6 +99,20 @@ exercise it end to end: an expand migration applied while code of the
 previous release keeps reading and writing, an old instance restarting on
 the expanded schema, two instances migrating at once, then the contract
 migration breaking the old code — which is exactly why it comes last.
+
+### What the expand rule flags
+
+The test in `kubeify_db::migrate` refuses, in an expand migration and on a
+table the migration did not create: `DROP TABLE/TYPE/VIEW/SCHEMA/SEQUENCE/
+INDEX/POLICY/FUNCTION/PROCEDURE/TRIGGER`, `TRUNCATE`, `UPDATE`, `DELETE`,
+`DO` blocks, `CREATE OR REPLACE FUNCTION/PROCEDURE/VIEW/TRIGGER` (create a
+new one under a new name instead), unique indexes, and the `ALTER TABLE`
+actions that drop, rename or retype, `SET NOT NULL`, drop or change a
+default (`ALTER COLUMN … SET DEFAULT`), add a constraint, add a `NOT NULL`
+column without a default, or enable row level security. A
+`-- kubeify:expand-safe: <reason>` comment above a statement accepts it;
+the reviewed exceptions for already-applied files (`REVIEWED` in the test)
+cover only the one offending action whose text they start with.
 
 ### Recipes
 

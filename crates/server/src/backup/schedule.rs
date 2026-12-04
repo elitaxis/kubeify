@@ -104,10 +104,18 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
             .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
         {
             let r = ddb::get_resource(&mut *tx, ResourceId::from_uuid(p.resource_id)).await?;
+            db::lock_resource_backups(&mut tx, p.resource_id).await?;
             let busy = !db::active_backups(&mut *tx, p.resource_id)
                 .await?
                 .is_empty();
+            let restoring = !db::active_restores(&mut *tx, p.resource_id)
+                .await?
+                .is_empty();
             match r {
+                Some(r) if r.deleted_at.is_none() && restoring => {
+                    missed += 1;
+                    reason = "a restore into the resource was running".into();
+                }
                 Some(r) if r.deleted_at.is_none() && !busy => {
                     let dests = db::policy_destinations(&mut *tx, p.id).await?;
                     // Snapshots stay in the cluster: no destinations.
@@ -159,6 +167,15 @@ pub async fn tick(state: &AppState) -> Result<usize, CoreError> {
         if let Some(b) = db::get_backup(&state.pool, id).await? {
             let _ = run::finish(state, &b, Err("the backup was interrupted".into())).await;
         }
+    }
+    // Restore tests whose job died: they no longer hold the backup.
+    for id in db::fail_stuck_restore_tests(&state.pool).await? {
+        tracing::warn!(backup = %id, "failed an interrupted restore test");
+    }
+    // Prune markers of prunes that died: the backups are usable again
+    // (retention picks them up on its next run).
+    for id in db::clear_stale_prunes(&state.pool).await? {
+        tracing::warn!(backup = %id, "cleared the marker of an interrupted prune");
     }
     for id in db::stuck_restores(&state.pool).await? {
         db::finish_restore(
@@ -314,6 +331,10 @@ pub enum Pruned {
     Partial,
     /// A queued or running restore or restore test uses it: nothing done.
     InUse,
+    /// Another prune of it is still deleting copies: nothing done (it is
+    /// neither pruned nor usable until that finishes; a prune that died is
+    /// taken over after [`db::STALE_PRUNE_SECS`]).
+    InProgress,
 }
 
 /// Deletes a backup's copies on `only` (every destination holding it when
@@ -335,6 +356,7 @@ pub async fn prune_backup(
     match gate {
         db::PruneGate::Started => {}
         db::PruneGate::InUse => return Ok(Pruned::InUse),
+        db::PruneGate::InProgress => return Ok(Pruned::InProgress),
         db::PruneGate::Gone => return Ok(Pruned::Complete),
     }
     let result = prune_copies(state, id, only).await;
@@ -378,7 +400,11 @@ async fn prune_copies(
         let Some(d) = db::get_destination(&state.pool, c.destination_id).await? else {
             continue;
         };
-        match destinations::delete_dirs(state, &d, std::slice::from_ref(&b.dir)).await {
+        let deleted = destinations::delete_dirs(state, &d, std::slice::from_ref(&b.dir)).await;
+        // Progress: keeps the prune marker fresh (a stale one means the
+        // prune died and is taken over).
+        db::touch_prune(&state.pool, id).await?;
+        match deleted {
             Ok((deleted, _)) if deleted.contains(&b.dir) => {
                 db::upsert_copy(&state.pool, id, d.id, "pruned", 0, "").await?;
             }
@@ -418,6 +444,20 @@ impl JobHandler for PruneHandler {
                 == Pruned::Complete
             {
                 pruned.push(*id);
+            }
+        }
+        // Archives without any stored copy left (their destinations were
+        // deleted): nothing to keep, so they leave the retention set.
+        for it in db::retention_items(&state.pool, p.id).await? {
+            if it.method != "snapshot"
+                && it.destinations.is_empty()
+                && !plan.iter().any(|(id, _)| *id == it.id)
+                && prune_backup(state, it.id, None)
+                    .await
+                    .map_err(|e| JobError::retryable(e.to_string()))?
+                    == Pruned::Complete
+            {
+                pruned.push(it.id);
             }
         }
         if !pruned.is_empty()

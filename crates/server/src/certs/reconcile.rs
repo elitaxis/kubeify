@@ -180,7 +180,7 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                 },
             )
             .await?;
-            issue::enqueue(&state.queue, &mut tx, c.id, c.updated_at, false).await?;
+            issue::enqueue(&state.queue, &mut tx, &c, false).await?;
             tracing::info!(hostname = %host, "ordering a certificate for a routed name");
             certs.push(c);
         }
@@ -216,7 +216,7 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
             && due_retry;
         if first || renew || stale {
             let mut tx = state.pool.begin().await?;
-            issue::enqueue(&state.queue, &mut tx, c.id, c.updated_at, false).await?;
+            issue::enqueue(&state.queue, &mut tx, c, false).await?;
             tx.commit().await?;
         }
     }
@@ -287,10 +287,9 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
                         target: target.clone(),
                         revision: d.desired_revision,
                     },
-                    EnqueueOptions {
-                        idempotency_key: Some(key),
-                        ..Default::default()
-                    },
+                    EnqueueOptions::new()
+                        .idempotency_key(key)
+                        .fairness_key(format!("server:{server}")),
                 )
                 .await?;
         }
@@ -299,6 +298,9 @@ pub async fn pass(state: &AppState) -> Result<(), kubeify_db::DbError> {
     // 4. Alerts, housekeeping.
     alerts::check(state, &certs, &in_use, now).await;
     db::purge_http_challenges(&state.pool).await?;
+    if let Err(e) = acme::sweep_dns_records(state).await {
+        tracing::warn!(error = %e, "sweeping leftover DNS-01 records");
+    }
     Ok(())
 }
 
