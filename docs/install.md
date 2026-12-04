@@ -37,6 +37,11 @@ The script is short POSIX `sh`; all logic lives in the `kubeify` binary.
 4. Installs the binary to `/usr/local/bin/kubeify` and runs
    `kubeify install <your flags>`.
 
+A `kubeify` binary installs its own release: `kubeify install --version
+X.Y.Z` for another release refuses and changes nothing (run the script with
+`--version`, or `kubeify update --version` on an installed host);
+`kubeify --version` prints the binary's own version.
+
 ### What `kubeify install` does
 
 1. **Preflight** (read-only): checks the server and prints a table — see
@@ -994,7 +999,11 @@ Destinations on private addresses need `--allow-private-endpoints`.
 
 What it does, in order:
 
-1. Refuses if Kubeify is already installed here, unless `--force`.
+1. Refuses if Kubeify is already installed here, unless `--force`. Over a
+   running installation whose control plane is in an update run (or whose
+   replacement lease another host holds) it refuses even then, unless
+   `--force --reason "…"`; a control plane that does not answer does not
+   block it.
 2. Lists `self/` and picks the backup (see `--backup` above).
 3. Verifies the manifest signature with the verify key from your key text,
    opens the backup with the recovery key, verifies the manifest MAC and
@@ -1155,7 +1164,12 @@ After them, restore a self-backup (`kubeify restore`) instead. The host
 learns about contract migrations the control plane ran (its agent records
 them in `update.json`) and also asks the control plane; when Docker or the
 server is down it refuses unless `--force` (only when you know they did not
-run).
+run). Like `kubeify update`, it takes the control-plane replacement lease
+first: it refuses while an update run is active or another host is being
+replaced, and when the control plane cannot be asked it goes ahead only on
+a known single host; `--force --reason "…"` overrides (audited when the
+control plane answers). A down control plane therefore needs `--force
+--reason "…"`.
 
 **Several control-plane hosts.** Each host is updated in turn; a host's
 update checks only that host's own agent. Contract migrations run once

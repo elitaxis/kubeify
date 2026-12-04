@@ -522,7 +522,7 @@ pub(crate) struct LeaseReply {
 /// Takes the control-plane replacement lease (`Some(holder)`), or decides
 /// that this update may go ahead without one (`None`).
 async fn take_lease(
-    engine: &crate::docker::Engine,
+    engine: &dyn DockerApi,
     prefix: &str,
     status: Option<&ServerStatus>,
     args: &UpdateArgs,
@@ -572,7 +572,7 @@ fn lease_fallback(status: Option<&ServerStatus>, force: bool, why: &str) -> Resu
         None => Err(Error::Conflict(format!(
             "the control plane cannot be asked ({why}): whether other control-plane hosts or an \
              update run exist is unknown; nothing was changed (if this host's control plane is \
-             down and needs the update, pass --force --reason \"…\")"
+             down and needs this, pass --force --reason \"…\")"
         ))),
         Some(ServerStatus {
             active_run: Some(run),
@@ -901,8 +901,49 @@ fn rollback_gate(
         Err(e) => Err(Error::Conflict(format!(
             "cannot ask the control plane whether the contract migrations of {current} already \
              ran ({e}); after them {previous} cannot use the database. Start Kubeify and retry, \
-             or pass --force if you are sure they did not run"
+             or pass --force --reason \"…\" if you are sure they did not run"
         ))),
+    }
+}
+
+/// `kubeify rollback` replaces this host's control plane like an update,
+/// so it takes the control-plane replacement lease the same way (DS 7–8
+/// N9): refused while an update run is active or another host holds it,
+/// and, when the lease cannot be asked for, only a known single-host
+/// control plane without a run goes ahead; `--force --reason` overrides
+/// (audited by the control plane when it answers). A dashboard rollback's
+/// host half (`--run-id`) takes none: the run holds the lock.
+async fn take_rollback_lease(
+    engine: Option<&dyn DockerApi>,
+    prefix: &str,
+    status: Option<&ServerStatus>,
+    args: &RollbackArgs,
+) -> Result<Option<String>> {
+    if args.run_id.is_some() {
+        return Ok(None);
+    }
+    let lease_args = UpdateArgs {
+        force: args.force && args.reason.is_some(),
+        reason: args.reason.clone(),
+        ..UpdateArgs::default()
+    };
+    match engine {
+        Some(engine) => take_lease(engine, prefix, status, &lease_args).await,
+        None => lease_fallback(None, lease_args.force, "Docker is not reachable").map(|()| None),
+    }
+}
+
+/// Gives back the lease [`take_lease`] took (best effort: it expires by
+/// itself).
+async fn release_lease(engine: &dyn DockerApi, prefix: &str, holder: &str) {
+    let argv = [
+        SERVER_BIN, "update", "lease", "release", "--holder", holder, "--json",
+    ]
+    .map(String::from);
+    if let Err(e) = run_json::<serde_json::Value>(engine, prefix, &argv).await {
+        ui::warn(&format!(
+            "could not give back the control-plane replacement lease ({e}); it expires by itself"
+        ));
     }
 }
 
@@ -927,11 +968,16 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
     // dashboard update leaves them to it; its agent also records that in
     // update.json, which `check_rollback` read). Fail closed when it cannot
     // be asked.
-    let applied = match super::connect_docker().await {
-        Ok((engine, _)) => server_status(&engine, &st.prefix)
-            .await
-            .map(|s| s.contract_applied),
-        Err(e) => Err(e),
+    let (engine, status) = match super::connect_docker().await {
+        Ok((engine, _)) => {
+            let status = server_status(&engine, &st.prefix).await;
+            (Some(engine), status)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    let applied = match &status {
+        Ok(s) => Ok(s.contract_applied),
+        Err(e) => Err(Error::Conflict(e.to_string())),
     };
     rollback_gate(applied, args.force, &us.current, &previous)?;
     ui::out(&format!(
@@ -948,6 +994,8 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
         return Err(Error::Aborted("cancelled; nothing was changed".into()));
     }
     let _lock = Lock::take(&layout)?;
+    let docker = engine.as_ref().map(|e| e as &dyn DockerApi);
+    let lease = take_rollback_lease(docker, &st.prefix, status.as_ref().ok(), args).await?;
     let mut p = Progress::new(
         args.status_file.clone(),
         args.run_id.as_deref().unwrap_or("cli"),
@@ -961,7 +1009,7 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
         download_url: None,
         ..UpdateArgs::default()
     };
-    match rollback_to(
+    let outcome = rollback_to(
         &layout,
         &previous,
         &us.current,
@@ -969,7 +1017,11 @@ pub async fn rollback(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode> {
         &fake,
         &st,
         &mut p,
-    ) {
+    );
+    if let (Some(engine), Some(holder)) = (docker, &lease) {
+        release_lease(engine, &st.prefix, holder).await;
+    }
+    match outcome {
         Ok(()) => {
             p.finish(
                 "succeeded",
@@ -1215,6 +1267,137 @@ mod tests {
                 .unwrap_err()
                 .contains("2 control-plane hosts")
         );
+    }
+
+    /// Council R3 (DS 7–8 N9): a manual `kubeify rollback` takes the
+    /// replacement lease like `kubeify update`: refused while a run is
+    /// active or the lease is held elsewhere unless `--force --reason`
+    /// (passed on, audited); without an answering control plane only a
+    /// known single host goes ahead; a dashboard run's host half takes none.
+    #[tokio::test]
+    async fn rollbacks_take_the_replacement_lease() {
+        use crate::docker::{ContainerInfo, ExecOutput, Health, RunState};
+        use crate::reconcile::tests::FakeDocker;
+        let docker = |stdout: &str| {
+            let d = FakeDocker::default();
+            {
+                let mut s = d.0.lock().unwrap();
+                s.containers.insert(
+                    "kubeify-server".into(),
+                    ContainerInfo {
+                        name: "kubeify-server".into(),
+                        image: "ghcr.io/elitaxis/kubeify-server@sha256:aa".into(),
+                        labels: std::collections::BTreeMap::new(),
+                        state: RunState::Running,
+                        health: Health::Healthy,
+                    },
+                );
+                s.exec_reply = Some(ExecOutput {
+                    exit_code: 0,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                });
+            }
+            d
+        };
+        let args = |force: bool, reason: Option<&str>| RollbackArgs {
+            force,
+            reason: reason.map(str::to_owned),
+            ..RollbackArgs::default()
+        };
+        let one = two_hosts(&[("a", "1.0.0")], &[("host-a", "1.0.0", true)]);
+
+        // Granted: held, then given back.
+        let d = docker(r#"{"acquired": true}"#);
+        let holder = take_rollback_lease(Some(&d), "kubeify", Some(&one), &args(false, None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(holder.starts_with("cli:"), "{holder}");
+        release_lease(&d, "kubeify", &holder).await;
+        let calls = d.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("update lease acquire") && !c.contains("--force")),
+            "{calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.contains("update lease release")));
+
+        // Refused (a run is active): nothing changes, --force --reason named.
+        let busy = r#"{"acquired": false, "reason": "an update run is in progress"}"#;
+        let e = take_rollback_lease(
+            Some(&docker(busy)),
+            "kubeify",
+            Some(&one),
+            &args(false, None),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        assert!(e.to_string().contains("--force --reason"), "{e}");
+        // --force alone (the contract-gate override) does not override it.
+        let d = docker(busy);
+        assert!(
+            take_rollback_lease(Some(&d), "kubeify", Some(&one), &args(true, None))
+                .await
+                .is_err()
+        );
+        assert!(d.calls().iter().all(|c| !c.contains("--force")));
+        // --force --reason reaches the control plane (which audits it).
+        let d = docker(r#"{"acquired": true}"#);
+        take_rollback_lease(Some(&d), "kubeify", Some(&one), &args(true, Some("repair")))
+            .await
+            .unwrap();
+        assert!(
+            d.calls()
+                .iter()
+                .any(|c| c.contains("--force --reason repair")),
+            "{:?}",
+            d.calls()
+        );
+
+        // The control plane cannot be asked for the lease: a known single
+        // host without a run goes ahead; an active run, more hosts or an
+        // unknown control plane need --force --reason.
+        let down = FakeDocker::default();
+        assert!(
+            take_rollback_lease(Some(&down), "kubeify", Some(&one), &args(false, None))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut running = one.clone();
+        running.active_run = Some("0.1.0 → 0.2.0".into());
+        assert!(
+            take_rollback_lease(Some(&down), "kubeify", Some(&running), &args(false, None))
+                .await
+                .is_err()
+        );
+        let e = take_rollback_lease(None, "kubeify", None, &args(true, None))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("--force --reason"), "{e}");
+        assert!(
+            take_rollback_lease(None, "kubeify", None, &args(true, Some("down")))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A dashboard rollback's host half: the run holds the lock.
+        let d = docker(busy);
+        let managed = RollbackArgs {
+            run_id: Some("run-1".into()),
+            ..RollbackArgs::default()
+        };
+        assert!(
+            take_rollback_lease(Some(&d), "kubeify", Some(&running), &managed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(d.calls().is_empty());
     }
 
     #[test]

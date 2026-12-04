@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n             (SELECT max(finished_at) FROM self_backups b\n               WHERE b.status = 'succeeded' AND b.verified AND b.pruned_at IS NULL\n                 AND CASE WHEN b.restored_at IS NOT NULL\n                               AND jsonb_array_length(b.destinations) = 0\n                            THEN EXISTS (SELECT 1 FROM self_backup_destinations)\n                          ELSE EXISTS (SELECT 1 FROM jsonb_array_elements(b.destinations) d\n                                       JOIN backup_destinations bd ON bd.id::text = d->>'id'\n                                       WHERE d->>'ok' = 'true') END) AS last_success_at,\n             (SELECT max(COALESCE(finished_at, created_at)) FROM self_backups\n               WHERE status IN ('failed', 'partial', 'missed')) AS last_failure_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_success_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_failure_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "dc6d2bdfe7b76c071f89a4e8b3f6ab2a89a7a197cfeacc83f16d491b484b7168"
+}

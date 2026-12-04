@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,\n                  kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,\n                  destinations, error, missed_count, created_at, started_at, finished_at,\n                  pruned_at, restored_at\n           FROM self_backups WHERE id = $1",
+  "query": "SELECT id, status, trigger, scheduled_for, job_id, server_id, requested_by,\n                  kubeify_version, schema_version, recovery_key_id, plaintext_size, stored_size,\n                  destinations, error, missed_count, created_at, started_at, finished_at,\n                  pruned_at, restored_at, verified,\n                  CASE WHEN pruned_at IS NOT NULL THEN 0\n                       WHEN restored_at IS NOT NULL\n                            AND jsonb_array_length(self_backups.destinations) = 0\n                         THEN (SELECT count(*) FROM self_backup_destinations)\n                       ELSE (SELECT count(*) FROM jsonb_array_elements(self_backups.destinations) d\n                             JOIN backup_destinations bd ON bd.id::text = d->>'id'\n                             WHERE d->>'ok' = 'true') END AS \"stored_copies!\"\n           FROM self_backups\n           WHERE status IN ('succeeded', 'partial') AND pruned_at IS NULL\n           ORDER BY created_at DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -222,12 +222,27 @@
             "name": "restored_at"
           }
         }
+      },
+      {
+        "ordinal": 20,
+        "name": "verified",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "self_backups",
+            "name": "verified"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "stored_copies!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -249,8 +264,10 @@
       true,
       true,
       true,
-      true
+      true,
+      false,
+      null
     ]
   },
-  "hash": "7a19cdbe6188fead165237ecc6e30910a727361b4a4ef7146f70b5cfbe074133"
+  "hash": "bf7ccfce14fb2788d8f3a86334e5f2f02d1283f35bde2a2e68165262b59a1bd6"
 }

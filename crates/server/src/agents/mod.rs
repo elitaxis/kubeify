@@ -97,6 +97,12 @@ pub const PING_BURST: std::num::NonZeroU32 = nz(10);
 /// ~90 s) before the agents leader fails it as `agent_disconnected`.
 pub const COMMAND_DETACH_GRACE: Duration = Duration::from_secs(150);
 
+/// Default of `agent.write_hold`: how long past its deadline a command
+/// that started a write that must finish is still waited for. It covers
+/// the agent's never-interrupt window (120 s cleanup grace + 6 h) with a
+/// margin.
+pub const WRITE_HOLD: Duration = Duration::from_secs(375 * 60);
+
 /// Start-up failures of the agent subsystem.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -689,6 +695,38 @@ impl AgentHub {
         }
     }
 
+    /// [`Self::wait`] for a command that may report a write that must
+    /// finish (restores): when `timeout` passes and the agent reported
+    /// such a write, keep waiting for its answer until `agent.write_hold`
+    /// past the command's deadline (the agent never drops the write; what
+    /// the caller tears down afterwards would be in use, DS 7–8 N6). Before
+    /// the write started, `timeout` applies as usual.
+    pub async fn wait_write(
+        &self,
+        id: AgentCommandId,
+        timeout: Duration,
+    ) -> Result<CommandOutcome, CommandError> {
+        match self.wait(id, timeout).await {
+            Err(CommandError::WaitTimeout(_)) => {}
+            other => return other,
+        }
+        let Some(w) = db::write_started(&self.pool, id).await? else {
+            return Err(CommandError::WaitTimeout(id));
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let hold = time::Duration::try_from(self.config.write_hold).unwrap_or(time::Duration::MAX);
+        // A minute past the relay's and the leader's own hold, so their
+        // verdict (an answer, or timed out) is what this returns.
+        let until = w
+            .deadline
+            .unwrap_or(w.at)
+            .saturating_add(hold)
+            .saturating_add(time::Duration::MINUTE);
+        let left = Duration::try_from((until - now).max(time::Duration::ZERO)).unwrap_or_default();
+        tracing::info!(command = %id, "the command started writing; waiting for its result");
+        self.wait(id, left).await
+    }
+
     /// Requests cancellation. Returns the state after the request.
     pub async fn cancel(
         &self,
@@ -925,10 +963,14 @@ impl AgentHub {
     ) {
         let id = record.id;
         let request_id = id.to_string();
-        let deadline = record.deadline.map(|d| {
+        let mut deadline = record.deadline.map(|d| {
             let left = (d - time::OffsetDateTime::now_utc()).max(time::Duration::ZERO);
             tokio::time::Instant::now() + Duration::try_from(left).unwrap_or_default()
         });
+        // The agent reported a write that must finish (possibly to an
+        // earlier relay of this command, before a reconnect).
+        let mut write_started = false;
+        let mut held = false;
         let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(1);
         loop {
             let expired = async {
@@ -940,6 +982,20 @@ impl AgentHub {
             };
             let frame = tokio::select! {
                 () = expired => {
+                    // A write that started is never dropped by the agent
+                    // (its timeout only cancels what has not started):
+                    // keep relaying until it answers, up to the write hold
+                    // (DS 7–8 N6).
+                    if !held
+                        && (write_started
+                            || matches!(db::write_started(&self.pool, id).await, Ok(Some(_))))
+                    {
+                        held = true;
+                        deadline = deadline.map(|d| d + self.config.write_hold);
+                        tracing::info!(command = %id,
+                            "the command is past its deadline but writing; waiting for it");
+                        continue;
+                    }
                     handle.cancel(&request_id, "deadline exceeded").await;
                     handle.detach(&request_id);
                     self.finish(id, CommandState::TimedOut, None, Some("timed_out"),
@@ -955,6 +1011,13 @@ impl AgentHub {
                 acked = true;
             }
             match frame {
+                Some(Frame::Progress(p)) if p.write_started => {
+                    write_started = true;
+                    if let Err(e) = db::mark_write_started(&self.pool, id).await {
+                        tracing::warn!(command = %id, error = %e,
+                            "cannot record that the command started writing");
+                    }
+                }
                 Some(Frame::Progress(p)) => {
                     // At most four progress writes per second.
                     if last_progress.elapsed() >= Duration::from_millis(250) {

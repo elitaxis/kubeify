@@ -46,21 +46,30 @@ impl Ports {
 }
 
 async fn server(db: &TestDatabase, key: &str, ports: &Ports, endpoints: &str) -> RunningServer {
+    server_with(db, key, ports, endpoints, &[]).await
+}
+
+async fn server_with(
+    db: &TestDatabase,
+    key: &str,
+    ports: &Ports,
+    endpoints: &str,
+    extra: &[(&str, &str)],
+) -> RunningServer {
     let enroll = format!("127.0.0.1:{}", ports.enroll);
     let control = format!("127.0.0.1:{}", ports.control);
-    common::start_with_key(
-        db,
-        key,
-        &[
-            ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
-            ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
-            ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
-            ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", endpoints),
-            ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
-            ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
-        ],
-    )
-    .await
+    let mut env = vec![
+        ("KUBEIFY_AGENT_ENROLL_LISTEN", enroll.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_LISTEN", control.as_str()),
+        ("KUBEIFY_AGENT_JOIN_ADDRESS", enroll.as_str()),
+        ("KUBEIFY_AGENT_CONTROL_ENDPOINTS", endpoints),
+        ("KUBEIFY_AGENT_HEARTBEAT_INTERVAL", "1s"),
+        ("KUBEIFY_AGENT_METRICS_INTERVAL", "5s"),
+    ];
+    env.extend_from_slice(extra);
+    // Boxed: the server's start-up future is large, and the bigger test
+    // bodies overflow the test thread's stack in debug builds otherwise.
+    Box::pin(common::start_with_key(db, key, &env)).await
 }
 
 fn hub(s: &RunningServer) -> &AgentHub {
@@ -931,6 +940,7 @@ async fn command_claims_follow_the_current_stream() {
         time::Duration::seconds(30),
         time::Duration::minutes(5),
         live,
+        time::Duration::ZERO,
     )
     .await
     .unwrap();
@@ -952,6 +962,7 @@ async fn command_claims_follow_the_current_stream() {
         time::Duration::seconds(30),
         time::Duration::ZERO,
         live,
+        time::Duration::ZERO,
     )
     .await
     .unwrap();
@@ -965,6 +976,7 @@ async fn command_claims_follow_the_current_stream() {
         time::Duration::seconds(30),
         time::Duration::ZERO,
         live,
+        time::Duration::ZERO,
     )
     .await
     .unwrap();
@@ -1353,5 +1365,375 @@ async fn refused_pending_renewal_suspends_the_agent() {
     assert!(kubeify_agent::identity::Identity::exists(&p));
     stop.cancel();
     assert_eq!(task.await.unwrap().unwrap(), Exit::Stopped);
+    s.shutdown().await;
+}
+
+/// An enrolled agent identity driving a raw `Session` (hello, then a
+/// heartbeat every second): the test answers the commands itself.
+struct RawAgent {
+    server_id: ServerId,
+    tx: tokio::sync::mpsc::Sender<kubeify_proto::agent::v1::Envelope>,
+    inbound: tonic::Streaming<kubeify_proto::agent::v1::Envelope>,
+    beat: tokio::task::JoinHandle<()>,
+}
+
+async fn raw_agent(
+    s: &RunningServer,
+    api: &Api,
+    endpoint: &str,
+    dir: &Path,
+    name: &str,
+) -> RawAgent {
+    use kubeify_proto::agent::v1 as pb;
+    use pb::envelope::Payload;
+    let token = create_token(api, json!({"server_name": name})).await;
+    let p = paths(dir);
+    let enrolled = kubeify_agent::enroll::enroll(&p, &token, None, &NoMesh, false)
+        .await
+        .unwrap();
+    let server_id: ServerId = enrolled.server_id.parse().unwrap();
+    let mut client = control_client(endpoint, &p).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tx.send(kubeify_agent::commands::envelope(
+        "",
+        Payload::Hello(pb::Hello {
+            agent: Some(kubeify_agent::agent_info()),
+            protocol_version: 1,
+            ..pb::Hello::default()
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut inbound = client
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    inbound.message().await.unwrap().unwrap();
+    let beat = {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            for sequence in 0.. {
+                let hb = Payload::Heartbeat(pb::Heartbeat {
+                    sequence,
+                    running_commands: 1,
+                });
+                if tx
+                    .send(kubeify_agent::commands::envelope("", hb))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    wait_for("connected", Duration::from_secs(15), || async {
+        hub(s).is_connected_here(server_id)
+    })
+    .await;
+    RawAgent {
+        server_id,
+        tx,
+        inbound,
+        beat,
+    }
+}
+
+/// Waits for command `id` on a raw agent stream (the control plane's own
+/// commands, e.g. host facts, are left unanswered). Returns its request ID.
+async fn next_command(
+    inbound: &mut tonic::Streaming<kubeify_proto::agent::v1::Envelope>,
+    id: kubeify_core::AgentCommandId,
+) -> String {
+    loop {
+        let env = tokio::time::timeout(Duration::from_secs(15), inbound.message())
+            .await
+            .expect("a command is delivered")
+            .unwrap()
+            .unwrap();
+        if matches!(
+            env.payload,
+            Some(kubeify_proto::agent::v1::envelope::Payload::Command(_))
+        ) && env.request_id == id.to_string()
+        {
+            return env.request_id;
+        }
+    }
+}
+
+/// Council R3 (DS 7–8 N6): once the agent reported that a command started
+/// a write that must finish (a restore writing its target), the control
+/// plane does not time it out at its deadline — not the relay, not the
+/// leader's sweep, not `wait_write` (what a restore waits with before it
+/// cleans up and releases the target) — but waits for the agent's answer
+/// within `agent.write_hold`. A command that never reported a write still
+/// times out at its deadline. The "agent" is a raw session here, so the
+/// write can outlast the deadline without waiting hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_write_is_waited_for_past_the_deadline() {
+    use kubeify_proto::agent::v1 as pb;
+    use pb::envelope::Payload;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, _) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let endpoint = format!("127.0.0.1:{}", ports.control);
+    let s = server_with(
+        &db,
+        &common::master_key(),
+        &ports,
+        &endpoint,
+        &[("KUBEIFY_AGENT_WRITE_HOLD", "60s")],
+    )
+    .await;
+    let api = Api::new(&s, Some(&owner));
+    let dir = tempfile::tempdir().unwrap();
+    let RawAgent {
+        server_id,
+        tx,
+        mut inbound,
+        beat,
+    } = raw_agent(&s, &api, &endpoint, dir.path(), "writer").await;
+    let send = |request_id: String, payload: Payload| {
+        let tx = tx.clone();
+        async move {
+            tx.send(kubeify_agent::commands::envelope(&request_id, payload))
+                .await
+                .unwrap();
+        }
+    };
+    let started = |percent: Option<u32>, write_started: bool| {
+        Payload::Progress(pb::Progress {
+            percent,
+            message: String::new(),
+            write_started,
+        })
+    };
+    let state = |id| {
+        let pool = db.pool.clone();
+        async move { db::get_command(&pool, id).await.unwrap().unwrap().state }
+    };
+    let opts = DispatchOptions {
+        timeout: Some(Duration::from_secs(3)),
+        ..DispatchOptions::default()
+    };
+    let dispatch = || async {
+        hub(&s)
+            .dispatch(
+                server_id,
+                &AgentCommand::Sleep(Duration::from_secs(1)),
+                &opts,
+            )
+            .await
+            .unwrap()
+    };
+
+    // 1. The write started: past the deadline (3 s), the relay's own
+    //    expiry (+5 s) and the caller's wait (1 s), the command keeps
+    //    running and the caller waiting until the agent answers.
+    let a = dispatch().await;
+    assert_eq!(next_command(&mut inbound, a.id).await, a.id.to_string());
+    send(a.id.to_string(), started(None, true)).await;
+    wait_for("write recorded", Duration::from_secs(10), || async {
+        db::write_started(&db.pool, a.id).await.unwrap().is_some()
+    })
+    .await;
+    let waiter = {
+        let hub = hub(&s).clone();
+        tokio::spawn(async move { hub.wait_write(a.id, Duration::from_secs(1)).await })
+    };
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(state(a.id).await, CommandState::Running);
+    assert!(!waiter.is_finished(), "the caller is still waiting");
+    send(
+        a.id.to_string(),
+        Payload::CommandResult(pb::CommandResult {
+            status: pb::command_result::Status::Succeeded.into(),
+            ..pb::CommandResult::default()
+        }),
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(20), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.state, CommandState::Succeeded, "{outcome:?}");
+
+    // 2. The leader's backstop leaves a writing command alone within the
+    //    hold and times it out once the hold has passed too.
+    let b = dispatch().await;
+    assert_eq!(next_command(&mut inbound, b.id).await, b.id.to_string());
+    send(b.id.to_string(), started(None, true)).await;
+    wait_for("write recorded", Duration::from_secs(10), || async {
+        db::write_started(&db.pool, b.id).await.unwrap().is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let live = time::OffsetDateTime::now_utc() - time::Duration::seconds(30);
+    let expire = |hold: i64| {
+        let pool = db.pool.clone();
+        async move {
+            db::expire_commands(
+                &pool,
+                time::Duration::ZERO,
+                time::Duration::minutes(5),
+                live,
+                time::Duration::seconds(hold),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert!(!expire(60).await.contains(&b.id), "held while writing");
+    assert!(expire(1).await.contains(&b.id), "bounded by the hold");
+    assert_eq!(state(b.id).await, CommandState::TimedOut);
+
+    // 3. No write reported: today's timeouts apply (the caller's wait,
+    //    then the relay's expiry at the deadline).
+    let c = dispatch().await;
+    assert_eq!(next_command(&mut inbound, c.id).await, c.id.to_string());
+    send(c.id.to_string(), started(Some(10), false)).await;
+    let err = hub(&s)
+        .wait_write(c.id, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            kubeify_server::agents::commands::CommandError::WaitTimeout(_)
+        ),
+        "{err}"
+    );
+    wait_for(
+        "timed out at the deadline",
+        Duration::from_secs(20),
+        || async { state(c.id).await == CommandState::TimedOut },
+    )
+    .await;
+    assert!(
+        db::write_started(&db.pool, c.id).await.unwrap().is_none(),
+        "plain progress is not a write"
+    );
+
+    beat.abort();
+    drop(tx);
+    s.shutdown().await;
+}
+
+/// Council R3 (DS 7–8 N8): a retention prune of a mesh destination
+/// configures the storing agent's backup store first, like a backup run,
+/// so a store still listening on an earlier port (8447 before an upgrade)
+/// is moved to the port the prune's endpoint points at (8449).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_prunes_configure_the_store_first() {
+    use kubeify_proto::agent::v1 as pb;
+    use pb::command::Kind;
+    use pb::envelope::Payload;
+    let db = TestDatabase::migrated().await.unwrap();
+    let (owner, org) = common::first_owner(&db).await;
+    let ports = Ports::new();
+    let endpoint = format!("127.0.0.1:{}", ports.control);
+    let s = server(&db, &common::master_key(), &ports, &endpoint).await;
+    let api = Api::new(&s, Some(&owner));
+    let dir = tempfile::tempdir().unwrap();
+    let RawAgent {
+        server_id,
+        tx,
+        mut inbound,
+        beat,
+    } = raw_agent(&s, &api, &endpoint, dir.path(), "store").await;
+    sqlx::query(
+        "INSERT INTO server_network_status (server_id, mesh_status, mesh_reported_at)
+         VALUES ($1, '{\"overlay_address\": \"127.0.0.1\"}'::jsonb, now())
+         ON CONFLICT (server_id) DO UPDATE SET mesh_status = EXCLUDED.mesh_status",
+    )
+    .bind(server_id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // The agent answers everything; the test keeps the commands' order.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Kind>::new()));
+    let responder = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(env)) = inbound.message().await {
+                let Some(Payload::Command(c)) = env.payload else {
+                    continue;
+                };
+                let output = match &c.kind {
+                    Some(Kind::BackupPrune(p)) => Some(pb::command_result::Output::BackupPrune(
+                        pb::BackupPruneResult {
+                            deleted: p.dirs.clone(),
+                            ..pb::BackupPruneResult::default()
+                        },
+                    )),
+                    _ => None,
+                };
+                if let Some(k) = c.kind {
+                    seen.lock().unwrap().push(k);
+                }
+                let result = Payload::CommandResult(pb::CommandResult {
+                    status: pb::command_result::Status::Succeeded.into(),
+                    output,
+                    ..pb::CommandResult::default()
+                });
+                if tx
+                    .send(kubeify_agent::commands::envelope(&env.request_id, result))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+    let d = expect(
+        &api.post(
+            &format!("/api/v1/orgs/{org}/backup-destinations"),
+            json!({"name": "mesh", "server_id": server_id, "config": {"kind": "mesh"}}),
+        )
+        .await,
+        201,
+    );
+    let id: uuid::Uuid = d["id"].as_str().unwrap().parse().unwrap();
+    // The store was configured on the legacy default before the upgrade;
+    // the settings read it as 8449 (decision n41 (12)).
+    sqlx::query("UPDATE backup_settings SET mesh_store_port = 8447")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    seen.lock().unwrap().clear();
+    let dest = kubeify_db::backups::get_destination(&db.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (deleted, errors) =
+        kubeify_server::backup::destinations::delete_dirs(s.state(), &dest, &["b1".to_owned()])
+            .await
+            .unwrap();
+    assert_eq!(deleted, vec!["b1".to_owned()], "{errors:?}");
+    let seen = seen.lock().unwrap().clone();
+    let port = |k: &Kind| match k {
+        Kind::BackupStoreConfigure(c) => Some(c.port),
+        _ => None,
+    };
+    assert!(
+        matches!(seen.as_slice(), [first, Kind::BackupPrune(_)] if port(first) == Some(8449)),
+        "{seen:?}"
+    );
+    let Kind::BackupPrune(prune) = &seen[1] else {
+        unreachable!()
+    };
+    let config: Value =
+        serde_json::from_str(&prune.destination.as_ref().unwrap().config_json).unwrap();
+    assert!(
+        config["endpoint"].as_str().unwrap().ends_with(":8449"),
+        "{}",
+        config["endpoint"]
+    );
+    responder.abort();
+    beat.abort();
     s.shutdown().await;
 }

@@ -91,6 +91,23 @@ export function statusWord(status: string): string {
   return statusWords[status] ?? status
 }
 
+// Why a stored Kubeify backup is not the restorable point an update needs (null when it is, or when it was never stored).
+export function selfRunCaveat(run: Pick<SelfBackupRun, "status" | "pruned_at" | "verified" | "stored_copies" | "counts_for_update">): string | null {
+  if (run.status !== "succeeded" || run.pruned_at || run.counts_for_update) return null
+  if (!run.verified) return "unverified"
+  if (run.stored_copies === 0) return "no copy left"
+  return null
+}
+
+// The same reason as a sentence for the backup's details.
+export function selfRunUpdateNote(run: Pick<SelfBackupRun, "status" | "pruned_at" | "verified" | "stored_copies" | "counts_for_update">): string | null {
+  if (run.counts_for_update) return "Counts as the restorable point an update needs"
+  const caveat = selfRunCaveat(run)
+  if (caveat === "unverified") return "Doesn’t count: its signature was never checked (taken before Kubeify signed backups), so an update takes a new backup first"
+  if (caveat === "no copy left") return "Doesn’t count: no complete copy is left on a destination that still exists, so an update takes a new backup first"
+  return null
+}
+
 // "Stored in 3 of 3", "Stored in 1 of 2 — sftp unreachable", "Snapshot · 1Gi".
 export function backupStatus(backup: Pick<Backup, "status" | "method" | "copies" | "kubernetes" | "error" | "pruned_at">): { tone: Tone; label: string; detail?: string } {
   if (backup.pruned_at) return { tone: "idle", label: "Removed", detail: undefined }

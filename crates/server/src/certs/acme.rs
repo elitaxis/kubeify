@@ -647,13 +647,11 @@ async fn run_order(
             .begin()
             .await
             .map_err(kubeify_db::DbError::from)?;
-        let settings = kubeify_db::routing::settings(&mut *tx).await?;
         let public_host = crate::routing::public_base_host(state);
         match crate::routing::domains::check_certificate_names(
             &mut tx,
             org,
             &cert.domains,
-            &settings,
             public_host.as_deref(),
         )
         .await

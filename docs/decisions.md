@@ -2,7 +2,7 @@
 
 This file has three parts: a summary of where the build **currently**
 differs from [`spec.md`](spec.md) (below), the decisions approved before
-Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n44`,
+Phase 0 (D1–D14), and the dated notes recorded during the phases (`n1`–`n45`,
 kept as history; a later note says when it supersedes an earlier one).
 [`spec-coverage.md`](spec-coverage.md) walks the spec requirement by
 requirement and lists the gaps no decision covers yet.
@@ -1189,9 +1189,13 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   while the lease is held, and the lease is refused while such a run is
   active or when replacing this host would leave a multi-host control
   plane without another healthy instance. `--force --reason` skips the
-  guards (audited `self_update.cli_forced`); without the lease command
-  (older server, server down) only a single-host control plane goes ahead.
-  The `--run-id` host half of a dashboard run takes no lease.
+  guards (audited `self_update.cli_forced`). Without the lease command, an
+  older control plane that still answers lets only a single host with no
+  update run go ahead; one that cannot be asked at all (server down: host
+  count and run state unknown) needs `--force --reason` too, also on one
+  host (amended by [n41](#n41) (3)). A manual `kubeify rollback` takes the
+  lease the same way ([n45](#n45) (3)). The `--run-id` host half of a
+  dashboard run takes no lease.
   (9) *Contract gate rows*: instance rows count while their heartbeat is
   within 10 minutes (a stale but recent row still blocks); the host gate
   and `update status` use the same rows. `healthy_elsewhere` subtracts the
@@ -1395,3 +1399,53 @@ Approved by the project owner on 2026-12-01, before Phase 0.
   each data key when the key must never be in memory). Holding the
   unwrapped master key in memory is accepted: it is what a key file gives
   too, and it keeps Vault off the request path.
+- <a id="n45"></a>**2026-12-04, spec §6 / §8 / §9 / D8 / D11 (council round 3
+  follow-ups for Phases 5 and 7–8).** (1) *A restore that started writing
+  is waited for end to end*: the agent tells the control plane once when
+  a restore latched "write started" (`Progress.write_started`, recorded as
+  `agent_commands.write_started_at`). From then on the relay, the agents
+  leader's expiry sweep and the restore's own wait (`wait_write`) keep
+  waiting past the command's deadline for the agent's answer, up to
+  `agent.write_hold` (default 6 h 15 min: the agent's 120 s cleanup grace
+  plus its 6 h never-interrupt window, with a margin); only then does the
+  restore run its cleanup (Kubernetes helper pod, exec grant, scaled-down
+  workloads), record its result and release the target. Before the write
+  starts nothing changes (the 4 h 10 min wait, cancellation). A writable
+  restore helper pod lives that much longer too. An agent that disconnects
+  mid-write keeps its command for the same bound. The exec grant's token
+  lifetime is unchanged (5 h): an exec stream that is already open is not
+  cut when it expires. (2) *A self-backup counts as the pre-update point
+  only while it is restorable*: succeeded, verified, not pruned, and
+  written completely to at least one destination that still exists
+  (decided in the query, not by marking rows when a destination is
+  deleted, so no write path can forget it). The backup a `kubeify restore`
+  came from has no recorded outcome (its run was in flight in its own
+  dump): it counts while a self-backup destination is configured, the
+  destinations that run wrote to. `last_success_at` (preflight, plan,
+  `update status`, settings view and CLI) and the history (`verified`,
+  `stored_copies`, `counts_for_update`, shown as "unverified" / "no copy
+  left") follow the same rule. (3) *Manual `kubeify rollback` takes the
+  replacement lease* like `kubeify update` (refused during a run or while
+  another host holds it; without an answering control plane only a known
+  single host goes ahead) and gains `--reason`: `--force --reason`
+  overrides, `--force` alone still only skips the contract-migration
+  question. A live `kubeify restore --force` (over a running installation)
+  refuses while that control plane runs an update or the lease is held,
+  unless `--reason` is given too; a control plane that cannot be asked
+  does not block it (that is when restores are needed). (4) Retention
+  prunes configure a mesh destination's store before deleting, like a
+  backup run. (5) *Certificates for an org's own generated names*: the
+  rule against names one label under the instance's wildcard base does
+  not apply to a name the org routes itself (its generated names live
+  there), so ordering and renewing them work again; names there that the
+  org does not route stay refused. A failed manual ACME certificate no
+  longer keeps the reconciler from ordering an automatic one for a routed
+  name (a failed automatic one is retried, never duplicated). The
+  certificate name check reads the routing settings after taking the
+  hostname locks, and the 409 is documented. (6) From the vps3 KMS
+  rehearsal: `kubeify install --version X` names a release like
+  `install.sh` and `kubeify update` do (clap's own version flag is off on
+  `install`); a binary installs only its own release, so another `X` is
+  refused with where to get it. One-shot `kubeify-server` commands
+  (`admin`, `update`, `backup`, …) no longer print the public-bind
+  `SECURITY:` warnings; `serve` and `check-config` still do.

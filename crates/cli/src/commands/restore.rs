@@ -123,6 +123,16 @@ pub async fn run(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode> {
         None => None,
     };
     let (engine, _) = super::connect_docker().await?;
+    // Over a live installation (not resuming a restore that removed it):
+    // never underneath an update run of its control plane (DS 7–8 N9).
+    if args.force && load_marker(&layout).ok().flatten().is_none() {
+        let prefix = state::load(&layout)
+            .ok()
+            .flatten()
+            .map_or_else(|| DEFAULT_PREFIX.to_owned(), |s| s.prefix);
+        let status = super::update::server_status(&engine, &prefix).await.ok();
+        live_restore_guard(status.as_ref(), args.reason.as_deref())?;
+    }
     let real = RealHost {
         cli,
         args,
@@ -170,6 +180,37 @@ pub async fn run(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode> {
     };
     print_report(&report);
     Ok(ExitCode::SUCCESS)
+}
+
+/// A restore over a live installation replaces its control plane: not
+/// while that control plane runs an update or another host holds the
+/// control-plane replacement lease, unless `--force --reason` (DS 7–8 N9).
+/// A control plane that cannot be asked (down — the usual reason to
+/// restore) does not block it.
+fn live_restore_guard(
+    status: Option<&super::update::ServerStatus>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let Some(s) = status else {
+        return Ok(());
+    };
+    let busy = match (&s.active_run, &s.replacement_lease) {
+        (Some(run), _) => format!("an update run is in progress ({run})"),
+        (None, Some(holder)) => {
+            format!("the control-plane replacement lease is held by {holder}")
+        }
+        (None, None) => return Ok(()),
+    };
+    if let Some(reason) = reason {
+        ui::warn(&format!(
+            "{busy}; restoring over this installation anyway (--force --reason: {reason})"
+        ));
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "{busy}: restoring over this installation would replace its control plane underneath \
+         it. Nothing was changed; wait until it ends, or pass --force --reason \"…\""
+    )))
 }
 
 fn print_report(r: &dr::Report) {
@@ -453,6 +494,7 @@ impl Host for RealHost<'_> {
         let external_file = self.args.database_url_file.clone();
         let args = InstallArgs {
             yes: self.args.yes,
+            version: None,
             dry_run: false,
             target: TargetArgs {
                 mode: Some(st.mode),
@@ -820,5 +862,32 @@ mod tests {
         assert!(e.to_string().contains("not a recovery key"), "{e}");
         // The error never echoes the text.
         assert!(!e.to_string().contains("xyz"));
+    }
+
+    /// Council R3 (DS 7–8 N9): a restore over a live installation refuses
+    /// while its control plane runs an update or the replacement lease is
+    /// held elsewhere, unless --force --reason; a control plane that cannot
+    /// be asked does not block it.
+    #[test]
+    fn live_restores_wait_for_update_runs() {
+        use super::super::update::ServerStatus;
+        assert!(live_restore_guard(None, None).is_ok());
+        let idle = ServerStatus::default();
+        assert!(live_restore_guard(Some(&idle), None).is_ok());
+        let run = ServerStatus {
+            active_run: Some("0.1.0 → 0.2.0".into()),
+            ..ServerStatus::default()
+        };
+        let e = live_restore_guard(Some(&run), None).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        assert!(e.to_string().contains("in progress"), "{e}");
+        assert!(e.to_string().contains("--force --reason"), "{e}");
+        let leased = ServerStatus {
+            replacement_lease: Some("cli:host-b".into()),
+            ..ServerStatus::default()
+        };
+        let e = live_restore_guard(Some(&leased), None).unwrap_err();
+        assert!(e.to_string().contains("cli:host-b"), "{e}");
+        assert!(live_restore_guard(Some(&run), Some("the run is stuck")).is_ok());
     }
 }

@@ -585,8 +585,15 @@ pub fn helper_pod_spec(
     } else {
         vec!["DAC_OVERRIDE".into()]
     };
-    let deadline =
-        i64::try_from((super::RUN_TIMEOUT + Duration::from_secs(1800)).as_secs()).unwrap_or(16_200);
+    // A restore's write finishes even past the run's timeout (the agent
+    // never drops it, the control plane waits for it): a writable helper
+    // outlives that window too (DS 7–8 N6).
+    let lifetime = if writable {
+        super::RUN_TIMEOUT + crate::agents::WRITE_HOLD + Duration::from_secs(1800)
+    } else {
+        super::RUN_TIMEOUT + Duration::from_secs(1800)
+    };
+    let deadline = i64::try_from(lifetime.as_secs()).unwrap_or(16_200);
     let q = |s: &str| Quantity(s.to_owned());
     Pod {
         metadata: ObjectMeta {
@@ -1489,6 +1496,14 @@ mod tests {
         let w = helper_pod_spec("h", "ns", "c", true, Some("n1".into()), Uuid::nil());
         let ws = w.spec.unwrap();
         assert_eq!(ws.node_name.as_deref(), Some("n1"));
+        // A restore's helper outlives the write hold (DS 7–8 N6).
+        let read_only = helper_pod_spec("h", "ns", "c", false, None, Uuid::nil())
+            .spec
+            .unwrap()
+            .active_deadline_seconds
+            .unwrap();
+        let hold = i64::try_from(crate::agents::WRITE_HOLD.as_secs()).unwrap();
+        assert_eq!(ws.active_deadline_seconds.unwrap() - read_only, hold);
         assert_eq!(
             ws.containers[0].volume_mounts.as_ref().unwrap()[0].read_only,
             Some(false)

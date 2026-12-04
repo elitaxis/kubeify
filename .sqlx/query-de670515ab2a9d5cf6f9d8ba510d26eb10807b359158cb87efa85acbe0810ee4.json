@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_commands SET write_started_at = COALESCE(write_started_at, now())\n           WHERE id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de670515ab2a9d5cf6f9d8ba510d26eb10807b359158cb87efa85acbe0810ee4"
+}

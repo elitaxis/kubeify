@@ -610,6 +610,12 @@ pub const KEYS: &[Key] = &[
         "How often host facts (OS, kernel, Docker, ...) are refreshed for connected servers.",
     ),
     key(
+        "agent.write_hold",
+        Kind::Duration,
+        "375m",
+        "How long past its deadline the control plane keeps waiting for a command that reported it started a write that must finish (a restore writing its target) before it gives up on it. It covers the agent's never-interrupt window (cleanup grace + 6h); change only for tests.",
+    ),
+    key(
         "agent.join_token_ttl",
         Kind::Duration,
         "15m",
@@ -1349,6 +1355,9 @@ pub struct AgentConfig {
     pub mesh: MeshConfig,
     /// Mesh relay endpoint address.
     pub relay_listen: SocketAddr,
+    /// How long past its deadline a command that started a write that
+    /// must finish is still waited for (`agent.write_hold`).
+    pub write_hold: Duration,
 }
 
 /// Initial mesh settings (`agent.mesh.*`). The provider is fixed after the
@@ -1436,6 +1445,7 @@ impl Default for AgentConfig {
             enroll_burst: 5,
             mesh: MeshConfig::default(),
             relay_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 8446)),
+            write_hold: crate::agents::WRITE_HOLD,
         }
     }
 }
@@ -1809,6 +1819,18 @@ pub fn load(explicit_path: Option<&Path>) -> Result<Loaded, ConfigError> {
         .filter(|(k, _)| k.starts_with(ENV_PREFIX))
         .collect();
     load_from(explicit_path, &env)
+}
+
+/// Marks the warnings about an address this process would listen on (a
+/// public or unspecified bind allowed by `server.allow_public_bind`).
+pub const LISTEN_WARNING_PREFIX: &str = "SECURITY: ";
+
+/// Whether a load warning is about listening ([`LISTEN_WARNING_PREFIX`]):
+/// only `serve` listens, so one-shot commands (`admin`, `update`, …) do
+/// not print them.
+#[must_use]
+pub fn is_listen_warning(w: &str) -> bool {
+    w.starts_with(LISTEN_WARNING_PREFIX)
 }
 
 /// Loads configuration with an explicit environment (for tests).
@@ -2454,8 +2476,8 @@ fn listen_addr(
     match classify_bind(addr.ip()) {
         BindScope::Private => {}
         BindScope::Unspecified | BindScope::Public if allow_public_bind => warnings.push(format!(
-            "SECURITY: {key} listens on {addr}; make sure only Traefik (or the mesh) can reach it \
-             (server.allow_public_bind is set)."
+            "{LISTEN_WARNING_PREFIX}{key} listens on {addr}; make sure only Traefik (or the mesh) \
+             can reach it (server.allow_public_bind is set)."
         )),
         BindScope::Unspecified | BindScope::Public => r.err(
             key,
@@ -2553,6 +2575,10 @@ fn build_agent(
     if join_token_ttl > secs(86_400) {
         r.err("agent.join_token_ttl", "must be at most 24h");
     }
+    let write_hold = r.duration("agent.write_hold", d.write_hold, secs(1));
+    if write_hold > secs(2 * 86_400) {
+        r.err("agent.write_hold", "must be at most 2d");
+    }
     let heartbeat_interval = r.duration("agent.heartbeat_interval", d.heartbeat_interval, secs(1));
     if heartbeat_interval > secs(300) {
         r.err("agent.heartbeat_interval", "must be at most 5m");
@@ -2588,6 +2614,7 @@ fn build_agent(
             server.allow_public_bind,
             warnings,
         ),
+        write_hold,
     }
 }
 
@@ -3047,9 +3074,9 @@ fn build_server(r: &mut Reader<'_>, warnings: &mut Vec<String>) -> ServerConfig 
             };
             if allow_public_bind {
                 warnings.push(format!(
-                    "SECURITY: listening on {listen}, {what}. The Kubeify API must only be reachable \
-                     on localhost or the private mesh; make sure a firewall or an isolated container \
-                     network enforces that (server.allow_public_bind is set)."
+                    "{LISTEN_WARNING_PREFIX}listening on {listen}, {what}. The Kubeify API must only \
+                     be reachable on localhost or the private mesh; make sure a firewall or an \
+                     isolated container network enforces that (server.allow_public_bind is set)."
                 ));
             } else {
                 r.err(
@@ -3862,6 +3889,14 @@ mod tests {
             )
             .unwrap();
             assert!(l.warnings.iter().any(|w| w.contains("SECURITY")), "{addr}");
+            // One-shot commands (`admin`, …) leave these out.
+            assert!(
+                l.warnings
+                    .iter()
+                    .filter(|w| w.contains("SECURITY"))
+                    .all(|w| is_listen_warning(w)),
+                "{addr}"
+            );
         }
         for addr in [
             "127.0.0.1:1",

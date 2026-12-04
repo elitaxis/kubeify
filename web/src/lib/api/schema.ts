@@ -14319,7 +14319,9 @@ export interface components {
             last_failure_at?: string | null;
             /**
              * Format: date-time
-             * @description Last successful backup (the "last success" indicator).
+             * @description Last successful backup that is still a restorable point: verified,
+             *     not pruned, stored on a destination that still exists (the "last
+             *     success" indicator and what the update preflight reads).
              */
             last_success_at?: string | null;
             /**
@@ -14354,6 +14356,13 @@ export interface components {
         };
         /** @description A self-backup run (or a missed slot). */
         SelfBackupView: {
+            /**
+             * @description Whether it counts as a restorable point for the update preflight
+             *     (`last_success_at`): succeeded, verified, not pruned and stored on
+             *     at least one existing destination. A `succeeded` row that does not
+             *     count is why an update can still ask for a fresh self-backup.
+             */
+            counts_for_update: boolean;
             /**
              * Format: date-time
              * @description Created.
@@ -14425,11 +14434,22 @@ export interface components {
             status: string;
             /**
              * Format: int64
+             * @description Complete copies on destinations that still exist (0 once pruned or
+             *     when every destination it was written to was deleted).
+             */
+            stored_copies: number;
+            /**
+             * Format: int64
              * @description Bytes stored (one copy).
              */
             stored_size: number;
             /** @description `schedule`, `manual` (API) or `cli`. */
             trigger: string;
+            /**
+             * @description The control plane checked its manifest signature (backups recorded
+             *     before that check existed stay unverified).
+             */
+            verified: boolean;
         };
         /** @description A managed server. */
         Server: {
@@ -26821,6 +26841,15 @@ export interface operations {
             };
             /** @description Missing domain:manage. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A name another organization routes, or one of this instance's names (panel domain, public address, wildcard bases, names under them the org does not route). */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

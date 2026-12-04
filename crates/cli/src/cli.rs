@@ -140,8 +140,15 @@ pub struct RollbackArgs {
     /// contract migrations already ran (Docker or the server is down). Only
     /// when you know they did not: after them the previous release cannot
     /// use the database.
+    ///
+    /// With --reason, also roll back while an update run is active or
+    /// another host holds the control-plane replacement lease, or when the
+    /// control plane cannot be asked (audited when it can).
     #[arg(long)]
     pub force: bool,
+    /// Why --force is needed (recorded in the audit log).
+    #[arg(long, value_name = "TEXT", requires = "force")]
+    pub reason: Option<String>,
     /// Internal: the control plane's run ID.
     #[arg(long, hide = true)]
     pub run_id: Option<String>,
@@ -260,9 +267,14 @@ pub struct RestoreArgs {
     #[arg(long, value_name = "FILE")]
     pub recovery_key_file: Option<PathBuf>,
     /// Restore over an existing installation on this machine (deletes its
-    /// database, containers and secrets; asks to type its host name).
+    /// database, containers and secrets; asks to type its host name). With
+    /// --reason, also while its control plane runs an update or another
+    /// host holds the control-plane replacement lease.
     #[arg(long)]
     pub force: bool,
+    /// Why a restore over a running update is needed (with --force).
+    #[arg(long, value_name = "TEXT", requires = "force")]
+    pub reason: Option<String>,
     /// With --force: the existing installation's host name, typed in
     /// advance (non-interactive).
     #[arg(long, value_name = "HOST", requires = "force")]
@@ -469,11 +481,22 @@ pub enum AdminCommand {
 }
 
 /// `kubeify install`.
+// `--version` names a release here, as for `install.sh` and `kubeify
+// update` (`kubeify version` and `kubeify --version` print this binary's
+// own): a plain clap version flag would print the CLI's version and exit 0,
+// which reads like a successful install of another release.
 #[derive(Debug, Args)]
+#[command(disable_version_flag = true)]
 pub struct InstallArgs {
     /// Answer yes to confirmations (never deletes data).
     #[arg(short = 'y', long)]
     pub yes: bool,
+
+    /// The release to install. This CLI installs its own release only:
+    /// another one is refused (download it with `install.sh --version`, or
+    /// `kubeify update --version` on an installed host).
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<semver::Version>,
 
     /// Print the preflight and the full plan, then exit without changing
     /// anything.
@@ -736,12 +759,27 @@ mod tests {
         let Command::Install(a) = cli.command else {
             panic!("not install")
         };
-        assert!(a.yes && !a.dry_run);
+        assert!(a.yes && !a.dry_run && a.version.is_none());
         assert_eq!(a.target.port, Some(9443));
         assert_eq!(a.sans, vec!["10.0.0.5"]);
         assert_eq!(a.internal_subnet.as_deref(), Some("10.50.0.0/24"));
         assert_eq!(a.jobs_classes, vec!["workload=8/3", "control=6"]);
         assert_eq!(a.jobs_class_kinds, vec!["cron.run=maintenance"]);
+    }
+
+    /// `kubeify install --version X` names a release (vps3 KMS rehearsal):
+    /// it is parsed, not clap's "print the version and exit 0".
+    #[test]
+    fn install_version_names_a_release() {
+        let cli = Cli::try_parse_from(["kubeify", "install", "--version", "0.2.0"]).unwrap();
+        let Command::Install(a) = cli.command else {
+            panic!("not install")
+        };
+        assert_eq!(a.version, Some("0.2.0".parse().unwrap()));
+        assert!(Cli::try_parse_from(["kubeify", "install", "--version", "latest"]).is_err());
+        // The binary's own version is still printed at the top level.
+        let e = Cli::try_parse_from(["kubeify", "--version"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
     #[test]

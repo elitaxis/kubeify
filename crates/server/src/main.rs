@@ -375,7 +375,15 @@ fn main() -> ExitCode {
     if let Some(f) = &loaded.file {
         tracing::info!(path = %f.display(), "loaded configuration file");
     }
-    for w in loaded.warnings.iter().chain(id_warning.iter()) {
+    // Only `serve` listens: one-shot commands do not repeat the
+    // public-bind warnings (they bind nothing).
+    let listens = matches!(cli.command, Command::Serve);
+    for w in loaded
+        .warnings
+        .iter()
+        .chain(id_warning.iter())
+        .filter(|w| listens || !config::is_listen_warning(w))
+    {
         tracing::warn!("{w}");
     }
 

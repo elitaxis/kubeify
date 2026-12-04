@@ -60,6 +60,7 @@ mod tests {
             payload: Some(Payload::Progress(Progress {
                 percent: Some(42),
                 message: "halfway".into(),
+                write_started: false,
             })),
             ..Default::default()
         };

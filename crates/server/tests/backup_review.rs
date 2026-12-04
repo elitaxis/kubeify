@@ -909,3 +909,207 @@ async fn mesh_store_and_registry_ports_never_collide() {
     assert!(e.to_string().contains("8447"), "{e}");
     c.s.shutdown().await;
 }
+
+/// Council R3 (DS 7–8 N11): archives no policy keeps (manual, or whose
+/// policy was deleted) with no stored copy left are marked pruned by the
+/// scheduler ten minutes after they finished; ones with a stored copy, a
+/// policy, or that finished recently are left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copyless_unmanaged_backups_are_pruned() {
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Copyless").await;
+    let db_id = database(&owner, &env, "cdb", &c.server_id).await;
+    let pool = &c.db.pool;
+    let dest = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_destinations (id, org_id, name, kind, server_id, config_ciphertext)
+         VALUES ($1, $2, 'disk', 'local', $3, '\\x00')",
+    )
+    .bind(dest)
+    .bind(c.org)
+    .bind(c.server_id.parse::<Uuid>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    let policy = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_policies (id, org_id, resource_id, name) VALUES ($1, $2, $3, 'nightly')",
+    )
+    .bind(policy)
+    .bind(c.org)
+    .bind(db_id.parse::<Uuid>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    // A backup finished `minutes` ago, with an optional copy.
+    let (tdb, resource) = (&c.db, db_id.as_str());
+    let backup = |minutes: i32, policy: Option<Uuid>, copy: Option<&'static str>| async move {
+        let id = backup_row(tdb, resource).await;
+        sqlx::query(
+            "UPDATE backups SET finished_at = now() - make_interval(mins => $2), policy_id = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(minutes)
+        .bind(policy)
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some(status) = copy {
+            sqlx::query(
+                "INSERT INTO backup_copies (backup_id, destination_id, status) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(dest)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        id
+    };
+    let copyless = backup(11, None, None).await;
+    let copies_pruned = backup(11, None, Some("pruned")).await;
+    let recent = backup(5, None, None).await;
+    let stored = backup(11, None, Some("stored")).await;
+    let kept = backup(11, Some(policy), None).await;
+    let orphaned = backup(11, Some(policy), None).await;
+    // Its policy is deleted later: the backup becomes policy-less.
+    let other_policy = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO backup_policies (id, org_id, resource_id, name) VALUES ($1, $2, $3, 'gone')",
+    )
+    .bind(other_policy)
+    .bind(c.org)
+    .bind(db_id.parse::<Uuid>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE backups SET policy_id = $2 WHERE id = $1")
+        .bind(orphaned)
+        .bind(other_policy)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM backup_policies WHERE id = $1")
+        .bind(other_policy)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let due = kubeify_db::backups::copyless_unmanaged(pool).await.unwrap();
+    for (id, expected) in [
+        (copyless, true),
+        (copies_pruned, true),
+        (orphaned, true),
+        (recent, false),
+        (stored, false),
+        (kept, false),
+    ] {
+        assert_eq!(due.contains(&id), expected, "{id}: {due:?}");
+    }
+    kubeify_server::backup::schedule::tick(c.s.state())
+        .await
+        .unwrap();
+    for (id, expected) in [
+        (copyless, true),
+        (copies_pruned, true),
+        (orphaned, true),
+        (recent, false),
+        (stored, false),
+        (kept, false),
+    ] {
+        let pruned: Option<time::OffsetDateTime> =
+            sqlx::query_scalar("SELECT pruned_at FROM backups WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(pruned.is_some(), expected, "{id}");
+    }
+    c.s.shutdown().await;
+}
+
+/// Council R3 (DS 7–8 N11): a prune refreshes its marker right before each
+/// copy's deletion (not only after it), so the time spent before a slow
+/// deletion never makes the marker look stale. A trigger records every
+/// marker write; at least two (the start and the refresh) precede the
+/// deletion command, which waits for the (offline) agent meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prunes_refresh_their_marker_before_each_copy() {
+    use kubeify_server::backup::schedule::prune_backup;
+    let c = setup_with(&[("KUBEIFY_JOBS_ENABLED", "false")]).await;
+    let owner = Api::new(&c.s, Some(&c.owner));
+    let org = c.org.to_string();
+    let (_, env) = project(&owner, &org, "Marker").await;
+    let db_id = database(&owner, &env, "mdb", &c.server_id).await;
+    let pool = c.db.pool.clone();
+    let d = expect(
+        &owner
+            .post(
+                &format!("/api/v1/orgs/{org}/backup-destinations"),
+                json!({"name": "disk", "server_id": c.server_id,
+                       "config": {"kind": "local", "path": "/srv/kubeify-test-backups"}}),
+            )
+            .await,
+        201,
+    );
+    let dest: Uuid = d["id"].as_str().unwrap().parse().unwrap();
+    let b = backup_row(&c.db, &db_id).await;
+    sqlx::query(
+        "INSERT INTO backup_copies (backup_id, destination_id, status) VALUES ($1, $2, 'stored')",
+    )
+    .bind(b)
+    .bind(dest)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE prune_marks (backup_id UUID, at TIMESTAMPTZ);
+         CREATE FUNCTION note_prune_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.pruning_at IS NOT NULL THEN
+                 INSERT INTO prune_marks VALUES (NEW.id, clock_timestamp());
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER note_prune_mark BEFORE UPDATE OF pruning_at ON backups
+             FOR EACH ROW EXECUTE FUNCTION note_prune_mark();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let state = c.s.state().clone();
+    let prune = tokio::spawn(async move { prune_backup(&state, b, None).await });
+    // The deletion is queued for the agent (which is not connected).
+    let mut queued_at = None;
+    for _ in 0..100 {
+        queued_at = sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT created_at FROM agent_commands WHERE kind = 'backup_prune'
+             ORDER BY created_at LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if queued_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let queued_at = queued_at.expect("the deletion was dispatched");
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM prune_marks WHERE backup_id = $1 AND at <= $2")
+            .bind(b)
+            .bind(queued_at)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        before >= 2,
+        "start + refresh before the deletion, got {before}"
+    );
+    prune.abort();
+    c.s.shutdown().await;
+}

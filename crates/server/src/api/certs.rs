@@ -1116,13 +1116,11 @@ async fn create_acme(
     // An org orders only names no one else routes and that are not the
     // instance's (DS 5 #1).
     if let Some(org) = owner.org() {
-        let settings = kubeify_db::routing::settings(&mut *m.conn()).await?;
         let public_host = crate::routing::public_base_host(state);
         crate::routing::domains::check_certificate_names(
             m.conn(),
             org,
             &domains,
-            &settings,
             public_host.as_deref(),
         )
         .await?;
@@ -1169,6 +1167,7 @@ async fn create_acme(
     responses(
         (status = 201, description = "Ordered (issuance runs in the background).", body = CertificateResult),
         (status = 403, description = "Missing domain:manage.", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "A name another organization routes, or one of this instance's names (panel domain, public address, wildcard bases, names under them the org does not route).", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "Invalid input.", body = Problem, content_type = "application/problem+json"),
     ),
 )]

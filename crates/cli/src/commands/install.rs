@@ -935,7 +935,21 @@ pub trait BeforeStart: Send + Sync {
 
 /// Runs `kubeify install`.
 pub async fn run(cli: &Cli, args: &InstallArgs) -> Result<ExitCode> {
+    check_release_flag(args.version.as_ref(), crate::VERSION)?;
     run_with(cli, args, None).await
+}
+
+/// `kubeify install --version X`: this CLI installs its own release; any
+/// other is refused before anything happens, with where to get it.
+fn check_release_flag(requested: Option<&semver::Version>, own: &str) -> Result<()> {
+    match requested {
+        Some(v) if v.to_string() != own => Err(Error::Invalid(format!(
+            "this kubeify CLI installs Kubeify {own}, not {v}; nothing was changed. To install \
+             {v}, run install.sh with --version {v} (it downloads that release's CLI), or on a \
+             host where Kubeify is installed: kubeify update --version {v}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Runs `kubeify install` with a [`BeforeStart`] hook (`kubeify restore`).
@@ -1421,8 +1435,12 @@ async fn install(
         return Err(Error::Aborted("cancelled; nothing was changed".into()).in_step(s));
     }
     // A plain upgrade replaces this host's control plane: one host
-    // replacement at a time, never during an update run (DS 7–8 N4).
-    // `kubeify update`/`rollback` (managed) hold the lease themselves.
+    // replacement at a time, never during an update run (DS 7–8 N4). The
+    // nested installs of `kubeify update` (`ENV_MANAGED`) and `kubeify
+    // rollback` (`ENV_ROLLBACK_FROM`) take none: their caller took the
+    // lease before (a dashboard run's host half holds the run's lock
+    // instead), DS 7–8 N9. A `kubeify restore` (`hook`) checks for an
+    // active run itself before it replaces a live installation.
     let lease = match &previous {
         Some(p)
             if root
@@ -2740,6 +2758,7 @@ mod tests {
     fn args() -> InstallArgs {
         InstallArgs {
             yes: false,
+            version: None,
             dry_run: false,
             target: TargetArgs::default(),
             domain: None,
@@ -2762,6 +2781,24 @@ mod tests {
             dev_trust_key: None,
             kms: Default::default(),
         }
+    }
+
+    /// vps3 KMS rehearsal: `kubeify install --version <other>` must not
+    /// look like it installed that release.
+    #[test]
+    fn install_refuses_another_release() {
+        let other: semver::Version = "0.2.0".parse().unwrap();
+        let e = check_release_flag(Some(&other), "0.1.0").unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e}");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("install.sh") && msg.contains("--version 0.2.0"),
+            "{msg}"
+        );
+        assert!(msg.contains("kubeify update --version 0.2.0"), "{msg}");
+        let same: semver::Version = "0.1.0".parse().unwrap();
+        assert!(check_release_flag(Some(&same), "0.1.0").is_ok());
+        assert!(check_release_flag(None, "0.1.0").is_ok());
     }
 
     #[test]
